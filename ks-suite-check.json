@@ -1,5 +1,5 @@
 {
-  "no-updater": "1-day D56 gpui Devanagari verification spike; ks-utility signed updater wired at v0.1",
+  "no-updater": "no version is released yet, so there is nothing to update from: ks-utility's signed updater comes before the first release (specs/progress.md)",
   "issue-prefix": "CD",
   "no-ffmpeg": true
 }

@@ -1,0 +1,230 @@
+//! Every text of the app, in English and Hindi (`lang/*.json`, compiled in), and which of the two a
+//! person gets.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use gpui::SharedString;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Language {
+    English,
+    Hindi,
+}
+
+/// What is chosen in Settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LanguageChoice {
+    #[default]
+    System,
+    Fixed(Language),
+}
+
+impl LanguageChoice {
+    pub const ALL: [LanguageChoice; 3] = [LanguageChoice::System, LanguageChoice::Fixed(Language::English), LanguageChoice::Fixed(Language::Hindi)];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            LanguageChoice::System => "system",
+            LanguageChoice::Fixed(Language::English) => "en",
+            LanguageChoice::Fixed(Language::Hindi) => "hi",
+        }
+    }
+
+    pub fn parse(word: &str) -> LanguageChoice {
+        Self::ALL.into_iter().find(|c| c.word() == word).unwrap_or_default()
+    }
+
+    pub fn language(self, system: Language) -> Language {
+        match self {
+            LanguageChoice::System => system,
+            LanguageChoice::Fixed(language) => language,
+        }
+    }
+}
+
+type Table = HashMap<String, SharedString>;
+
+fn table(language: Language) -> &'static Table {
+    static ENGLISH: OnceLock<Table> = OnceLock::new();
+    static HINDI: OnceLock<Table> = OnceLock::new();
+    let (cell, source) = match language {
+        Language::English => (&ENGLISH, include_str!("../lang/en.json")),
+        Language::Hindi => (&HINDI, include_str!("../lang/hi.json")),
+    };
+    cell.get_or_init(|| parse(source).expect("the language files are checked by a test"))
+}
+
+impl Language {
+    /// The text of a key. A key without a text is a mistake a test finds; the key itself is shown then.
+    pub fn t(self, key: &str) -> SharedString {
+        table(self).get(key).cloned().unwrap_or_else(|| SharedString::from(key.to_owned()))
+    }
+
+    /// The same with one `{name}` filled in.
+    pub fn with(self, key: &str, name: &str, value: &str) -> SharedString {
+        self.t(key).replace(&format!("{{{name}}}"), value).into()
+    }
+
+    /// The language of the system's settings; English unless its first language is Hindi.
+    pub fn of_system() -> Language {
+        from_system_answer(&ask_system().unwrap_or_default())
+    }
+}
+
+/// The system's own answer about its languages, as text with language codes in order of preference.
+fn ask_system() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let answers = [std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleLanguages"]).output()];
+    #[cfg(windows)]
+    let answers = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let reg = std::path::PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\reg.exe");
+        // The person's choice first, then what Windows was installed with.
+        [(r"HKCU\Control Panel\Desktop", "PreferredUILanguages"), (r"HKCU\Control Panel\Desktop\MuiCached", "MachinePreferredUILanguages")]
+            .map(|(key, value)| std::process::Command::new(&reg).args(["query", key, "/v", value]).creation_flags(CREATE_NO_WINDOW).output())
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let answers: [std::io::Result<std::process::Output>; 0] = [];
+    answers.into_iter().flatten().find(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// Reads the first language code (`hi-IN`, `"en-US"`) in the answer of `defaults` or `reg`.
+fn from_system_answer(answer: &str) -> Language {
+    // `reg` prints the key and the type before the value; the value is the last column.
+    let list = answer.split("REG_MULTI_SZ").last().unwrap_or("");
+    let code = list.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).find(|w| !w.is_empty()).unwrap_or("");
+    if code.split('-').next().is_some_and(|l| l.eq_ignore_ascii_case("hi")) { Language::Hindi } else { Language::English }
+}
+
+/// Reads a language file: one JSON object of texts, nothing nested.
+fn parse(json: &str) -> Result<Table, String> {
+    let mut chars = json.chars().peekable();
+    let mut table = Table::new();
+    expect(&mut chars, '{')?;
+    loop {
+        let key = string(&mut chars)?;
+        expect(&mut chars, ':')?;
+        let text = string(&mut chars)?;
+        if table.insert(key.clone(), text.into()).is_some() {
+            return Err(format!("{key} is there twice"));
+        }
+        space(&mut chars);
+        match chars.next() {
+            Some(',') => {}
+            Some('}') => break,
+            other => return Err(format!("{other:?} after {key}")),
+        }
+    }
+    space(&mut chars);
+    if chars.next().is_some() { Err("text after the end".into()) } else { Ok(table) }
+}
+
+type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+fn space(chars: &mut Chars<'_>) {
+    while chars.next_if(|c| matches!(c, ' ' | '\t' | '\r' | '\n')).is_some() {}
+}
+
+fn expect(chars: &mut Chars<'_>, wanted: char) -> Result<(), String> {
+    space(chars);
+    match chars.next() {
+        Some(c) if c == wanted => Ok(()),
+        other => Err(format!("{other:?} where {wanted:?} belongs")),
+    }
+}
+
+fn string(chars: &mut Chars<'_>) -> Result<String, String> {
+    expect(chars, '"')?;
+    let mut out = String::new();
+    loop {
+        match chars.next().ok_or("the file ends in a text")? {
+            '"' => return Ok(out),
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some(c @ ('"' | '\\' | '/')) => out.push(c),
+                other => return Err(format!("the escape {other:?} is not used in these files")),
+            },
+            c if c.is_control() => return Err("a control character".into()),
+            c => out.push(c),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn both() -> [(&'static Table, Language); 2] {
+        [Language::English, Language::Hindi].map(|l| (table(l), l))
+    }
+
+    #[test]
+    fn both_languages_have_the_same_keys_and_places() {
+        let [(en, _), (hi, _)] = both();
+        assert_eq!(en.keys().collect::<BTreeSet<_>>(), hi.keys().collect::<BTreeSet<_>>());
+        let places = |t: &str| t.split('{').skip(1).map(|p| p.split('}').next().unwrap().to_owned()).collect::<BTreeSet<_>>();
+        for (key, text) in en {
+            assert!(!text.trim().is_empty() && !hi[key].trim().is_empty(), "{key}");
+            assert_eq!(places(text), places(&hi[key]), "{key}");
+        }
+    }
+
+    /// Every key the code asks for is there, and no text is left over. Keys made of two parts
+    /// (`problem.` + a word) are checked by their beginning.
+    #[test]
+    fn the_code_and_the_files_agree() {
+        let mut source = String::new();
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            source.push_str(text.split("#[cfg(test)]").next().unwrap());
+        }
+        let quoted: BTreeSet<&str> = source.split('"').collect();
+        let begins = ["problem.", "tool.", "turn.", "settings.language.", "settings.theme."];
+        for key in table(Language::English).keys() {
+            let part = key.strip_suffix(".title").or_else(|| key.strip_suffix(".text")).unwrap_or(key);
+            assert!(quoted.contains(key.as_str()) || (part.starts_with("error.") && quoted.contains(part)) || begins.iter().any(|b| key.starts_with(b) && source.contains(&format!("\"{b}{{"))), "{key} is not used");
+        }
+        for call in [".t(\"", ".with(\""] {
+            for part in source.split(call).skip(1) {
+                let key = part.split('"').next().unwrap();
+                assert!(table(Language::English).contains_key(key), "{key} has no text");
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_language_file_is_an_error() {
+        assert_eq!(parse("{\"a\": \"b \\\"c\\\" \\n\"}").unwrap()["a"], "b \"c\" \n");
+        for bad in ["", "{", "{}", "{\"a\": 1}", "{\"a\": \"b\",}", "{\"a\": \"b\"} x", "{\"a\": \"b\", \"a\": \"c\"}", "{\"a\": \"\\q\"}", "{\"a\": {}}"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_systems_language() {
+        for (answer, language) in [
+            ("(\n    \"hi-IN\",\n    \"en-IN\"\n)\n", Language::Hindi),
+            ("(\n    \"en-IN\",\n    \"hi-IN\"\n)\n", Language::English),
+            ("\r\nHKEY_CURRENT_USER\\Control Panel\\Desktop\r\n    PreferredUILanguages    REG_MULTI_SZ    hi-IN\\0en-US\r\n", Language::Hindi),
+            ("\r\nHKEY_CURRENT_USER\\Control Panel\\Desktop\r\n    PreferredUILanguages    REG_MULTI_SZ    en-US\r\n", Language::English),
+            ("(\n    hi\n)", Language::Hindi),
+            ("(\n    \"hil-PH\"\n)", Language::English),
+            ("", Language::English),
+        ] {
+            assert_eq!(from_system_answer(answer), language, "{answer}");
+        }
+    }
+
+    #[test]
+    fn choices_are_stored_as_words() {
+        for c in LanguageChoice::ALL {
+            assert_eq!(LanguageChoice::parse(c.word()), c);
+        }
+        assert_eq!(LanguageChoice::parse("fr"), LanguageChoice::System);
+        assert_eq!(LanguageChoice::Fixed(Language::Hindi).language(Language::English), Language::Hindi);
+        assert_eq!(LanguageChoice::System.language(Language::Hindi), Language::Hindi);
+    }
+}

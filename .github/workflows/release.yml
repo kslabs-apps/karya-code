@@ -1,0 +1,301 @@
+# Release (this repository's specs/release.md). Two ways in:
+#
+#   Tag push on main           vX.Y.Z builds both systems and is marked latest; mac-vX.Y.Z or
+#                              windows-vX.Y.Z builds only that system and is not marked latest.
+#   Manual run (rehearsal)     Any branch, with the version and platform to rehearse: the DEV
+#                              variant, which installs next to the released app; attests
+#                              and publishes nothing. Pass production-commit for a production
+#                              rehearsal.
+#
+# The tag check and the attest-and-publish step are ks-utility's shared Tauri workflows
+# (ks-utility specs/release-workflow.md, "Tauri apps"); the check also runs ks-suite-check, the
+# suite rules code can check. The macOS and Windows builds are ours.
+# Runner images are named versions; actions are GitHub's own, pinned to a full commit SHA.
+name: Release
+
+on:
+  push:
+    tags: ["v*", "mac-v*", "windows-v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to rehearse, X.Y.Z (CHANGELOG.md needs a dated section for it). Builds, releases nothing."
+        required: true
+        type: string
+      platform:
+        description: "What to rehearse: both systems (a plain tag), or one (mac-v / windows-v)."
+        required: true
+        default: all
+        type: choice
+        options: [all, mac, windows]
+      production-commit:
+        description: "Production rehearsal: full commit SHA on main (empty: DEV build)."
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.platform || 'all' }}-${{ inputs.production-commit && 'rehearsal' || 'dev' }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && !inputs.production-commit }}
+
+jobs:
+  # The tag is vX.Y.Z, mac-vX.Y.Z or windows-vX.Y.Z, higher than the tags before it, on main,
+  # with a dated CHANGELOG section; outputs tag, version, platform, heading, rehearsal, variant, dev-version.
+  version:
+    permissions:
+      contents: read
+      actions: read
+    uses: kslabs-apps/ks-utility/.github/workflows/tauri-app-release-check.yml@release
+    with:
+      version: ${{ inputs.version }}
+      platform: ${{ inputs.platform || 'all' }}
+      production-commit: ${{ inputs.production-commit }}
+      platforms: "mac windows"
+      ci-workflow: "ci.yml"
+      set-version: node scripts/set-version.mjs "$KS_TAG"
+
+  # The owner's first approval of a production run (release or production rehearsal);
+  # passes at once in a DEV build.
+  approve:
+    needs: version
+    permissions:
+      contents: read
+    uses: kslabs-apps/ks-utility/.github/workflows/tauri-app-release-approve.yml@release
+    with:
+      variant: ${{ needs.version.outputs.variant }}
+      platform: ${{ needs.version.outputs.platform }}
+    secrets: inherit
+
+  mac:
+    needs: version
+    if: needs.version.outputs.platform != 'windows'
+    runs-on: ${{ vars.KS_MAC_RUNNER || 'macos-15' }}
+    environment: ${{ needs.version.outputs.rehearsal != 'true' && 'production' || '' }}
+    permissions:
+      contents: read
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+    env:
+      KSC_TAG: ${{ needs.version.outputs.tag }}
+      KSC_APP: target/app/Karya Code${{ needs.version.outputs.variant == 'dev' && ' DEV' || '' }}.app
+      KSC_DMG: ${{ needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version) }}-macos-arm64.dmg
+      # A DEV build holds the self-test (specs/self-test.md); a production build never does.
+      KSC_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-selftest' || '' }}
+      # The DEV build of the same commit, whose self-test must pass before anything is drafted.
+      KSC_SELFTEST_DMG: ${{ needs.version.outputs.variant != 'dev' && format('release-dev/ks-code-dev-{0}-macos-arm64.dmg', needs.version.outputs.version) || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.version.outputs.production-commit }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+      - name: Faster compile (DEV)
+        if: needs.version.outputs.variant == 'dev'
+        shell: bash
+        run: |
+          echo "CARGO_PROFILE_RELEASE_LTO=off" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+      - name: Cargo caches (DEV)
+        uses: kslabs-apps/ks-utility/.github/actions/tauri-dev-cache@release
+        with:
+          variant: ${{ needs.version.outputs.variant }}
+          workspaces: . -> target
+      - run: npm ci
+      # Before the version is written: the release-script tests copy the unversioned files.
+      - name: Tests
+        # A push's CI has no Mac job, so a green CI only counts here when its macOS job ran.
+        if: needs.version.outputs.variant != 'dev' || needs.version.outputs.ci-passed-mac != 'true'
+        run: |
+          npm test
+          npm run test:lang
+          node scripts/licences.mjs check
+          cargo test --locked --workspace --quiet
+          cargo test --locked --workspace --quiet --features ks-selftest
+      - run: node scripts/set-version.mjs "$KSC_TAG"
+      # make-app.sh refuses a program that is not the variant the app is named after: a production app
+      # with a self-test stops here.
+      - name: Build the app
+        run: |
+          cargo build --locked --release $KSC_FEATURES
+          sh desktop/mac/make-app.sh "${{ needs.version.outputs.variant }}" target/app
+      # The only steps that see the signing secrets. No pull request ever runs this workflow, and
+      # import-cert.sh refuses a pull request event that has them. Without them (a fork, a DEV
+      # rehearsal) the app is signed ad hoc with a warning; a real release must have them.
+      - name: Import the signing certificate (temporary keychain)
+        id: signing
+        env:
+          KS_MAC_CERT_P12_BASE64: ${{ secrets.KS_MAC_CERT_P12_BASE64 }}
+          KS_MAC_CERT_PASSWORD: ${{ secrets.KS_MAC_CERT_PASSWORD }}
+          KS_MAC_REQUIRE_CERT: ${{ needs.version.outputs.rehearsal != 'true' && github.repository == 'kslabs-apps/karya-code' && 'true' || '' }}
+        run: sh scripts/mac/import-cert.sh
+      - name: Sign the app
+        run: sh scripts/mac/sign-app.sh "$KSC_APP" "$KS_MAC_IDENTITY"
+      - name: The designated requirement is the certificate
+        run: |
+          sh scripts/mac/verify-signed.sh "$KSC_APP" "$KS_MAC_IDENTITY"
+          echo "Mac signing: $KS_MAC_MODE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove the temporary keychain
+        if: always()
+        run: sh scripts/mac/remove-keychain.sh
+      - name: The app has the version
+        env:
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          got=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$KSC_APP/Contents/Info.plist")
+          [ "$got" = "$V" ] || { echo "::error::app version $got, expected $V"; exit 1; }
+          codesign --verify --deep --strict "$KSC_APP"
+      - name: Make the disk image
+        run: |
+          mkdir -p release
+          sh desktop/mac/make-dmg.sh "$KSC_APP" "release/$KSC_DMG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac
+          compression-level: 0
+          path: release/
+          if-no-files-found: error
+      # Not uploaded, and never signed with the suite's certificate.
+      - name: Build the DEV app of the same commit, with the self-test
+        if: needs.version.outputs.variant != 'dev'
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --locked --release --features ks-selftest
+          sh desktop/mac/make-app.sh dev target/app
+          sh scripts/mac/sign-app.sh "target/app/Karya Code DEV.app"
+          mkdir -p release-dev
+          sh desktop/mac/make-dmg.sh "target/app/Karya Code DEV.app" "$KSC_SELFTEST_DMG"
+      # Version and identity, install, start and clean exit of the file to release, then the DEV
+      # build's self-test (ks-utility specs/release-workflow.md): publish needs no second Mac.
+      - name: Verify the disk image, and the self-test
+        id: verify
+        uses: kslabs-apps/ks-utility/.github/actions/verify-installer@release
+        with:
+          file: release/${{ env.KSC_DMG }}
+          tag: ${{ needs.version.outputs.tag }}
+          version: ${{ needs.version.outputs.version }}
+          variant: ${{ needs.version.outputs.variant }}
+          self-test-app: ks-code
+          self-test-file: ${{ env.KSC_SELFTEST_DMG }}
+
+  windows:
+    needs: [version, approve]
+    if: ${{ !cancelled() && needs.approve.result == 'success' && needs.version.outputs.platform != 'mac' }}
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      KSC_TAG: ${{ needs.version.outputs.tag }}
+      KSC_MSI: ${{ needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version) }}-windows-x64.msi
+      # A DEV build holds the self-test (specs/self-test.md); a production build never does.
+      KSC_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-selftest' || '' }}
+      # The DEV build of the same commit, whose self-test must pass before anything is drafted.
+      KSC_SELFTEST_MSI: ${{ needs.version.outputs.variant != 'dev' && format('release-dev/ks-code-dev-{0}-windows-x64.msi', needs.version.outputs.version) || '' }}
+      KSC_NAME: ${{ needs.version.outputs.variant == 'dev' && 'Karya Code DEV' || 'Karya Code' }}
+      # The self-test shows its window here, without taking the focus (specs/self-test.md).
+      KS_CODE_SELFTEST_SHOW: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.version.outputs.production-commit }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+      - name: Faster compile (DEV)
+        if: needs.version.outputs.variant == 'dev'
+        shell: bash
+        run: |
+          echo "CARGO_PROFILE_RELEASE_LTO=off" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+      - name: Cargo caches (DEV)
+        uses: kslabs-apps/ks-utility/.github/actions/tauri-dev-cache@release
+        with:
+          variant: ${{ needs.version.outputs.variant }}
+          workspaces: . -> target
+      - run: npm ci
+      # Before the version is written: the release-script tests copy the unversioned files.
+      - name: Tests
+        if: needs.version.outputs.variant != 'dev' || needs.version.outputs.ci-passed != 'true'
+        run: |
+          npm test
+          npm run test:lang
+          cargo test --locked --workspace --quiet
+          cargo test --locked --workspace --quiet --features ks-selftest
+      - run: node scripts/set-version.mjs "$KSC_TAG"
+      # Not signed for Windows. make-msi.sh refuses a program that is not the variant the installer is
+      # named after: a production installer with a self-test stops here.
+      - name: Build the installer
+        run: |
+          cargo build --locked --release $KSC_FEATURES
+          sh desktop/windows/make-msi.sh "${{ needs.version.outputs.variant }}" "release/$KSC_MSI"
+      # What verify-installer does not look at: the Start menu entry, and that nothing is left behind.
+      - name: Install, look, uninstall
+        run: sh desktop/windows/test-installer.sh "release/$KSC_MSI" "$KSC_NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          compression-level: 0
+          path: release/
+          if-no-files-found: error
+      # Not uploaded.
+      - name: Build the DEV installer of the same commit, with the self-test
+        if: needs.version.outputs.variant != 'dev'
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --locked --release --features ks-selftest
+          sh desktop/windows/make-msi.sh dev "$KSC_SELFTEST_MSI"
+      - name: Verify the installer, and the self-test
+        id: verify
+        uses: kslabs-apps/ks-utility/.github/actions/verify-installer@release
+        with:
+          file: release/${{ env.KSC_MSI }}
+          tag: ${{ needs.version.outputs.tag }}
+          version: ${{ needs.version.outputs.version }}
+          variant: ${{ needs.version.outputs.variant }}
+          self-test-app: ks-code
+          self-test-file: ${{ env.KSC_SELFTEST_MSI }}
+
+  # Attests every file (not in a rehearsal), checks they arrived unchanged and publishes:
+  # a plain tag's release is marked latest, a platform tag's is not.
+  publish:
+    needs: [version, approve, mac, windows]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    secrets: inherit
+    uses: kslabs-apps/ks-utility/.github/workflows/tauri-app-release-publish.yml@release
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+      version: ${{ needs.version.outputs.version }}
+      platform: ${{ needs.version.outputs.platform }}
+      rehearsal: ${{ needs.version.outputs.rehearsal }}
+      production-commit: ${{ inputs.production-commit }}
+      ks-utility: ${{ needs.version.outputs.ks-utility }}
+      # Checked in the build jobs themselves, so publish starts no Mac and no Windows runner.
+      verified: ${{ needs.mac.outputs.verified }}${{ needs.windows.outputs.verified }}
+      require-self-test: ${{ needs.version.outputs.variant == 'prod' }}
+      # Windows is a beta until the owner has tested the app by hand on a real PC.
+      beta-platforms: "windows"
+      signing: "macOS: signed with the suite's own certificate, not by Apple. Windows: not signed."
+      files: >-
+        ${{ needs.version.outputs.platform != 'windows' && format('{0}-macos-arm64.dmg', needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version)) || '' }}
+        ${{ needs.version.outputs.platform != 'mac' && format('{0}-windows-x64.msi', needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version)) || '' }}
+      title: Karya Code ${{ needs.version.outputs.heading }}
+      notes: node scripts/release-notes.mjs "$KS_TAG" > notes.md

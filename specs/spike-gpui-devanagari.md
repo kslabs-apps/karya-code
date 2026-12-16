@@ -24,6 +24,8 @@
 
 ## 2. Empirical Devanagari Shaping, Wrapping & Cursor Findings (macOS CoreText)
 
+The spike's code is now `tests/hindi_shaping.rs`; the commands below no longer exist.
+
 Verified via headless `--probe` (`AppleTextSystem` + `gpui::TextSystem` + `WindowTextSystem`) and `--selftest` (`gpui_platform::headless()`):
 
 | Case | Scalars | Graphemes | Shaped Glyphs | `.notdef` (Tofu) | Reordered Indices | Non-blank Rasterized |

@@ -1,0 +1,19 @@
+# The test provider. Only in tests and in DEV builds (feature `fake-provider`).
+format = 1
+id = "fake"
+name = "Test provider"
+
+[[models]]
+id = "wide"
+name = "Test Wide"
+context_window = 64000
+max_output = 4000
+tools = true
+
+# Small on purpose: switching to it in a long thread shows what the context compiler leaves out.
+[[models]]
+id = "narrow"
+name = "Test Narrow"
+context_window = 2000
+max_output = 400
+tools = false

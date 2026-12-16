@@ -1,0 +1,97 @@
+// The licences of every crate, read from Cargo's own data (specs/dependencies.md).
+//
+//   node scripts/licences.mjs check                    shipped, build-only and test-only crates, each
+//                                                      group on its own; one that is not allowed fails
+//   node scripts/licences.mjs notices macos|windows    the texts that go with the app on that system
+import { execFileSync } from "node:child_process";
+import { readFileSync, readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const TARGETS = { macos: "aarch64-apple-darwin", windows: "x86_64-pc-windows-msvc" };
+const ALLOWED = new Set(["0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Unlicense", "Zlib"]);
+/** MPL-2.0 asks only that its own files stay open; both crates are used unchanged. */
+const ALLOWED_FOR = { "option-ext": "MPL-2.0", cbindgen: "MPL-2.0" };
+
+/** Whether a licence expression can be met with allowed licences. Old ones write "/" for OR. */
+export function allowed(expression, extra = null) {
+  const words = (expression ?? "").replaceAll("/", " OR ").match(/[()]|[^\s()]+/g) ?? [];
+  let at = 0;
+  const any = () => { let ok = all(); while (words[at] === "OR") { at++; ok = all() || ok; } return ok; };
+  const all = () => { let ok = one(); while (words[at] === "AND") { at++; ok = one() && ok; } return ok; };
+  const one = () => {
+    const word = words[at++];
+    if (word === "(") { const ok = any(); return words[at++] === ")" && ok; }
+    // An exception only gives more freedom, but none is in the list: the plain licence has to do.
+    if (words[at] === "WITH") { at += 2; return false; }
+    return ALLOWED.has(word) || (extra !== null && word === extra);
+  };
+  return words.length > 0 && any() && at === words.length;
+}
+
+const cargo = (...args) => execFileSync("cargo", args, { cwd: root, encoding: "utf8", maxBuffer: 256 << 20 });
+
+function crates(edges, target, ...features) {
+  const lines = cargo("tree", "--locked", "--workspace", "--edges", edges, "--target", target, "--prefix", "none", "--format", "{p}", ...features).split("\n");
+  return new Set(lines.map((l) => /^(\S+) v(\S+)/.exec(l)).filter(Boolean).map((m) => `${m[1]} ${m[2]}`));
+}
+
+const packages = () => new Map(JSON.parse(cargo("metadata", "--locked", "--format-version", "1")).packages.map((p) => [`${p.name} ${p.version}`, p]));
+const both = (edges, ...features) => new Set(Object.values(TARGETS).flatMap((t) => [...crates(edges, t, ...features)]));
+const without = (set, ...others) => [...set].filter((k) => !others.some((o) => o.has(k)));
+
+function check() {
+  const known = packages();
+  const shipped = both("normal");
+  const build = both("normal,build");
+  const tests = both("normal,build,dev", "--features", "ks-selftest");
+  let bad = 0;
+  for (const [what, group] of [["shipped", [...shipped]], ["only for building", without(build, shipped)], ["only for tests", without(tests, build)]]) {
+    const count = new Map();
+    for (const key of group.sort()) {
+      const { name, license } = known.get(key);
+      count.set(license, (count.get(license) ?? 0) + 1);
+      if (allowed(license, ALLOWED_FOR[name])) continue;
+      bad++;
+      console.error(`::error::${key} (${what}): the licence ${license ?? "is not stated"} is not allowed`);
+    }
+    console.log(`${group.length} crates ${what}: ${[...count].sort((a, b) => b[1] - a[1]).map(([l, n]) => `${n} ${l}`).join(", ")}`);
+  }
+  return bad ? 1 : 0;
+}
+
+/** The texts to give along with the app: each crate, its licence and its own licence files. */
+function notices(target) {
+  const known = packages();
+  const texts = new Map();
+  const list = [];
+  for (const key of [...crates("normal", target)].sort()) {
+    const p = known.get(key);
+    const folder = dirname(p.manifest_path);
+    list.push(`${key}\n    Licence: ${p.license}\n    Source: ${p.repository ?? `https://crates.io/crates/${p.name}`}`);
+    for (const file of readdirSync(folder).filter((f) => /^(licen[cs]e|copying|unlicense|notice)/i.test(f)).sort()) {
+      let text;
+      try { text = readFileSync(join(folder, file), "utf8").replaceAll("\r", "").trim(); } catch { continue; /* a folder */ }
+      texts.set(text, [...(texts.get(text) ?? []), key]);
+    }
+  }
+  const parts = [...texts].map(([text, of]) => `${"=".repeat(80)}\n${of.join(", ")}\n\n${text}\n`);
+  return `Karya Code is made with the open source software listed here. SQLite, also in it, is in the public
+domain. Crates without a licence text of their own state their licence in the list; the texts of
+these licences are below, with other crates.
+
+${list.join("\n")}
+
+${parts.join("\n")}`;
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  const [what, system] = process.argv.slice(2);
+  if (what === "check") process.exitCode = check();
+  else if (what === "notices" && TARGETS[system]) process.stdout.write(notices(TARGETS[system]));
+  else {
+    console.error("usage: node scripts/licences.mjs check | notices macos|windows");
+    process.exitCode = 2;
+  }
+}

@@ -1,0 +1,53 @@
+---
+type: Playbook
+title: Building and releasing
+description: CI, the macOS disk image, the Windows installer, the release workflow, and what of it has never run.
+tags: [release, ci, macos, windows, installer]
+---
+
+# Building and releasing
+
+**Nothing is released, and the release workflow has never run.** Before the first release: the owner's decision on CD-001 ([issues](issues.md)), ks-utility's signed updater (`ks-suite-check.json` says why it is missing), a model provider, and a dated section in `CHANGELOG.md`.
+
+| Workflow | When | What |
+|---|---|---|
+| `ci.yml` | pull requests, `main` | Windows only: suite rules, language files, licences, tests and clippy with and without the DEV parts, the self-test, then the DEV installer is installed, tests itself and is removed. By hand: macOS too |
+| `ks-utility-bump.yml` | a new ks-utility, daily | moves the pin on the branch `feat/ks-utility`. Runs only what needs no window system, on Linux; the pull request's CI tests the app |
+| `release.yml` | a tag, or by hand as a rehearsal | ks-utility's shared checks, approval and publishing around our two build jobs |
+
+No pull request waits for a hosted Mac: `scripts/prepush.sh` runs the same checks on the developer's Mac.
+
+## Tags and files
+
+`vX.Y.Z` is both systems, `mac-vX.Y.Z` and `windows-vX.Y.Z` are one. The repository keeps `0.0.0`; `scripts/set-version.mjs` writes the tag's version into `Cargo.toml` and `Cargo.lock`, and everything else reads it from there.
+
+| System | File | Made by |
+|---|---|---|
+| macOS | `ks-code-v<version>-macos-arm64.dmg` | `desktop/mac/make-app.sh`, `scripts/mac/sign-app.sh`, `desktop/mac/make-dmg.sh` |
+| Windows | `ks-code-v<version>-windows-x64.msi` | `desktop/windows/make-msi.sh` with WiX 3, which GitHub's Windows image has |
+
+- The installer is for one user, without administrator rights and without questions. Its few texts come from Windows, in the person's language. A new version replaces the old one by the upgrade code, which never changes.
+- The app needs no Visual C++ runtime: it is compiled in (`.cargo/config.toml`), and `scripts/check-production.mjs` refuses a program that asks for it.
+- `make-app.sh` and `make-msi.sh` refuse a program that is not the variant they are told to pack, so a program with the self-test cannot become a production file.
+- macOS builds are signed with the suite's own certificate, not by Apple; Windows builds are not signed.
+
+## Checked so far
+
+On macOS, for both variants: the app and the disk image are made, signed ad hoc and verified; ks-utility's `release-verify.mjs` accepts the identity of the production image, and the self-test passes from the DEV image. The Windows resource file (icon, name, version) is read back correctly by GNU `windres`.
+
+On GitHub's Windows computer (2026-12-17): the suite rules, all tests and clippy of both variants, and the release build of the DEV program. A second run opened a real window on a usable graphics adapter and passed the self-test up to `languages`; it stopped at `window-resized` because of CD-003, so nothing after that has run.
+
+**Never run:** the release and bump workflows, WiX on `installer.wxs`, the installation on Windows, the certificate signing, and the start check of the production app (it would have taken the focus of the Mac it was made on).
+
+## The window on Windows
+
+Nobody has looked at it yet. From the Mac, a DEV program was linked with the GNU tools and looked at, and gpui 0.3.0's source was read:
+
+- It holds gpui's manifest (sharp text on every display, common controls 6, without which it would not start because of `TaskDialogIndirect`).
+- gpui draws with Direct3D 11 on the first adapter that works, at least feature level 10.1. Without one gpui panics; the app then says why ([window](shell.md)) and ends as failed. A computer without a graphics card has Microsoft's software adapter, which should do; GitHub's computer has an adapter that works. gpui has no switch for software drawing.
+- The shaders are compiled by the Windows SDK's `fxc.exe`, so a release can only be built on Windows.
+- `icuuc.dll` is part of Windows 10 1903 and later.
+- Size and place are measured and set with the same frame, so the window should not grow with every start, as it would on macOS without the correction in `place.rs`.
+- A hidden window has no size or place there, so the self-test shows it, without the focus ([self-test](self-test.md)).
+
+Unproven: that it draws Hindi with Nirmala UI, comes back at its place on displays with different scaling, and works with Narrator and a Hindi input method.

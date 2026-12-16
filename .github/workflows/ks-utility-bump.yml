@@ -1,0 +1,28 @@
+# Moves Karya Code to ks-utility's newest tag the day it is released (ks-utility
+# specs/release-workflow.md, "Moving to the newest ks-utility"): moves the git tag in package.json and
+# Cargo.toml and both lock files, runs the tests, and only when they pass pushes the branch
+# feat/ks-utility and opens an issue with the link to its pull request. It never pushes to main.
+name: Move to the newest ks-utility
+
+on:
+  repository_dispatch:
+    types: [ks-utility-released]
+  schedule:
+    - cron: "27 4 * * *"   # daily, in case a notice was missed
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  bump:
+    permissions:
+      contents: write
+      issues: write
+    uses: kslabs-apps/ks-utility/.github/workflows/ks-utility-bump.yml@release
+    with:
+      kind: tauri
+      # Only what needs no window system runs here: gpui is never compiled on Linux. The app itself is
+      # tested on Windows by the pull request's CI.
+      runs-on: ubuntu-24.04
+      node-version: "26"
+      test: npm ci && npm test && npm run test:lang && cargo test --locked --quiet -p ks-code-core

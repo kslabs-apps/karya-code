@@ -7,8 +7,19 @@
   - Verified CoreText Devanagari shaping, conjunct ligatures (`क्ष`, `त्र`, `स्त`, `न्द`, `म्प्य`), matra reordering (`हिन्दी`, `क्षत्रिय`, `टिप्पणी`), wrapping (`LineWrapper`), and rasterization with 0 `.notdef` tofu glyphs; documented `LineLayout::closest_index_for_x` / `WrappedLineLayout` raw-glyph index quirk and verified `ks-code-core::snap_to_grapheme_boundary` mitigation.
   - Measured `6.4 MB` stripped release binary, `11.55–12.40 MB` headless footprint, `2s` incremental rebuild, and green `cargo check --target x86_64-pc-windows-gnu`. See [D56 Spike Report](spike-gpui-devanagari.md).
 
+- **2026-12-16, v0.1 slice, step 1 of 5 done:** the thread ledger in `crates/ks-code-core` ([ledger](ledger.md)).
+- **2026-12-17, step 2 of 5 done:** the context compiler ([context](context.md)), provider descriptions as TOML, the adapter interface, the turn driver and a test provider behind the feature `fake-provider` ([providers](providers.md)). No network, no keys, no real provider.
+- **2026-12-17, step 3 of 5 done:** the gpui window on the real ledger ([window](shell.md)): projects and threads, conversation, composer, settings, English and Hindi, light and dark, keyboard, window place. The test provider is only in DEV builds (feature `dev`); the production binary was searched for it and has none. The direct `anyhow` and `serde_json` dependencies are gone, and so are the spike's `--probe` and `--selftest`; its shaping check is now `tests/hindi_shaping.rs`. Clippy is clean for macOS and `x86_64-pc-windows-gnu`.
+
+- **2026-12-17, step 4 of 5 done:** the DEV-only self-test on ks-utility's contract ([self-test](self-test.md)): 16 steps with a real window that is never shown, real restarts and a real kill in the middle of an answer. It passes on macOS; a production program is searched and has none of it. The updater exception stays: there is nothing released to update from.
+
+- **2026-12-17, step 5 of 5 done:** CI on Windows, the bump and release workflows, the macOS disk image and the Windows installer ([building and releasing](release.md)), our own icon, the licence audit ([dependencies](dependencies.md)), READMEs in English and Hindi, and ks-utility's suite check passes. No workflow has run.
+
+- **2026-12-17, published as pull request 1; first run on Windows:** all tests and clippy pass there, the self-test failed. Cause and fix: CD-002 ([issues](issues.md)). It works there.
+- **2026-12-17, second run on Windows:** a real window opens, the self-test passes up to `languages` and failed at `window-resized`. Cause and fix: CD-003. This fix has not run on Windows yet.
+
+**Not verified yet:** the app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open. On Windows nobody has looked at the window, and the installer was never built.
+
 ## Next step
 
-1. Review [spike-gpui-devanagari.md](spike-gpui-devanagari.md) and flip `ks-code` from `"planned"` to `"active"` in root `KS-Suite/suite-registry.json` when ready to begin v0.1.
-2. Run a Windows DirectWrite Devanagari `--probe` check on Windows (`windows-2025` / Windows test host) + test IME composition in `gpui` before starting the full `ropey` + `tree-sitter` editor.
-3. Wire `ks-utility` (`signed-update` + `ks-selftest`) and replace `ks-suite-check.json` `"no-updater"` exception once `ks-utility` v0.32.0 tag is cut.
+Push the fix of CD-003 and make pull request 1 pass on Windows: the rest of the self-test and the installer there. Then, before any release: the owner's decision on CD-001 ([issues](issues.md)), a first real model provider, and the signed updater.
