@@ -7,3 +7,10 @@ okf_version: "0.2"
 * [Progress](progress.md) - Current build status and next actions.
 * [Issues](issues.md) - Issue ledger (CD-NNN).
 * [D56 Spike: gpui + Devanagari](spike-gpui-devanagari.md) - Pre-scale verification of standalone Apache-2.0 `gpui` + Devanagari shaping, wrapping, cursor offsets, binary size, and Windows cross-check.
+* [Thread ledger](ledger.md) - Events, views, versions, crash safety and search.
+* [Context compiler](context.md) - From a conversation to a request within a model's budget, also after a model switch.
+* [Providers](providers.md) - Descriptions as data, the adapter interface, and the security rules a real provider has to keep.
+* [Window](shell.md) - The gpui window, its keys, text field, settings and how it is tested without taking the screen.
+* [Self-test](self-test.md) - The built-in self-test of a DEV build, what it leaves unproven, and the proof that production has none.
+* [Building and releasing](release.md) - CI, the macOS disk image, the Windows installer, the release workflow, and what of it has never run.
+* [Dependencies](dependencies.md) - Why each direct dependency is there, and the licence audit of shipped, build-only and test-only crates.

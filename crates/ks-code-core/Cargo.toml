@@ -4,7 +4,16 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Decoupled pure-Rust editor, ledger, and Devanagari text-boundary core for Karya Code"
+description = "Thread ledger, context compiler and text boundaries of Karya Code, with no user interface in it"
 
 [dependencies]
+# SQLite is compiled in: the same version, with FTS5, on macOS and Windows.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
 unicode-segmentation = "1.10"
+
+[features]
+default = []
+# A provider that answers by itself, for tests and DEV builds. A production build never turns it on.
+fake-provider = []

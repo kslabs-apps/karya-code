@@ -1,0 +1,17 @@
+//! The window of Karya Code on `gpui`. What it shows and stores is in `ks-code-core`.
+#![forbid(unsafe_code)]
+
+/// A key with the main modifier of the system: Command on macOS, Ctrl on Windows.
+macro_rules! main_key {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") { concat!("cmd-", $key) } else { concat!("ctrl-", $key) }
+    };
+}
+
+pub mod app;
+pub mod field;
+pub mod place;
+pub mod settings;
+pub mod shell;
+pub mod strings;
+pub mod theme;

@@ -1,3 +1,7 @@
+//! How the system's Hindi fonts are shaped, wrapped and drawn (`specs/spike-gpui-devanagari.md`),
+//! without a window.
+#![cfg(target_os = "macos")]
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -6,13 +10,12 @@ use gpui::{
     Point, RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem, black, font,
     px,
 };
-use ks_code_core::{
+use ks_code_core::text::{
     D56_PROBE_CASES, contains_devanagari, grapheme_boundary_offsets, recommended_line_height,
     snap_to_grapheme_boundary,
 };
-use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct CursorCheck {
     pub boundary_byte: usize,
     pub x_px: f32,
@@ -21,7 +24,7 @@ pub struct CursorCheck {
     pub snapped_roundtrip_byte: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ProbeCaseResult {
     pub id: String,
     pub text: String,
@@ -46,7 +49,7 @@ pub struct ProbeCaseResult {
     pub recommended_line_height: f32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ProbeSummary {
     pub platform: &'static str,
     pub devanagari_fonts_found: Vec<String>,
@@ -316,7 +319,6 @@ pub fn run_probe(platform_text: Arc<dyn PlatformTextSystem>) -> ProbeSummary {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

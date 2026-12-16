@@ -15,17 +15,34 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Karya Code — local-first multi-model coding IDE and agent control plane"
+description = "Karya Code: local-first coding app for many models"
+
+[lib]
+name = "ks_code"
+
+[features]
+default = []
+# The DEV variant: its own name and data folder, and the test provider. Never in a release.
+dev = ["ks-code-core/fake-provider"]
+# The built-in self-test (specs/self-test.md). Only in a DEV build.
+ks-selftest = ["dev", "ks-utility/ks-selftest"]
 
 [dependencies]
-ks-code-core = { path = "crates/ks-code-core" }
-anyhow = "1"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+ks-code-core = { path = "crates/ks-code-core" }
+# First-party shared helpers (KS-Suite), pinned to a tag: atomic file writing and the theme choice.
+ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.32.0" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+toml = "1.2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[dev-dependencies]
+# gpui's own test window, keyboard and drawing into a picture, only for `cargo test`.
+gpui = { version = "0.3.0", features = ["test-support"] }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "test-support"] }
+ks-code-core = { path = "crates/ks-code-core", features = ["fake-provider"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui_platform_apple = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 
 [profile.release]

@@ -1,0 +1,382 @@
+use std::sync::Arc;
+
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use ks_code_core::provider::Fake;
+
+use super::*;
+
+fn fake() -> Providers {
+    Providers::new(vec![Arc::new(Fake::instant())])
+}
+
+fn open_with(cx: &mut TestAppContext, ledger: Ledger, providers: Providers, settings: Settings, path: Option<PathBuf>) -> (Entity<Shell>, &mut VisualTestContext) {
+    cx.update(crate::app::bind_keys);
+    cx.add_window_view(|window, cx| Shell::new(ledger, providers, settings, path, Language::English, window, cx))
+}
+
+/// A window with one project, `/work/demo`, and an empty thread in it, opened as a person would.
+fn demo(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), None);
+    cx.simulate_keystrokes("secondary-o");
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files);
+        Some(vec!["/work/demo".into()])
+    });
+    cx.run_until_parked();
+    (shell, cx)
+}
+
+fn say(cx: &mut VisualTestContext, text: &str) {
+    cx.simulate_input(text);
+    cx.simulate_keystrokes("enter");
+}
+
+/// Enter on a button: it acts when the key is let go.
+fn press_enter(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+}
+
+/// The texts of the open thread: messages, tools by name, ended turns by outcome.
+fn lines(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
+    shell.read_with(cx, |s, _| {
+        let line = |e: &Entry| match &e.body {
+            Body::Message { text, .. } => text.clone(),
+            Body::Tool { name, .. } => format!("tool {name}"),
+            Body::ModelSwitched { to } => format!("model {}", to.model),
+            Body::TurnEnded { outcome, .. } => format!("ended {}", outcome.word()),
+        };
+        s.entries.iter().map(line).collect()
+    })
+}
+
+fn draft(shell: &Entity<Shell>, cx: &VisualTestContext) -> String {
+    shell.read_with(cx, |s, cx| s.composer.read(cx).text().to_owned())
+}
+
+/// What a screen reader is given.
+fn spoken(cx: &mut VisualTestContext) -> String {
+    cx.simulate_accessibility_activation();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        window.debug_a11y_tree_json().unwrap()
+    })
+}
+
+#[gpui::test]
+fn a_first_start_opens_a_folder_and_gets_an_answer(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    assert_eq!(cx.window_title().unwrap(), format!("New thread - {APP_NAME}"));
+    say(cx, "Hello there");
+    let said = lines(&shell, cx);
+    assert_eq!(said.len(), 2);
+    assert_eq!(said[0], "Hello there");
+    assert!(said[1].ends_with("You asked:\nHello there"));
+    assert_eq!(draft(&shell, cx), "");
+    assert_eq!(cx.window_title().unwrap(), format!("Hello there - {APP_NAME}"));
+    shell.read_with(cx, |s, _| {
+        assert!(s.running.is_empty() && s.error.is_none());
+        assert_eq!(s.open.as_ref().unwrap().model, Some(ModelRef::new("fake", "wide")), "the thread keeps its model");
+        assert_eq!((s.projects[0].0.name.as_str(), s.projects[0].0.folder.as_deref(), s.projects[0].1.len()), ("demo", Some("/work/demo"), 1));
+        assert_eq!(s.list.item_count(), 2);
+    });
+    // The same folder again is the same project.
+    cx.simulate_keystrokes("secondary-o");
+    cx.simulate_path_prompt_response(|_| Some(vec!["/work/demo".into()]));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!((s.projects.len(), s.projects[0].1.len()), (1, 2)));
+    // Closing the question changes nothing.
+    cx.simulate_keystrokes("secondary-o");
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!((s.projects.len(), s.projects[0].1.len(), s.error.clone()), (1, 2, None)));
+}
+
+#[gpui::test]
+fn hindi_is_typed_sent_and_answered(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    cx.simulate_input("क्षत्रियX");
+    cx.simulate_keystrokes("backspace backspace");
+    assert_eq!(draft(&shell, cx), "क्षत्रि");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("दूसरी लाइन");
+    cx.simulate_keystrokes("enter");
+    let said = lines(&shell, cx);
+    assert_eq!(said[0], "क्षत्रि\nदूसरी लाइन");
+    assert!(said[1].starts_with("यह टेस्ट जवाब है।"));
+}
+
+#[gpui::test]
+fn an_empty_message_is_not_sent(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    cx.simulate_keystrokes("enter");
+    say(cx, "   ");
+    assert!(lines(&shell, cx).is_empty());
+    assert_eq!(draft(&shell, cx), "   ");
+}
+
+#[gpui::test]
+fn tools_and_failures_are_shown_with_their_reason(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    say(cx, "/tool");
+    assert_eq!(lines(&shell, cx)[1..], ["I will call a test tool.", "tool test_tool", "The test tool has answered. This is the end of the test answer."]);
+    say(cx, "/fail");
+    assert_eq!(lines(&shell, cx)[4..], ["/fail", "This test answer stops in", "ended failed"]);
+    let spoken = spoken(cx);
+    assert!(spoken.contains("Tool test_tool - Not run"), "{spoken}");
+    assert!(spoken.contains("No complete answer. The provider could not be reached."), "{spoken}");
+    shell.update_in(cx, |s, window, cx| {
+        s.settings.language = LanguageChoice::Fixed(Language::Hindi);
+        s.apply_look(window, cx);
+    });
+    assert!(super::tests::spoken(cx).contains("पूरा जवाब नहीं मिला। प्रोवाइडर से कनेक्शन नहीं हो पाया।"));
+}
+
+/// Stopped in the middle: what had arrived is kept, and nothing comes after it.
+#[gpui::test]
+fn stopping_keeps_what_had_arrived(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    cx.simulate_input("/long");
+    shell.update_in(cx, |s, window, cx| {
+        s.send(window, cx);
+        let id = s.open.as_ref().unwrap().id.clone();
+        assert!(s.arrived(&id, Delta::Text("Half an answer".into()), cx));
+        assert_eq!(s.list.item_count(), 2, "the answer that is arriving has its own row");
+        s.dismiss(window, cx);
+        assert_eq!(s.list.item_count(), 3);
+    });
+    cx.run_until_parked();
+    assert_eq!(lines(&shell, cx), ["/long", "Half an answer", "ended cancelled"]);
+    say(cx, "next");
+    assert_eq!(lines(&shell, cx).len(), 5);
+}
+
+#[gpui::test]
+fn a_thread_goes_on_while_another_is_open(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    cx.simulate_input("first");
+    let first = shell.update_in(cx, |s, window, cx| {
+        s.send(window, cx);
+        let first = s.open.as_ref().unwrap().id.clone();
+        s.composer.update(cx, |f, cx| f.set("written in the first", cx));
+        s.new_thread(&NewThread, window, cx);
+        assert!(s.running.contains_key(first.as_str()));
+        assert!(s.open_turn().is_none() && s.entries.is_empty());
+        first
+    });
+    cx.run_until_parked();
+    assert_eq!((lines(&shell, cx).len(), draft(&shell, cx)), (0, String::new()));
+    say(cx, "second");
+    assert_eq!(lines(&shell, cx)[0], "second");
+    cx.simulate_input("written in the second");
+    shell.update_in(cx, |s, window, cx| s.show(&first, window, cx));
+    assert_eq!((lines(&shell, cx).len(), lines(&shell, cx)[0].clone(), draft(&shell, cx)), (2, "first".into(), "written in the first".into()));
+    cx.simulate_keystrokes("ctrl-tab");
+    assert_eq!(draft(&shell, cx), "written in the second");
+    cx.simulate_keystrokes("ctrl-tab");
+    assert_eq!(draft(&shell, cx), "written in the first");
+}
+
+#[gpui::test]
+fn a_new_thread_uses_an_empty_one_again(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    let count = |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.projects[0].1.len());
+    cx.simulate_keystrokes("secondary-n secondary-n");
+    assert_eq!(count(cx), 1);
+    say(cx, "hello");
+    cx.simulate_keystrokes("secondary-n secondary-n");
+    assert_eq!(count(cx), 2);
+}
+
+#[gpui::test]
+fn a_branch_has_what_came_before_it(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    say(cx, "one");
+    say(cx, "two");
+    shell.update_in(cx, |s, window, cx| {
+        let at = s.entries[1].seq;
+        s.branch(at, window, cx);
+        assert_eq!(s.parent.as_deref(), Some("one"));
+    });
+    assert_eq!(lines(&shell, cx).len(), 2);
+    say(cx, "other");
+    assert_eq!(lines(&shell, cx)[2], "other");
+    assert!(spoken(cx).contains("Branch of “one”"));
+}
+
+#[gpui::test]
+fn search_finds_and_opens_with_the_keyboard(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    say(cx, "the quick fox");
+    cx.simulate_keystrokes("secondary-n");
+    say(cx, "a slow snail");
+    cx.simulate_keystrokes("secondary-f");
+    cx.simulate_input("quick");
+    shell.read_with(cx, |s, _| assert!(s.hits.as_ref().unwrap().iter().all(|h| h.title == "the quick fox")));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(lines(&shell, cx)[0], "the quick fox");
+    cx.simulate_input("typed after opening");
+    assert_eq!(draft(&shell, cx), "typed after opening");
+    cx.simulate_keystrokes("secondary-f secondary-a");
+    cx.simulate_input("nowhere");
+    assert!(spoken(cx).contains("Nothing found"));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert!(s.hits.is_none()));
+}
+
+#[gpui::test]
+fn the_model_is_chosen_with_the_keyboard(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    // From the composer, the model button is the next stop.
+    cx.simulate_keystrokes("tab");
+    press_enter(cx);
+    shell.read_with(cx, |s, _| assert_eq!(s.popup, Some((Popup::Model, 0))));
+    cx.simulate_keystrokes("down");
+    press_enter(cx);
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.popup, None);
+        assert_eq!(s.model(), Some(ModelRef::new("fake", "narrow")));
+        assert_eq!(s.settings.model, Some(ModelRef::new("fake", "narrow")));
+    });
+    // The focus is on the button again.
+    press_enter(cx);
+    shell.read_with(cx, |s, _| assert_eq!(s.popup, Some((Popup::Model, 1))));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert_eq!(s.popup, None));
+    assert_eq!(lines(&shell, cx), ["model narrow"]);
+}
+
+#[gpui::test]
+fn language_and_theme_change_at_once_and_are_kept(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-shell-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), Some(path.clone()));
+    cx.simulate_keystrokes("secondary-,");
+    let choose = |shell: &Entity<Shell>, popup, keys: &str, cx: &mut VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| s.open_popup(popup, window, cx));
+        cx.simulate_keystrokes(keys);
+    };
+    choose(&shell, Popup::Language, "up enter", cx);
+    choose(&shell, Popup::Theme, "down down space", cx);
+    cx.update(|_, cx| {
+        let look = cx.global::<Look>();
+        assert_eq!((look.language, look.colors), (Language::Hindi, Colors::new(true)));
+    });
+    let spoken = spoken(cx);
+    assert!(spoken.contains("सेटिंग्स") && spoken.contains("डार्क") && !spoken.contains("\"Settings\""), "{spoken}");
+    let kept = Settings::load(&path);
+    assert_eq!((kept.language, kept.theme), (LanguageChoice::Fixed(Language::Hindi), ThemeMode::Dark));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert!(!s.settings_shown));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A build without a provider: said plainly, with no field that leads nowhere.
+#[gpui::test]
+fn without_a_provider_the_window_says_so(cx: &mut TestAppContext) {
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), Providers::default(), Settings::default(), None);
+    shell.update_in(cx, |s, window, cx| s.add_folder("/work/demo".into(), window, cx));
+    let en = spoken(cx);
+    assert!(en.contains("No model provider is set up yet") && !en.contains("Write a message") && !en.contains("\"Send\""), "{en}");
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("enter");
+    assert!(lines(&shell, cx).is_empty());
+    // The keys still work without the composer.
+    cx.simulate_keystrokes("secondary-,");
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.settings_shown);
+        s.settings.language = LanguageChoice::Fixed(Language::Hindi);
+        s.apply_look(window, cx);
+        s.dismiss(window, cx);
+    });
+    assert!(spoken(cx).contains("अभी कोई मॉडल प्रोवाइडर सेट नहीं है"));
+}
+
+/// Closes the window; the ledger is closed with it.
+fn close(shell: Entity<Shell>, cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.remove_window());
+    drop(shell);
+    // What nobody holds any more is let go at the end of an update.
+    (**cx).update(|_| {});
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+}
+
+/// Closing the window in the middle of an answer keeps it, and the next start opens the same thread.
+#[gpui::test]
+fn closing_keeps_the_answer_and_the_place(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-close-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (db, path) = (dir.join("ledger.db"), dir.join("settings.toml"));
+    {
+        let (shell, cx) = open_with(cx, Ledger::open(&db).unwrap(), fake(), Settings::default(), Some(path.clone()));
+        shell.update_in(cx, |s, window, cx| {
+            s.add_folder("/work/demo".into(), window, cx);
+            s.composer.update(cx, |f, cx| f.set("/long", cx));
+            s.send(window, cx);
+            let id = s.open.as_ref().unwrap().id.clone();
+            s.arrived(&id, Delta::Text("Begun".into()), cx);
+        });
+        close(shell, cx);
+    }
+    let settings = Settings::load(&path);
+    assert!(settings.thread.is_some());
+    let ledger = Ledger::open(&db).unwrap();
+    assert_eq!(ledger.recovered(), 0, "the turn was ended, not found open");
+    let (shell, cx) = open_with(cx, ledger, fake(), settings, None);
+    assert_eq!(lines(&shell, cx), ["/long", "Begun", "ended cancelled"]);
+    // Windows removes no file that is open.
+    close(shell, cx);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[gpui::test]
+fn an_error_is_shown_and_can_be_closed(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    shell.update_in(cx, |s, window, cx| s.branch(9999, window, cx));
+    assert!(spoken(cx).contains("This could not be saved"));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert!(s.error.is_none()));
+}
+
+/// Every control can be reached with Tab, has a name for a screen reader, and comes round again.
+#[gpui::test]
+fn tab_reaches_every_control(cx: &mut TestAppContext) {
+    let (_shell, cx) = demo(cx);
+    say(cx, "hello");
+    let start = cx.update(|window, cx| window.focused(cx)).unwrap();
+    let mut stops = 0;
+    loop {
+        cx.simulate_keystrokes("tab");
+        stops += 1;
+        if cx.update(|window, cx| window.focused(cx)).unwrap() == start {
+            break;
+        }
+        assert!(stops < 50, "Tab never comes back");
+    }
+    // Search, new thread, one thread, open folder, settings, copy and branch twice, composer, model, send.
+    assert_eq!(stops, 12);
+    cx.simulate_keystrokes("shift-tab shift-tab tab tab");
+    assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
+}
+
+#[gpui::test]
+fn the_window_that_cannot_open_the_ledger_says_why(cx: &mut TestAppContext) {
+    for (language, key, said) in [(Language::English, "error.in_use", "Karya Code is already open"), (Language::Hindi, "error.too_new", "अपडेट करें"), (Language::English, "error.open", "the reason")] {
+        let (_, cx) = cx.add_window_view(|window, cx| crate::app::Trouble::new(language, key, "the reason", window, cx));
+        let spoken = spoken(cx);
+        assert!(spoken.contains(said), "{spoken}");
+    }
+}
+
+#[test]
+fn messages_are_cut_at_code_lines() {
+    let cut = |m: &'static str| parts(m).into_iter().map(|(code, r)| (code, &m[r])).collect::<Vec<_>>();
+    assert_eq!(cut("नमस्ते"), [(false, "नमस्ते")]);
+    assert_eq!(cut("Do:\n\n```rust\nfn a() {}\n\n    x\n```\nDone\n"), [(false, "Do:"), (true, "fn a() {}\n\n    x"), (false, "Done")]);
+    assert_eq!(cut("```\n    still written"), [(true, "    still written")]);
+    assert_eq!(cut("a ``` b"), [(false, "a ``` b")]);
+    assert_eq!(cut("```\n```\n\n"), []);
+}

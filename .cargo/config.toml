@@ -1,0 +1,7 @@
+# The oldest macOS the app is built for; desktop/mac/Info.plist says the same.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.0"
+
+# A clean Windows has no Visual C++ runtime, and the app would not start: it is compiled in.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

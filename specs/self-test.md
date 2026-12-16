@@ -1,0 +1,43 @@
+---
+type: Specification
+title: Self-test
+description: The built-in self-test of a DEV build, its steps, why it never takes the focus, what it leaves unproven, and how a production build is shown to have none.
+tags: [testing, self-test, dev, gpui]
+---
+
+# Self-test
+
+A DEV build made with the feature `ks-selftest` tests itself, by the suite's contract (ks-utility `specs/self-test.md`): one result line, the steps of `selftest-required.json`, exit code 0 only for a PASS.
+
+```bash
+cargo build --features ks-selftest
+npm ci
+node node_modules/ks-utility/typescript/tools/run-selftest.mjs target/debug/ks-code --app ks-code --required selftest-required.json
+```
+
+Code: `src/selftest.rs`. The first process only watches. It starts the same program again for each part, with a temporary folder as data folder, so closing, starting again and being killed are the real thing. The app's own data folder is never opened.
+
+| Part | Steps |
+|---|---|
+| first | a first start at a saved window place; a project; a Hindi question and its answer; another model in the middle of the thread; search; both themes; both languages; another window size |
+| second | the same threads, look, window size and position; a second copy of the app is refused |
+| crash | killed while a long answer arrives |
+| after | the cut turn is marked as interrupted, and the thread goes on |
+| all | the window is never active (`no-focus`); nothing is left in the temp folder (`clean-up`) |
+
+Keys go through the app's key bindings and the system's text input. Between the parts the saved window place has to stay exactly the same: a window that grows by its title bar with every start fails here.
+
+## No focus
+
+- **macOS:** the app has no Dock icon and no menu bar (`WindowingRequest::Headless` sets the accessory policy before the app starts), never activates, and its window is a real one that is never ordered to the screen. Checked from outside with the system's window list: every window of the run was off screen.
+- **Windows:** a window that was never shown has no place there, so it has to be shown, without being activated. That only happens with `KS_CODE_SELFTEST_SHOW=1`, which CI sets. Without it the self-test fails at once and opens nothing, so it cannot cover the work of a person.
+
+## Not proven by it
+
+- What the screen shows: nothing is looked at, so a failure has no screenshot. `tests/pictures.rs` draws the window ([window](shell.md)).
+- The menu bar, the system's folder dialog (the step begins with its answer), a real input method, a screen reader, full screen, and more than one display.
+- Being in front: focus rings and keys while another app is active, and activation itself.
+
+## None in production
+
+`ks-selftest` turns on `dev`; neither is on by default. `scripts/check-production.mjs` searches the finished program for the self-test's variables, the test provider's texts and the DEV name and identity, and with `--dev` proves that a DEV program has all of them, so the search itself is known to work.

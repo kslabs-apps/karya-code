@@ -1,0 +1,1118 @@
+//! The window: projects and threads on the left, the conversation and the composer on the right.
+//! Everything it shows is read from the ledger, and everything a person does is written there first.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::PathBuf;
+
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FollowMode, Global, KeyBinding, ListAlignment, ListState, MouseButton, PathPromptOptions,
+    Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
+};
+use ks_code_core::ledger::{Body, Entry, Hit, Ledger, ModelRef, Project, ProjectId, Role as Writer, Seq, Thread, ThreadId, TurnOutcome};
+use ks_code_core::provider::{Delta, ProviderError, Providers};
+use ks_code_core::turn::{Next, Turn};
+use ks_utility::theme::ThemeMode;
+
+use crate::app::set_menus;
+use crate::field::{Field, FieldEvent};
+use crate::place;
+use crate::settings::{APP_NAME, Settings};
+use crate::strings::{Language, LanguageChoice};
+use crate::theme::{BODY_LINE, COMPACT_LINE, Colors, code_font, ui_font};
+
+actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ShowSettings, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose]);
+
+pub fn bind_keys(cx: &mut App) {
+    let shell = Some("Shell");
+    let popup = Some("Popup");
+    cx.bind_keys([
+        KeyBinding::new(main_key!("n"), NewThread, shell),
+        KeyBinding::new(main_key!("o"), OpenFolder, shell),
+        KeyBinding::new(main_key!("f"), Find, shell),
+        KeyBinding::new(main_key!(","), ShowSettings, shell),
+        KeyBinding::new(main_key!("."), Stop, shell),
+        KeyBinding::new("ctrl-tab", NextThread, shell),
+        KeyBinding::new("ctrl-shift-tab", PreviousThread, shell),
+        KeyBinding::new("tab", FocusNext, shell),
+        KeyBinding::new("shift-tab", FocusPrevious, shell),
+        KeyBinding::new("escape", Dismiss, shell),
+        KeyBinding::new("up", MenuUp, popup),
+        KeyBinding::new("down", MenuDown, popup),
+        KeyBinding::new("enter", MenuChoose, popup),
+        KeyBinding::new("space", MenuChoose, popup),
+        KeyBinding::new("tab", Dismiss, popup),
+    ]);
+}
+
+/// How everything looks now; the text fields read it as well.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub language: Language,
+    pub colors: Colors,
+}
+
+impl Global for Look {}
+
+impl Look {
+    pub fn new(language: Language, dark: bool) -> Look {
+        Look { language, colors: Colors::new(dark) }
+    }
+}
+
+pub fn system_is_dark(window: &Window) -> bool {
+    matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark)
+}
+
+/// A list that opens under a button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Popup {
+    Model,
+    Language,
+    Theme,
+}
+
+/// A turn that is being answered. Dropping the task stops asking.
+struct Running {
+    turn: Turn,
+    _task: Task<()>,
+}
+
+pub struct Shell {
+    ledger: Ledger,
+    providers: Providers,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    system: Language,
+    projects: Vec<(Project, Vec<Thread>)>,
+    open: Option<Thread>,
+    /// What the open thread is a branch of.
+    parent: Option<SharedString>,
+    entries: Vec<Entry>,
+    list: ListState,
+    /// What is written but not sent, for each thread but the open one. Not stored.
+    drafts: HashMap<String, String>,
+    running: HashMap<String, Running>,
+    composer: Entity<Field>,
+    search: Entity<Field>,
+    hits: Option<Vec<Hit>>,
+    settings_shown: bool,
+    popup: Option<(Popup, usize)>,
+    popup_focus: FocusHandle,
+    /// Where the focus goes when the popup closes.
+    before_popup: Option<FocusHandle>,
+    focus: FocusHandle,
+    error: Option<SharedString>,
+    ended: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Shell {
+    pub fn new(ledger: Ledger, providers: Providers, settings: Settings, settings_path: Option<PathBuf>, system: Language, window: &mut Window, cx: &mut Context<Self>) -> Shell {
+        // The fields read the look when they are drawn, so it is there before them.
+        cx.set_global(Look::new(settings.language.language(system), false));
+        let composer = cx.new(|cx| Field::new("composer", 10, cx));
+        let search = cx.new(|cx| Field::new("search", 1, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
+                FieldEvent::Submit => this.send(window, cx),
+                FieldEvent::Cancel => this.dismiss(window, cx),
+                FieldEvent::Changed => cx.notify(),
+            }),
+            cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => this.find(cx),
+                FieldEvent::Submit => {
+                    if let Some(thread) = this.hits.iter().flatten().next().map(|h| h.thread.clone()) {
+                        this.show(&thread, window, cx);
+                    }
+                }
+                FieldEvent::Cancel => {
+                    this.search.update(cx, |f, cx| f.set("", cx));
+                    this.find(cx);
+                    this.focus_main(window, cx);
+                }
+            }),
+            cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
+            cx.observe_window_bounds(window, |this, window, cx| this.settings.window = Some(place::current(window, cx))),
+            cx.on_app_quit(|this, _| {
+                this.end();
+                async {}
+            }),
+            cx.on_release(|this, _| this.end()),
+        ];
+        let mut shell = Shell {
+            ledger,
+            providers,
+            settings,
+            settings_path,
+            system,
+            projects: Vec::new(),
+            open: None,
+            parent: None,
+            entries: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, px(600.)),
+            drafts: HashMap::new(),
+            running: HashMap::new(),
+            composer,
+            search,
+            hits: None,
+            settings_shown: false,
+            popup: None,
+            popup_focus: cx.focus_handle(),
+            before_popup: None,
+            focus: cx.focus_handle(),
+            error: None,
+            ended: false,
+            _subscriptions: subscriptions,
+        };
+        shell.apply_look(window, cx);
+        shell.reload_sidebar();
+        if let Some(thread) = shell.settings.thread.clone() {
+            shell.show(&ThreadId(thread), window, cx);
+        }
+        shell.focus_main(window, cx);
+        shell
+    }
+
+    fn language(&self) -> Language {
+        self.settings.language.language(self.system)
+    }
+
+    fn apply_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let l = self.language();
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        cx.set_global(Look::new(l, dark));
+        self.composer.update(cx, |f, cx| f.set_words(l.t("composer.label"), l.t("composer.placeholder"), cx));
+        self.search.update(cx, |f, cx| f.set_words(l.t("sidebar.search"), l.t("sidebar.search"), cx));
+        set_menus(l, cx);
+        self.set_title(window);
+        self.list.remeasure();
+        cx.notify();
+    }
+
+    fn title_of(&self, title: &str) -> SharedString {
+        if title.is_empty() { self.language().t("thread.untitled") } else { SharedString::from(title.to_owned()) }
+    }
+
+    fn set_title(&self, window: &mut Window) {
+        match &self.open {
+            Some(t) => window.set_window_title(&format!("{} - {APP_NAME}", self.title_of(&t.title))),
+            None => window.set_window_title(APP_NAME),
+        }
+    }
+
+    /// Shows why something did not work. The result is none then.
+    fn ok<T, E: std::fmt::Display>(&mut self, result: Result<T, E>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(e) => {
+                self.error = Some(self.language().with("error.save", "reason", &e.to_string()));
+                None
+            }
+        }
+    }
+
+    // ---- Projects and threads ----
+
+    fn reload_sidebar(&mut self) {
+        let read = self.ledger.projects().and_then(|projects| projects.into_iter().map(|p| self.ledger.threads(&p.id, false).map(|t| (p, t))).collect());
+        if let Some(projects) = self.ok(read) {
+            self.projects = projects;
+        }
+    }
+
+    /// Reads the open thread again after something was written to it.
+    fn reload_thread(&mut self) {
+        let Some(id) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        let read = self.ledger.thread(&id).and_then(|t| Ok((t, self.ledger.entries(&id)?)));
+        let Some((Some(thread), entries)) = self.ok(read) else { return };
+        // Only what is new or different is measured again, so the list does not jump.
+        let same = self.entries.iter().zip(&entries).take_while(|(a, b)| a == b).count();
+        self.entries = entries;
+        self.open = Some(thread);
+        let rows = self.rows();
+        self.list.splice(same..self.list.item_count(), rows - same);
+    }
+
+    /// Entries, and one more while an answer is arriving.
+    fn rows(&self) -> usize {
+        self.entries.len() + usize::from(self.open_turn().is_some())
+    }
+
+    fn open_turn(&self) -> Option<&Turn> {
+        self.running.get(self.open.as_ref()?.id.as_str()).map(|r| &r.turn)
+    }
+
+    fn show(&mut self, id: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let read = self.ledger.thread(id);
+        let Some(Some(thread)) = self.ok(read) else { return cx.notify() };
+        if let Some(before) = &self.open {
+            let draft = self.composer.read(cx).text().to_owned();
+            self.drafts.insert(before.id.0.clone(), draft);
+        }
+        let parent = thread.branch.as_ref().and_then(|(from, _)| self.ledger.thread(from).ok().flatten());
+        self.parent = parent.map(|p| self.title_of(&p.title));
+        self.settings.thread = Some(id.0.clone());
+        self.open = Some(thread);
+        self.entries.clear();
+        self.list.reset(0);
+        self.reload_thread();
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.list.scroll_to_end();
+        let draft = self.drafts.remove(id.as_str()).unwrap_or_default();
+        self.composer.update(cx, |f, cx| f.set(&draft, cx));
+        self.settings_shown = false;
+        self.popup = None;
+        self.set_title(window);
+        self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    fn new_thread_in(&mut self, project: &ProjectId, window: &mut Window, cx: &mut Context<Self>) {
+        // A thread nobody wrote in yet is used again instead of a second empty one.
+        let empty = self.projects.iter().find(|(p, _)| p.id == *project).and_then(|(_, threads)| {
+            threads.iter().find(|t| t.title.is_empty() && t.branch.is_none() && self.ledger.entries(&t.id).is_ok_and(|e| !e.iter().any(|e| matches!(e.body, Body::Message { .. }))))
+        });
+        let id = match empty {
+            Some(thread) => Some(thread.id.clone()),
+            None => {
+                let started = self.ledger.start_thread(project, self.default_model());
+                self.ok(started)
+            }
+        };
+        self.reload_sidebar();
+        match id {
+            Some(id) => self.show(&id, window, cx),
+            None => cx.notify(),
+        }
+    }
+
+    fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.open.as_ref().map(|t| t.project.clone()).or_else(|| self.projects.first().map(|(p, _)| p.id.clone()));
+        match project {
+            Some(project) => self.new_thread_in(&project, window, cx),
+            None => self.open_folder(&OpenFolder, window, cx),
+        }
+    }
+
+    fn open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(self.language().t("sidebar.open_folder")) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(answer) = answer.await else { return };
+            // The window may be gone by now; then there is nothing left to do.
+            let _ = this.update_in(cx, |this, window, cx| match answer {
+                Ok(Some(paths)) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        this.add_folder(path, window, cx);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    this.ok::<(), _>(Err(e));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn add_folder(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = path.to_str() else {
+            self.ok::<(), _>(Err(path.display()));
+            return cx.notify();
+        };
+        let known = self.projects.iter().find(|(p, _)| p.folder.as_deref() == Some(folder)).map(|(p, _)| p.id.clone());
+        let project = known.or_else(|| {
+            let name = path.file_name().map_or(folder.into(), |n| n.to_string_lossy());
+            let added = self.ledger.add_project(&name, Some(folder));
+            self.ok(added)
+        });
+        self.reload_sidebar();
+        match project {
+            Some(project) => self.new_thread_in(&project, window, cx),
+            None => cx.notify(),
+        }
+    }
+
+    fn step_thread(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let all: Vec<&ThreadId> = self.projects.iter().flat_map(|(_, t)| t.iter().map(|t| &t.id)).collect();
+        if all.is_empty() {
+            return;
+        }
+        let now = self.open.as_ref().and_then(|o| all.iter().position(|id| **id == o.id));
+        let next = match now {
+            Some(n) => (n as isize + by).rem_euclid(all.len() as isize) as usize,
+            None => 0,
+        };
+        let id = all[next].clone();
+        self.show(&id, window, cx);
+    }
+
+    fn branch(&mut self, at: Seq, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(from) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        let made = self.ledger.branch(&from, at);
+        if let Some(id) = self.ok(made) {
+            self.reload_sidebar();
+            self.show(&id, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn find(&mut self, cx: &mut Context<Self>) {
+        let typed = self.search.read(cx).text().trim().to_owned();
+        self.hits = if typed.is_empty() {
+            None
+        } else {
+            let found = self.ledger.search(&typed, 50);
+            Some(self.ok(found).unwrap_or_default())
+        };
+        cx.notify();
+    }
+
+    // ---- Asking ----
+
+    /// The model of a new thread: the last one chosen, or the first one there is.
+    fn default_model(&self) -> Option<ModelRef> {
+        self.settings.model.clone().filter(|m| self.providers.find(m).is_some()).or_else(|| self.providers.models().next().map(|(m, _)| m))
+    }
+
+    /// The model the next question goes to. None when this build does not have the thread's model:
+    /// the person chooses then.
+    fn model(&self) -> Option<ModelRef> {
+        match self.open.as_ref().and_then(|t| t.model.clone()) {
+            Some(model) => Some(model).filter(|m| self.providers.find(m).is_some()),
+            None => self.default_model(),
+        }
+    }
+
+    fn can_send(&self, cx: &App) -> bool {
+        self.open.is_some() && self.open_turn().is_none() && self.model().is_some() && !self.composer.read(cx).text().trim().is_empty()
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_send(cx) {
+            return;
+        }
+        let (Some(thread), Some(model)) = (self.open.as_ref().map(|t| t.id.clone()), self.model()) else { return };
+        let question = self.composer.read(cx).text().to_owned();
+        let started = Turn::start(&mut self.ledger, &self.providers, &thread, &question, &model);
+        if let Some(Some((turn, next))) = self.ok(started) {
+            self.composer.update(cx, |f, cx| f.set("", cx));
+            if let Next::Ask(..) = next {
+                let task = self.ask(thread.clone(), next, cx);
+                self.running.insert(thread.0, Running { turn, _task: task });
+            }
+        }
+        self.reload_sidebar();
+        self.reload_thread();
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.list.scroll_to_end();
+        self.set_title(window);
+        cx.notify();
+    }
+
+    /// Asks and reads the answer, always away from the window's thread, until the turn is over.
+    fn ask(&self, thread: ThreadId, mut next: Next, cx: &Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let background = cx.background_executor().clone();
+            while let Next::Ask(adapter, request) = next {
+                let asked = background.spawn(async move { adapter.ask(&request) }).await;
+                let mut answer = match asked {
+                    Ok(answer) => answer,
+                    Err(e) => return drop(this.update(cx, |this, cx| this.failed(&thread, &e, cx))),
+                };
+                next = loop {
+                    let (same, piece) = background
+                        .spawn(async move {
+                            let piece = answer.next();
+                            (answer, piece)
+                        })
+                        .await;
+                    answer = same;
+                    let after = this.update(cx, |this, cx| match piece {
+                        Ok(Some(piece)) => this.arrived(&thread, piece, cx).then_some(None),
+                        Ok(None) => this.complete(&thread, cx).map(Some),
+                        Err(e) => {
+                            this.failed(&thread, &e, cx);
+                            None
+                        }
+                    });
+                    match after {
+                        Ok(Some(None)) => {}
+                        Ok(Some(Some(next))) => break next,
+                        // The turn is over, or the window is closed.
+                        _ => return,
+                    }
+                };
+            }
+        })
+    }
+
+    /// False when the turn cannot go on.
+    fn arrived(&mut self, thread: &ThreadId, piece: Delta, cx: &mut Context<Self>) -> bool {
+        let Some(running) = self.running.get_mut(thread.as_str()) else { return false };
+        let is_text = matches!(piece, Delta::Text(_));
+        let added = running.turn.add(&mut self.ledger, piece);
+        let good = self.ok(added).is_some();
+        if !good {
+            self.running.remove(thread.as_str());
+        }
+        if self.is_open(thread) {
+            if good && is_text {
+                self.list.remeasure_items(self.entries.len()..self.rows());
+            } else {
+                self.reload_thread();
+            }
+            cx.notify();
+        }
+        good
+    }
+
+    /// The model has said everything: what to ask next, or none when the turn is over.
+    fn complete(&mut self, thread: &ThreadId, cx: &mut Context<Self>) -> Option<Next> {
+        let finished = self.running.get_mut(thread.as_str())?.turn.finish(&mut self.ledger);
+        let next = self.ok(finished).filter(|n| matches!(n, Next::Ask(..)));
+        if next.is_none() {
+            self.running.remove(thread.as_str());
+        }
+        self.after_turn(thread, cx);
+        next
+    }
+
+    fn failed(&mut self, thread: &ThreadId, error: &ProviderError, cx: &mut Context<Self>) {
+        if let Some(mut running) = self.running.remove(thread.as_str()) {
+            let written = running.turn.fail(&mut self.ledger, error);
+            self.ok(written);
+            self.after_turn(thread, cx);
+        }
+    }
+
+    fn stop(&mut self, _: &Stop, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        if let Some(mut running) = self.running.remove(thread.as_str()) {
+            let written = running.turn.cancel(&mut self.ledger);
+            self.ok(written);
+            self.after_turn(&thread, cx);
+        }
+    }
+
+    fn is_open(&self, thread: &ThreadId) -> bool {
+        self.open.as_ref().is_some_and(|t| t.id == *thread)
+    }
+
+    fn after_turn(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        self.reload_sidebar();
+        if self.is_open(thread) {
+            self.reload_thread();
+        }
+        cx.notify();
+    }
+
+    /// The window closes: what is still being answered is kept as far as it came. Runs once.
+    fn end(&mut self) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        for (_, mut running) in self.running.drain() {
+            // If this cannot be written, the next start marks the turn as interrupted.
+            let _ = running.turn.cancel(&mut self.ledger);
+        }
+        self.save_settings();
+    }
+
+    fn save_settings(&mut self) {
+        let Some(path) = &self.settings_path else { return };
+        if let Err(e) = self.settings.save(path) {
+            self.error = Some(self.language().with("error.settings", "reason", &e.to_string()));
+        }
+    }
+
+    // ---- Focus, popups, settings ----
+
+    fn focus_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Focus on something that is not shown would leave the keys without effect.
+        if self.open.is_some() && !self.settings_shown && !self.providers.is_empty() {
+            window.focus(&self.composer.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// Escape: closes the topmost thing, or stops the answer.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popup.is_some() {
+            self.close_popup(window, cx);
+        } else if self.error.take().is_some() {
+            cx.notify();
+        } else if self.settings_shown {
+            self.settings_shown = false;
+            self.focus_main(window, cx);
+            cx.notify();
+        } else {
+            self.stop(&Stop, window, cx);
+        }
+    }
+
+    fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_shown = true;
+        self.popup = None;
+        self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    fn open_popup(&mut self, popup: Popup, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.choices(popup).iter().position(|(_, chosen)| *chosen).unwrap_or(0);
+        self.before_popup = window.focused(cx);
+        self.popup = Some((popup, at));
+        window.focus(&self.popup_focus, cx);
+        cx.notify();
+    }
+
+    fn close_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.popup = None;
+        match self.before_popup.take() {
+            Some(before) => window.focus(&before, cx),
+            None => self.focus_main(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn move_in_popup(&mut self, by: isize, cx: &mut Context<Self>) {
+        if let Some((popup, at)) = self.popup {
+            let count = self.choices(popup).len().max(1) as isize;
+            self.popup = Some((popup, (at as isize + by).rem_euclid(count) as usize));
+            cx.notify();
+        }
+    }
+
+    /// What a popup offers, and which of it is chosen now.
+    fn choices(&self, popup: Popup) -> Vec<(SharedString, bool)> {
+        let l = self.language();
+        match popup {
+            Popup::Model => {
+                let now = self.model();
+                self.providers.models().map(|(m, d)| (SharedString::from(d.name.clone()), Some(&m) == now.as_ref())).collect()
+            }
+            Popup::Language => LanguageChoice::ALL.map(|c| (l.t(&format!("settings.language.{}", c.word())), c == self.settings.language)).to_vec(),
+            Popup::Theme => THEMES.map(|t| (theme_name(l, t), t == self.settings.theme)).to_vec(),
+        }
+    }
+
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((popup, at)) = self.popup else { return };
+        match popup {
+            Popup::Model => {
+                let model = self.providers.models().nth(at).map(|(m, _)| m);
+                if let Some(model) = model {
+                    // The thread's own model changes now; a running answer ends with the old one.
+                    if let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) {
+                        let switched = self.ledger.switch_model(&thread, &model);
+                        self.ok(switched);
+                        self.reload_thread();
+                    }
+                    self.settings.model = Some(model);
+                }
+            }
+            Popup::Language => self.settings.language = LanguageChoice::ALL[at],
+            Popup::Theme => self.settings.theme = THEMES[at],
+        }
+        self.save_settings();
+        self.close_popup(window, cx);
+        self.apply_look(window, cx);
+    }
+
+    // ---- Drawing ----
+
+    /// A button that opens a list, with the list when it is open.
+    fn drop_down(&self, popup: Popup, shown: SharedString, cx: &Context<Self>) -> Div {
+        let Look { language: l, colors: c } = *cx.global::<Look>();
+        // The composer is at the bottom, so its list opens upwards.
+        let (id, label, above) = match popup {
+            Popup::Model => ("model", l.t("composer.model"), true),
+            Popup::Language => ("language", l.t("settings.language"), false),
+            Popup::Theme => ("theme", l.t("settings.theme"), false),
+        };
+        let open = self.popup.filter(|(p, _)| *p == popup).map(|(_, at)| at);
+        let trigger = button(id, shown.clone(), c)
+            .aria_label(label.clone())
+            .aria_value(shown)
+            .aria_expanded(open.is_some())
+            .border_color(c.border)
+            .flex()
+            .gap_2()
+            .child(div().text_color(c.subtle).child("\u{25BE}"))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_popup(popup, window, cx)));
+        let el = div().relative().flex().child(trigger);
+        let Some(at) = open else { return el };
+        let options = self.choices(popup).into_iter().enumerate().map(|(n, (name, chosen))| {
+            div()
+                .id(("option", n))
+                .role(Role::ListBoxOption)
+                .aria_label(name.clone())
+                .aria_selected(chosen)
+                .when(n == at, |d| d.aria_active_descendant().bg(c.accent).text_color(c.on_accent))
+                .px_3()
+                .py_1()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(n != at, |d| d.hover(|s| s.bg(c.hairline)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.popup = Some((popup, n));
+                    this.choose(window, cx);
+                }))
+                .child(div().flex().gap_2().child(div().w(px(12.)).child(if chosen { "\u{2022}" } else { "" })).child(name))
+        });
+        let panel = div()
+            .id("popup")
+            .key_context("Popup")
+            .track_focus(&self.popup_focus)
+            .role(Role::ListBox)
+            .aria_label(label)
+            .occlude()
+            .min_w(px(180.))
+            .p_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c.border)
+            .bg(c.raised)
+            .shadow_md()
+            .on_action(cx.listener(|this, _: &MenuUp, _, cx| this.move_in_popup(-1, cx)))
+            .on_action(cx.listener(|this, _: &MenuDown, _, cx| this.move_in_popup(1, cx)))
+            .on_action(cx.listener(|this, _: &MenuChoose, window, cx| this.choose(window, cx)))
+            .children(options);
+        let corner = if above { gpui::Anchor::BottomLeft } else { gpui::Anchor::TopLeft };
+        let place = div().absolute().left_0().map(|d| if above { d.top(px(-4.)) } else { d.bottom(px(-4.)) });
+        el.child(place.child(deferred(anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(2)))
+    }
+
+    fn sidebar(&self, l: Language, c: Colors, cx: &Context<Self>) -> impl IntoElement {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let open = self.open.as_ref().map(|t| &t.id);
+        if let Some(hits) = &self.hits {
+            if hits.is_empty() {
+                rows.push(div().px_3().py_2().text_color(c.muted).child(text!(l.t("sidebar.no_results"))).into_any_element());
+            }
+            for (n, hit) in hits.iter().enumerate() {
+                let (title, thread) = (self.title_of(&hit.title), hit.thread.clone());
+                rows.push(
+                    row(("hit", n), format!("{title}. {}", hit.excerpt).into(), open == Some(&hit.thread), c)
+                        .on_click(cx.listener(move |this, _, window, cx| this.show(&thread, window, cx)))
+                        .child(div().truncate().child(title))
+                        .child(div().truncate().text_size(px(12.)).text_color(c.subtle).child(SharedString::from(hit.excerpt.replace('\n', " "))))
+                        .into_any_element(),
+                );
+            }
+        } else {
+            for (n, (project, threads)) in self.projects.iter().enumerate() {
+                let id = project.id.clone();
+                let name = SharedString::from(project.name.clone());
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pt_2()
+                        .pl_3()
+                        .child(div().id(("project", n)).role(Role::Heading).aria_label(name.clone()).flex_1().min_w_0().truncate().text_size(px(13.)).text_color(c.subtle).child(name))
+                        .child(
+                            button(("new-in", n), "+".into(), c)
+                                .aria_label(l.with("sidebar.new_thread_in", "project", &project.name))
+                                .on_click(cx.listener(move |this, _, window, cx| this.new_thread_in(&id, window, cx))),
+                        )
+                        .into_any_element(),
+                );
+                if threads.is_empty() {
+                    rows.push(div().px_3().text_color(c.muted).child(text!(id = ("no-threads", n), l.t("sidebar.no_threads"))).into_any_element());
+                }
+                for thread in threads {
+                    let (id, title) = (thread.id.clone(), self.title_of(&thread.title));
+                    let busy = self.running.contains_key(thread.id.as_str());
+                    rows.push(
+                        row(ElementId::Name(format!("thread-{}", thread.id.as_str()).into()), title.clone(), open == Some(&thread.id), c)
+                            .when(busy, |d| d.aria_description(l.t("turn.waiting")))
+                            .on_click(cx.listener(move |this, _, window, cx| this.show(&id, window, cx)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_1().min_w_0().truncate().child(title))
+                                    .when(busy, |d| d.child(div().size(px(8.)).rounded_full().bg(c.accent))),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(240.))
+            .h_full()
+            .border_r_1()
+            .border_color(c.hairline)
+            .bg(c.surface)
+            .child(div().p_2().child(self.search.clone()))
+            .child(
+                div()
+                    .id("threads")
+                    .role(Role::Navigation)
+                    .aria_label(l.t("sidebar.projects"))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(c.hairline)
+                    .child(button("open-folder", l.t("sidebar.open_folder"), c).on_click(cx.listener(|this, _, window, cx| this.open_folder(&OpenFolder, window, cx))))
+                    .child(button("settings", l.t("sidebar.settings"), c).on_click(cx.listener(|this, _, window, cx| this.show_settings(&ShowSettings, window, cx)))),
+            )
+    }
+
+    fn settings_page(&self, l: Language, c: Colors, cx: &Context<Self>) -> impl IntoElement {
+        let setting = |name: &str, control: Div| {
+            div().flex().items_center().justify_between().gap_4().py_2().border_b_1().border_color(c.hairline).child(div().child(l.t(name))).child(control)
+        };
+        let language = self.drop_down(Popup::Language, l.t(&format!("settings.language.{}", self.settings.language.word())), cx);
+        let theme = self.drop_down(Popup::Theme, theme_name(l, self.settings.theme), cx);
+        div().flex().flex_col().size_full().items_center().p_6().child(
+            div()
+                .w_full()
+                .max_w(px(560.))
+                .child(heading("settings-title", l.t("settings.title")))
+                .child(setting("settings.language", language))
+                .child(setting("settings.theme", theme))
+                .child(div().flex().pt_4().child(button("back", l.t("settings.back"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))))),
+        )
+    }
+
+    fn entry(&mut self, n: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Look { language: l, colors: c } = *cx.global::<Look>();
+        let note = |text: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = ("note", n), text));
+        let content = match self.entries.get(n) {
+            None => {
+                // The answer that is arriving.
+                let Some(turn) = self.open_turn() else { return div().into_any_element() };
+                let body = if turn.text.is_empty() { note(l.t("turn.waiting")) } else { message_text(n, &turn.text, c) };
+                div().child(who(self.model_name(&turn.model), c)).child(body)
+            }
+            Some(entry) => match &entry.body {
+                Body::Message { role, text, model, .. } => {
+                    let (copied, at, mine) = (text.clone(), entry.seq, *role == Writer::User);
+                    let name = if mine { l.t("message.you") } else { model.as_ref().map(|m| self.model_name(m)).unwrap_or_default() };
+                    div()
+                        .when(mine, |d| d.px_3().py_2().rounded(px(8.)).bg(c.raised))
+                        .child(who(name, c))
+                        .child(message_text(n, text, c))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                // The words stand under the message, not the edge of the button.
+                                .ml(px(-14.))
+                                .text_size(px(13.))
+                                .text_color(c.subtle)
+                                .child(button(("copy", n), l.t("message.copy"), c).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))))
+                                .child(button(("branch", n), l.t("message.branch"), c).on_click(cx.listener(move |this, _, window, cx| this.branch(at, window, cx)))),
+                        )
+                }
+                Body::Tool { name, input, result, .. } => {
+                    let state = match result {
+                        None => l.t("tool.running"),
+                        Some((status, _)) => l.t(&format!("tool.{}", status.word().replace('-', "_"))),
+                    };
+                    let shown = match result {
+                        Some((_, output)) if !output.is_empty() => format!("{input}\n\n{output}"),
+                        _ => input.clone(),
+                    };
+                    div().child(note(format!("{} - {state}", l.with("tool.call", "name", name)).into())).child(code(("tool", n), shown, c))
+                }
+                Body::ModelSwitched { to } => note(l.with("turn.switched", "model", &self.model_name(to))),
+                Body::TurnEnded { outcome, detail } => {
+                    let mut said = l.t(&format!("turn.{}", outcome.word())).to_string();
+                    if *outcome == TurnOutcome::Failed {
+                        let (word, _) = detail.split_once(':').unwrap_or((detail, ""));
+                        let key = format!("problem.{}", word.replace('-', "_"));
+                        let reason = l.t(&key);
+                        // A word of a newer version has no text here: what was written down is shown.
+                        said = format!("{said} {}", if reason.as_ref() == key { detail } else { reason.as_ref() });
+                    }
+                    note(said.into()).text_color(if *outcome == TurnOutcome::Failed { c.text } else { c.subtle }).when(*outcome == TurnOutcome::Failed, |d| d.pl_2().border_l_2().border_color(c.warning))
+                }
+            },
+        };
+        div().w_full().flex().justify_center().px_4().py_2().child(content.w_full().min_w_0().max_w(px(760.))).into_any_element()
+    }
+
+    fn model_name(&self, model: &ModelRef) -> SharedString {
+        match self.providers.find(model) {
+            Some((_, description)) => description.name.clone().into(),
+            None => model.model.clone().into(),
+        }
+    }
+
+    fn conversation(&self, thread: &Thread, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let title = self.title_of(&thread.title);
+        let header = div()
+            .flex_none()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(c.hairline)
+            .child(div().id("thread-title").role(Role::Heading).aria_label(title.clone()).truncate().text_size(px(16.)).child(title))
+            .children(self.parent.as_ref().map(|p| div().truncate().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("thread.branch", "title", p)))));
+        let middle = div().id("conversation").role(Role::Log).aria_label(l.t("thread.conversation")).flex_1().min_h_0();
+        let middle = if self.rows() == 0 {
+            middle.flex().items_center().justify_center().p_4().text_color(c.subtle).child(text!(l.t("thread.empty")))
+        } else {
+            middle.child(list(self.list.clone(), cx.processor(|this, n: usize, window, cx| this.entry(n, window, cx))).size_full())
+        };
+        div().flex().flex_col().size_full().child(header).child(middle)
+    }
+
+    fn composer(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let name = self.model().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(&m));
+        let act = if self.open_turn().is_some() {
+            button("stop", l.t("composer.stop"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.stop(&Stop, window, cx)))
+        } else {
+            let ready = self.can_send(cx);
+            let send = if ready { primary("send", l.t("composer.send"), c) } else { button("send", l.t("composer.send"), c).text_color(c.muted).border_color(c.hairline) };
+            send
+                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+        };
+        div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().child(self.composer.clone()).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(self.drop_down(Popup::Model, name, cx))
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(c.muted).child(l.t("composer.hint")))
+                    .child(act),
+            ),
+        )
+    }
+
+    fn welcome(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let el = div().flex().flex_col().size_full().items_center().justify_center().gap_2().p_6();
+        if self.projects.is_empty() {
+            el.child(heading("welcome", l.t("welcome.title")))
+                .child(div().max_w(px(440.)).text_center().text_color(c.subtle).child(text!(l.t("welcome.text"))))
+                .child(
+                    primary("welcome-open", l.t("sidebar.open_folder"), c)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_folder(&OpenFolder, window, cx))),
+                )
+        } else {
+            el.text_color(c.subtle).child(text!(l.t("welcome.pick")))
+        }
+    }
+}
+
+const THEMES: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+
+fn theme_name(l: Language, theme: ThemeMode) -> SharedString {
+    l.t(&format!("settings.theme.{}", theme.stored_value()))
+}
+
+/// The one button a person most likely wants now. Its focus ring is in the colour of the text, as
+/// the accent could not be seen on itself.
+fn primary(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
+    plain_button(id, label).bg(c.accent).text_color(c.on_accent).hover(|s| s.bg(c.accent.opacity(0.85))).focus_visible(|s| s.border_color(c.text))
+}
+
+fn button(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
+    plain_button(id, label).hover(|s| s.bg(c.hairline)).focus_visible(|s| s.border_color(c.accent))
+}
+
+/// What every button has. The border is always there, so the focus ring moves nothing.
+fn plain_button(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .focusable()
+        .tab_stop(true)
+        .flex_none()
+        .px_3()
+        .py_1()
+        .rounded(px(8.))
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .cursor_pointer()
+        .line_height(relative(COMPACT_LINE))
+        .child(label)
+}
+
+/// A line of the sidebar that opens something.
+fn row(id: impl Into<ElementId>, label: SharedString, chosen: bool, c: Colors) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_selected(chosen)
+        .focusable()
+        .tab_stop(true)
+        .px_2()
+        .py_1()
+        .rounded(px(6.))
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .cursor_pointer()
+        .line_height(relative(COMPACT_LINE))
+        .when(chosen, |d| d.bg(c.raised))
+        .hover(|s| s.bg(c.hairline))
+        .focus_visible(|s| s.border_color(c.accent))
+}
+
+fn heading(id: &'static str, label: SharedString) -> Stateful<Div> {
+    div().id(id).role(Role::Heading).aria_label(label.clone()).text_size(px(20.)).child(label)
+}
+
+fn who(name: SharedString, c: Colors) -> Div {
+    div().text_size(px(13.)).text_color(c.subtle).child(name)
+}
+
+fn code(id: impl Into<ElementId>, shown: String, c: Colors) -> Div {
+    let id: ElementId = id.into();
+    div().my_1().p_3().rounded(px(8.)).border_1().border_color(c.hairline).bg(c.surface).font(code_font()).text_size(px(13.)).child(text!(id = id, shown))
+}
+
+/// A message, with the parts between ``` lines as code.
+fn message_text(n: usize, message: &str, c: Colors) -> Div {
+    div().children(parts(message).into_iter().enumerate().map(|(p, (is_code, range))| {
+        let id = ElementId::Name(format!("text-{n}-{p}").into());
+        let shown = message[range].to_owned();
+        if is_code { code(id, shown, c) } else { div().child(text!(id = id, shown)) }
+    }))
+}
+
+/// Cuts a message at its ``` lines: whether a part is code, and where it is. A block that is still
+/// being written goes to the end. Empty parts are left out.
+fn parts(message: &str) -> Vec<(bool, Range<usize>)> {
+    let (mut out, mut from, mut at, mut is_code) = (Vec::new(), 0, 0, false);
+    let mut push = |is_code: bool, range: Range<usize>| {
+        let part = message[range.clone()].trim_matches('\n');
+        if !part.trim().is_empty() {
+            let start = range.start + message[range].find(part).unwrap_or(0);
+            out.push((is_code, start..start + part.len()));
+        }
+    };
+    for line in message.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            push(is_code, from..at);
+            is_code = !is_code;
+            from = at + line.len();
+        }
+        at += line.len();
+    }
+    push(is_code, from..message.len());
+    out
+}
+
+impl Focusable for Shell {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Look { language: l, colors: c } = *cx.global::<Look>();
+        let main = if self.settings_shown {
+            div().size_full().child(self.settings_page(l, c, cx))
+        } else {
+            let top = match &self.open {
+                Some(thread) => self.conversation(thread, l, c, cx),
+                None => self.welcome(l, c, cx),
+            };
+            let bottom = if self.providers.is_empty() {
+                let (title, said) = (l.t("provider.none.title"), l.t("provider.none.text"));
+                Some(
+                    div().flex_none().p_4().flex().justify_center().child(
+                        div()
+                            .id("no-provider")
+                            .role(Role::Status)
+                            .aria_label(format!("{title}. {said}"))
+                            .w_full()
+                            .max_w(px(760.))
+                            .p_3()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(c.border)
+                            .bg(c.surface)
+                            .child(title)
+                            .child(div().text_color(c.subtle).child(said)),
+                    ),
+                )
+            } else {
+                self.open.is_some().then(|| self.composer(l, c, cx))
+            };
+            div().flex().flex_col().size_full().child(div().flex_1().min_h_0().child(top)).children(bottom)
+        };
+        let error = self.error.clone().map(|said| {
+            div()
+                .id("error")
+                .role(Role::Alert)
+                .aria_label(said.clone())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .border_b_2()
+                .border_color(c.warning)
+                .bg(c.raised)
+                .child(div().flex_1().min_w_0().child(said))
+                .child(button("close-error", l.t("error.close"), c).on_click(cx.listener(|this, _, _, cx| {
+                    this.error = None;
+                    cx.notify();
+                })))
+        });
+        div()
+            .id("shell")
+            .key_context("Shell")
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .bg(c.bg)
+            .text_color(c.text)
+            .font(ui_font())
+            .text_size(px(14.))
+            .line_height(relative(BODY_LINE))
+            .on_action(cx.listener(Self::new_thread))
+            .on_action(cx.listener(Self::open_folder))
+            .on_action(cx.listener(Self::show_settings))
+            .on_action(cx.listener(Self::stop))
+            .on_action(cx.listener(|this, _: &Find, window, cx| window.focus(&this.search.focus_handle(cx), cx)))
+            .on_action(cx.listener(|this, _: &NextThread, window, cx| this.step_thread(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousThread, window, cx| this.step_thread(-1, window, cx)))
+            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
+            .child(self.sidebar(l, c, cx))
+            .child(div().flex().flex_col().flex_1().min_w_0().h_full().children(error).child(div().flex_1().min_h_0().child(main)))
+            // Under an open list: a click beside it only closes it.
+            .when(self.popup.is_some(), |d| {
+                let close = cx.listener(|this: &mut Self, _: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| this.close_popup(window, cx));
+                d.child(deferred(div().absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, close)).with_priority(1))
+            })
+    }
+}
+
+#[cfg(feature = "ks-selftest")]
+#[path = "selftest.rs"]
+pub mod selftest;
+
+#[cfg(test)]
+#[path = "shell_tests.rs"]
+mod tests;

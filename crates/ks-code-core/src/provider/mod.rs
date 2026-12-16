@@ -1,0 +1,132 @@
+//! Providers of models: what they offer is data (TOML), how one is spoken to is an [`Adapter`].
+//! See `specs/providers.md`, also for the rules a real one has to keep (keys, network).
+
+mod description;
+#[cfg(any(test, feature = "fake-provider"))]
+mod fake;
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::context::Request;
+use crate::ledger::ModelRef;
+
+pub use description::{Model, Provider};
+#[cfg(any(test, feature = "fake-provider"))]
+pub use fake::Fake;
+
+/// One piece of an answer, in the order the model gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delta {
+    Text(String),
+    /// A whole call: an adapter puts the pieces of one together first. `input` is JSON text.
+    ToolCall { name: String, input: String },
+}
+
+/// Why a provider gave no answer. The app has a sentence for each in both languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    /// Not reachable, or it did not answer in time.
+    Unreachable,
+    /// It does not accept the key, or there is none.
+    NotAllowed,
+    /// Too many requests, or the paid amount is used up.
+    LimitReached,
+    /// It refused this request.
+    Rejected,
+    /// The answer could not be understood.
+    Broken,
+}
+
+/// `detail` is for a person who looks for the cause. It must never hold a key or a header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderError {
+    pub problem: Problem,
+    pub detail: String,
+}
+
+impl Problem {
+    /// The word that is written to the ledger.
+    pub fn word(self) -> &'static str {
+        match self {
+            Problem::Unreachable => "unreachable",
+            Problem::NotAllowed => "not-allowed",
+            Problem::LimitReached => "limit-reached",
+            Problem::Rejected => "rejected",
+            Problem::Broken => "broken",
+        }
+    }
+}
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.problem.word(), self.detail)
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+/// An answer that is arriving. [`next`](Answer::next) waits for the next piece, so it is called away
+/// from the window's thread; `None` is the end. Dropping it stops the answer.
+pub trait Answer: Send {
+    fn next(&mut self) -> Result<Option<Delta>, ProviderError>;
+}
+
+/// How the app speaks to one provider. It gets the neutral request and nothing else of the ledger.
+pub trait Adapter: Send + Sync {
+    fn provider(&self) -> &Provider;
+    /// Sends the request. May wait, so it is called away from the window's thread.
+    fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError>;
+}
+
+/// The providers this app can use.
+#[derive(Clone, Default)]
+pub struct Providers(Vec<Arc<dyn Adapter>>);
+
+impl Providers {
+    pub fn new(adapters: Vec<Arc<dyn Adapter>>) -> Providers {
+        Providers(adapters)
+    }
+
+    /// What this build has. A production build has none yet.
+    pub fn of_this_build() -> Providers {
+        #[cfg(feature = "fake-provider")]
+        return Providers::new(vec![Arc::new(Fake::new(std::time::Duration::from_millis(25)))]);
+        #[cfg(not(feature = "fake-provider"))]
+        Providers::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Every model of every provider, in the order of the descriptions.
+    pub fn models(&self) -> impl Iterator<Item = (ModelRef, &Model)> {
+        self.0.iter().flat_map(|a| a.provider().models.iter().map(|m| (ModelRef::new(&a.provider().id, &m.id), m)))
+    }
+
+    /// The adapter and the description of a model; none when this build does not have it (any more).
+    pub fn find(&self, model: &ModelRef) -> Option<(&Arc<dyn Adapter>, &Model)> {
+        let adapter = self.0.iter().find(|a| a.provider().id == model.provider)?;
+        Some((adapter, adapter.provider().models.iter().find(|m| m.id == model.model)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_has_the_test_provider_only_with_its_feature() {
+        assert_eq!(Providers::of_this_build().is_empty(), !cfg!(feature = "fake-provider"));
+    }
+
+    #[test]
+    fn a_model_is_found_by_both_ids() {
+        let all = Providers::new(vec![Arc::new(Fake::instant())]);
+        assert_eq!(all.models().map(|(r, _)| r.model).collect::<Vec<_>>(), ["wide", "narrow"]);
+        assert_eq!(all.find(&ModelRef::new("fake", "narrow")).unwrap().1.name, "Test Narrow");
+        assert!(all.find(&ModelRef::new("fake", "gone")).is_none());
+        assert!(all.find(&ModelRef::new("gone", "wide")).is_none());
+    }
+}
