@@ -1,0 +1,11 @@
+{
+  "app": "ks-code",
+  "targets": [
+    "macos",
+    "windows"
+  ],
+  "agents": [
+    "macos-desktop-agent",
+    "windows-desktop-agent"
+  ]
+}

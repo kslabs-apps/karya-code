@@ -1,0 +1,201 @@
+name: PR Check
+
+# Tier 1 verification of every pull request to `main` (D53): ks-suite-check for EVERY stack, then the
+# stack's host tests (Kotlin: unit tests + language files; Tauri and
+# Rust: language/web checks, cargo test, strict Clippy).
+#
+# REQUIRED CHECK: make the job `PR Check / gate` (and only that one) the required status check of
+# the `main` ruleset. There is deliberately NO `paths-ignore`: a skipped required workflow never
+# reports, so a docs-only PR would wait forever. A docs-only PR simply runs the checks too.
+#
+# Per-app edit: the Kotlin test command below should match the app's own `test:` input in its
+# ks-utility-bump.yml (ks-vault: qualified to :mobile:android, plus its debug no-network check).
+#
+# Fork PRs: `pull_request` gives forks a read-only token and no secrets; nothing here uses a secret.
+# Gradle's cache is only written by PRs from this repository (a fork's run reads it only), and a PR's
+# cache is scoped to that PR, so it cannot reach main or a release.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      kind: ${{ steps.meta.outputs.kind }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history: the identity check below walks base..head, and the head commits must be present.
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      # D60, zero AI contributors: every commit of base..head (the pull request's real head commit, not
+      # GitHub's merge ref) must have the owner's e-mail as author and committer, and no AI attribution in
+      # its message, the PR title or the PR body. Inline and small on purpose: ks-utility's identity-check.mjs
+      # is not in the newest tag yet. Keep the attribution pattern in step with scripts/install-hooks.sh.
+      - name: Identity and attribution (D60)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -eu
+          allowed=coding.kumarsumit@gmail.com
+          bad=0
+          attributed() {
+            raw=$(tr '[:upper:]' '[:lower:]')
+            clean=$(printf '%s\n' "$raw" | sed -E 's/claude\.md|\.claude|claude-status//g')
+            printf '%s\n' "$raw" | grep -Eq '^[[:space:]>*-]*co-authored-by[[:space:]]*:|anthropic\.com|noreply@anthropic|(claude\.ai|claude\.com)/(claude-)?code' && return 0
+            printf '%s\n' "$raw" | sed 1d | grep -Eq '^[[:space:]>*-]*(claude|anthropic|codex|openai|chatgpt|copilot|gemini|cursor|aider)-(session|code|model|agent|run|author|co-author|generated|assisted)[a-z-]*[[:space:]]*:' && return 0
+            printf '%s\n' "$clean" | grep -Eq '^[^[:alnum:]]*(generated|created|written|authored|assisted|made)[[:space:]]+(with|by|using)[^[:alnum:]]*(claude|anthropic|codex|chatgpt|openai|copilot|gemini|cursor|aider)' && return 0
+            return 1
+          }
+          for sha in "$BASE_SHA" "$HEAD_SHA"; do
+            git cat-file -e "$sha^{commit}" || { echo "::error::commit $sha is not in the checkout (fetch-depth too small?)"; exit 1; }
+          done
+          commits=$(git rev-list "$BASE_SHA..$HEAD_SHA")
+          [ -n "$commits" ] || { echo "::error::no commits in $BASE_SHA..$HEAD_SHA"; exit 1; }
+          for sha in $commits; do
+            ae=$(git log -1 --format=%ae "$sha" | tr '[:upper:]' '[:lower:]')
+            ce=$(git log -1 --format=%ce "$sha" | tr '[:upper:]' '[:lower:]')
+            # GitHub's merge button commits as `GitHub <noreply@github.com>`; never allowed as the author.
+            [ "$(git log -1 --format='%cn <%ce>' "$sha")" != 'GitHub <noreply@github.com>' ] || ce=$allowed
+            if [ "$ae" != "$allowed" ] || [ "$ce" != "$allowed" ]; then
+              echo "::error::commit $sha: author '$ae' and committer '$ce' must be $allowed (committer: or GitHub's merge button)"; bad=1
+            fi
+            if git log -1 --format=%B "$sha" | attributed; then
+              echo "::error::commit $sha: AI attribution in the commit message"; bad=1
+            fi
+          done
+          if printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" | attributed; then
+            echo "::error::AI attribution in the pull request title or body"; bad=1
+          fi
+          [ "$bad" = 0 ] || exit 1
+          echo "Checked $(echo "$commits" | wc -l | tr -d ' ') commit(s): owner identity, no AI attribution."
+      # The same check, from the same place, as the release workflows run before they build
+      # (ks-utility's newest tag, which the app's pin must also be): a PR that passes here is not
+      # stopped by it at tag time. Every stack, Kotlin or Tauri or Rust.
+      - name: ks-suite-check
+        run: |
+          newest=$(git ls-remote --tags --refs https://github.com/kslabs-apps/ks-utility.git 'v*' | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          [ -n "$newest" ] || { echo "::error::could not read ks-utility's tags"; exit 1; }
+          newest_commit=$(git ls-remote https://github.com/kslabs-apps/ks-utility.git "refs/tags/$newest^{}" | awk '{print $1}')
+          git clone -q --depth 1 --branch "$newest" -c advice.detachedHead=false https://github.com/kslabs-apps/ks-utility.git "$RUNNER_TEMP/ks-utility-newest"
+          node "$RUNNER_TEMP/ks-utility-newest/typescript/tools/suite-check.mjs" . --newest "$newest" --newest-commit "$newest_commit"
+      - name: Detect stack
+        id: meta
+        run: |
+          if [ -f "settings.gradle.kts" ]; then
+            echo "kind=kotlin" >> "$GITHUB_OUTPUT"
+          elif [ -f "shared/src-tauri/Cargo.toml" ] || [ -f "src-tauri/Cargo.toml" ]; then
+            echo "kind=tauri" >> "$GITHUB_OUTPUT"
+          elif [ -f "Cargo.toml" ]; then
+            echo "kind=rust-native" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Unknown stack" && exit 1
+          fi
+
+  kotlin-check:
+    needs: detect
+    if: needs.detect.outputs.kind == 'kotlin'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          # A fork's run only reads the cache; this repository's own PRs also write their own, PR-scoped one.
+          cache-read-only: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      # EDIT per app: the tasks of its ks-utility-bump.yml `test:` input (it runs them daily, so they are
+      # known to work on this runner). Unqualified task names run in every module that has them. A full
+      # `check` also runs lint on every variant: add it only once it is known to pass.
+      - name: Host tests & language files
+        run: ./gradlew --no-daemon --console=plain testDebugUnitTest checkLanguageFiles
+
+  rust-check:
+    needs: detect
+    if: needs.detect.outputs.kind == 'tauri' || needs.detect.outputs.kind == 'rust-native'
+    strategy:
+      fail-fast: false
+      matrix:
+        # D62: no macOS runner on routine pull requests (the Mac gate runs locally before a mac-v* tag).
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: Rust cache
+        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            shared/src-tauri -> target
+            src-tauri -> target
+      - name: Web/TS checks (if shared/package.json exists)
+        if: hashFiles('shared/package.json') != ''
+        working-directory: shared
+        run: |
+          npm ci
+          npm run build
+          npm test
+          npm run test:lang
+      - name: Rust tests & strict Clippy
+        run: |
+          manifest=""
+          for m in shared/src-tauri/Cargo.toml src-tauri/Cargo.toml Cargo.toml; do
+            if [ -f "$m" ]; then manifest="$m"; break; fi
+          done
+          [ -n "$manifest" ] || { echo "::error::Missing Cargo.toml"; exit 1; }
+          cargo test --manifest-path "$manifest" --workspace --quiet
+          cargo clippy --manifest-path "$manifest" --all-targets --quiet -- -D warnings
+
+  # The one job to mark as required: green when every job it needs passed or was skipped for the
+  # stack (kotlin-check on a Rust app, rust-check on a Kotlin app).
+  gate:
+    name: gate
+    needs: [detect, kotlin-check, rust-check]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every needed job passed or was skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          case " $RESULTS " in
+            *" failure "*|*" cancelled "*) echo "::error::A required PR check failed or was cancelled."; exit 1 ;;
+          esac

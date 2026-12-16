@@ -1,0 +1,10 @@
+[package]
+name = "ks-code-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Decoupled pure-Rust editor, ledger, and Devanagari text-boundary core for Karya Code"
+
+[dependencies]
+unicode-segmentation = "1.10"

@@ -1,0 +1,8 @@
+{
+  "app.name": "Karya Code",
+  "spike.heading": "Karya Code — देवनागरी शेपिंग जांच",
+  "spike.subtitle": "शुद्ध Rust gpui टेक्स्ट शेपिंग, रैपिंग और कर्सर ऑफ़सेट जांच",
+  "spike.status.pass": "शेपिंग सही है",
+  "spike.status.check": "फ़ॉन्ट जांचें",
+  "editor.placeholder": "यहां कोड या हिंदी नोट लिखें..."
+}

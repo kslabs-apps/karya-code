@@ -1,0 +1,8 @@
+{
+  "app.name": "Karya Code",
+  "spike.heading": "Karya Code — Devanagari Shaping Verification",
+  "spike.subtitle": "Pure Rust gpui text shaping, wrapping, and cursor offset check",
+  "spike.status.pass": "Shaping passed",
+  "spike.status.check": "Check fonts",
+  "editor.placeholder": "Type code or Hindi comments here..."
+}

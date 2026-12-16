@@ -1,0 +1,5 @@
+{
+  "no-updater": "1-day D56 gpui Devanagari verification spike; ks-utility signed updater wired at v0.1",
+  "issue-prefix": "CD",
+  "no-ffmpeg": true
+}

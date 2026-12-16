@@ -1,0 +1,241 @@
+name: Merge to Prod (Hands-Free Tagger)
+
+# D53: Merging an approved PR to `main` is the production gate (adopted after ks-utility v0.31.0).
+#
+# SAFE BY DEFAULT: the job is a DRY RUN (it computes and prints the tags it would push, also in the
+# step summary, and pushes nothing) unless the repository variable KS_HANDS_FREE_RELEASE is exactly
+# `true` (Settings > Secrets and variables > Actions > Variables). Switching it on needs
+# KS_APPS_DISPATCH_TOKEN as a secret of the environment `production` (a tag pushed with the default
+# github.token does NOT start the release workflow, so without the secret a live run fails BEFORE it
+# makes any tag). Two jobs: `plan` computes the tags and holds no secret; `push-tags` starts only in a
+# live run with something to tag, in the environment `production`, so it waits for that environment's
+# reviewer, if it has one. A dry run waits for nobody.
+#
+# What it does, in order:
+# - Skips a push whose head commit says [skip ci] / [skip release] and pushes by github-actions[bot].
+# - Looks at every non-merge commit since each platform's latest release tag (the nearest tag that is
+#   `vX.Y.Z` or `<platform>-vX.Y.Z` and reachable from HEAD; no tag yet = the whole history). It does
+#   not use github.event.before, so a first push (all-zero before), a force push, a shallow
+#   checkout or a queued run that GitHub dropped (concurrency keeps one pending run) lose nothing.
+# - A commit counts only if it changes a shippable file. These never release on their own:
+#     .github/ .claude/ .githooks/ .vscode/ .idea/  specs/ docs/  any *.md (but not under src/)
+#     .aiignore .claudeignore .gitignore .gitattributes .editorconfig .gitmodules
+#     LICENSE NOTICE CODEOWNERS ks-suite.json ks-suite-check.json
+#     tests: src/test|androidTest|testFixtures|<anything>Test/  tests/ test/  __tests__/  *.test.(m|c)js|ts|tsx
+#   Everything else counts, including (conservatively) scripts/, gradle/, build files, shared/,
+#   crates/, Cargo.*, package files and the ks-utility submodule. A file under a platform folder
+#   (mobile/android, tv/google-tv, desktop/mac, desktop/windows, [shared/]extension) counts for that
+#   platform only; any other shippable file counts for every platform. mobile/ios counts for nobody.
+# - A commit "chore: move ks-utility to vX.Y.Z" counts only for files other than the ks-utility pin.
+#   So a range of several commits skips only when EVERY commit is a pure pin bump or non-shippable.
+# - Nothing shippable = no tag, no fallback to "all platforms".
+# - Bump: only the SUBJECT line decides (`type!:` = major, `feat:` = minor, else patch) plus a
+#   `BREAKING CHANGE:` footer line in a body. Body lines (squash-merge bullets) are never subjects.
+#   Only counting commits vote.
+# - Version = max over ALL tags (plain and platform) + bump, starting from 0.0.0 for a repo with no
+#   tag (first feat = 0.1.0, first fix = 0.0.1). MINOR and PATCH roll over at 100 (versionCode).
+# - One plain `vX.Y.Z` if every platform of `.claude/targets.json` (else ks-suite.json `platforms`)
+#   is affected, otherwise one `<platform>-vX.Y.Z` per affected platform; platforms already tagged on
+#   HEAD are skipped (a re-run after a partial push finishes the rest with the same version).
+# - Pushes all tags in ONE atomic `git push` with KS_APPS_DISPATCH_TOKEN, so the release workflow starts.
+#
+# Branch protection / rulesets: the bot's token owner must be allowed to create tags matching
+# `v*` and `<platform>-v*` (a tag ruleset can block it).
+# Required check: this workflow is NOT a PR check; it runs after the merge.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: merge-to-prod-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tags: ${{ steps.plan.outputs.tags }}
+    if: |
+      !contains(github.event.head_commit.message, '[skip ci]') &&
+      !contains(github.event.head_commit.message, '[skip release]') &&
+      github.actor != 'github-actions[bot]'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Compute the release tag(s)
+        id: plan
+        env:
+          HANDS_FREE: ${{ vars.KS_HANDS_FREE_RELEASE }}
+        run: |
+          node - <<'NODE'
+          const { execFileSync } = require("node:child_process");
+          const fs = require("node:fs");
+          const git = (...a) => execFileSync("git", ["-c", "core.quotepath=false", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+          const lines = (s) => s.split(/\r?\n/).filter(Boolean);
+          const live = process.env.HANDS_FREE === "true";
+          const summary = [];
+          const say = (m) => { console.log(m); summary.push(m); };
+          const done = (code) => {
+            if (process.env.GITHUB_STEP_SUMMARY && summary.length) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join("\n\n") + "\n");
+            process.exit(code);
+          };
+          const fail = (m) => { console.log(`::error::${m}`); summary.push(`ERROR: ${m}`); done(1); };
+
+          // 1. Live or not.
+          say(live ? "Mode: LIVE (KS_HANDS_FREE_RELEASE=true)" : "Mode: DRY RUN (set the variable KS_HANDS_FREE_RELEASE to exactly `true` to push tags)");
+
+          // 2. Full history and all tags.
+          if (git("rev-parse", "--is-shallow-repository") === "true") {
+            try { git("fetch", "--quiet", "--unshallow", "--tags", "origin"); } catch (e) { fail("Shallow checkout and it could not be completed; use fetch-depth: 0."); }
+          }
+          try { git("fetch", "--quiet", "--tags", "origin"); } catch { console.log("::warning::Could not refresh tags from origin; using the local ones."); }
+
+          // 3. Platforms of this repo.
+          const known = { "android-phone": "android", android: "android", macos: "mac", mac: "mac", "google-tv": "google-tv", windows: "windows", chrome: "chrome" };
+          const readJson = (f) => JSON.parse(fs.readFileSync(f, "utf8"));
+          let raw = [];
+          if (fs.existsSync(".claude/targets.json")) raw = readJson(".claude/targets.json").targets || [];
+          if (!raw.length && fs.existsSync("ks-suite.json")) raw = readJson("ks-suite.json").platforms || [];
+          const norm = [...new Set(raw.map((t) => known[t]).filter(Boolean))];
+          if (!norm.length) fail("No platform found (.claude/targets.json `targets` or ks-suite.json `platforms`). Nothing was tagged.");
+
+          // 4. Tags.
+          const TAG = /^(?:(android|google-tv|mac|windows|chrome)-)?v(\d+)\.(\d+)\.(\d+)$/;
+          const parse = (t) => { const m = TAG.exec(t); return m ? { tag: t, prefix: m[1] || "", ver: [+m[2], +m[3], +m[4]] } : null; };
+          const cmp = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+          const allTags = lines(git("tag", "-l")).map(parse).filter(Boolean);
+          const mergedTags = new Set(lines(git("tag", "--merged", "HEAD")));
+          const headTags = lines(git("tag", "--points-at", "HEAD")).map(parse).filter(Boolean);
+          const plainAtHead = headTags.some((t) => !t.prefix);
+          const todo = norm.filter((p) => !plainAtHead && !headTags.some((t) => t.prefix === p));
+          if (!todo.length) {
+            say(`HEAD already carries a release tag for every platform (${headTags.map((t) => t.tag).join(", ")}); nothing to do.`);
+            done(0);
+          }
+
+          // 5. Classify files.
+          const NOT_SHIPPED = [
+            /^\.(?:github|claude|githooks|vscode|idea)\//, /^(?:specs|docs)\//,
+            /^\.(?:aiignore|claudeignore|gitignore|gitattributes|editorconfig|gitmodules)$/,
+            /^(?:LICENSE|NOTICE|CODEOWNERS|ks-suite\.json|ks-suite-check\.json)$/,
+            /(?:^|\/)src\/(?:test|androidTest|testFixtures|[a-z][A-Za-z0-9]*Test)\//,
+            /^tests?\//, /(?:^|\/)__tests__\//, /\.test\.(?:mjs|cjs|js|ts|tsx)$/,
+          ];
+          const notShipped = (f) => NOT_SHIPPED.some((re) => re.test(f)) || (/\.md$/.test(f) && !/(?:^|\/)src\//.test(f));
+          const FOLDERS = [
+            ["android", /^mobile\/android\//], ["google-tv", /^tv\/google-tv\//], ["mac", /^desktop\/mac\//],
+            ["windows", /^desktop\/windows\//], ["chrome", /^(?:shared\/)?extension\//], ["none", /^mobile\/ios\//],
+          ];
+          // Platforms (or "ALL") a file counts for; null = does not ship.
+          const classify = (f, pinBump) => {
+            if (notShipped(f)) return null;
+            if (pinBump && f === "ks-utility") return null;
+            for (const [p, re] of FOLDERS) if (re.test(f)) return p;
+            return "ALL";
+          };
+
+          const info = new Map();
+          const commit = (sha) => {
+            if (info.has(sha)) return info.get(sha);
+            const [subject, ...rest] = git("log", "-1", "--format=%s%x1f%b", sha).split("\x1f");
+            const body = rest.join("\x1f");
+            const pinBump = /^chore(?:\([^)]*\))?: move ks-utility to v\d+\.\d+\.\d+/.test(subject);
+            const files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-z", sha).split("\0").filter(Boolean);
+            const touched = new Set(files.map((f) => classify(f, pinBump)).filter(Boolean));
+            let bump = "patch";
+            if (/^[a-z]+(?:\([^)]*\))?!:/.test(subject) || /^\s*BREAKING[ -]CHANGE:/m.test(body)) bump = "major";
+            else if (/^feat(?:\([^)]*\))?:/.test(subject)) bump = "minor";
+            const r = { sha, subject, touched, bump };
+            info.set(sha, r);
+            return r;
+          };
+
+          // 6. Per platform: counting commits since its latest release tag.
+          const counting = new Map();
+          for (const p of todo) {
+            const own = allTags.filter((t) => mergedTags.has(t.tag) && (!t.prefix || t.prefix === p));
+            let base = null, best = Infinity;
+            for (const t of own) {
+              const n = +git("rev-list", "--count", `${t.tag}..HEAD`);
+              if (n < best || (n === best && base && cmp(t.ver, base.ver) > 0)) { best = n; base = t; }
+            }
+            const range = base ? `${base.tag}..HEAD` : "HEAD";
+            const shas = lines(git("rev-list", "--no-merges", range));
+            const hits = shas.map(commit).filter((c) => c.touched.has("ALL") || c.touched.has(p));
+            counting.set(p, hits);
+            console.log(`${p}: base ${base ? base.tag : "(no tag yet)"}, ${shas.length} commit(s), ${hits.length} shippable`);
+          }
+          const affected = todo.filter((p) => counting.get(p).length);
+          if (!affected.length) {
+            say("Nothing shippable changed since the last release (docs, specs, tests, CI/tooling or pure ks-utility pin bumps only); no tag.");
+            done(0);
+          }
+
+          // 7. Version.
+          let next;
+          let bump = "patch";
+          const voters = new Map();
+          for (const p of affected) for (const c of counting.get(p)) voters.set(c.sha, c);
+          for (const c of voters.values()) {
+            if (c.bump === "major") bump = "major";
+            else if (c.bump === "minor" && bump !== "major") bump = "minor";
+          }
+          if (headTags.length) {
+            next = headTags.map((t) => t.ver).sort(cmp).pop(); // finish a partial earlier run with its version
+          } else {
+            next = allTags.reduce((m, t) => (cmp(t.ver, m) > 0 ? t.ver : m), [0, 0, 0]).slice();
+            if (bump === "major") { next[0]++; next[1] = 0; next[2] = 0; }
+            else if (bump === "minor") { next[1]++; next[2] = 0; }
+            else next[2]++;
+            if (next[2] >= 100) { next[1]++; next[2] = 0; }
+            if (next[1] >= 100) { next[0]++; next[1] = 0; next[2] = 0; }
+          }
+          const ver = next.join(".");
+          const tags = !headTags.length && affected.length === norm.length ? [`v${ver}`] : affected.map((p) => `${p}-v${ver}`);
+
+          say(`Bump: ${bump}. Affected: ${affected.join(", ")}. Commits: ${[...voters.values()].map((c) => `${c.sha.slice(0, 7)} ${c.subject}`).join("; ")}`);
+          say(`${live ? "To push" : "DRY RUN: would push"} tag(s): ${tags.join(", ")}`);
+          for (const t of tags) console.log(`TAG ${t}`);
+          // 8. Only a live run hands its tags to `push-tags`.
+          if (live) fs.appendFileSync(process.env.GITHUB_OUTPUT, `tags=${tags.join(" ")}\n`);
+          done(0);
+          NODE
+
+  push-tags:
+    needs: plan
+    # `plan` gives tags only when KS_HANDS_FREE_RELEASE is exactly `true`.
+    if: vars.KS_HANDS_FREE_RELEASE == 'true' && needs.plan.outputs.tags != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.KS_APPS_DISPATCH_TOKEN || github.token }} # the push below uses it
+
+      - name: Push the release tag(s)
+        env:
+          TAGS: ${{ needs.plan.outputs.tags }}
+          HAS_TOKEN: ${{ secrets.KS_APPS_DISPATCH_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; echo "ERROR: $1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          # Token first: a tag pushed with github.token starts no workflow = a dead tag.
+          [ "$HAS_TOKEN" = true ] || fail "KS_HANDS_FREE_RELEASE is true but the environment production has no secret KS_APPS_DISPATCH_TOKEN. A tag pushed with github.token does not start the release workflow. Add the secret (or set the variable to anything else for a dry run). Nothing was tagged."
+          git config user.name "Kumar Sumit"
+          git config user.email "coding.kumarsumit@gmail.com"
+          refs=()
+          for t in $TAGS; do git tag -a "$t" -m "$t"; refs+=("refs/tags/$t"); done
+          # All tags at once or none.
+          git push --atomic origin "${refs[@]}" || fail "git push of $TAGS failed."
+          echo "Pushed $TAGS." | tee -a "$GITHUB_STEP_SUMMARY"

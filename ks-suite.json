@@ -1,0 +1,14 @@
+{
+  "name": "Karya Code",
+  "group": "desktop",
+  "icon": "code2",
+  "platforms": [
+    "macos",
+    "windows"
+  ],
+  "stack": "Rust · gpui",
+  "tagline": {
+    "en": "Karya Code (offline, privacy-first).",
+    "hi": "Karya Code (ऑफ़लाइन और प्राइवेसी-प्रथम)।"
+  }
+}
