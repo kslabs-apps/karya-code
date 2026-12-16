@@ -1,9 +1,10 @@
 //! Starting the app: the ledger, the keys, the menu bar and the one window.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui::{App, AppContext, Context, KeyBinding, Menu, MenuItem, OsAction, QuitMode, Render, TitlebarOptions, Window, WindowOptions, actions, div, prelude::*, px, relative, size};
+use gpui::{App, AppContext, Context, GraphicalEnvironment, KeyBinding, Menu, MenuItem, OsAction, QuitMode, Render, TitlebarOptions, Window, WindowOptions, WindowingRequest, actions, div, prelude::*, px, relative, size};
 use ks_code_core::ledger::{Ledger, LedgerError};
 use ks_code_core::provider::Providers;
 
@@ -21,8 +22,10 @@ pub fn run() {
     if let Some(code) = shell::selftest::run() {
         std::process::exit(code);
     }
+    let folder = data_folder();
+    end_when_graphics_fail(folder.as_ref().ok().cloned(), Showing::InFront);
     gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed).run(|cx: &mut App| {
-        start(data_folder(), Showing::InFront, cx);
+        start(folder, Showing::InFront, cx);
         cx.activate(true);
     });
 }
@@ -35,6 +38,9 @@ pub(crate) enum Showing {
     NotInFront,
     #[cfg(feature = "ks-selftest")]
     Hidden,
+    /// No window opens, as when the system refuses one: what the app does then is tested with it.
+    #[cfg(feature = "ks-selftest")]
+    Refused,
 }
 
 impl Showing {
@@ -43,6 +49,13 @@ impl Showing {
         return self != Showing::Hidden;
         #[cfg(not(feature = "ks-selftest"))]
         true
+    }
+
+    fn refused(self) -> bool {
+        #[cfg(feature = "ks-selftest")]
+        return self == Showing::Refused;
+        #[cfg(not(feature = "ks-selftest"))]
+        false
     }
 }
 
@@ -67,12 +80,12 @@ fn open(folder: io::Result<PathBuf>, showing: Showing, cx: &mut App) {
     });
     let (ledger, settings, folder) = match opened {
         Ok(all) => all,
-        Err(reason) => return open_window(None, showing, cx, move |window, cx| Trouble::new(system, "error.open", &reason, window, cx)),
+        Err(reason) => return open_window(None, None, showing, cx, move |window, cx| Trouble::new(system, "error.open", &reason, window, cx)),
     };
     let language = settings.language.language(system);
     let at = settings.window.clone();
     match ledger {
-        Ok(ledger) => open_window(at.as_ref(), showing, cx, move |window, cx| {
+        Ok(ledger) => open_window(at.as_ref(), Some(folder.clone()), showing, cx, move |window, cx| {
             Shell::new(ledger, Providers::of_this_build(), settings, Some(folder.join("settings.toml")), system, window, cx)
         }),
         Err(e) => {
@@ -81,7 +94,7 @@ fn open(folder: io::Result<PathBuf>, showing: Showing, cx: &mut App) {
                 LedgerError::TooNew { .. } => "error.too_new",
                 _ => "error.open",
             };
-            open_window(at.as_ref(), showing, cx, move |window, cx| Trouble::new(language, key, &e.to_string(), window, cx));
+            open_window(at.as_ref(), Some(folder.clone()), showing, cx, move |window, cx| Trouble::new(language, key, &e.to_string(), window, cx));
         }
     }
 }
@@ -99,18 +112,64 @@ pub fn window_options(at: Option<&place::Place>, cx: &App) -> WindowOptions {
     }
 }
 
-fn open_window<V: Render>(at: Option<&place::Place>, showing: Showing, cx: &mut App, build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static) {
+fn open_window<V: Render>(at: Option<&place::Place>, folder: Option<PathBuf>, showing: Showing, cx: &mut App, build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static) {
     let options = WindowOptions { show: showing.shown(), focus: showing == Showing::InFront, ..window_options(at, cx) };
-    let opening = cx.open_window(options, |window, cx| cx.new(|cx| build(window, cx)));
+    let opening = (!showing.refused()).then(|| cx.open_window(options, |window, cx| cx.new(|cx| build(window, cx))));
     cx.spawn(async move |cx| {
-        if let Err(e) = opening.await {
-            // Without a window there is no other place to say it.
-            eprintln!("{APP_NAME}: no window: {e}");
-            cx.update(|cx| cx.quit());
+        let opened = match opening {
+            Some(opening) => opening.await.map(|_| ()).map_err(|e| format!("{e:#}")),
+            None => Err("refused, to test this".into()),
+        };
+        let Err(mut reason) = opened else { return OPENED.store(true, Ordering::Relaxed) };
+        if cfg!(windows) && cx.update(|cx| cx.graphical_environment().is_none()) {
+            // A process that may not show windows, such as one started by a service, learns from
+            // gpui only that it is headless. Asking for windows again gives the cause.
+            let again = cx.update(|cx| cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())));
+            if let Err(cause) = again.await {
+                reason = format!("{reason} ({cause:#})");
+            }
         }
+        end_without_window(folder.as_deref(), showing, &reason)
     })
     .detach();
 }
+
+static OPENED: AtomicBool = AtomicBool::new(false);
+
+/// gpui gives up with a panic when Windows has no usable graphics. Before the first window is open
+/// nobody would see why the app does not start.
+pub(crate) fn end_when_graphics_fail(folder: Option<PathBuf>, showing: Showing) {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        before(panic);
+        if !OPENED.load(Ordering::Relaxed) {
+            let reason = panic.payload_as_str().unwrap_or("unknown");
+            end_without_window(folder.as_deref(), showing, reason);
+        }
+    }));
+}
+
+/// The app has no window to say anything in. It says why on the error output and in a file beside the
+/// ledger, shows that file on Windows, where an app has no error output, and ends as failed.
+fn end_without_window(folder: Option<&Path>, showing: Showing, reason: &str) -> ! {
+    let language = Language::of_system();
+    let title = language.with("error.window.title", "app", APP_NAME);
+    let text = language.with("error.window.text", "reason", reason);
+    eprintln!("{title}. {text}");
+    let file = folder.map_or_else(std::env::temp_dir, Path::to_path_buf).join(NO_WINDOW_FILE);
+    let written = std::fs::write(&file, format!("{title}. {text}\n"));
+    if cfg!(windows) && showing == Showing::InFront && written.is_ok() {
+        // There is no one left to tell when this fails too.
+        let _ = std::process::Command::new("notepad.exe").arg(&file).spawn();
+    }
+    #[cfg(feature = "ks-selftest")]
+    if showing != Showing::InFront {
+        shell::selftest::no_window(reason);
+    }
+    std::process::exit(1);
+}
+
+const NO_WINDOW_FILE: &str = "no-window.txt";
 
 /// The menu bar of macOS, in the app's language. On Windows gpui shows none: every item is in the
 /// window or on a key as well.

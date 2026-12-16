@@ -25,12 +25,14 @@ Code: `src/selftest.rs`. The first process only watches. It starts the same prog
 | after | the cut turn is marked as interrupted, and the thread goes on |
 | all | the window is never active (`no-focus`); nothing is left in the temp folder (`clean-up`) |
 
+**A PASS needs every step.** Each part must report exactly its steps, in order, and then end without an error; how it ended alone proves nothing. An app without a window, or one that ends early, is a FAIL with the reason. `tests/selftest_fails.rs` makes both happen (`KS_CODE_SELFTEST_FAULT`), and a unit test keeps the parts equal to `selftest-required.json`.
+
 Keys go through the app's key bindings and the system's text input. Between the parts the saved window place has to stay exactly the same: a window that grows by its title bar with every start fails here.
 
 ## No focus
 
 - **macOS:** the app has no Dock icon and no menu bar (`WindowingRequest::Headless` sets the accessory policy before the app starts), never activates, and its window is a real one that is never ordered to the screen. Checked from outside with the system's window list: every window of the run was off screen.
-- **Windows:** a window that was never shown has no place there, so it has to be shown, without being activated. That only happens with `KS_CODE_SELFTEST_SHOW=1`, which CI sets. Without it the self-test fails at once and opens nothing, so it cannot cover the work of a person.
+- **Windows:** a window that was never shown has no place there, so it has to be shown, without being activated. That only happens with `KS_CODE_SELFTEST_SHOW=1`, which CI sets. Without it the self-test fails at once and opens nothing, so it cannot cover the work of a person. `WindowingRequest::Headless` must not be used there: despite gpui's documentation it forbids every window (CD-002).
 
 ## Not proven by it
 

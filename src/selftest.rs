@@ -23,6 +23,20 @@ const FOLDER: &str = "KS_CODE_SELFTEST_FOLDER";
 /// there it is shown, without taking the focus. Without this the self-test does not start on
 /// Windows, so it never puts a window over someone's work.
 const SHOW: &str = "KS_CODE_SELFTEST_SHOW";
+/// Makes the parts go wrong, so the tests can see that the self-test fails then: `no-window` refuses
+/// the window, `silent` ends each part at once and without an error.
+const FAULT: &str = "KS_CODE_SELFTEST_FAULT";
+
+/// Each start of the app, and the steps it must report, in this order. The app can end without an
+/// error and without having done anything, so the steps count and not how it ended.
+const PARTS: [(&str, &[&str]); 4] = [
+    ("first", &["start", "project", "hindi-answer", "model-switch", "search", "themes", "languages", "window-resized"]),
+    ("second", &["restart-threads", "restart-look", "restart-window", "one-copy"]),
+    ("crash", &[CUT]),
+    ("after", &["crash-recovered"]),
+];
+/// The step at which the app is killed.
+const CUT: &str = "crash-cut";
 /// What a part prints: `ok <step>`, or `no <step> <reason>`.
 const OK: &str = "ok ";
 const NO: &str = "no ";
@@ -77,10 +91,10 @@ fn watch(report: &mut Report, end: Instant) -> Result<(), Failed> {
     settings.save(&folder.join("settings.toml")).map_err(|e| fail("start", &e))?;
 
     let saved = || Settings::load(&folder.join("settings.toml")).window;
-    for part in ["first", "second", "crash", "after"] {
+    for (part, steps) in PARTS {
         let mut part = Part::start(part, &folder).map_err(|e| fail(part, &e))?;
         let before = saved();
-        part.watch(report, end)?;
+        part.watch(steps, report, end)?;
         // A window that grows or moves a little with every start would show here.
         if part.name == "second" && saved() != before {
             return Err(fail("restart-window", &format!("{before:?} became {:?}", saved())));
@@ -119,25 +133,13 @@ impl Part {
         Ok(Part { name, child, lines })
     }
 
-    /// Takes the steps down until the part ends. The part `crash` is killed at its one step.
-    fn watch(&mut self, report: &mut Report, end: Instant) -> Result<(), Failed> {
-        let part = || format!("part-{}", self.name);
-        loop {
-            match self.lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                Ok(line) => {
-                    if let Some(id) = line.strip_prefix(OK) {
-                        step(report, id)?;
-                        if self.name == "crash" {
-                            return Ok(());
-                        }
-                    } else if let Some((id, reason)) = line.strip_prefix(NO).and_then(|l| l.split_once(' ')) {
-                        return Err((id.into(), reason.into()));
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => return Err((part(), "the time is over".into())),
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
+    /// Takes the steps down until the part ends, or kills it in the middle of an answer.
+    fn watch(&mut self, steps: &[&str], report: &mut Report, end: Instant) -> Result<(), Failed> {
+        take_steps(steps, || self.lines.recv_timeout(end.saturating_duration_since(Instant::now())), report)?;
+        if steps.ends_with(&[CUT]) {
+            return Ok(());
         }
+        let part = || format!("part-{}", self.name);
         match self.child.wait() {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => Err((part(), format!("ended with {status}"))),
@@ -146,14 +148,61 @@ impl Part {
     }
 }
 
+/// Reads what a part says until it has ended, or until the step at which it is killed. Every step has
+/// to come, in order; the first one that does not is the one that failed.
+fn take_steps(steps: &[&str], mut next_line: impl FnMut() -> Result<String, RecvTimeoutError>, report: &mut Report) -> Result<(), Failed> {
+    let mut left = steps.iter();
+    let mut waiting = left.next();
+    loop {
+        let at = || waiting.map_or("part-end", |s| *s).to_owned();
+        match next_line() {
+            Ok(line) => {
+                if let Some(id) = line.strip_prefix(OK) {
+                    if waiting != Some(&id) {
+                        return Err((at(), format!("the app reported {id} instead")));
+                    }
+                    step(report, id)?;
+                    if id == CUT {
+                        return Ok(());
+                    }
+                    waiting = left.next();
+                } else if let Some((id, reason)) = line.strip_prefix(NO).and_then(|l| l.split_once(' ')) {
+                    return Err((id.into(), reason.into()));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => return Err((at(), "the time is over".into())),
+            Err(RecvTimeoutError::Disconnected) => {
+                return if waiting.is_none() { Ok(()) } else { Err((at(), "the app ended without this step".into())) };
+            }
+        }
+    }
+}
+
+/// What a part says when the app has no window; the app then ends itself.
+pub(crate) fn no_window(reason: &str) {
+    println!("{NO}start no window: {}", reason.replace('\n', " "));
+}
+
 // ---- One part: the app ----
 
 fn part_main(part: &str, folder: PathBuf) -> i32 {
     let part = part.to_owned();
-    // Headless is "no Dock icon, no menu bar, never in front" on macOS and nothing elsewhere; the
-    // window is a real one in both cases, only never shown.
-    gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed).with_windowing(WindowingRequest::Headless).run(move |cx| {
-        app::start(Ok(folder.clone()), if may_show() { Showing::NotInFront } else { Showing::Hidden }, cx);
+    let fault = std::env::var(FAULT).unwrap_or_default();
+    let showing = match fault.as_str() {
+        "silent" => return 0,
+        "no-window" => Showing::Refused,
+        _ if may_show() => Showing::NotInFront,
+        _ => Showing::Hidden,
+    };
+    app::end_when_graphics_fail(Some(folder.clone()), showing);
+    let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    // On macOS headless means "no Dock icon, no menu bar, never in front", with real windows all the
+    // same. On Windows it means that no window can be opened at all, whatever gpui's documentation of
+    // `with_windowing` says.
+    // issue: CD-002
+    let app = if cfg!(target_os = "macos") { app.with_windowing(WindowingRequest::Headless) } else { app };
+    app.run(move |cx| {
+        app::start(Ok(folder.clone()), showing, cx);
         cx.spawn(async move |cx| {
             let mut drive = Drive { cx: cx.clone(), window: None, folder, at: "start" };
             match drive.part(&part).await {
@@ -208,7 +257,8 @@ impl Drive {
     }
 
     async fn find_window(&mut self) -> Step<WindowHandle<Shell>> {
-        for _ in 0..200 {
+        // A first start may have to set up software graphics.
+        for _ in 0..1200 {
             let found = self.cx.update(|cx| cx.windows().first().and_then(AnyWindowHandle::downcast::<Shell>));
             if let Some(window) = found {
                 return Ok(window);
@@ -387,5 +437,40 @@ impl Drive {
             };
             s.entries.iter().filter_map(message).collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The steps of a run in which the parts say `lines` and then end, or the step that failed.
+    fn run(steps: &[&str], lines: &[&str]) -> Result<(), String> {
+        let mut report = Report::new("ks-code", "0.0.0").unwrap();
+        let mut lines = lines.iter();
+        take_steps(steps, || lines.next().map(|l| l.to_string()).ok_or(RecvTimeoutError::Disconnected), &mut report).map_err(|(step, reason)| format!("{step}: {reason}"))
+    }
+
+    // issue: CD-002
+    #[test]
+    fn a_part_passes_only_with_all_its_steps() {
+        let steps = ["start", "project"];
+        assert_eq!(run(&steps, &["ok start", "other output", "ok project"]), Ok(()));
+        assert_eq!(run(&steps, &[]), Err("start: the app ended without this step".into()));
+        assert_eq!(run(&steps, &["ok start"]), Err("project: the app ended without this step".into()));
+        assert_eq!(run(&steps, &["ok project"]), Err("start: the app reported project instead".into()));
+        assert_eq!(run(&steps, &["ok start", "ok project", "ok project"]), Err("part-end: the app reported project instead".into()));
+        assert_eq!(run(&steps, &["no start no window: refused"]), Err("start: no window: refused".into()));
+        assert_eq!(run(&[CUT], &["ok crash-cut"]), Ok(()));
+        let mut report = Report::new("ks-code", "0.0.0").unwrap();
+        assert_eq!(take_steps(&steps, || Err(RecvTimeoutError::Timeout), &mut report), Err(("start".into(), "the time is over".into())));
+    }
+
+    /// The list the runner checks and the steps the parts must report are the same.
+    #[test]
+    fn every_required_step_belongs_to_a_part() {
+        let required: Vec<&str> = include_str!("../selftest-required.json").split('"').skip(1).step_by(2).collect();
+        let reported: Vec<&str> = PARTS.iter().flat_map(|(_, steps)| *steps).copied().chain(["no-focus", "clean-up"]).collect();
+        assert_eq!(required, reported);
     }
 }

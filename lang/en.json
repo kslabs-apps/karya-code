@@ -60,6 +60,8 @@
   "error.in_use.text": "Another copy of the app is using your threads. Close it and open this one again.",
   "error.too_new.title": "Your threads were saved by a newer version",
   "error.too_new.text": "Update Karya Code to open them. Nothing was changed.",
+  "error.window.title": "{app} could not open its window",
+  "error.window.text": "Nothing was changed. Reason: {reason}",
   "error.open.title": "Your threads cannot be opened",
   "error.open.text": "The file was not changed. Reason: {reason}",
   "menu.file": "File",

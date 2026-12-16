@@ -5,7 +5,8 @@
 #
 #   desktop/windows/test-installer.sh <file.msi> "Karya Code" | "Karya Code DEV" self-test
 set -eu
-MSI=$(cygpath -w "${1:?installer}")
+# With its full path: the folder changes below, and msiexec has its own idea of the current one.
+MSI=$(cygpath -aw "${1:?installer}")
 NAME=${2:?product name}
 SELFTEST=${3:-}
 cd "$(dirname "$0")/../.."
@@ -14,8 +15,8 @@ DIR="$(cygpath -u "$LOCALAPPDATA")/$NAME"
 LINK="$(cygpath -u "$APPDATA")/Microsoft/Windows/Start Menu/Programs/$NAME.lnk"
 LOG="$RUNNER_TEMP/ks-code-msi.log"
 msi() {
-  MSYS2_ARG_CONV_EXCL="*" msiexec "$1" "$MSI" /qn /norestart /l*v "$(cygpath -w "$LOG")" ||
-    { echo "::error::msiexec $1 ended with $?"; iconv -f UTF-16LE -t UTF-8 "$LOG" | tail -60; exit 1; }
+  MSYS2_ARG_CONV_EXCL="*" msiexec "$1" "$MSI" /qn /norestart "/l*v" "$(cygpath -w "$LOG")" ||
+    { echo "::error::msiexec $1 ended with $? (the last 8 bits; the log has the whole number)"; iconv -f UTF-16LE -t UTF-8 "$LOG" | tail -60; exit 1; }
 }
 msi /i
 for f in "$DIR/ks-code.exe" "$DIR/LICENSE.txt" "$DIR/THIRD-PARTY-LICENSES.txt" "$LINK"; do

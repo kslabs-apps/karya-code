@@ -35,6 +35,7 @@ The folder is in `~/Library/Application Support` (macOS, readable only by the us
 - **Model** is chosen under the composer and belongs to the thread; a new thread gets the last one chosen. When a thread's model is not in this build, nothing is sent until the person chooses another.
 - **A failed turn** says why in words (`problem.*`), not with the provider's raw text; only a reason a newer version wrote, which this one has no words for, is shown as it is stored.
 - **The ledger cannot be opened** (another copy is open, a newer version wrote it, or it is broken): a window says which, and nothing is changed.
+- **No window can be opened** (no usable graphics, or a process that may not show windows): the reason goes to the error output and to `no-window.txt` in the data folder, which Windows then shows in Notepad, and the app ends with exit code 1.
 
 ## Keys
 

@@ -15,8 +15,10 @@
 
 - **2026-12-17, step 5 of 5 done:** CI on Windows, the bump and release workflows, the macOS disk image and the Windows installer ([building and releasing](release.md)), our own icon, the licence audit ([dependencies](dependencies.md)), READMEs in English and Hindi, and ks-utility's suite check passes. No workflow has run.
 
-**Not verified yet:** the app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open. Nothing has run on Windows: it only compiles and links there, and the installer was never built.
+- **2026-12-17, published as pull request 1; first run on Windows:** all tests and clippy pass there, the self-test failed. Cause and fix: CD-002 ([issues](issues.md)). The fix has not run on Windows yet.
+
+**Not verified yet:** the app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open. On Windows no window has opened yet, and the installer was never built.
 
 ## Next step
 
-Publish the branch as the first pull request and make its CI pass on Windows: the first run of the app, the self-test and the installer there. Then, before any release: the owner's decision on CD-001 ([issues](issues.md)), a first real model provider, and the signed updater.
+Push the fix of CD-002 and make pull request 1 pass on Windows: the first window, the self-test and the installer there. Then, before any release: the owner's decision on CD-001 ([issues](issues.md)), a first real model provider, and the signed updater.
