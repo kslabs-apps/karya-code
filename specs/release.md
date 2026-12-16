@@ -35,19 +35,19 @@ No pull request waits for a hosted Mac: `scripts/prepush.sh` runs the same check
 
 On macOS, for both variants: the app and the disk image are made, signed ad hoc and verified; ks-utility's `release-verify.mjs` accepts the identity of the production image, and the self-test passes from the DEV image. The Windows resource file (icon, name, version) is read back correctly by GNU `windres`.
 
-On GitHub's Windows computer (2026-12-17): the suite rules, all tests and clippy of both variants, and the release build of the DEV program. The self-test failed there because of CD-002, so nothing after it ran.
+On GitHub's Windows computer (2026-12-17): the suite rules, all tests and clippy of both variants, and the release build of the DEV program. A second run opened a real window on a usable graphics adapter and passed the self-test up to `languages`; it stopped at `window-resized` because of CD-003, so nothing after that has run.
 
 **Never run:** the release and bump workflows, WiX on `installer.wxs`, the installation on Windows, the certificate signing, and the start check of the production app (it would have taken the focus of the Mac it was made on).
 
 ## The window on Windows
 
-Nothing of it has been seen. From the Mac, a DEV program was linked with the GNU tools and looked at, and gpui 0.3.0's source was read:
+Nobody has looked at it yet. From the Mac, a DEV program was linked with the GNU tools and looked at, and gpui 0.3.0's source was read:
 
 - It holds gpui's manifest (sharp text on every display, common controls 6, without which it would not start because of `TaskDialogIndirect`).
-- gpui draws with Direct3D 11 on the first adapter that works, at least feature level 10.1. Without one gpui panics; the app then says why ([window](shell.md)) and ends as failed. A computer without a graphics card has Microsoft's software adapter, which should do; that GitHub's computer has it is unproven. gpui has no switch for software drawing.
+- gpui draws with Direct3D 11 on the first adapter that works, at least feature level 10.1. Without one gpui panics; the app then says why ([window](shell.md)) and ends as failed. A computer without a graphics card has Microsoft's software adapter, which should do; GitHub's computer has an adapter that works. gpui has no switch for software drawing.
 - The shaders are compiled by the Windows SDK's `fxc.exe`, so a release can only be built on Windows.
 - `icuuc.dll` is part of Windows 10 1903 and later.
 - Size and place are measured and set with the same frame, so the window should not grow with every start, as it would on macOS without the correction in `place.rs`.
 - A hidden window has no size or place there, so the self-test shows it, without the focus ([self-test](self-test.md)).
 
-Unproven: that it starts, draws Hindi with Nirmala UI, comes back at its place on displays with different scaling, and works with Narrator and a Hindi input method.
+Unproven: that it draws Hindi with Nirmala UI, comes back at its place on displays with different scaling, and works with Narrator and a Hindi input method.

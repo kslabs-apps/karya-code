@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, AsyncApp, KeyUpEvent, Keystroke, PlatformInput, QuitMode, WindowHandle, WindowingRequest, size};
+use gpui::{AnyWindowHandle, AsyncApp, KeyUpEvent, Keystroke, PlatformInput, QuitMode, WindowHandle, WindowingRequest};
 use ks_utility::selftest::{Config, Report, Sandbox};
 
 use super::*;
@@ -263,6 +263,9 @@ impl Drive {
             if let Some(window) = found {
                 return Ok(window);
             }
+            if !self.cx.update(|cx| cx.windows().is_empty()) {
+                return Err("the app shows why it cannot open the ledger, not its window".into());
+            }
             self.wait().await;
         }
         Err("no window".into())
@@ -382,9 +385,35 @@ impl Drive {
         self.keys("escape")?;
         self.passed("languages", "window-resized")?;
 
-        self.window_do(|_, window, _| window.resize(size(px(RESIZED.0), px(RESIZED.1))))?;
+        self.resize().await?;
         self.until("the new size", |s| s.settings.window.as_ref().is_some_and(|w| (w.width, w.height) == RESIZED)).await?;
         self.passed("window-resized", "end")
+    }
+
+    #[cfg(not(windows))]
+    async fn resize(&mut self) -> Step {
+        self.window_do(|_, window, _| window.resize(gpui::size(px(RESIZED.0), px(RESIZED.1))))
+    }
+
+    /// Like a person with the mouse: from outside the app, and without giving it the focus. gpui's own
+    /// `resize`, which the app never uses, calls `SetWindowPos` without `SWP_NOACTIVATE` and so takes
+    /// the focus.
+    // issue: CD-003
+    #[cfg(windows)]
+    async fn resize(&mut self) -> Step {
+        use std::os::windows::process::CommandExt;
+        /// A console program started by an app with a window gets a console window, in front.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let (now, scale) = self.window_do(|_, window, cx| (place::current(window, cx), window.scale_factor()))?;
+        let more = |want: f32, have: f32| ((want - have) * scale).round() as i32;
+        let script = resize_script(std::process::id(), more(RESIZED.0, now.width), more(RESIZED.1, now.height));
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &script]).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+        // The modules of a newer PowerShell this may have been started from do not load in this one.
+        command.env_remove("PSModulePath");
+        // Not on this thread: the window has to answer while it is resized.
+        let done = self.cx.background_executor().spawn(async move { command.output() }).await.map_err(|e| format!("powershell: {e}"))?;
+        check(done.status.success(), (done.status.code(), String::from_utf8_lossy(&done.stderr)))
     }
 
     async fn second(&mut self) -> Step {
@@ -440,9 +469,43 @@ impl Drive {
     }
 }
 
+/// Makes the window of a process larger by so many pixels of the display. The process itself has no
+/// safe way to say `SWP_NOACTIVATE`.
+#[cfg(any(windows, test))]
+fn resize_script(process: u32, width: i32, height: i32) -> String {
+    const SWP_NOMOVE: u32 = 0x2;
+    const SWP_NOZORDER: u32 = 0x4;
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const SWP_NOOWNERZORDER: u32 = 0x200;
+    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    // -4 is "per monitor, version 2": without it Windows scales the numbers for PowerShell.
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+try {{
+  Add-Type -Namespace KsCode -Name Win -MemberDefinition '
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool GetWindowRect(IntPtr window, [Out] int[] rect);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);'
+  [void][KsCode.Win]::SetThreadDpiAwarenessContext([IntPtr](-4))
+  $window = (Get-Process -Id {process}).MainWindowHandle
+  if ($window -eq [IntPtr]::Zero) {{ throw 'the app has no window' }}
+  $rect = New-Object 'int[]' 4
+  if (-not [KsCode.Win]::GetWindowRect($window, $rect)) {{ throw 'GetWindowRect failed' }}
+  if (-not [KsCode.Win]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, $rect[2] - $rect[0] + {width}, $rect[3] - $rect[1] + {height}, {flags})) {{ throw 'SetWindowPos failed' }}
+}} catch {{ [Console]::Error.Write($_.Exception.Message); exit 1 }}"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_from_outside_never_activates() {
+        let script = resize_script(42, 60, -40);
+        assert!(script.contains("-Id 42)") && script.contains("$rect[0] + 60,") && script.contains("$rect[1] + -40, 534)"), "{script}");
+        assert_ne!(534 & 0x10, 0, "SWP_NOACTIVATE");
+    }
 
     /// The steps of a run in which the parts say `lines` and then end, or the step that failed.
     fn run(steps: &[&str], lines: &[&str]) -> Result<(), String> {

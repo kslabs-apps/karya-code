@@ -35,3 +35,21 @@ fn an_app_that_ends_without_doing_anything_is_a_failure() {
     assert!(line.contains(" FAIL ") && line.contains("start") && line.contains("the app ended without this step"), "{line}");
     assert_eq!(code, Some(1));
 }
+
+/// gpui's `Window::resize` takes the focus on Windows. Neither the app nor the self-test may call it
+/// there; the step `window-resized` then checks on Windows itself that the focus stays where it was.
+// issue: CD-003
+#[test]
+fn gpuis_resize_is_not_used_on_windows() {
+    let mut calls = 0;
+    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+        let path = file.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        for (i, _) in lines.iter().enumerate().filter(|(_, l)| l.contains("window.resize(")) {
+            calls += 1;
+            assert!(i >= 2 && lines[i - 2] == "#[cfg(not(windows))]", "{}:{}", path.display(), i + 1);
+        }
+    }
+    assert_eq!(calls, 1);
+}
