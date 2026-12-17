@@ -2677,7 +2677,7 @@ dependencies = [
 [[package]]
 name = "ks-utility"
 version = "0.0.0"
-source = "git+https://github.com/kslabs-apps/ks-utility?tag=v0.32.0#c0870a71b93b8c1eff1b1f28e694977ab314542e"
+source = "git+https://github.com/kslabs-apps/ks-utility?tag=v0.32.2#713bf0e0ed7287042eb2534345650f89241eaff7"
 
 [[package]]
 name = "kurbo"
