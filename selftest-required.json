@@ -12,7 +12,9 @@
   "restart-window",
   "one-copy",
   "crash-cut",
+  "nothing-readable",
   "crash-recovered",
+  "lost-key",
   "no-focus",
   "clean-up"
 ]

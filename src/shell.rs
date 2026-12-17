@@ -171,6 +171,9 @@ impl Shell {
             shell.show(&ThreadId(thread), window, cx);
         }
         shell.focus_main(window, cx);
+        if shell.ledger.plain_left() {
+            shell.error = Some(shell.language().t("error.plain_left"));
+        }
         shell
     }
 

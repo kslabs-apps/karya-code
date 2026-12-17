@@ -4,11 +4,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui::{App, AppContext, Context, GraphicalEnvironment, KeyBinding, Menu, MenuItem, OsAction, QuitMode, Render, TitlebarOptions, Window, WindowOptions, WindowingRequest, actions, div, prelude::*, px, relative, size};
-use ks_code_core::ledger::{Ledger, LedgerError};
+use gpui::{App, AppContext, AsyncApp, Context, GraphicalEnvironment, KeyBinding, Menu, MenuItem, OsAction, QuitMode, Render, TitlebarOptions, Window, WindowOptions, WindowingRequest, actions, div, prelude::*, px, relative, size};
+use ks_code_core::ledger::{Ledger, LedgerError, Locked};
 use ks_code_core::provider::Providers;
 
 use crate::field;
+use crate::keys::{Keys, NoKey};
 use crate::place;
 use crate::settings::{APP_ID, APP_NAME, Settings, data_folder};
 use crate::shell::{self, Look, Shell};
@@ -25,7 +26,7 @@ pub fn run() {
     let folder = data_folder();
     end_when_graphics_fail(folder.as_ref().ok().cloned(), Showing::InFront);
     gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed).run(|cx: &mut App| {
-        start(folder, Showing::InFront, cx);
+        start(folder, Keys::System, Showing::InFront, cx);
         cx.activate(true);
     });
 }
@@ -60,10 +61,10 @@ impl Showing {
 }
 
 /// Everything from the keys to the window.
-pub(crate) fn start(folder: io::Result<PathBuf>, showing: Showing, cx: &mut App) {
+pub(crate) fn start(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     bind_keys(cx);
-    open(folder, showing, cx);
+    open(folder, keys, showing, cx);
 }
 
 pub fn bind_keys(cx: &mut App) {
@@ -72,31 +73,45 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(main_key!("q"), Quit, None)]);
 }
 
-fn open(folder: io::Result<PathBuf>, showing: Showing, cx: &mut App) {
+fn open(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App) {
     let system = Language::of_system();
-    let opened = folder.map_err(|e| e.to_string()).map(|folder| {
-        let settings = Settings::load(&folder.join("settings.toml"));
-        (Ledger::open(&folder.join("ledger.db")), settings, folder)
-    });
-    let (ledger, settings, folder) = match opened {
-        Ok(all) => all,
-        Err(reason) => return open_window(None, None, showing, cx, move |window, cx| Trouble::new(system, "error.open", &reason, window, cx)),
+    let folder = match folder {
+        Ok(folder) => folder,
+        Err(e) => return open_window(None, None, showing, cx, move |window, cx| Trouble::new(system, "error.open", &e.to_string(), window, cx)),
     };
+    let settings = Settings::load(&folder.join("settings.toml"));
     let language = settings.language.language(system);
     let at = settings.window.clone();
-    match ledger {
-        Ok(ledger) => open_window(at.as_ref(), Some(folder.clone()), showing, cx, move |window, cx| {
-            Shell::new(ledger, Providers::of_this_build(), settings, Some(folder.join("settings.toml")), system, window, cx)
-        }),
-        Err(e) => {
-            let key = match e {
-                LedgerError::InUse => "error.in_use",
-                LedgerError::TooNew { .. } => "error.too_new",
-                _ => "error.open",
-            };
-            open_window(at.as_ref(), Some(folder.clone()), showing, cx, move |window, cx| Trouble::new(language, key, &e.to_string(), window, cx));
-        }
-    }
+    cx.spawn(async move |cx| {
+        let ledger = open_ledger(&folder, &keys, cx).await;
+        cx.update(|cx| match ledger {
+            Ok(ledger) => open_window(at.as_ref(), Some(folder.clone()), showing, cx, move |window, cx| {
+                Shell::new(ledger, Providers::of_this_build(), settings, Some(folder.join("settings.toml")), system, window, cx)
+            }),
+            Err((key, reason)) => open_window(at.as_ref(), Some(folder), showing, cx, move |window, cx| Trouble::new(language, key, &reason, window, cx)),
+        });
+    })
+    .detach();
+}
+
+/// The ledger, or the text that says what is wrong, and the reason. The system may ask the person before
+/// it gives the key, and a large ledger takes a moment to read: neither holds up this thread.
+async fn open_ledger(folder: &Path, keys: &Keys, cx: &AsyncApp) -> Result<Ledger, (&'static str, String)> {
+    let said = |e: LedgerError| {
+        let key = match e {
+            LedgerError::InUse => "error.in_use",
+            LedgerError::TooNew { .. } => "error.too_new",
+            LedgerError::WrongKey => "error.wrong_key",
+            _ => "error.open",
+        };
+        (key, e.to_string())
+    };
+    let locked = Locked::open(folder).map_err(said)?;
+    let key = keys.key_for(&locked, cx).await.map_err(|e| match e {
+        NoKey::Missing => ("error.key_missing", String::new()),
+        NoKey::Refused(reason) => ("error.key_refused", reason),
+    })?;
+    cx.background_executor().spawn(async move { locked.unlock(&key) }).await.map_err(said)
 }
 
 /// The options of the app's window, also for a test that opens it out of sight.
@@ -205,7 +220,7 @@ pub fn set_menus(language: Language, cx: &App) {
 /// The window when the ledger cannot be opened: it says why, and changes nothing.
 pub struct Trouble {
     language: Language,
-    key: &'static str,
+    pub(crate) key: &'static str,
     reason: String,
 }
 

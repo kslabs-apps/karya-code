@@ -15,8 +15,35 @@ impl Folder {
     }
 
     fn file(&self) -> PathBuf {
-        self.0.join("ledger.db")
+        self.0.join(FILE)
     }
+
+    fn plain(&self) -> PathBuf {
+        self.0.join(plain::PLAIN_FILE)
+    }
+
+    fn open(&self) -> Result<Ledger> {
+        Ledger::open(&self.0, &key())
+    }
+
+    /// Every file in the folder, with its name and content.
+    fn files(&self) -> Vec<(String, Vec<u8>)> {
+        let mut all: Vec<_> = fs::read_dir(&self.0).unwrap().map(|f| f.unwrap().path()).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), fs::read(&p).unwrap())).collect();
+        all.sort();
+        all
+    }
+
+    /// The file without the app, to do to it what a stranger could. The triggers are no protection.
+    fn raw(&self, sql: &str) {
+        let conn = Connection::open(self.file()).unwrap();
+        conn.execute_batch("DROP TRIGGER events_are_never_changed; DROP TRIGGER events_are_never_deleted;").unwrap();
+        conn.execute_batch(sql).unwrap();
+        conn.close().unwrap();
+    }
+}
+
+fn key() -> Key {
+    Key::new("test", &[7; 32]).unwrap()
 }
 
 impl Drop for Folder {
@@ -68,7 +95,7 @@ fn a_conversation_reads_back_in_order_after_reopening() {
     let dir = Folder::new("reads-back");
     let (project, thread);
     {
-        let mut l = Ledger::open(&dir.file()).unwrap();
+        let mut l = dir.open().unwrap();
         project = l.add_project("काम", Some("/tmp/a b")).unwrap();
         thread = l.start_thread(&project, Some(a())).unwrap();
         let turn = l.begin_turn(&thread, "\n  पहला सवाल\nmore", &a()).unwrap();
@@ -78,7 +105,7 @@ fn a_conversation_reads_back_in_order_after_reopening() {
         l.switch_model(&thread, &b()).unwrap();
         l.switch_model(&thread, &b()).unwrap();
     }
-    let l = Ledger::open(&dir.file()).unwrap();
+    let l = dir.open().unwrap();
     assert_eq!(l.recovered(), 0);
     assert_eq!(l.projects().unwrap(), [Project { id: project.clone(), name: "काम".into(), folder: Some("/tmp/a b".into()) }]);
     let t = l.thread(&thread).unwrap().unwrap();
@@ -97,7 +124,7 @@ fn ids_and_order_do_not_need_a_working_clock() {
     // A clock that stands still, and then one that is an hour behind.
     for clock in [(|| 1_000) as fn() -> i64, || -3_600_000] {
         let dir = Folder::new("clock");
-        let mut l = Ledger::open_with(&dir.file(), clock, schema::STEPS).unwrap();
+        let mut l = Locked::open_with(&dir.0, clock, schema::STEPS).unwrap().unlock(&key()).unwrap();
         let p = l.add_project("p", None).unwrap();
         let threads: Vec<ThreadId> = (0..50).map(|_| l.start_thread(&p, None).unwrap()).collect();
         assert_eq!(threads.iter().collect::<HashSet<_>>().len(), 50);
@@ -108,8 +135,8 @@ fn ids_and_order_do_not_need_a_working_clock() {
         assert_eq!(l.threads(&p, false).unwrap()[0].id, threads[0], "the one used last is first");
     }
     let dir = Folder::new("clock-back");
-    drop(Ledger::open_with(&dir.file(), || 9_000_000_000_000, schema::STEPS).map(|mut l| l.add_project("later", None).unwrap()));
-    let mut l = Ledger::open_with(&dir.file(), || 5, schema::STEPS).unwrap();
+    drop(Locked::open_with(&dir.0, || 9_000_000_000_000, schema::STEPS).unwrap().unlock(&key()).map(|mut l| l.add_project("later", None).unwrap()));
+    let mut l = Locked::open_with(&dir.0, || 5, schema::STEPS).unwrap().unlock(&key()).unwrap();
     l.add_project("earlier", None).unwrap();
     assert_eq!(l.projects().unwrap()[0].name, "earlier", "written last, whatever the clock said");
 }
@@ -200,7 +227,7 @@ fn count(l: &Ledger) -> i64 {
 fn events_cannot_be_changed_or_deleted() {
     let mut l = Ledger::in_memory().unwrap();
     l.add_project("p", None).unwrap();
-    for sql in ["UPDATE events SET payload = ''", "DELETE FROM events", "UPDATE events SET at_ms = 0 WHERE seq = 1"] {
+    for sql in ["UPDATE events SET sealed = x''", "DELETE FROM events", "UPDATE events SET at_ms = 0 WHERE seq = 1"] {
         assert!(l.conn.execute(sql, []).unwrap_err().to_string().contains("append-only"), "{sql}");
     }
 }
@@ -302,11 +329,16 @@ fn search_finds_titles_and_messages_in_both_languages() {
 /// go over several lines, so the line endings of the checkout must not count.
 const VERSION_1: &str = include_str!("../../tests/ledger-v1.sql");
 
+fn version_1(dir: &Folder) {
+    Connection::open(dir.plain()).unwrap().execute_batch(&VERSION_1.replace("\r\n", "\n")).unwrap();
+}
+
 #[test]
 fn a_ledger_of_version_1_opens_with_everything_in_it() {
     let dir = Folder::new("v1");
-    Connection::open(dir.file()).unwrap().execute_batch(&VERSION_1.replace("\r\n", "\n")).unwrap();
-    let mut l = Ledger::open(&dir.file()).unwrap();
+    version_1(&dir);
+    let mut l = dir.open().unwrap();
+    assert!(!dir.plain().exists() && !l.plain_left());
     let project = l.projects().unwrap().remove(0);
     assert_eq!((project.name.as_str(), project.folder.as_deref()), ("पुराना काम", Some("/work/old")));
     let threads = l.threads(&project.id, false).unwrap();
@@ -320,45 +352,31 @@ fn a_ledger_of_version_1_opens_with_everything_in_it() {
 }
 
 #[test]
-fn views_of_another_version_are_worked_out_again() {
-    let dir = Folder::new("views");
-    let before = {
-        let mut l = Ledger::open(&dir.file()).unwrap();
-        use_at_random(&mut l, &mut Dice(7), 60);
-        views::dump(&l.conn)
-    };
-    {
-        let raw = Connection::open(dir.file()).unwrap();
-        raw.execute_batch("UPDATE ledger_meta SET value = 0 WHERE key = 'views'; DROP TABLE messages; DELETE FROM search; ALTER TABLE threads ADD COLUMN old TEXT;").unwrap();
-    }
-    assert_eq!(views::dump(&Ledger::open(&dir.file()).unwrap().conn), before);
-}
-
-#[test]
 fn a_step_is_taken_once_and_a_failing_one_changes_nothing() {
+    const FINE: schema::Step = |tx| tx.execute_batch("CREATE TABLE disk.second (x INTEGER) STRICT");
+    const BROKEN: schema::Step = |tx| tx.execute_batch("CREATE TABLE disk.third (x INTEGER) STRICT; INSERT INTO nowhere VALUES (1)");
+    const FIRST: schema::Step = schema::STEPS[0];
     let dir = Folder::new("steps");
     let before = {
-        let mut l = Ledger::open(&dir.file()).unwrap();
+        let mut l = dir.open().unwrap();
         use_at_random(&mut l, &mut Dice(3), 30);
         views::dump(&l.conn)
     };
-    let fine: schema::Step = |tx| tx.execute_batch("CREATE TABLE second (x INTEGER) STRICT");
-    let broken: schema::Step = |tx| tx.execute_batch("CREATE TABLE third (x INTEGER) STRICT; INSERT INTO nowhere VALUES (1)");
+    let with = |steps: &'static [schema::Step]| Locked::open_with(&dir.0, system_clock, steps).unwrap().unlock(&key());
     let version = |dir: &Folder| -> (i64, i64) {
         let raw = Connection::open(dir.file()).unwrap();
         let v = raw.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         (v, raw.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('second', 'third')", [], |r| r.get(0)).unwrap())
     };
-    let first = schema::STEPS[0];
-    assert!(Ledger::open_with(&dir.file(), system_clock, &[first, fine, broken]).is_err());
-    assert_eq!(version(&dir), (1, 0), "the good step before the broken one is undone too");
+    assert!(with(&[FIRST, FINE, BROKEN]).is_err());
+    assert_eq!(version(&dir), (2, 0), "the good step before the broken one is undone too");
     for _ in 0..2 {
-        assert_eq!(views::dump(&Ledger::open_with(&dir.file(), system_clock, &[first, fine]).unwrap().conn), before);
-        assert_eq!(version(&dir), (2, 1));
+        assert_eq!(views::dump(&with(&[FIRST, FINE]).unwrap().conn), before);
+        assert_eq!(version(&dir), (3, 1));
     }
-    let newer = fs::read(dir.file()).unwrap();
-    assert!(matches!(Ledger::open(&dir.file()), Err(LedgerError::TooNew { found: 2, newest: 1 })));
-    assert!(fs::read(dir.file()).unwrap() == newer, "a newer ledger is left as it is");
+    let newer = dir.files();
+    assert!(matches!(dir.open(), Err(LedgerError::TooNew { found: 3, newest: 2 })));
+    assert!(dir.files() == newer, "a newer ledger is left as it is");
 }
 
 #[test]
@@ -366,30 +384,37 @@ fn files_of_others_are_refused_and_left_alone() {
     let dir = Folder::new("others");
     Connection::open(dir.file()).unwrap().execute_batch("CREATE TABLE events (x)").unwrap();
     let before = fs::read(dir.file()).unwrap();
-    assert!(matches!(Ledger::open(&dir.file()), Err(LedgerError::NotALedger)));
+    assert!(matches!(dir.open(), Err(LedgerError::NotALedger)));
     assert!(fs::read(dir.file()).unwrap() == before);
-    let text = dir.0.join("text.db");
-    fs::write(&text, "not a database, but long enough to look at: ".repeat(40)).unwrap();
-    assert!(matches!(Ledger::open(&text), Err(LedgerError::NotALedger)));
+    let text = "not a database, but long enough to look at: ".repeat(40);
+    fs::write(dir.file(), &text).unwrap();
+    assert!(matches!(dir.open(), Err(LedgerError::NotALedger)));
+    assert!(fs::read(dir.file()).unwrap() == text.as_bytes());
+    // The same for a plain file, when there is no encrypted one.
+    fs::remove_file(dir.file()).unwrap();
+    fs::write(dir.plain(), &text).unwrap();
+    assert!(matches!(dir.open(), Err(LedgerError::NotALedger)));
+    assert!(fs::read(dir.plain()).unwrap() == text.as_bytes());
 }
 
 #[test]
 fn an_event_that_cannot_be_read_is_named_not_skipped() {
-    let dir = Folder::new("bad-event");
-    drop(Ledger::open(&dir.file()).unwrap());
-    let raw = Connection::open(dir.file()).unwrap();
-    raw.execute_batch("INSERT INTO events(at_ms, version, payload) VALUES (0, 99, ''); DELETE FROM ledger_meta;").unwrap();
-    drop(raw);
-    assert!(matches!(Ledger::open(&dir.file()), Err(LedgerError::BadEvent { seq: 1, .. })));
+    let mut l = Ledger::in_memory().unwrap();
+    let place = Place { seq: 1, at_ms: 0, version: 99 };
+    let (record, end) = l.seal.close_event(&place, &l.end, "").unwrap();
+    l.conn.execute("INSERT INTO disk.events VALUES (1, 0, 99, ?1)", [record]).unwrap();
+    l.end = end;
+    assert!(matches!(l.rebuild_views(), Err(LedgerError::BadEvent { seq: 1, reason }) if reason.contains("99")));
 }
 
 #[test]
 fn a_second_app_is_told_that_the_ledger_is_in_use() {
     let dir = Folder::new("in-use");
-    let first = Ledger::open(&dir.file()).unwrap();
-    assert!(matches!(Ledger::open(&dir.file()), Err(LedgerError::InUse)));
+    let first = dir.open().unwrap();
+    assert!(matches!(dir.open(), Err(LedgerError::InUse)));
+    assert!(matches!(Locked::open(&dir.0), Err(LedgerError::InUse)));
     drop(first);
-    assert!(Ledger::open(&dir.file()).is_ok());
+    assert!(dir.open().is_ok());
 }
 
 #[cfg(unix)]
@@ -397,7 +422,7 @@ fn a_second_app_is_told_that_the_ledger_is_in_use() {
 fn only_this_user_can_read_the_files() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Folder::new("mode");
-    let mut l = Ledger::open(&dir.file()).unwrap();
+    let mut l = dir.open().unwrap();
     l.add_project("p", None).unwrap();
     for file in fs::read_dir(&dir.0).unwrap() {
         let file = file.unwrap();
@@ -413,6 +438,271 @@ fn titles_are_short_and_whole() {
     assert_eq!(title_from("   "), "");
 }
 
+// ---- Encryption ----
+
+/// Texts of every kind an event can have, so a plain one anywhere is found.
+const SECRETS: [&str; 9] = ["गुप्त-प्रोजेक्ट", "/secret/folder", "secret question", "गुप्त जवाब", "secret_tool", "secret input", "secret output", "Secret title", "secret-model"];
+
+fn secrets(l: &mut Ledger) -> ThreadId {
+    let model = ModelRef::new("provider", "secret-model");
+    let p = l.add_project("गुप्त-प्रोजेक्ट", Some("/secret/folder")).unwrap();
+    let t = l.start_thread(&p, Some(model.clone())).unwrap();
+    let turn = l.begin_turn(&t, "secret question", &model).unwrap();
+    let call = l.call_tool(&t, &model, "", "secret_tool", "secret input").unwrap();
+    l.finish_tool(&t, &call, ToolStatus::Done, "secret output").unwrap();
+    l.end_turn(&t, &turn, &model, "गुप्त जवाब", TurnOutcome::Done, "").unwrap();
+    l.append(&[Event::ThreadRenamed { thread: t.clone(), title: "Secret title".into() }]).unwrap();
+    t
+}
+
+fn holds(bytes: &[u8], text: &str) -> bool {
+    let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [text.as_bytes(), &wide].iter().any(|t| bytes.windows(t.len()).any(|w| w == *t))
+}
+
+#[test]
+fn nothing_that_was_written_can_be_read_in_any_file() {
+    let dir = Folder::new("sealed");
+    let mut l = dir.open().unwrap();
+    let thread = secrets(&mut l);
+    l.search("secret", 10).unwrap();
+    l.entries(&thread).unwrap();
+    let check = |when: &str| {
+        let files = dir.files();
+        for (name, bytes) in &files {
+            for text in SECRETS.iter().copied().chain([thread.as_str(), "thread-started", "Secret", "गुप्त"]) {
+                assert!(!holds(bytes, text), "{text} in {name} {when}");
+            }
+        }
+        files.into_iter().map(|(name, bytes)| (name, bytes.len())).collect::<Vec<_>>()
+    };
+    let open = check("while it is open");
+    assert!(open.iter().any(|(name, size)| name.ends_with("-wal") && *size > 1000), "the WAL was looked at: {open:?}");
+    drop(l);
+    assert_eq!(check("after closing").len(), 1);
+    // The search itself works: the plain ledger of version 1 is full of it.
+    let old = Folder::new("sealed-control");
+    version_1(&old);
+    assert!(old.files().iter().any(|(_, bytes)| holds(bytes, "Old question")));
+}
+
+#[test]
+fn a_wrong_key_opens_nothing_and_changes_nothing() {
+    let dir = Folder::new("wrong-key");
+    secrets(&mut dir.open().unwrap());
+    let before = dir.files();
+    for wrong in [Key::new("test", &[8; 32]).unwrap(), Key::new("other", &[7; 32]).unwrap(), Key::generate().unwrap()] {
+        assert!(matches!(Ledger::open(&dir.0, &wrong), Err(LedgerError::WrongKey)), "{wrong:?}");
+        assert!(dir.files() == before);
+    }
+    let locked = Locked::open(&dir.0).unwrap();
+    assert_eq!(locked.key_id(), Some("test"), "the ledger says which key it needs");
+    drop(locked); // the key did not come
+    assert!(dir.files() == before);
+    assert_eq!(dir.open().unwrap().search("secret", 5).unwrap().len(), 1);
+}
+
+/// Each change is made to a fresh copy of the same ledger.
+#[test]
+fn every_change_to_the_file_is_noticed() {
+    let dir = Folder::new("tampered");
+    secrets(&mut dir.open().unwrap());
+    let good = fs::read(dir.file()).unwrap();
+    let older = {
+        // The same ledger some events ago, with everything that fits together then.
+        let was = Folder::new("tampered-older");
+        let mut l = was.open().unwrap();
+        l.add_project("p", None).unwrap();
+        drop(l);
+        was
+    };
+    let swap = "CREATE TEMP TABLE s AS SELECT * FROM events WHERE seq IN (4, 5);
+                UPDATE events SET sealed = (SELECT sealed FROM s WHERE seq = 9 - events.seq) WHERE seq IN (4, 5);";
+    let foreign = format!("ATTACH '{}' AS o; UPDATE events SET sealed = (SELECT sealed FROM o.events WHERE seq = 1) WHERE seq = 1;", older.file().display());
+    for (what, sql, seq) in [
+        ("other bytes", "UPDATE events SET sealed = CAST(substr(sealed, 1, 30) || zeroblob(8) || substr(sealed, 39) AS BLOB) WHERE seq = 3", 3),
+        ("cut short", "UPDATE events SET sealed = substr(sealed, 1, length(sealed) - 1) WHERE seq = 3", 3),
+        ("cut to nothing", "UPDATE events SET sealed = x'' WHERE seq = 3", 3),
+        ("time", "UPDATE events SET at_ms = at_ms + 1 WHERE seq = 2", 2),
+        ("version", "UPDATE events SET version = 2 WHERE seq = 2", 2),
+        ("swapped", swap, 4),
+        ("one missing", "DELETE FROM events WHERE seq = 5", 6),
+        ("the first missing", "DELETE FROM events WHERE seq = 1", 2),
+        ("moved up", "DELETE FROM events WHERE seq = 5; UPDATE events SET seq = seq - 1 WHERE seq > 5", 5),
+        ("written twice", "INSERT INTO events SELECT seq + 100, at_ms, version, sealed FROM events WHERE seq = 3", 103),
+        ("of another ledger", &foreign, 1),
+    ] {
+        fs::write(dir.file(), &good).unwrap();
+        dir.raw(sql);
+        let opened = dir.open().err();
+        assert!(matches!(&opened, Some(LedgerError::BadEvent { seq: s, .. }) if *s == seq), "{what}: {opened:?}");
+    }
+    let last = { fs::write(dir.file(), &good).unwrap(); dir.open().unwrap().end.seq };
+    for cut in [1, 3, last] {
+        fs::write(dir.file(), &good).unwrap();
+        dir.raw(&format!("DELETE FROM events WHERE seq > {}", last - cut));
+        assert!(matches!(dir.open(), Err(LedgerError::BadEvent { seq, reason }) if seq == last && reason.contains("missing at the end")), "{cut} cut off");
+    }
+    for sql in ["UPDATE ledger_meta SET value = x'00' WHERE key = 'head'", "UPDATE ledger_meta SET value = randomblob(16) WHERE key = 'ledger'"] {
+        fs::write(dir.file(), &good).unwrap();
+        dir.raw(sql);
+        assert!(matches!(dir.open(), Err(LedgerError::WrongKey)), "{sql}");
+    }
+    for length in [good.len() / 2, 5000, 100] {
+        fs::write(dir.file(), &good[..length]).unwrap();
+        assert!(dir.open().is_err(), "a file cut to {length}");
+    }
+    fs::write(dir.file(), &good).unwrap();
+    assert!(dir.open().is_ok());
+}
+
+/// What the encryption cannot notice, so nobody believes it does: a whole older copy fits together.
+#[test]
+fn a_whole_older_copy_is_not_noticed_and_goes_on_safely() {
+    let dir = Folder::new("rollback");
+    secrets(&mut dir.open().unwrap());
+    let older = fs::read(dir.file()).unwrap();
+    dir.open().unwrap().add_project("later", None).unwrap();
+    let first = record(&dir, 11);
+    fs::write(dir.file(), &older).unwrap();
+    let mut l = dir.open().unwrap();
+    assert!(l.projects().unwrap().iter().all(|p| p.name != "later"));
+    l.add_project("other", None).unwrap();
+    drop(l);
+    assert_ne!(first[..24], record(&dir, 11)[..24], "the same place gets another nonce");
+}
+
+fn record(dir: &Folder, seq: Seq) -> Vec<u8> {
+    Connection::open(dir.file()).unwrap().query_row("SELECT sealed FROM events WHERE seq = ?1", [seq], |r| r.get(0)).unwrap()
+}
+
+/// A table with the name of a view, put into the file, never gets a plain text.
+#[test]
+fn a_table_in_the_file_cannot_take_the_place_of_a_view() {
+    let dir = Folder::new("shadow");
+    drop(dir.open().unwrap());
+    dir.raw("CREATE TABLE messages (seq INTEGER PRIMARY KEY, id, thread, role, text, provider, model); CREATE TABLE search (body, thread);");
+    secrets(&mut dir.open().unwrap());
+    let rows: i64 = Connection::open(dir.file()).unwrap().query_row("SELECT (SELECT count(*) FROM messages) + (SELECT count(*) FROM search)", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 0);
+    assert!(dir.files().iter().all(|(_, bytes)| !holds(bytes, "secret question")));
+}
+
+// ---- The move of a plain ledger ----
+
+fn old_titles(l: &Ledger) -> Vec<String> {
+    let project = l.projects().unwrap().into_iter().find(|p| p.name == "पुराना काम").unwrap();
+    l.threads(&project.id, false).unwrap().into_iter().map(|t| t.title).collect()
+}
+
+/// The folder as a crash leaves it after each step of the move.
+#[test]
+fn a_move_that_was_cut_off_anywhere_is_finished_at_the_next_start() {
+    let whole = {
+        let dir = Folder::new("move-whole");
+        version_1(&dir);
+        drop(dir.open().unwrap());
+        assert_eq!(dir.files().len(), 1, "only the encrypted file is left");
+        fs::read(dir.file()).unwrap()
+    };
+    let cases: [(&str, &[(&str, &[u8])]); 5] = [
+        ("before anything", &[]),
+        ("with the new file still empty", &[(FILE, b"")]),
+        ("in the middle of the copy", &[(FILE, b""), ("conversations.new", &whole[..whole.len() / 2]), ("conversations.new-wal", b"half")]),
+        ("with a copy under another key", &[("conversations.new", &whole)]),
+        ("before the plain file went", &[(FILE, &whole)]),
+    ];
+    for (when, files) in cases {
+        let dir = Folder::new("move");
+        version_1(&dir);
+        for (name, bytes) in files {
+            fs::write(dir.0.join(name), bytes).unwrap();
+        }
+        let key = if when.contains("another key") { Key::generate().unwrap() } else { key() };
+        let l = Ledger::open(&dir.0, &key).unwrap();
+        assert_eq!(old_titles(&l), ["Second way", "Old question"], "{when}");
+        assert!(!l.plain_left(), "{when}");
+        drop(l);
+        let names: Vec<String> = dir.files().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, [FILE], "{when}");
+    }
+}
+
+#[test]
+fn a_plain_ledger_with_something_of_its_own_is_kept() {
+    let dir = Folder::new("move-own");
+    version_1(&dir);
+    drop(dir.open().unwrap());
+    // An older app was used in between.
+    version_1(&dir);
+    Connection::open(dir.plain()).unwrap().execute("INSERT INTO events(at_ms, version, payload) SELECT 1, 1, payload FROM events WHERE seq = 1", []).unwrap();
+    let before = fs::read(dir.plain()).unwrap();
+    for _ in 0..2 {
+        let l = dir.open().unwrap();
+        assert!(l.plain_left());
+        assert_eq!(old_titles(&l), ["Second way", "Old question"]);
+        assert!(fs::read(dir.plain()).unwrap() == before);
+    }
+}
+
+#[test]
+fn a_plain_ledger_stays_when_the_key_or_the_space_is_missing() {
+    let dir = Folder::new("move-refused");
+    version_1(&dir);
+    let before = fs::read(dir.plain()).unwrap();
+    let locked = Locked::open(&dir.0).unwrap();
+    assert_eq!(locked.key_id(), None);
+    assert!(matches!(dir.open(), Err(LedgerError::InUse)), "nobody else moves it meanwhile");
+    drop(locked); // the key store refused the new key
+    assert!(fs::read(dir.plain()).unwrap() == before);
+    // The copy cannot be written: something that is no file has its name.
+    fs::create_dir(dir.0.join("conversations.new")).unwrap();
+    assert!(dir.open().is_err());
+    assert!(fs::read(dir.plain()).unwrap() == before);
+    fs::remove_dir(dir.0.join("conversations.new")).unwrap();
+    assert_eq!(old_titles(&dir.open().unwrap()), ["Second way", "Old question"]);
+}
+
+// ---- Size ----
+
+/// How long a large ledger takes: `cargo test --release -p ks-code-core -- --ignored --nocapture size_of`.
+#[test]
+#[ignore = "a measurement, not a test"]
+fn size_of_10_000_messages() {
+    use std::time::Instant;
+    let dir = Folder::new("size");
+    let words = ["parse", "the", "configuration", "file", "फ़ाइल", "खोलें", "and", "return", "an", "error", "जवाब", "thread", "memory", "window", "अक्षर", "value"];
+    let mut dice = Dice(5);
+    let mut text = |n: usize| (0..n).map(|_| words[dice.roll(words.len())]).collect::<Vec<_>>().join(" ");
+    let mut l = dir.open().unwrap();
+    let p = l.add_project("p", None).unwrap();
+    let start = Instant::now();
+    let mut last = None;
+    for thread in 0..100 {
+        let t = l.start_thread(&p, Some(a())).unwrap();
+        for _ in 0..50 {
+            ask(&mut l, &t, &text(20), &text(200));
+        }
+        if thread == 42 {
+            ask(&mut l, &t, "needle", "found");
+        }
+        last = Some(t);
+    }
+    println!("write: {:?} per turn", start.elapsed() / 5001);
+    drop(l);
+    println!("file: {} KB", fs::metadata(dir.file()).unwrap().len() / 1024);
+    for _ in 0..3 {
+        let start = Instant::now();
+        let l = dir.open().unwrap();
+        let opened = start.elapsed();
+        let timed = |q: &str| { let s = Instant::now(); let n = l.search(q, 50).unwrap().len(); (n, s.elapsed()) };
+        let (rare, common) = (timed("needle"), timed("फाइल"));
+        let s = Instant::now();
+        let n = l.entries(last.as_ref().unwrap()).unwrap().len();
+        println!("open {opened:?}; search rare {rare:?}, common {common:?}; thread of {n} {:?}", s.elapsed());
+    }
+}
+
 // ---- Crashes ----
 
 /// The other half of the crash test: started again as its own process, it writes turns until it is
@@ -422,7 +712,7 @@ fn titles_are_short_and_whole() {
 fn crash_writer() {
     let Some(path) = std::env::var_os("KS_CODE_CRASH_LEDGER") else { return };
     use std::io::Write;
-    let mut l = Ledger::open(Path::new(&path)).unwrap();
+    let mut l = Ledger::open(Path::new(&path), &key()).unwrap();
     let project = match l.projects().unwrap().pop() {
         Some(p) => p.id,
         None => l.add_project("p", None).unwrap(),
@@ -440,6 +730,67 @@ fn crash_writer() {
     }
 }
 
+/// The other half of the next test: moves a plain ledger until it is killed.
+#[test]
+#[ignore = "started by a_killed_move_loses_nothing"]
+fn crash_mover() {
+    let Some(path) = std::env::var_os("KS_CODE_CRASH_LEDGER") else { return };
+    drop(Ledger::open(Path::new(&path), &Key::generate().unwrap()));
+}
+
+#[test]
+fn a_killed_move_loses_nothing() {
+    let plain = {
+        let dir = Folder::new("killed-move-source");
+        version_1(&dir);
+        let raw = Connection::open(dir.plain()).unwrap();
+        raw.execute_batch("BEGIN").unwrap();
+        for n in 0..400 {
+            let event = Event::ProjectAdded { project: ProjectId(format!("new{n}")), name: format!("{n} {}", "लंबा ".repeat(200)), folder: None };
+            raw.execute("INSERT INTO events(at_ms, version, payload) VALUES (0, 1, ?1)", [event.encode().unwrap()]).unwrap();
+        }
+        raw.execute_batch("COMMIT").unwrap();
+        raw.close().unwrap();
+        fs::read(dir.plain()).unwrap()
+    };
+    let mut cut = 0;
+    for round in 0..12u64 {
+        let dir = Folder::new("killed-move");
+        fs::write(dir.plain(), &plain).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["ledger::tests::crash_mover", "--exact", "--ignored"])
+            .env("KS_CODE_CRASH_LEDGER", &dir.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(8 * round));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if dir.plain().exists() {
+            // Not finished: the plain one is whole, and what is there opens or is made anew.
+            cut += 1;
+            let there = Plain::open(&dir.0).unwrap().unwrap();
+            let count: i64 = there.count();
+            assert_eq!(count, 400 + version_1_events(), "round {round}");
+            drop(there);
+            if Locked::open(&dir.0).unwrap().key_id().is_none() {
+                assert_eq!(dir.open().unwrap().projects().unwrap().len(), 401, "round {round}");
+                assert!(!dir.plain().exists());
+            }
+        } else {
+            assert!(dir.file().exists(), "round {round}");
+        }
+    }
+    assert!(cut > 0, "no round was cut off");
+}
+
+fn version_1_events() -> i64 {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(&VERSION_1.replace("\r\n", "\n")).unwrap();
+    conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0)).unwrap()
+}
+
 #[test]
 fn a_killed_app_loses_nothing_it_said_was_saved() {
     use std::io::{BufRead, BufReader};
@@ -448,7 +799,7 @@ fn a_killed_app_loses_nothing_it_said_was_saved() {
     for round in 0..6usize {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["ledger::tests::crash_writer", "--exact", "--ignored", "--nocapture"])
-            .env("KS_CODE_CRASH_LEDGER", dir.file())
+            .env("KS_CODE_CRASH_LEDGER", &dir.0)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -464,7 +815,7 @@ fn a_killed_app_loses_nothing_it_said_was_saved() {
         child.wait().unwrap();
         saved.extend(lines.filter_map(heard));
 
-        let mut l = Ledger::open(&dir.file()).unwrap();
+        let mut l = dir.open().unwrap();
         let sound: String = l.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
         assert_eq!(sound, "ok");
         let project = l.projects().unwrap().remove(0);

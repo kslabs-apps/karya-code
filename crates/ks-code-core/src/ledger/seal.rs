@@ -1,0 +1,175 @@
+//! The encryption of the ledger's records (`specs/encryption.md`): XChaCha20-Poly1305 with a random
+//! nonce per record. Each record is bound to its ledger, its place and time, and to the record before
+//! it, so none can be changed, moved, left out or put in without being noticed.
+
+use std::fmt;
+
+use chacha20poly1305::aead::{Aead, Generate, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use zeroize::Zeroizing;
+
+use super::{LedgerError, Result, Seq};
+
+const NONCE: usize = 24;
+const TAG: usize = 16;
+
+/// The key of one ledger. Its id stands in the ledger, the secret only in the system's key store.
+#[derive(Clone)]
+pub struct Key {
+    id: String,
+    secret: Zeroizing<[u8; 32]>,
+}
+
+impl Key {
+    /// A new random key with a new random id.
+    pub fn generate() -> Result<Key> {
+        let id: [u8; 16] = random()?;
+        Ok(Key { id: id.iter().map(|b| format!("{b:02x}")).collect(), secret: Zeroizing::new(random()?) })
+    }
+
+    /// A key as the key store keeps it; none when the secret has not the length of a key.
+    pub fn new(id: &str, secret: &[u8]) -> Option<Key> {
+        Some(Key { id: id.into(), secret: Zeroizing::new(secret.try_into().ok()?) })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// For the key store only.
+    pub fn secret(&self) -> &[u8; 32] {
+        &self.secret
+    }
+}
+
+/// Never the secret, also not in a message of a failed test.
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Key({})", self.id)
+    }
+}
+
+/// Random bytes from the system's own generator.
+pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
+    <[u8; N]>::try_generate().map_err(|e| LedgerError::NoRandom(e.to_string()))
+}
+
+/// The last event of the ledger: the next one is bound to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct End {
+    pub seq: Seq,
+    tag: [u8; TAG],
+}
+
+/// What is readable beside an encrypted event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Place {
+    pub seq: Seq,
+    pub at_ms: i64,
+    pub version: i64,
+}
+
+/// The key of an open ledger together with the ledger's id.
+pub(super) struct Seal {
+    cipher: XChaCha20Poly1305,
+    ledger: [u8; 16],
+}
+
+impl Seal {
+    pub fn new(key: &Key, ledger: [u8; 16]) -> Seal {
+        Seal { cipher: XChaCha20Poly1305::new(key.secret().into()), ledger }
+    }
+
+    fn close(&self, text: &[u8], bound: &[u8]) -> Result<Vec<u8>> {
+        let nonce: [u8; NONCE] = random()?;
+        let sealed = self.cipher.encrypt(&XNonce::from(nonce), Payload { msg: text, aad: bound });
+        // Only a text of many gigabytes is too long for the cipher.
+        let sealed = sealed.map_err(|_| LedgerError::Refused("the text is too long"))?;
+        Ok([&nonce[..], &sealed].concat())
+    }
+
+    fn open(&self, record: &[u8], bound: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        let (nonce, sealed) = record.split_first_chunk::<NONCE>()?;
+        self.cipher.decrypt(&XNonce::from(*nonce), Payload { msg: sealed, aad: bound }).ok().map(Zeroizing::new)
+    }
+
+    fn event_bound(&self, place: &Place, before: &End) -> Vec<u8> {
+        let numbers = [place.seq, place.at_ms, place.version, before.seq].map(i64::to_le_bytes);
+        [b"ks-code event 2\0", &self.ledger[..], numbers.as_flattened(), &before.tag].concat()
+    }
+
+    fn head_bound(&self) -> Vec<u8> {
+        [b"ks-code head 2\0", &self.ledger[..]].concat()
+    }
+
+    /// The record of an event that comes after `before`, and the new end.
+    pub fn close_event(&self, place: &Place, before: &End, payload: &str) -> Result<(Vec<u8>, End)> {
+        let record = self.close(payload.as_bytes(), &self.event_bound(place, before))?;
+        let end = End { seq: place.seq, tag: *record.last_chunk().expect("a record ends with its tag") };
+        Ok((record, end))
+    }
+
+    /// The payload of an event, if it is exactly the one that was written there.
+    pub fn open_event(&self, place: &Place, before: &End, record: &[u8]) -> Result<(Zeroizing<String>, End)> {
+        let bad = |reason: &str| LedgerError::BadEvent { seq: place.seq, reason: reason.into() };
+        let text = self.open(record, &self.event_bound(place, before)).ok_or_else(|| bad("it was changed, moved or damaged, or one before it is missing"))?;
+        let text = std::str::from_utf8(&text).map(|t| Zeroizing::new(t.to_owned())).map_err(|_| bad("it is no text"))?;
+        Ok((text, End { seq: place.seq, tag: *record.last_chunk().ok_or_else(|| bad("it is too short"))? }))
+    }
+
+    pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
+        self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
+    }
+
+    /// The end of the ledger as it was written down. None: the key is another one, or the head was changed.
+    pub fn open_head(&self, record: &[u8]) -> Option<End> {
+        let text = self.open(record, &self.head_bound())?;
+        let (seq, tag) = text.split_first_chunk::<8>()?;
+        Some(End { seq: Seq::from_le_bytes(*seq), tag: tag.try_into().ok()? })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_opens_only_in_its_place() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let (first, second) = (Place { seq: 1, at_ms: 10, version: 1 }, Place { seq: 2, at_ms: 20, version: 1 });
+        let start = End::default();
+        let (one, end) = seal.close_event(&first, &start, "पहला").unwrap();
+        let (two, _) = seal.close_event(&second, &end, "दूसरा").unwrap();
+        assert_eq!(seal.open_event(&first, &start, &one).map(|(t, e)| (t.to_string(), e)).unwrap(), ("पहला".into(), end));
+        assert_eq!(seal.open_event(&second, &end, &two).unwrap().0.as_str(), "दूसरा");
+        for place in [Place { seq: 3, ..second }, Place { at_ms: 21, ..second }, Place { version: 2, ..second }] {
+            assert!(seal.open_event(&place, &end, &two).is_err(), "{place:?}");
+        }
+        assert!(seal.open_event(&second, &start, &two).is_err(), "without the one before it");
+        assert!(Seal::new(&key, [2; 16]).open_event(&first, &start, &one).is_err(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_event(&first, &start, &one).is_err(), "with another key");
+        for at in 0..two.len() {
+            let mut changed = two.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_event(&second, &end, &changed).is_err(), "byte {at}");
+            assert!(seal.open_event(&second, &end, &two[..at]).is_err(), "cut to {at}");
+        }
+    }
+
+    #[test]
+    fn the_same_text_never_looks_the_same() {
+        let seal = Seal::new(&Key::generate().unwrap(), [0; 16]);
+        let place = Place { seq: 1, at_ms: 0, version: 1 };
+        let records: std::collections::HashSet<Vec<u8>> = (0..1000).map(|_| seal.close_event(&place, &End::default(), "x").unwrap().0[..NONCE].to_vec()).collect();
+        assert_eq!(records.len(), 1000);
+    }
+
+    #[test]
+    fn a_key_never_shows_its_secret_and_has_one_length() {
+        let key = Key::new("id", &[0xAB; 32]).unwrap();
+        assert_eq!(format!("{key:?}"), "Key(id)");
+        assert!(Key::new("id", &[0; 31]).is_none() && Key::new("id", &[]).is_none());
+        assert_ne!(Key::generate().unwrap().secret(), Key::generate().unwrap().secret());
+    }
+}

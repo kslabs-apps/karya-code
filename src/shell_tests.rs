@@ -309,9 +309,9 @@ fn close(shell: Entity<Shell>, cx: &mut VisualTestContext) {
 fn closing_keeps_the_answer_and_the_place(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!("ks-code-close-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let (db, path) = (dir.join("ledger.db"), dir.join("settings.toml"));
+    let (key, path) = (ks_code_core::ledger::Key::generate().unwrap(), dir.join("settings.toml"));
     {
-        let (shell, cx) = open_with(cx, Ledger::open(&db).unwrap(), fake(), Settings::default(), Some(path.clone()));
+        let (shell, cx) = open_with(cx, Ledger::open(&dir, &key).unwrap(), fake(), Settings::default(), Some(path.clone()));
         shell.update_in(cx, |s, window, cx| {
             s.add_folder("/work/demo".into(), window, cx);
             s.composer.update(cx, |f, cx| f.set("/long", cx));
@@ -323,7 +323,7 @@ fn closing_keeps_the_answer_and_the_place(cx: &mut TestAppContext) {
     }
     let settings = Settings::load(&path);
     assert!(settings.thread.is_some());
-    let ledger = Ledger::open(&db).unwrap();
+    let ledger = Ledger::open(&dir, &key).unwrap();
     assert_eq!(ledger.recovered(), 0, "the turn was ended, not found open");
     let (shell, cx) = open_with(cx, ledger, fake(), settings, None);
     assert_eq!(lines(&shell, cx), ["/long", "Begun", "ended cancelled"]);
@@ -364,7 +364,15 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_window_that_cannot_open_the_ledger_says_why(cx: &mut TestAppContext) {
-    for (language, key, said) in [(Language::English, "error.in_use", "Karya Code is already open"), (Language::Hindi, "error.too_new", "अपडेट करें"), (Language::English, "error.open", "the reason")] {
+    for (language, key, said) in [
+        (Language::English, "error.in_use", "Karya Code is already open"),
+        (Language::Hindi, "error.too_new", "अपडेट करें"),
+        (Language::English, "error.open", "the reason"),
+        (Language::English, "error.key_missing", "Nothing was changed or deleted"),
+        (Language::Hindi, "error.key_missing", "कुछ भी बदला या हटाया नहीं गया है"),
+        (Language::Hindi, "error.key_refused", "the reason"),
+        (Language::English, "error.wrong_key", "do not belong together"),
+    ] {
         let (_, cx) = cx.add_window_view(|window, cx| crate::app::Trouble::new(language, key, "the reason", window, cx));
         let spoken = spoken(cx);
         assert!(spoken.contains(said), "{spoken}");

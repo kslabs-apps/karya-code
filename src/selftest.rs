@@ -11,14 +11,19 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, AsyncApp, KeyUpEvent, Keystroke, PlatformInput, QuitMode, WindowHandle, WindowingRequest};
+use ks_code_core::ledger::{FILE, Key, LedgerError, Locked};
 use ks_utility::selftest::{Config, Report, Sandbox};
 
 use super::*;
-use crate::app::{self, Showing};
+use crate::app::{self, Showing, Trouble};
+use crate::keys::{Keys, Memory};
 use crate::place::{Place, Shape};
 
 const PART: &str = "KS_CODE_SELFTEST_PART";
 const FOLDER: &str = "KS_CODE_SELFTEST_FOLDER";
+/// The key of the ledger, as `<id> <hex>`. The first part makes it and says it with [`KEY`], the watching
+/// process keeps it in memory and gives it to the next parts: the real key store is never touched.
+const GIVEN_KEY: &str = "KS_CODE_SELFTEST_KEY";
 /// Set to 1 by CI on Windows, where a window that was never shown has no place to come back to:
 /// there it is shown, without taking the focus. Without this the self-test does not start on
 /// Windows, so it never puts a window over someone's work.
@@ -29,17 +34,23 @@ const FAULT: &str = "KS_CODE_SELFTEST_FAULT";
 
 /// Each start of the app, and the steps it must report, in this order. The app can end without an
 /// error and without having done anything, so the steps count and not how it ended.
-const PARTS: [(&str, &[&str]); 4] = [
+const PARTS: [(&str, &[&str]); 5] = [
     ("first", &["start", "project", "hindi-answer", "model-switch", "search", "themes", "languages", "window-resized"]),
     ("second", &["restart-threads", "restart-look", "restart-window", "one-copy"]),
     ("crash", &[CUT]),
     ("after", &["crash-recovered"]),
+    (LOST_KEY, &[LOST_KEY]),
 ];
 /// The step at which the app is killed.
 const CUT: &str = "crash-cut";
-/// What a part prints: `ok <step>`, or `no <step> <reason>`.
+/// The part that is started without the key.
+const LOST_KEY: &str = "lost-key";
+/// What the watching process itself looks at.
+const WATCHED: [&str; 3] = ["nothing-readable", "no-focus", "clean-up"];
+/// What a part prints: `ok <step>`, `no <step> <reason>`, or `key <id> <hex>`.
 const OK: &str = "ok ";
 const NO: &str = "no ";
+const KEY: &str = "key ";
 
 const HINDI: &str = "क्षत्रिय और टिप्पणी कैसे लिखें?";
 /// Where the window is before the first start. Small enough for any display the test may run on.
@@ -91,18 +102,46 @@ fn watch(report: &mut Report, end: Instant) -> Result<(), Failed> {
     settings.save(&folder.join("settings.toml")).map_err(|e| fail("start", &e))?;
 
     let saved = || Settings::load(&folder.join("settings.toml")).window;
+    let mut key = None;
     for (part, steps) in PARTS {
-        let mut part = Part::start(part, &folder).map_err(|e| fail(part, &e))?;
+        let ledger = || std::fs::read(folder.join(FILE)).unwrap_or_default();
+        let sealed = ledger();
+        let mut part = Part::start(part, &folder, key.as_deref()).map_err(|e| fail(part, &e))?;
         let before = saved();
-        part.watch(steps, report, end)?;
+        part.watch(steps, &mut key, report, end)?;
         // A window that grows or moves a little with every start would show here.
         if part.name == "second" && saved() != before {
             return Err(fail("restart-window", &format!("{before:?} became {:?}", saved())));
         }
+        if part.name == LOST_KEY && ledger() != sealed {
+            return Err(fail(LOST_KEY, &"the ledger was changed"));
+        }
+        if steps.ends_with(&[CUT]) {
+            drop(part); // killed: its WAL is still there
+            nothing_readable(&folder).map_err(|e| fail(WATCHED[0], &e))?;
+            step(report, WATCHED[0])?;
+        }
     }
-    step(report, "no-focus")?;
+    step(report, WATCHED[1])?;
     sandbox.close().map_err(|e| fail("clean-up", &e))?;
-    step(report, "clean-up")
+    step(report, WATCHED[2])
+}
+
+/// Looks for what was typed and answered in every file of the app's folder, the WAL included.
+fn nothing_readable(folder: &Path) -> Step {
+    let mut seen = Vec::new();
+    for file in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
+        let path = file.map_err(|e| e.to_string())?.path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            for text in [HINDI, "टिप्पणी", "यह टेस्ट जवाब है", "demo project", "And in English?", "An unrelated thread", "test answer"] {
+                check(!bytes.windows(text.len()).any(|w| w == text.as_bytes()), (text, "is readable in", &path))?;
+            }
+            seen.push((path.file_name().unwrap_or_default().to_string_lossy().into_owned(), bytes.len()));
+        }
+    }
+    let there = |name: String| seen.iter().any(|(n, size)| *n == name && *size > 1000);
+    check(there(FILE.into()) && there(format!("{FILE}-wal")), &seen)
 }
 
 fn step(report: &mut Report, id: &str) -> Result<(), Failed> {
@@ -125,8 +164,13 @@ impl Drop for Part {
 }
 
 impl Part {
-    fn start(name: &'static str, folder: &Path) -> std::io::Result<Part> {
-        let mut child = Command::new(std::env::current_exe()?).env(PART, name).env(FOLDER, folder).stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    fn start(name: &'static str, folder: &Path, key: Option<&str>) -> std::io::Result<Part> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.env(PART, name).env(FOLDER, folder).env_remove(GIVEN_KEY);
+        if let Some(key) = key.filter(|_| name != LOST_KEY) {
+            command.env(GIVEN_KEY, key);
+        }
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
         let out = child.stdout.take().expect("stdout is piped");
         let (send, lines) = channel();
         std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).take_while(|l| send.send(l.clone()).is_ok()).count());
@@ -134,8 +178,15 @@ impl Part {
     }
 
     /// Takes the steps down until the part ends, or kills it in the middle of an answer.
-    fn watch(&mut self, steps: &[&str], report: &mut Report, end: Instant) -> Result<(), Failed> {
-        take_steps(steps, || self.lines.recv_timeout(end.saturating_duration_since(Instant::now())), report)?;
+    fn watch(&mut self, steps: &[&str], key: &mut Option<String>, report: &mut Report, end: Instant) -> Result<(), Failed> {
+        let next = || {
+            let line = self.lines.recv_timeout(end.saturating_duration_since(Instant::now()))?;
+            if let Some(new) = line.strip_prefix(KEY) {
+                *key = Some(new.into());
+            }
+            Ok(line)
+        };
+        take_steps(steps, next, report)?;
         if steps.ends_with(&[CUT]) {
             return Ok(());
         }
@@ -194,6 +245,8 @@ fn part_main(part: &str, folder: PathBuf) -> i32 {
         _ if may_show() => Showing::NotInFront,
         _ => Showing::Hidden,
     };
+    let given: Vec<Key> = std::env::var(GIVEN_KEY).ok().and_then(|k| read_key(&k)).into_iter().collect();
+    let keys = Keys::Memory(Memory { kept: given.into(), told: Some(|key| println!("{KEY}{}", write_key(key))), refuses: false });
     app::end_when_graphics_fail(Some(folder.clone()), showing);
     let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
     // On macOS headless means "no Dock icon, no menu bar, never in front", with real windows all the
@@ -202,7 +255,7 @@ fn part_main(part: &str, folder: PathBuf) -> i32 {
     // issue: CD-002
     let app = if cfg!(target_os = "macos") { app.with_windowing(WindowingRequest::Headless) } else { app };
     app.run(move |cx| {
-        app::start(Ok(folder.clone()), showing, cx);
+        app::start(Ok(folder.clone()), keys, showing, cx);
         cx.spawn(async move |cx| {
             let mut drive = Drive { cx: cx.clone(), window: None, folder, at: "start" };
             match drive.part(&part).await {
@@ -216,6 +269,16 @@ fn part_main(part: &str, folder: PathBuf) -> i32 {
         .detach();
     });
     0
+}
+
+fn write_key(key: &Key) -> String {
+    format!("{} {}", key.id(), key.secret().iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+fn read_key(text: &str) -> Option<Key> {
+    let (id, hex) = text.split_once(' ')?;
+    let secret: Option<Vec<u8>> = (0..hex.len() / 2).map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect();
+    Key::new(id, &secret?)
 }
 
 struct Drive {
@@ -232,6 +295,9 @@ fn check(good: bool, what: impl std::fmt::Debug) -> Step {
 
 impl Drive {
     async fn part(&mut self, part: &str) -> Step {
+        if part == LOST_KEY {
+            return self.lost_key().await;
+        }
         self.window = Some(self.find_window().await?);
         match part {
             "first" => self.first().await,
@@ -264,7 +330,8 @@ impl Drive {
                 return Ok(window);
             }
             if !self.cx.update(|cx| cx.windows().is_empty()) {
-                return Err("the app shows why it cannot open the ledger, not its window".into());
+                let key = self.trouble().map(|t| t.0);
+                return Err(format!("the app shows why it cannot open the ledger, not its window: {key:?}"));
             }
             self.wait().await;
         }
@@ -431,8 +498,7 @@ impl Drive {
         check(saved.as_ref() == Some(&now) && (now.width, now.height) == RESIZED, (&saved, &now))?;
         self.passed("restart-window", "one-copy")?;
 
-        let again = Ledger::open(&self.folder.join("ledger.db"));
-        check(matches!(again, Err(ks_code_core::ledger::LedgerError::InUse)), "a second copy is refused")?;
+        check(matches!(Locked::open(&self.folder), Err(LedgerError::InUse)), "a second copy is refused")?;
         self.passed("one-copy", "end")
     }
 
@@ -455,6 +521,27 @@ impl Drive {
         let said = self.messages()?;
         check(said.len() == before + 2 && said[before].0 == "once more", &said)?;
         self.passed("crash-recovered", "end")
+    }
+
+    /// The window that says why there are no conversations: its text, and whether it took the focus.
+    fn trouble(&mut self) -> Option<(&'static str, bool)> {
+        let window = self.cx.update(|cx| cx.windows().first().and_then(AnyWindowHandle::downcast::<Trouble>))?;
+        window.update(&mut self.cx, |t, window, cx| (t.key, window.is_window_active() || cx.active_window().is_some())).ok()
+    }
+
+    /// Without its key the ledger is not opened, and the window says so. That the file stays the same is
+    /// looked at from outside.
+    async fn lost_key(&mut self) -> Step {
+        self.at = LOST_KEY;
+        for _ in 0..1200 {
+            if let Some(shown) = self.trouble() {
+                check(shown == ("error.key_missing", false), shown)?;
+                println!("{OK}{LOST_KEY}");
+                return Ok(());
+            }
+            self.wait().await;
+        }
+        Err("no window".into())
     }
 
     /// The messages of the open thread, with the model that wrote them.
@@ -532,8 +619,9 @@ mod tests {
     /// The list the runner checks and the steps the parts must report are the same.
     #[test]
     fn every_required_step_belongs_to_a_part() {
-        let required: Vec<&str> = include_str!("../selftest-required.json").split('"').skip(1).step_by(2).collect();
-        let reported: Vec<&str> = PARTS.iter().flat_map(|(_, steps)| *steps).copied().chain(["no-focus", "clean-up"]).collect();
+        let mut required: Vec<&str> = include_str!("../selftest-required.json").split('"').skip(1).step_by(2).collect();
+        let mut reported: Vec<&str> = PARTS.iter().flat_map(|(_, steps)| *steps).copied().chain(WATCHED).collect();
+        (required.sort(), reported.sort());
         assert_eq!(required, reported);
     }
 }

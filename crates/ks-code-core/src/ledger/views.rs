@@ -1,15 +1,12 @@
-//! The views: tables worked out from the events, for reading fast. `apply` is the only code that
-//! writes them, both when an event is added and when all of them are worked out again, so the two can
-//! never disagree. It also refuses an event that makes no sense, which undoes the whole transaction.
+//! The views: tables worked out from the events, for reading fast. They are only ever in memory, since
+//! they hold everything in plain text. `apply` is the only code that writes them, both when an event is
+//! added and when all of them are worked out at the start, so the two can never disagree. It also refuses an event that makes no sense, which undoes the whole transaction.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::event::*;
-use super::{LedgerError, schema::APPLICATION_ID, search};
-
-/// Change this number with any change of the tables below or of `apply`: the views of every ledger
-/// are then worked out again the next time it is opened.
-pub const VIEWS_VERSION: i64 = 1;
+use super::seal::{End, Place, Seal};
+use super::{LedgerError, search};
 
 const TABLES: &[&str] = &["search", "turns", "model_switches", "tool_calls", "messages", "threads", "projects"];
 
@@ -22,7 +19,8 @@ CREATE TABLE threads (
     id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL,
     parent TEXT REFERENCES threads(id), branch_seq INTEGER,
     provider TEXT, model TEXT, archived INTEGER NOT NULL DEFAULT 0,
-    created_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL
+    created_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL,
+    first_provider TEXT, first_model TEXT
 ) STRICT;
 CREATE INDEX threads_by_project ON threads(project, last_seq);
 CREATE TABLE messages (
@@ -50,35 +48,30 @@ CREATE VIRTUAL TABLE search USING fts5(
     body, thread UNINDEXED, tokenize = \"unicode61 categories 'L* N* Co Mn Mc'\"
 );";
 
-/// Works the views out again when they are missing or of another version. Returns whether it did.
-pub(super) fn refresh(conn: &mut Connection) -> Result<bool, LedgerError> {
-    let found: Option<i64> =
-        conn.query_row("SELECT value FROM ledger_meta WHERE key = 'views'", [], |r| r.get(0)).optional()?;
-    if found == Some(VIEWS_VERSION) {
-        return Ok(false);
-    }
-    rebuild(conn)?;
-    Ok(true)
-}
-
-/// Drops every view and replays all events, in one transaction.
-pub(super) fn rebuild(conn: &mut Connection) -> Result<(), LedgerError> {
-    debug_assert_eq!(conn.query_row("PRAGMA application_id", [], |r| r.get::<_, i32>(0)).ok(), Some(APPLICATION_ID));
+/// Makes every view anew from all events, in one transaction, and checks the whole chain up to
+/// `head`: an event that was changed or moved, or that is missing, is an error.
+pub(super) fn rebuild(conn: &mut Connection, seal: &Seal, head: &End) -> Result<(), LedgerError> {
     let tx = conn.transaction()?;
     for table in TABLES {
-        tx.execute_batch(&format!("DROP TABLE IF EXISTS {table}"))?;
+        // Only those in memory, whatever someone put into the file.
+        tx.execute_batch(&format!("DROP TABLE IF EXISTS main.{table}"))?;
     }
     tx.execute_batch(CREATE)?;
+    let mut end = End::default();
     {
-        let mut all = tx.prepare("SELECT seq, version, payload FROM events ORDER BY seq")?;
+        let mut all = tx.prepare("SELECT seq, at_ms, version, sealed FROM disk.events ORDER BY seq")?;
         let mut rows = all.query([])?;
         while let Some(row) = rows.next()? {
-            let (seq, version, payload): (Seq, i64, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            let event = Event::decode(version, &payload).map_err(|reason| LedgerError::BadEvent { seq, reason })?;
-            apply(&tx, seq, &event)?;
+            let place = Place { seq: row.get(0)?, at_ms: row.get(1)?, version: row.get(2)? };
+            let (payload, next) = seal.open_event(&place, &end, row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?)?;
+            let event = Event::decode(place.version, &payload).map_err(|reason| LedgerError::BadEvent { seq: place.seq, reason })?;
+            apply(&tx, place.seq, &event)?;
+            end = next;
         }
     }
-    tx.execute("INSERT OR REPLACE INTO ledger_meta VALUES ('views', ?1)", [VIEWS_VERSION])?;
+    if end != *head {
+        return Err(LedgerError::BadEvent { seq: head.seq, reason: "events are missing at the end".into() });
+    }
     tx.commit()?;
     Ok(())
 }
@@ -133,7 +126,7 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
             let (provider, model) = split(model);
             insert(
                 tx,
-                "INSERT INTO threads VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, 0, ?6, ?6)",
+                "INSERT INTO threads VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, 0, ?6, ?6, ?4, ?5)",
                 params![thread.0, project.0, title, provider, model, seq],
             )?;
             index(tx, seq, thread, title)
@@ -146,7 +139,7 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
             let (provider, model) = split(&model);
             insert(
                 tx,
-                "INSERT INTO threads SELECT ?1, project, ?2, id, ?3, ?4, ?5, 0, ?6, ?6 FROM threads WHERE id = ?7",
+                "INSERT INTO threads SELECT ?1, project, ?2, id, ?3, ?4, ?5, 0, ?6, ?6, NULL, NULL FROM threads WHERE id = ?7",
                 params![thread.0, title, at, provider, model, seq, from.0],
             )?;
             touch(tx, seq, thread)?;
@@ -291,14 +284,10 @@ fn model_at(conn: &Connection, thread: &ThreadId, seq: Seq) -> Result<Option<Mod
         }
     }
     let first = &parts[0].thread;
-    let created: Seq = conn.query_row("SELECT created_seq FROM threads WHERE id = ?1", [&first.0], |r| r.get(0))?;
-    let (version, payload): (i64, String) =
-        conn.query_row("SELECT version, payload FROM events WHERE seq = ?1", [created], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    match Event::decode(version, &payload) {
-        Ok(Event::ThreadStarted { model, .. }) => Ok(model),
-        Ok(_) => Ok(None),
-        Err(reason) => Err(LedgerError::BadEvent { seq: created, reason }),
-    }
+    Ok(conn.query_row("SELECT first_provider, first_model FROM threads WHERE id = ?1", [&first.0], |r| {
+        let (provider, model): (Option<String>, Option<String>) = (r.get(0)?, r.get(1)?);
+        Ok(provider.zip(model).map(|(provider, model)| ModelRef { provider, model }))
+    })?)
 }
 
 /// Everything in the views as text, one line per row, to compare two ledgers in tests.

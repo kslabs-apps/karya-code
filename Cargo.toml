@@ -34,6 +34,8 @@ ks-code-core = { path = "crates/ks-code-core" }
 # First-party shared helpers (KS-Suite), pinned to a tag: atomic file writing and the theme choice.
 ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.32.0" }
 serde = { version = "1", features = ["derive"] }
+# Wipes the ledger's key from memory.
+zeroize = "1.9"
 toml = "1.2"
 
 [dev-dependencies]

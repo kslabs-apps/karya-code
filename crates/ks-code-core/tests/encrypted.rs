@@ -1,0 +1,33 @@
+//! Saved conversations are encrypted, seen from outside: only the public interface and the files.
+
+use ks_code_core::ledger::{Key, Ledger, LedgerError, Locked, ModelRef, TurnOutcome};
+
+// issue: CD-001
+#[test]
+fn saved_conversations_cannot_be_read_without_the_key() {
+    let dir = std::env::temp_dir().join(format!("ks-code-encrypted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Key::generate().unwrap();
+    let texts = ["निजी सवाल", "private answer", "my project", "/private/path"];
+    let readable = || {
+        let files = std::fs::read_dir(&dir).unwrap().map(|f| std::fs::read(f.unwrap().path()).unwrap());
+        let all: Vec<u8> = files.flatten().collect();
+        assert!(all.len() > 1000, "the files were looked at");
+        texts.iter().any(|t| all.windows(t.len()).any(|w| w == t.as_bytes()))
+    };
+    let mut ledger = Ledger::open(&dir, &key).unwrap();
+    let project = ledger.add_project(texts[2], Some(texts[3])).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    let model = ModelRef::new("provider", "model");
+    let turn = ledger.begin_turn(&thread, texts[0], &model).unwrap();
+    ledger.end_turn(&thread, &turn, &model, texts[1], TurnOutcome::Done, "").unwrap();
+    assert!(!readable(), "while it is open");
+    drop(ledger);
+    assert!(!readable(), "after closing");
+
+    assert!(matches!(Ledger::open(&dir, &Key::generate().unwrap()), Err(LedgerError::WrongKey)));
+    assert_eq!(Locked::open(&dir).unwrap().key_id(), Some(key.id()));
+    assert_eq!(Ledger::open(&dir, &key).unwrap().search("निजी", 5).unwrap().len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

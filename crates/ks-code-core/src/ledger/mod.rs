@@ -1,23 +1,35 @@
 //! The thread ledger: one SQLite file that holds every project, thread, message, tool call, model
-//! switch and branch, as events that are only ever added. See `specs/ledger.md`.
+//! switch and branch, as encrypted events that are only ever added. See `specs/ledger.md` and
+//! `specs/encryption.md`.
 //!
 //! One app has the ledger open at a time. A command is one transaction: all its events and their
 //! effect on the views are on the disk when it returns, or none of them.
 
 mod event;
+mod plain;
 mod schema;
+mod seal;
 mod search;
 mod views;
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
 pub use event::{CallId, EVENT_VERSION, Event, MessageId, ModelRef, ProjectId, Role, Seq, ThreadId, ToolStatus, TurnId, TurnOutcome};
 pub use schema::APPLICATION_ID;
+pub use seal::Key;
 pub use search::Hit;
-pub use views::VIEWS_VERSION;
+
+use plain::Plain;
+use seal::{End, Place, Seal};
+
+/// The name of the encrypted ledger in the app's folder.
+pub const FILE: &str = "conversations.db";
+/// How long another app may keep the file before it counts as in use.
+const PATIENCE: Duration = Duration::from_millis(500);
 
 /// Why the ledger could not do something.
 #[derive(Debug)]
@@ -32,6 +44,11 @@ pub enum LedgerError {
     Refused(&'static str),
     /// An event that cannot be read.
     BadEvent { seq: Seq, reason: String },
+    /// The key is not the one the ledger was encrypted with. Nothing was changed.
+    WrongKey,
+    /// The system gave no random numbers.
+    NoRandom(String),
+    File(std::io::Error),
     Sqlite(rusqlite::Error),
 }
 
@@ -43,6 +60,9 @@ impl fmt::Display for LedgerError {
             LedgerError::InUse => f.write_str("the ledger is open in another app"),
             LedgerError::Refused(why) => write!(f, "refused: {why}"),
             LedgerError::BadEvent { seq, reason } => write!(f, "event {seq} cannot be read: {reason}"),
+            LedgerError::WrongKey => f.write_str("the key does not open the ledger"),
+            LedgerError::NoRandom(why) => write!(f, "the system gives no random numbers: {why}"),
+            LedgerError::File(e) => write!(f, "file: {e}"),
             LedgerError::Sqlite(e) => write!(f, "SQLite: {e}"),
         }
     }
@@ -106,7 +126,11 @@ pub enum Body {
 const TITLE_LENGTH: usize = 60;
 
 pub struct Ledger {
+    /// The views in memory, and the file as `disk`.
     conn: Connection,
+    seal: Seal,
+    end: End,
+    plain_left: bool,
     clock: fn() -> i64,
     recovered: usize,
 }
@@ -116,44 +140,117 @@ fn system_clock() -> i64 {
     now.map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-impl Ledger {
-    /// Opens the ledger at `path`, makes it when there is none, brings an older one up to date, and
-    /// marks turns that a crash cut off as interrupted.
-    pub fn open(path: &Path) -> Result<Ledger> {
-        Self::open_with(path, system_clock, schema::STEPS)
+/// Opens the file at `path` beside an empty database in memory. The one in memory is the main one: a
+/// table that someone put into the file can never take the place of one in memory.
+fn attach(path: &Path) -> Result<Connection> {
+    #[cfg(unix)]
+    if path != Path::new(MEMORY) {
+        // Only this user may read it; SQLite gives its -wal file the same mode.
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+    }
+    let conn = Connection::open_in_memory()?;
+    conn.busy_timeout(PATIENCE)?;
+    // Sorting and the like never go to a temporary file.
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "trusted_schema", false)?;
+    let name = path.to_str().ok_or(LedgerError::Refused("the folder's name is no Unicode text"))?;
+    conn.execute("ATTACH ?1 AS disk", [name])?;
+    Ok(conn)
+}
+
+const MEMORY: &str = ":memory:";
+
+/// A ledger that is locked against every other app and not open yet: its key has to come from the
+/// system's key store first.
+pub struct Locked {
+    conn: Connection,
+    key: Option<String>,
+    folder: PathBuf,
+    plain: Option<Plain>,
+    plain_there: bool,
+    clock: fn() -> i64,
+    steps: &'static [schema::Step],
+}
+
+impl Locked {
+    /// The ledger in the app's folder, or a new one.
+    pub fn open(folder: &Path) -> Result<Locked> {
+        Self::open_with(folder, system_clock, schema::STEPS)
     }
 
-    fn open_with(path: &Path, clock: fn() -> i64, steps: &[schema::Step]) -> Result<Ledger> {
-        #[cfg(unix)]
-        {
-            // Only this user may read it; SQLite gives its -wal file the same mode.
-            use std::os::unix::fs::OpenOptionsExt;
-            let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+    fn open_with(folder: &Path, clock: fn() -> i64, steps: &'static [schema::Step]) -> Result<Locked> {
+        let conn = Self::lock(attach(&folder.join(FILE))?, steps)?;
+        let key = schema::key_id(&conn)?;
+        // Beside an encrypted ledger a plain file that cannot be read is no reason not to start.
+        let plain = match Plain::open(folder) {
+            Err(_) if key.is_some() => None,
+            plain => plain?,
+        };
+        let plain_there = folder.join(plain::PLAIN_FILE).exists();
+        Ok(Locked { conn, key, folder: folder.into(), plain, plain_there, clock, steps })
+    }
+
+    fn lock(mut conn: Connection, steps: &[schema::Step]) -> Result<Connection> {
+        schema::check(&conn, steps.len())?;
+        // One app at a time: the lock is taken by the first write below and kept until the end.
+        let disk = Some("disk");
+        conn.pragma_update(disk, "locking_mode", "EXCLUSIVE")?;
+        conn.pragma_update(disk, "journal_mode", "WAL")?;
+        // FULL: a command that returned is still there after a power cut.
+        conn.pragma_update(disk, "synchronous", "FULL")?;
+        conn.transaction_with_behavior(TransactionBehavior::Immediate)?.commit()?;
+        Ok(conn)
+    }
+
+    /// The id of the key this ledger needs. None: it is a new one and gets the key it is opened with.
+    pub fn key_id(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    /// Opens the ledger: checks and reads every event, moves a plain ledger into it, and marks turns that
+    /// a crash cut off as interrupted. With a wrong key nothing is changed.
+    pub fn unlock(mut self, key: &Key) -> Result<Ledger> {
+        if self.key.as_deref().is_some_and(|id| id != key.id()) {
+            return Err(LedgerError::WrongKey);
         }
-        Self::start(Connection::open(path)?, clock, steps)
+        if let (None, Some(plain)) = (&self.key, &self.plain) {
+            // The file here is new and empty; the copy takes its name. The plain one stays locked.
+            self.conn.close().map_err(|(_, e)| e)?;
+            plain.copy(&self.folder, key)?;
+            self.conn = Self::lock(attach(&self.folder.join(FILE))?, self.steps)?;
+        }
+        let (seal, end) = schema::unseal(&mut self.conn, self.steps, key)?;
+        views::rebuild(&mut self.conn, &seal, &end)?;
+        let plain_left = match self.plain {
+            // The encrypted one is open: now, and only if everything is in it, the plain one goes.
+            Some(plain) if plain.is_in(&self.conn, &seal)? => plain.remove().is_err(),
+            _ => self.plain_there,
+        };
+        let mut ledger = Ledger { conn: self.conn, seal, end, plain_left, clock: self.clock, recovered: 0 };
+        ledger.recovered = ledger.end_interrupted_turns()?;
+        Ok(ledger)
+    }
+}
+
+impl Ledger {
+    /// Opens the ledger in the app's folder with a key that is known already.
+    pub fn open(folder: &Path, key: &Key) -> Result<Ledger> {
+        Locked::open(folder)?.unlock(key)
     }
 
     /// A ledger that is gone when it is closed, for tests.
     pub fn in_memory() -> Result<Ledger> {
-        Self::start(Connection::open_in_memory()?, system_clock, schema::STEPS)
+        let conn = Locked::lock(attach(Path::new(MEMORY))?, schema::STEPS)?;
+        let locked = Locked { conn, key: None, folder: PathBuf::new(), plain: None, plain_there: false, clock: system_clock, steps: schema::STEPS };
+        locked.unlock(&Key::generate()?)
     }
 
-    fn start(mut conn: Connection, clock: fn() -> i64, steps: &[schema::Step]) -> Result<Ledger> {
-        conn.busy_timeout(std::time::Duration::from_millis(500))?;
-        schema::check(&conn, steps.len())?;
-        // One app at a time: the lock is taken by the first write below and kept until the end.
-        conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        // FULL: a command that returned is still there after a power cut.
-        conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.pragma_update(None, "foreign_keys", true)?;
-        conn.pragma_update(None, "trusted_schema", false)?;
-        conn.transaction_with_behavior(TransactionBehavior::Immediate)?.commit()?;
-        schema::migrate(&mut conn, steps)?;
-        views::refresh(&mut conn)?;
-        let mut ledger = Ledger { conn, clock, recovered: 0 };
-        ledger.recovered = ledger.end_interrupted_turns()?;
-        Ok(ledger)
+    /// Whether a plain ledger is still beside this one, because it has something in it that this one has
+    /// not, or because it could not be read or removed.
+    pub fn plain_left(&self) -> bool {
+        self.plain_left
     }
 
     /// How many turns were found cut off when the ledger was opened.
@@ -187,15 +284,19 @@ impl Ledger {
         let at = (self.clock)();
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut places = Vec::with_capacity(events.len());
+        let mut end = self.end;
         for event in events {
             let payload = event.encode().map_err(|reason| LedgerError::BadEvent { seq: 0, reason })?;
-            tx.prepare_cached("INSERT INTO events(at_ms, version, payload) VALUES (?1, ?2, ?3)")?
-                .execute(params![at, EVENT_VERSION, payload])?;
-            let seq = tx.last_insert_rowid();
-            views::apply(&tx, seq, event)?;
-            places.push(seq);
+            let place = Place { seq: end.seq + 1, at_ms: at, version: EVENT_VERSION };
+            let (record, next) = self.seal.close_event(&place, &end, &payload)?;
+            tx.prepare_cached("INSERT INTO disk.events VALUES (?1, ?2, ?3, ?4)")?.execute(params![place.seq, at, EVENT_VERSION, record])?;
+            views::apply(&tx, place.seq, event)?;
+            places.push(place.seq);
+            end = next;
         }
+        schema::set_head(&tx, &self.seal, &end)?;
         tx.commit()?;
+        self.end = end;
         Ok(places)
     }
 
@@ -322,7 +423,7 @@ impl Ledger {
                 Ok(())
             };
             push(
-                "SELECT m.*, e.at_ms FROM messages m JOIN events e USING (seq) WHERE m.thread = ?1 AND m.seq <= ?2",
+                "SELECT m.*, e.at_ms FROM messages m JOIN disk.events e USING (seq) WHERE m.thread = ?1 AND m.seq <= ?2",
                 &|r| {
                     Ok(Body::Message {
                         id: MessageId(r.get("id")?),
@@ -335,7 +436,7 @@ impl Ledger {
             push(
                 "SELECT t.seq, t.id, t.name, t.input, e.at_ms,
                         iif(t.finished_seq <= ?2, t.status, NULL) AS status, t.output
-                 FROM tool_calls t JOIN events e USING (seq) WHERE t.thread = ?1 AND t.seq <= ?2",
+                 FROM tool_calls t JOIN disk.events e USING (seq) WHERE t.thread = ?1 AND t.seq <= ?2",
                 &|r| {
                     let ended = r.get::<_, Option<String>>("status")?.is_some();
                     let result = if ended { Some((word(r, "status", ToolStatus::from_word)?, r.get("output")?)) } else { None };
@@ -343,12 +444,12 @@ impl Ledger {
                 },
             )?;
             push(
-                "SELECT s.*, e.at_ms FROM model_switches s JOIN events e USING (seq) WHERE s.thread = ?1 AND s.seq <= ?2",
+                "SELECT s.*, e.at_ms FROM model_switches s JOIN disk.events e USING (seq) WHERE s.thread = ?1 AND s.seq <= ?2",
                 &|r| Ok(Body::ModelSwitched { to: ModelRef { provider: r.get("provider")?, model: r.get("model")? } }),
             )?;
             push(
                 "SELECT t.ended_seq AS seq, t.outcome, t.detail, e.at_ms
-                 FROM turns t JOIN events e ON e.seq = t.ended_seq
+                 FROM turns t JOIN disk.events e ON e.seq = t.ended_seq
                  WHERE t.thread = ?1 AND t.ended_seq <= ?2 AND t.outcome <> 'done'",
                 &|r| Ok(Body::TurnEnded { outcome: word(r, "outcome", TurnOutcome::from_word)?, detail: r.get("detail")? }),
             )?;
@@ -379,9 +480,10 @@ impl Ledger {
         Ok(hits.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Works every view out again from the events.
-    pub fn rebuild_views(&mut self) -> Result<()> {
-        views::rebuild(&mut self.conn)
+    /// Works every view out again from the events, as every start does.
+    #[cfg(test)]
+    fn rebuild_views(&mut self) -> Result<()> {
+        views::rebuild(&mut self.conn, &self.seal, &self.end)
     }
 }
 
