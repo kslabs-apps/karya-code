@@ -65,6 +65,26 @@ The associated data of a record are a format mark, the ledger's id, the event's 
 
 It never makes a new key for a ledger that has one, and never deletes, renames or overwrites that ledger. **There is no second way in:** without the key the conversations are gone. A backup of the app's folder alone is not enough; the Keychain or the Windows user profile belongs to it, and a Windows credential cannot be moved to another computer.
 
+## What it costs
+
+The views are worked out from the events at every start, so opening now takes time that grows with the ledger. Measured on an Apple silicon Mac, optimised build, 10,002 messages in 100 threads (about 200 words per answer), 2026-12-17:
+
+| | Plain, before | Encrypted |
+|---|---|---|
+| Opening | 0.6 ms | 214 ms |
+| Search, a rare word | 0.10 to 0.15 ms | 0.09 to 0.12 ms |
+| Search, a common word, 50 results | 5.0 to 5.7 ms | 4.0 to 4.1 ms |
+| Writing one turn | 0.30 ms | 0.16 ms |
+| File | 45.6 MB | 20.1 MB; the rest is in memory while the app runs |
+
+Opening runs beside the window's thread. Ten times as many messages would take about two seconds; then an encrypted snapshot of the views would be the next step. Not measured on Windows. Repeat it with `cargo test --release -p ks-code-core -- --ignored --nocapture size_of`.
+
+## Tests, and what they leave open
+
+Wrong key, changed, cut, swapped, moved, removed and foreign records, a cut file; a search of every file for known text in UTF-8 and UTF-16 while the app runs (with the WAL) and after it; every stage of the move, and a move killed at twelve different moments, some of them after it had finished. The [self-test](self-test.md) repeats the search on the real app after a kill, and starts it without the key.
+
+Tests and the self-test use a key store in memory and **never touch the Keychain or the Credential Manager**. So these are not proven by them: that the real store keeps the key over a restart, what the system asks and what a refusal looks like, whether macOS asks again after an update (the app is not signed by a paid certificate), and all of this on Windows. They need one start by hand of a DEV build on each system.
+
 ## Moving a plain ledger
 
 The plain file is `ledger.db` (format 1), the encrypted one `conversations.db` (format 2 and later). Two names, so that a left-over WAL of one can never be applied to the other.

@@ -7,7 +7,7 @@ tags: [release, ci, macos, windows, installer]
 
 # Building and releasing
 
-**Nothing is released, and the release workflow has never run.** Before the first release: the owner's decision on CD-001 ([issues](issues.md)), ks-utility's signed updater (`ks-suite-check.json` says why it is missing), a model provider, and a dated section in `CHANGELOG.md`.
+**Nothing is released, and the release workflow has never run.** Before the first release: one start by hand of a DEV build on each system, for the real key store ([encryption](encryption.md)), ks-utility's signed updater (`ks-suite-check.json` says why it is missing), a model provider, and a dated section in `CHANGELOG.md`.
 
 | Workflow | When | What |
 |---|---|---|

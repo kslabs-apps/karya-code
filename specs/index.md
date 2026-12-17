@@ -8,6 +8,7 @@ okf_version: "0.2"
 * [Issues](issues.md) - Issue ledger (CD-NNN).
 * [D56 Spike: gpui + Devanagari](spike-gpui-devanagari.md) - Pre-scale verification of standalone Apache-2.0 `gpui` + Devanagari shaping, wrapping, cursor offsets, binary size, and Windows cross-check.
 * [Thread ledger](ledger.md) - Events, views, versions, crash safety and search.
+* [Encryption](encryption.md) - What is encrypted and what is not, the key, a lost key, moving a plain ledger, and the threat model.
 * [Context compiler](context.md) - From a conversation to a request within a model's budget, also after a model switch.
 * [Providers](providers.md) - Descriptions as data, the adapter interface, and the security rules a real provider has to keep.
 * [Window](shell.md) - The gpui window, its keys, text field, settings and how it is tested without taking the screen.

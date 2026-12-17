@@ -605,7 +605,8 @@ fn a_move_that_was_cut_off_anywhere_is_finished_at_the_next_start() {
         assert_eq!(dir.files().len(), 1, "only the encrypted file is left");
         fs::read(dir.file()).unwrap()
     };
-    let cases: [(&str, &[(&str, &[u8])]); 5] = [
+    type Files<'a> = &'a [(&'a str, &'a [u8])];
+    let cases: [(&str, Files); 5] = [
         ("before anything", &[]),
         ("with the new file still empty", &[(FILE, b"")]),
         ("in the middle of the copy", &[(FILE, b""), ("conversations.new", &whole[..whole.len() / 2]), ("conversations.new-wal", b"half")]),

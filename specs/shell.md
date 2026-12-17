@@ -15,6 +15,7 @@ Code: `src/`. What is stored and what a model is asked is in `crates/ks-code-cor
 | `shell.rs` | sidebar, conversation, composer, settings page, running turns |
 | `field.rs` | the text field; what is typed is in `ks-code-core/src/edit.rs`, which knows no window |
 | `place.rs` | where the window was and where it opens |
+| `keys.rs` | the ledger's key in the Keychain or the Credential Manager |
 | `settings.rs` | `settings.toml`, the data folder, name and identity |
 | `strings.rs`, `theme.rs` | texts (`lang/*.json`), colours, fonts |
 
@@ -26,7 +27,7 @@ Code: `src/`. What is stored and what a model is asked is in `crates/ks-code-cor
 | Data folder | `com.ks.code` | `com.ks.code.dev` |
 | Providers | none yet: the window says so in place of the composer | the test provider ([providers](providers.md)) |
 
-The folder is in `~/Library/Application Support` (macOS, readable only by the user) or `%LOCALAPPDATA%` (Windows). It holds `ledger.db` and `settings.toml`: language, theme, last model, last thread, window place. A settings file that cannot be read is renamed to `settings-unreadable.toml`, not overwritten.
+The folder is in `~/Library/Application Support` (macOS, readable only by the user) or `%LOCALAPPDATA%` (Windows). It holds the encrypted `conversations.db` ([encryption](encryption.md)) and `settings.toml`: language, theme, last model, last thread, window place. A settings file that cannot be read is renamed to `settings-unreadable.toml`, not overwritten.
 
 ## Behaviour
 
@@ -34,7 +35,7 @@ The folder is in `~/Library/Application Support` (macOS, readable only by the us
 - **Turns run in the background**, also in several threads at once; a dot marks them in the sidebar. Stop keeps what had arrived. Closing the window ends every running turn the same way; after a crash the ledger marks it as interrupted.
 - **Model** is chosen under the composer and belongs to the thread; a new thread gets the last one chosen. When a thread's model is not in this build, nothing is sent until the person chooses another.
 - **A failed turn** says why in words (`problem.*`), not with the provider's raw text; only a reason a newer version wrote, which this one has no words for, is shown as it is stored.
-- **The ledger cannot be opened** (another copy is open, a newer version wrote it, or it is broken): a window says which, and nothing is changed.
+- **The ledger cannot be opened** (another copy is open, a newer version wrote it, it is broken, or its key is missing, refused or wrong): a window says which, and nothing is changed. The window opens only after the system has given the key.
 - **No window can be opened** (no usable graphics, or a process that may not show windows): the reason goes to the error output and to `no-window.txt` in the data folder, which Windows then shows in Notepad, and the app ends with exit code 1.
 
 ## Keys

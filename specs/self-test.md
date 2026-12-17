@@ -23,9 +23,12 @@ Code: `src/selftest.rs`. The first process only watches. It starts the same prog
 | second | the same threads, look, window size and position; a second copy of the app is refused |
 | crash | killed while a long answer arrives |
 | after | the cut turn is marked as interrupted, and the thread goes on |
-| all | the window is never active (`no-focus`); nothing is left in the temp folder (`clean-up`) |
+| lost-key | started without the key: a window says so, and the ledger stays byte for byte the same |
+| all | right after the kill, nothing typed or answered can be read in any file of the folder, the WAL included (`nothing-readable`); the window is never active (`no-focus`); nothing is left in the temp folder (`clean-up`) |
 
 **A PASS needs every step.** Each part must report exactly its steps, in order, and then end without an error; how it ended alone proves nothing. An app without a window, or one that ends early, is a FAIL with the reason. `tests/selftest_fails.rs` makes both happen (`KS_CODE_SELFTEST_FAULT`), and a unit test keeps the parts equal to `selftest-required.json`.
+
+**The real key store is never touched.** The first part makes a key and hands it to the watching process, which gives it to the next parts through their environment. What that leaves open is in [encryption](encryption.md).
 
 Keys go through the app's key bindings and the system's text input. Between the parts the saved window place has to stay exactly the same: a window that grows by its title bar with every start fails here.
 

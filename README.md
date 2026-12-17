@@ -13,7 +13,7 @@ Karya Code is a local-first app for working on your projects with AI models, mad
 - **English and Hindi, light and dark:** as your system, or chosen in Settings. Hindi is moved through and deleted by whole letters (akshar).
 - **Keyboard:** everything can be used without a mouse, and every control has a name for screen readers.
 
-Your threads are **not encrypted** by the app: whoever can read your user account's files can read them. Use FileVault (macOS) or BitLocker (Windows).
+**Your saved conversations are encrypted.** The key is in the Keychain (macOS) or the Credential Manager (Windows). **If the key is lost, the conversations are lost**: there is no second way in, and a backup of the app's folder alone is not enough. Times and sizes of entries stay readable. Encryption does not protect against programs that run under your own account, so keep FileVault or BitLocker on too. [More](specs/encryption.md)
 
 ## Planned platforms
 

@@ -621,7 +621,8 @@ mod tests {
     fn every_required_step_belongs_to_a_part() {
         let mut required: Vec<&str> = include_str!("../selftest-required.json").split('"').skip(1).step_by(2).collect();
         let mut reported: Vec<&str> = PARTS.iter().flat_map(|(_, steps)| *steps).copied().chain(WATCHED).collect();
-        (required.sort(), reported.sort());
+        required.sort();
+        reported.sort();
         assert_eq!(required, reported);
     }
 }
