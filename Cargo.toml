@@ -32,7 +32,7 @@ gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 ks-code-core = { path = "crates/ks-code-core" }
 # First-party shared helpers (KS-Suite), pinned to a tag: atomic file writing and the theme choice.
-ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.32.0" }
+ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.32.1" }
 serde = { version = "1", features = ["derive"] }
 # Wipes the ledger's key from memory.
 zeroize = "1.9"
