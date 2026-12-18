@@ -28,7 +28,8 @@ impl Folder {
 
     /// Every file in the folder, with its name and content.
     fn files(&self) -> Vec<(String, Vec<u8>)> {
-        let mut all: Vec<_> = fs::read_dir(&self.0).unwrap().map(|f| f.unwrap().path()).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), fs::read(&p).unwrap())).collect();
+        // The lock is empty, and Windows lets nobody read it while it is held.
+        let mut all: Vec<_> = fs::read_dir(&self.0).unwrap().map(|f| f.unwrap().path()).filter(|p| !p.ends_with(LOCK)).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), fs::read(&p).unwrap())).collect();
         all.sort();
         all
     }
@@ -407,14 +408,129 @@ fn an_event_that_cannot_be_read_is_named_not_skipped() {
     assert!(matches!(l.rebuild_views(), Err(LedgerError::BadEvent { seq: 1, reason }) if reason.contains("99")));
 }
 
+// ---- Several apps ----
+
+/// Everything two open ledgers show, and that it is what the file says.
+fn same(one: &Ledger, two: &Ledger) {
+    assert_eq!(views::dump(&one.conn), views::dump(&two.conn));
+    assert_eq!(one.end, two.end);
+}
+
 #[test]
-fn a_second_app_is_told_that_the_ledger_is_in_use() {
-    let dir = Folder::new("in-use");
-    let first = dir.open().unwrap();
-    assert!(matches!(dir.open(), Err(LedgerError::InUse)));
-    assert!(matches!(Locked::open(&dir.0), Err(LedgerError::InUse)));
+fn a_second_app_reads_along_and_writes_nothing() {
+    let dir = Folder::new("reads-along");
+    let mut first = dir.open().unwrap();
+    let mut second = dir.open().unwrap();
+    assert!(first.is_owner() && !second.is_owner());
+    assert!(!second.refresh().unwrap(), "nothing new");
+    let project = first.add_project("p", None).unwrap();
+    let thread = first.start_thread(&project, Some(a())).unwrap();
+    first.begin_turn(&thread, "question", &a()).unwrap();
+    assert!(second.refresh().unwrap());
+    same(&first, &second);
+    assert_eq!(second.conn.query_row("SELECT count(*) FROM turns WHERE outcome IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "a running turn of the owner is left alone");
+    let before = count(&second);
+    assert!(matches!(second.add_project("q", None), Err(LedgerError::NotOwner)));
+    assert!(matches!(second.take_over_if_free(), Ok(false)));
+    assert_eq!(count(&second), before);
+    assert!(Locked::open(&dir.0).unwrap().has_owner());
+}
+
+#[test]
+fn the_next_app_takes_over_when_the_owner_ends() {
+    let dir = Folder::new("owner-ends");
+    let mut first = dir.open().unwrap();
+    let mut second = dir.open().unwrap();
+    let project = first.add_project("p", None).unwrap();
     drop(first);
+    assert!(second.take_over_if_free().unwrap());
+    assert_eq!(second.projects().unwrap()[0].id, project, "it has read everything before it writes");
+    second.add_project("q", None).unwrap();
+    assert!(Locked::open(&dir.0).unwrap().has_owner());
+    drop(second);
+    assert_eq!(dir.open().unwrap().projects().unwrap().len(), 2);
+}
+
+/// The case of two computers' worth of trouble: an owner that slept through a take-over still believes it owns.
+#[test]
+fn an_owner_that_was_taken_over_from_can_write_nothing_more() {
+    let dir = Folder::new("fenced");
+    let mut first = dir.open().unwrap();
+    let mut second = dir.open().unwrap();
+    let project = first.add_project("p", None).unwrap();
+    let thread = first.start_thread(&project, Some(a())).unwrap();
+    let turn = first.begin_turn(&thread, "question", &a()).unwrap();
+    second.take_over().unwrap();
+    assert_eq!(second.recovered(), 1, "the turn of the one before is marked as interrupted");
+    ask(&mut second, &thread, "another", "answer");
+    let before = count(&second);
+    assert!(first.is_owner(), "it has not looked yet");
+    assert!(matches!(first.end_turn(&thread, &turn, &a(), "too late", TurnOutcome::Done, ""), Err(LedgerError::NotOwner)));
+    assert!(!first.is_owner());
+    assert_eq!(count(&second), before);
+    assert!(first.refresh().unwrap());
+    same(&first, &second);
+    // And back again: the chain holds over every change of hands.
+    for _ in 0..3 {
+        first.take_over().unwrap();
+        ask(&mut first, &thread, "one", "more");
+        assert!(second.refresh().unwrap() && !second.is_owner());
+        second.take_over().unwrap();
+        ask(&mut second, &thread, "two", "more");
+        assert!(first.refresh().unwrap() && !first.is_owner());
+        same(&first, &second);
+    }
+    assert!(!second.refresh().unwrap());
+    assert!(Locked::open(&dir.0).unwrap().has_owner(), "the one that took over has the lock once the other let go");
+    drop((first, second));
     assert!(dir.open().is_ok());
+}
+
+/// Two apps that fight over the ledger from two threads: no event is lost, doubled or written by the wrong one.
+#[test]
+fn two_apps_that_take_over_all_the_time_keep_one_sound_ledger() {
+    let dir = Folder::new("fight");
+    dir.open().unwrap().add_project("p", None).unwrap();
+    let written: Vec<Vec<String>> = std::thread::scope(|s| {
+        let app = |name: &'static str| {
+            let dir = &dir;
+            s.spawn(move || {
+                let mut l = dir.open().unwrap();
+                let mut mine = Vec::new();
+                for n in 0..60 {
+                    if n % 7 == 0 {
+                        l.take_over().unwrap();
+                    }
+                    let project = format!("{name}{n}");
+                    match l.add_project(&project, None) {
+                        Ok(_) => mine.push(project),
+                        Err(LedgerError::NotOwner) => {
+                            l.refresh().unwrap();
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                mine
+            })
+        };
+        let both = [app("a"), app("b")];
+        both.map(|t| t.join().unwrap()).into()
+    });
+    let mut there: Vec<String> = dir.open().unwrap().projects().unwrap().into_iter().map(|p| p.name).collect();
+    let mut all: Vec<String> = written.into_iter().flatten().chain(["p".into()]).collect();
+    there.sort();
+    all.sort();
+    assert_eq!(there, all);
+}
+
+#[test]
+fn a_second_app_waits_while_the_first_makes_the_ledger() {
+    let dir = Folder::new("being-made");
+    let first = Locked::open(&dir.0).unwrap();
+    assert!(matches!(Locked::open(&dir.0), Err(LedgerError::InUse)));
+    let first = first.unlock(&key()).unwrap();
+    assert!(!dir.open().unwrap().is_owner());
+    drop(first);
 }
 
 #[cfg(unix)]

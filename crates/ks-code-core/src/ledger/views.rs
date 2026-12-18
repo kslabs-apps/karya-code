@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::event::*;
 use super::seal::{End, Place, Seal};
-use super::{LedgerError, search};
+use super::{LedgerError, schema, search};
 
 const TABLES: &[&str] = &["search", "turns", "model_switches", "tool_calls", "messages", "threads", "projects"];
 
@@ -48,32 +48,45 @@ CREATE VIRTUAL TABLE search USING fts5(
     body, thread UNINDEXED, tokenize = \"unicode61 categories 'L* N* Co Mn Mc'\"
 );";
 
-/// Makes every view anew from all events, in one transaction, and checks the whole chain up to
-/// `head`: an event that was changed or moved, or that is missing, is an error.
-pub(super) fn rebuild(conn: &mut Connection, seal: &Seal, head: &End) -> Result<(), LedgerError> {
+/// Makes every view anew from all events, in one transaction, and checks the whole chain up to the
+/// head: an event that was changed or moved, or that is missing, is an error. Returns the last event.
+pub(super) fn rebuild(conn: &mut Connection, seal: &Seal) -> Result<End, LedgerError> {
     let tx = conn.transaction()?;
     for table in TABLES {
         // Only those in memory, whatever someone put into the file.
         tx.execute_batch(&format!("DROP TABLE IF EXISTS main.{table}"))?;
     }
     tx.execute_batch(CREATE)?;
-    let mut end = End::default();
-    {
-        let mut all = tx.prepare("SELECT seq, at_ms, version, sealed FROM disk.events ORDER BY seq")?;
-        let mut rows = all.query([])?;
-        while let Some(row) = rows.next()? {
-            let place = Place { seq: row.get(0)?, at_ms: row.get(1)?, version: row.get(2)? };
-            let (payload, next) = seal.open_event(&place, &end, row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?)?;
-            let event = Event::decode(place.version, &payload).map_err(|reason| LedgerError::BadEvent { seq: place.seq, reason })?;
-            apply(&tx, place.seq, &event)?;
-            end = next;
-        }
+    let end = replay(&tx, seal, End::default())?;
+    tx.commit()?;
+    Ok(end)
+}
+
+/// Adds what another app wrote after `from` to the views, with the same checks. The events and the
+/// head are read in one transaction, so a write that happens meanwhile is seen whole or not at all.
+pub(super) fn extend(conn: &mut Connection, seal: &Seal, from: End) -> Result<End, LedgerError> {
+    let tx = conn.transaction()?;
+    let end = replay(&tx, seal, from)?;
+    tx.commit()?;
+    Ok(end)
+}
+
+pub(super) fn replay(tx: &Transaction<'_>, seal: &Seal, from: End) -> Result<End, LedgerError> {
+    let head = schema::head(tx, seal)?;
+    let mut end = from;
+    let mut later = tx.prepare_cached("SELECT seq, at_ms, version, sealed FROM disk.events WHERE seq > ?1 ORDER BY seq")?;
+    let mut rows = later.query([from.seq])?;
+    while let Some(row) = rows.next()? {
+        let place = Place { seq: row.get(0)?, at_ms: row.get(1)?, version: row.get(2)? };
+        let (payload, next) = seal.open_event(&place, &end, row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?)?;
+        let event = Event::decode(place.version, &payload).map_err(|reason| LedgerError::BadEvent { seq: place.seq, reason })?;
+        apply(tx, place.seq, &event)?;
+        end = next;
     }
-    if end != *head {
+    if end != head {
         return Err(LedgerError::BadEvent { seq: head.seq, reason: "events are missing at the end".into() });
     }
-    tx.commit()?;
-    Ok(())
+    Ok(end)
 }
 
 fn refuse<T>(why: &'static str) -> Result<T, LedgerError> {

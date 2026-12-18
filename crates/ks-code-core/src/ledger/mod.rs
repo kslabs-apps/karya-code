@@ -2,8 +2,9 @@
 //! switch and branch, as encrypted events that are only ever added. See `specs/ledger.md` and
 //! `specs/encryption.md`.
 //!
-//! One app has the ledger open at a time. A command is one transaction: all its events and their
-//! effect on the views are on the disk when it returns, or none of them.
+//! Several apps may have the ledger open (the window and `karya`), and one of them at a time writes: its
+//! owner. The others follow what it writes and can take over. A command is one transaction: all its
+//! events and their effect on the views are on the disk when it returns, or none of them.
 
 mod event;
 mod plain;
@@ -13,6 +14,7 @@ mod search;
 mod views;
 
 use std::fmt;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,8 +30,10 @@ use seal::{End, Place, Seal};
 
 /// The name of the encrypted ledger in the app's folder.
 pub const FILE: &str = "conversations.db";
-/// How long another app may keep the file before it counts as in use.
-const PATIENCE: Duration = Duration::from_millis(500);
+/// Locked by the owner as long as it runs; the system lets go of it also after a crash.
+const LOCK: &str = "conversations.lock";
+/// How long another app may keep the file before it counts as in use: a checkpoint of a large WAL takes a moment.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Why the ledger could not do something.
 #[derive(Debug)]
@@ -38,8 +42,10 @@ pub enum LedgerError {
     NotALedger,
     /// A newer app wrote it. Nothing was changed.
     TooNew { found: i64, newest: i64 },
-    /// Another running app has it open.
+    /// Another running app is making, moving or updating it, or kept it locked for too long.
     InUse,
+    /// Another app writes now: this one only reads, until it takes over. Nothing was written.
+    NotOwner,
     /// The change makes no sense in this ledger (an unknown thread, a call that ended already).
     Refused(&'static str),
     /// An event that cannot be read.
@@ -58,6 +64,7 @@ impl fmt::Display for LedgerError {
             LedgerError::NotALedger => f.write_str("the file is not a Karya Code ledger"),
             LedgerError::TooNew { found, newest } => write!(f, "the ledger has version {found}, this app knows {newest}"),
             LedgerError::InUse => f.write_str("the ledger is open in another app"),
+            LedgerError::NotOwner => f.write_str("another app continues the conversations"),
             LedgerError::Refused(why) => write!(f, "refused: {why}"),
             LedgerError::BadEvent { seq, reason } => write!(f, "event {seq} cannot be read: {reason}"),
             LedgerError::WrongKey => f.write_str("the key does not open the ledger"),
@@ -130,6 +137,13 @@ pub struct Ledger {
     conn: Connection,
     seal: Seal,
     end: End,
+    /// This app's number while it is the owner.
+    number: Option<i64>,
+    /// Let go of after `conn`, so the next owner finds a closed file.
+    lock: Option<File>,
+    folder: Option<PathBuf>,
+    /// `data_version` of the file at the last look: it changes when another app writes.
+    seen: i64,
     plain_left: bool,
     clock: fn() -> i64,
     recovered: usize,
@@ -162,10 +176,24 @@ fn attach(path: &Path) -> Result<Connection> {
 
 const MEMORY: &str = ":memory:";
 
-/// A ledger that is locked against every other app and not open yet: its key has to come from the
-/// system's key store first.
+/// The owner's lock, or none when a running app has it.
+fn take_lock(folder: &Path) -> Result<Option<File>> {
+    let mut options = File::options();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(folder.join(LOCK)).map_err(LedgerError::File)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(LedgerError::File(e)),
+    }
+}
+
+/// A ledger that is not open yet: its key has to come from the system's key store first.
 pub struct Locked {
     conn: Connection,
+    lock: Option<File>,
     key: Option<String>,
     folder: PathBuf,
     plain: Option<Plain>,
@@ -181,27 +209,37 @@ impl Locked {
     }
 
     fn open_with(folder: &Path, clock: fn() -> i64, steps: &'static [schema::Step]) -> Result<Locked> {
-        let conn = Self::lock(attach(&folder.join(FILE))?, steps)?;
-        let key = schema::key_id(&conn)?;
+        let conn = attach(&folder.join(FILE))?;
+        schema::check(&conn, steps.len())?;
+        let lock = take_lock(folder)?;
+        // Looked at under the lock: without it, another app may have made the ledger just now.
+        let (key, current) = (schema::key_id(&conn)?, schema::is_current(&conn, steps.len())?);
+        if lock.is_none() && !current {
+            return Err(LedgerError::InUse); // the other app makes or updates it
+        }
+        Self::prepare(&conn)?;
         // Beside an encrypted ledger a plain file that cannot be read is no reason not to start.
         let plain = match Plain::open(folder) {
+            _ if lock.is_none() => None, // the owner moves it
             Err(_) if key.is_some() => None,
             plain => plain?,
         };
         let plain_there = folder.join(plain::PLAIN_FILE).exists();
-        Ok(Locked { conn, key, folder: folder.into(), plain, plain_there, clock, steps })
+        Ok(Locked { conn, lock, key, folder: folder.into(), plain, plain_there, clock, steps })
     }
 
-    fn lock(mut conn: Connection, steps: &[schema::Step]) -> Result<Connection> {
-        schema::check(&conn, steps.len())?;
-        // One app at a time: the lock is taken by the first write below and kept until the end.
+    fn prepare(conn: &Connection) -> Result<()> {
         let disk = Some("disk");
-        conn.pragma_update(disk, "locking_mode", "EXCLUSIVE")?;
+        // Several apps read while one writes. No change where it is so already.
         conn.pragma_update(disk, "journal_mode", "WAL")?;
         // FULL: a command that returned is still there after a power cut.
         conn.pragma_update(disk, "synchronous", "FULL")?;
-        conn.transaction_with_behavior(TransactionBehavior::Immediate)?.commit()?;
-        Ok(conn)
+        Ok(())
+    }
+
+    /// Whether another running app is the owner: opened now, this one only reads until it takes over.
+    pub fn has_owner(&self) -> bool {
+        self.lock.is_none()
     }
 
     /// The id of the key this ledger needs. None: it is a new one and gets the key it is opened with.
@@ -209,8 +247,9 @@ impl Locked {
         self.key.as_deref()
     }
 
-    /// Opens the ledger: checks and reads every event, moves a plain ledger into it, and marks turns that
-    /// a crash cut off as interrupted. With a wrong key nothing is changed.
+    /// Opens the ledger: checks and reads every event. When no other app is the owner, this one becomes it:
+    /// it moves a plain ledger into it and marks turns that a crash cut off as interrupted. With a wrong key
+    /// nothing is changed.
     pub fn unlock(mut self, key: &Key) -> Result<Ledger> {
         if self.key.as_deref().is_some_and(|id| id != key.id()) {
             return Err(LedgerError::WrongKey);
@@ -219,17 +258,26 @@ impl Locked {
             // The file here is new and empty; the copy takes its name. The plain one stays locked.
             self.conn.close().map_err(|(_, e)| e)?;
             plain.copy(&self.folder, key)?;
-            self.conn = Self::lock(attach(&self.folder.join(FILE))?, self.steps)?;
+            self.conn = attach(&self.folder.join(FILE))?;
+            Self::prepare(&self.conn)?;
         }
-        let (seal, end) = schema::unseal(&mut self.conn, self.steps, key)?;
-        views::rebuild(&mut self.conn, &seal, &end)?;
+        let (seal, _) = schema::unseal(&mut self.conn, self.steps, key)?;
+        let seen = schema::pragma(&self.conn, "data_version")?;
+        let end = views::rebuild(&mut self.conn, &seal)?;
         let plain_left = match self.plain {
             // The encrypted one is open: now, and only if everything is in it, the plain one goes.
             Some(plain) if plain.is_in(&self.conn, &seal)? => plain.remove().is_err(),
             _ => self.plain_there,
         };
-        let mut ledger = Ledger { conn: self.conn, seal, end, plain_left, clock: self.clock, recovered: 0 };
-        ledger.recovered = ledger.end_interrupted_turns()?;
+        let in_memory = self.folder.as_os_str().is_empty();
+        let first = in_memory || self.lock.is_some();
+        let mut ledger = Ledger {
+            conn: self.conn, seal, end, number: None, lock: self.lock, folder: (!in_memory).then_some(self.folder),
+            seen, plain_left, clock: self.clock, recovered: 0,
+        };
+        if first {
+            ledger.own()?;
+        }
         Ok(ledger)
     }
 }
@@ -242,8 +290,8 @@ impl Ledger {
 
     /// A ledger that is gone when it is closed, for tests.
     pub fn in_memory() -> Result<Ledger> {
-        let conn = Locked::lock(attach(Path::new(MEMORY))?, schema::STEPS)?;
-        let locked = Locked { conn, key: None, folder: PathBuf::new(), plain: None, plain_there: false, clock: system_clock, steps: schema::STEPS };
+        let conn = attach(Path::new(MEMORY))?;
+        let locked = Locked { conn, lock: None, key: None, folder: PathBuf::new(), plain: None, plain_there: false, clock: system_clock, steps: schema::STEPS };
         locked.unlock(&Key::generate()?)
     }
 
@@ -253,7 +301,76 @@ impl Ledger {
         self.plain_left
     }
 
-    /// How many turns were found cut off when the ledger was opened.
+    /// Whether this app writes. If not, every change is refused with [`LedgerError::NotOwner`].
+    pub fn is_owner(&self) -> bool {
+        self.number.is_some()
+    }
+
+    /// Makes this app the owner, also when another one is running: that one can write nothing from then
+    /// on, whatever it believes, and reads along after its next [`refresh`](Self::refresh). A turn it had
+    /// open is marked as interrupted.
+    pub fn take_over(&mut self) -> Result<()> {
+        if !self.is_owner() {
+            self.find_lock()?;
+            self.own()?;
+        }
+        Ok(())
+    }
+
+    /// Takes over when the owner has ended; false when it still runs.
+    pub fn take_over_if_free(&mut self) -> Result<bool> {
+        if !self.is_owner() {
+            self.find_lock()?;
+            if self.lock.is_none() {
+                return Ok(false);
+            }
+            self.own()?;
+        }
+        Ok(true)
+    }
+
+    fn find_lock(&mut self) -> Result<()> {
+        if let (None, Some(folder)) = (&self.lock, &self.folder) {
+            self.lock = take_lock(folder)?;
+        }
+        Ok(())
+    }
+
+    /// Reads what others wrote and takes the next number, in one transaction that no other write can
+    /// come between: from its end on, only this app's number is the right one.
+    fn own(&mut self) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let end = views::replay(&tx, &self.seal, self.end)?;
+        let number = schema::owner(&tx)? + 1;
+        schema::set_owner(&tx, number)?;
+        tx.commit()?;
+        (self.end, self.number) = (end, Some(number));
+        self.recovered = self.end_interrupted_turns()?;
+        Ok(())
+    }
+
+    /// Reads what other apps wrote since the last look. True when there was something, or when this app is
+    /// no longer the owner. Cheap when there was nothing, so it can be asked several times a second.
+    pub fn refresh(&mut self) -> Result<bool> {
+        if self.is_owner() {
+            // After a take-over the one before may have let go only now.
+            self.find_lock()?;
+        }
+        let seen = schema::pragma(&self.conn, "data_version")?;
+        if seen == self.seen {
+            return Ok(false);
+        }
+        let end = views::extend(&mut self.conn, &self.seal, self.end)?;
+        let lost = self.number.is_some() && self.number != Some(schema::owner(&self.conn)?);
+        if lost {
+            (self.number, self.lock) = (None, None);
+        }
+        let new = end != self.end;
+        (self.end, self.seen) = (end, seen);
+        Ok(new || lost)
+    }
+
+    /// How many turns were found cut off when this app became the owner.
     pub fn recovered(&self) -> usize {
         self.recovered
     }
@@ -281,8 +398,18 @@ impl Ledger {
         if events.is_empty() {
             return Ok(Vec::new());
         }
+        if self.number.is_none() {
+            return Err(LedgerError::NotOwner);
+        }
         let at = (self.clock)();
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Nobody else can write until the end of this transaction. An app that slept, or was slow, finds here
+        // that another one took over.
+        if self.number != Some(schema::owner(&tx)?) {
+            drop(tx);
+            (self.number, self.lock) = (None, None);
+            return Err(LedgerError::NotOwner);
+        }
         let mut places = Vec::with_capacity(events.len());
         let mut end = self.end;
         for event in events {
@@ -483,7 +610,7 @@ impl Ledger {
     /// Works every view out again from the events, as every start does.
     #[cfg(test)]
     fn rebuild_views(&mut self) -> Result<()> {
-        views::rebuild(&mut self.conn, &self.seal, &self.end)
+        views::rebuild(&mut self.conn, &self.seal).map(|_| ())
     }
 }
 

@@ -56,6 +56,11 @@ pub(super) fn check(conn: &Connection, newest: usize) -> Result<()> {
     Ok(())
 }
 
+/// Whether the file has every step already, so that opening it changes nothing.
+pub(super) fn is_current(conn: &Connection, newest: usize) -> Result<bool> {
+    Ok(pragma(conn, "user_version")? == newest as i64 + BEFORE)
+}
+
 fn meta(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>> {
     Ok(conn.query_row("SELECT value FROM disk.ledger_meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
 }
@@ -67,6 +72,21 @@ pub(super) fn key_id(conn: &Connection) -> Result<Option<String>> {
     }
     let id = meta(conn, "key")?.and_then(|id| String::from_utf8(id).ok());
     id.map(Some).ok_or(LedgerError::NotALedger)
+}
+
+/// The number of the app that may write (`Ledger::take_over`). It only ever grows; 0: nobody has written yet.
+pub(super) fn owner(conn: &Connection) -> Result<i64> {
+    meta(conn, "owner")?.map_or(Ok(0), |n| Ok(i64::from_le_bytes(n.try_into().map_err(|_| LedgerError::NotALedger)?)))
+}
+
+pub(super) fn set_owner(conn: &Connection, number: i64) -> Result<()> {
+    conn.execute("INSERT OR REPLACE INTO disk.ledger_meta VALUES ('owner', ?1)", [number.to_le_bytes()])?;
+    Ok(())
+}
+
+pub(super) fn head(conn: &Connection, seal: &Seal) -> Result<End> {
+    let head = meta(conn, "head")?.ok_or(LedgerError::NotALedger)?;
+    seal.open_head(&head).ok_or(LedgerError::WrongKey)
 }
 
 pub(super) fn set_head(conn: &Connection, seal: &Seal, end: &End) -> Result<()> {
@@ -104,7 +124,6 @@ pub(super) fn unseal(conn: &mut Connection, steps: &[Step], key: &Key) -> Result
 fn read_seal(conn: &Connection, key: &Key) -> Result<(Seal, End)> {
     let ledger = meta(conn, "ledger")?.and_then(|id| id.try_into().ok()).ok_or(LedgerError::NotALedger)?;
     let seal = Seal::new(key, ledger);
-    let head = meta(conn, "head")?.ok_or(LedgerError::NotALedger)?;
-    let end = seal.open_head(&head).ok_or(LedgerError::WrongKey)?;
+    let end = head(conn, &seal)?;
     Ok((seal, end))
 }

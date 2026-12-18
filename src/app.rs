@@ -107,6 +107,10 @@ async fn open_ledger(folder: &Path, keys: &Keys, cx: &AsyncApp) -> Result<Ledger
         (key, e.to_string())
     };
     let locked = Locked::open(folder).map_err(said)?;
+    if locked.has_owner() {
+        // Reading along and "Continue here" come with the `karya` command.
+        return Err(said(LedgerError::InUse));
+    }
     let key = keys.key_for(&locked, cx).await.map_err(|e| match e {
         NoKey::Missing => ("error.key_missing", String::new()),
         NoKey::Refused(reason) => ("error.key_refused", reason),

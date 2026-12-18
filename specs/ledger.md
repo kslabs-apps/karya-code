@@ -21,7 +21,20 @@ Code: `crates/ks-code-core/src/ledger/`. One encrypted file, `conversations.db`,
 
 WAL with `synchronous = FULL`: when a command returns, its events are on the disk. After a crash the ledger has every command that returned, and at most the one that was running; a turn that was cut off is marked `interrupted` on the next start. Text a model was still writing is kept in memory until the turn ends or calls a tool, so a crash loses that text, not the question.
 
-The file is opened with an exclusive lock: a second app gets "in use" and does not touch it. On macOS only the user can read it (mode 0600).
+On macOS only the user can read the files (mode 0600).
+
+## Several apps
+
+Several apps may have the ledger open, and one of them writes: its **owner**. The window uses this only to say "already open" so far; the `karya` command will use the rest.
+
+- **Who it is.** The first app to open the ledger. It holds a lock on the empty file `conversations.lock`; the system lets go of it when the app ends, also after a crash. Only the owner makes a new ledger, takes a migration step or moves a plain ledger: until that is done, others get "in use".
+- **Everybody else reads along.** `refresh` reads only the events after the last one it knows (`WHERE seq > ?`), with the same check of the chain as at the start. When nothing was written it costs one `PRAGMA data_version`.
+- **Taking over.** `take_over_if_free` only when the owner has ended; `take_over` also while it runs. In one `BEGIN IMMEDIATE` transaction the new owner reads what it has not seen, so that it goes on from the real last event, and writes the next number into `ledger_meta` (`owner`). Numbers only grow.
+- **The one before can write nothing more.** Every write compares its own number with the one in the file inside its own `BEGIN IMMEDIATE` transaction, so nothing can come between the look and the write. An app that slept through the take-over gets `NotOwner`, its transaction is undone, and it reads along from then on. The number decides, not the lock: the lock only says whether the owner still runs.
+- **Open turns.** Whoever becomes the owner marks turns that are still open as `interrupted`.
+- Another app may keep the file busy for up to 5 seconds (`busy_timeout`) before a command fails with "in use".
+
+The number is not encrypted or signed. Someone who can write the file can change it, and can then only make an app stop writing; the events and their chain stay protected ([encryption](encryption.md)).
 
 ## Versions
 
@@ -38,4 +51,4 @@ FTS5 over titles and messages: all words must be in one message or title, each a
 
 ## Tests
 
-`cargo test -p ks-code-core`: events with every control character and line end; random use (12 fixed seeds) where the views must equal a full replay; a frozen plain ledger of version 1 (`tests/ledger-v1.sql`, never edited) that has to be moved with everything in it; a failing step that must undo the good one before it; a writer process killed six times in the middle of its writes, with everything it reported as saved still there; a clock that stands still or runs backwards.
+`cargo test -p ks-code-core`: events with every control character and line end; random use (12 fixed seeds) where the views must equal a full replay; a frozen plain ledger of version 1 (`tests/ledger-v1.sql`, never edited) that has to be moved with everything in it; a failing step that must undo the good one before it; a writer process killed six times in the middle of its writes, with everything it reported as saved still there; a clock that stands still or runs backwards; two apps that take the ledger from each other all the time from two threads, where every event that was reported as written is there once and no other.

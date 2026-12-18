@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, AsyncApp, KeyUpEvent, Keystroke, PlatformInput, QuitMode, WindowHandle, WindowingRequest};
-use ks_code_core::ledger::{FILE, Key, LedgerError, Locked};
+use ks_code_core::ledger::{FILE, Key, Locked};
 use ks_utility::selftest::{Config, Report, Sandbox};
 
 use super::*;
@@ -498,7 +498,7 @@ impl Drive {
         check(saved.as_ref() == Some(&now) && (now.width, now.height) == RESIZED, (&saved, &now))?;
         self.passed("restart-window", "one-copy")?;
 
-        check(matches!(Locked::open(&self.folder), Err(LedgerError::InUse)), "a second copy is refused")?;
+        check(matches!(Locked::open(&self.folder), Ok(second) if second.has_owner()), "a second copy is refused")?;
         self.passed("one-copy", "end")
     }
 
