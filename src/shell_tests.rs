@@ -777,3 +777,18 @@ fn a_key_is_shown_as_stars_and_not_copied(cx: &mut TestAppContext) {
     let told = cx.update(|window, cx| field.update(cx, |f, cx| f.text_for_range(0..3, &mut None, window, cx)));
     assert!(told.is_none_or(|t| !t.contains('s')));
 }
+
+#[gpui::test]
+fn a_model_that_cannot_be_saved_is_not_added(cx: &mut TestAppContext) {
+    // A file where the folder should be.
+    let file = std::env::temp_dir().join(format!("ks-code-own-file-{}", std::process::id()));
+    std::fs::write(&file, "").unwrap();
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), Some(file.join("settings.toml")));
+    shell.update(cx, |s, cx| {
+        s.own.model.clone().update(cx, |f, cx| f.set("some-model", cx));
+        s.add_own(cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert!(s.settings.own.is_empty() && s.own.said.is_none() && s.error.is_some() && s.choices(Popup::Model).iter().all(|(name, _)| !name.starts_with("some-model"))));
+    std::fs::remove_file(&file).unwrap();
+}

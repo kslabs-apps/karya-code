@@ -101,13 +101,20 @@ impl Shell {
     }
 
     fn own_added(&mut self, source: Source, key: Option<Secret>, cx: &mut Context<Self>) {
+        self.settings.own.push(source.clone());
+        if !self.save_settings() {
+            // It would be gone after a restart, and its key would stay: it was not added.
+            self.settings.own.pop();
+            if source.key {
+                cx.spawn(async move |_, cx| keys::forget_model_key(&source, cx).await).detach();
+            }
+            return cx.notify();
+        }
         self.own.said = Some(self.language().with("models.added", "model", &source.model));
         for field in [&self.own.model, &self.own.key] {
             field.update(cx, |f, cx| f.set("", cx));
         }
-        self.providers.add(Web::new(source.clone(), key));
-        self.settings.own.push(source);
-        self.save_settings();
+        self.providers.add(Web::new(source, key));
         cx.notify();
     }
 

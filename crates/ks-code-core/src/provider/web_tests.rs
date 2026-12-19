@@ -243,6 +243,57 @@ fn a_stop_ends_the_wait_for_the_server_and_for_a_tool() {
 }
 
 #[test]
+fn a_stop_counts_while_somebody_could_still_reply() {
+    let call = events(&[json!({ "choices": [{ "delta": { "tool_calls": [{ "id": "a", "function": { "name": "look", "arguments": {} } }] }, "finish_reason": "tool_calls" }] })]);
+    let (address, _asked) = server(vec![(200, call)]);
+    let mut answer = web(Kind::OpenAi, &address, false).ask(&question("q")).unwrap();
+    let (_replier, stopper) = (answer.replier(), answer.stopper().unwrap());
+    while !matches!(answer.next().unwrap(), Some(Delta::Uses(_))) {}
+    stopper.stop();
+    let (done, waited) = mpsc::channel();
+    std::thread::spawn(move || done.send(answer.next().is_err()));
+    assert_eq!(waited.recv_timeout(std::time::Duration::from_secs(10)), Ok(true));
+}
+
+#[test]
+fn a_key_is_not_left_where_a_long_message_is_cut() {
+    let long = format!("{}{KEY} and more", "x".repeat(495));
+    let (address, _asked) = server(vec![(400, json!({ "error": { "message": long } }).to_string())]);
+    let said = run(&web(Kind::OpenAi, &address, true), "q").1.unwrap().to_string();
+    assert!(said.contains("xxx") && !said.contains("sk-"), "{said}");
+}
+
+#[test]
+fn a_question_that_curl_cannot_take_is_refused_before() {
+    let (address, asked) = server(vec![(200, String::new())]);
+    let web = web(Kind::OpenAi, &address, false);
+    // Seven signs each on the way.
+    let refused = web.ask(&question(&"क".repeat(MOST_ASKED / 6))).err().unwrap();
+    assert!(refused.to_string().contains("too long") && asked.try_recv().is_err(), "{refused}");
+}
+
+#[test]
+fn too_many_tools_at_once_end_the_answer_and_an_empty_word_does_not() {
+    let calls: Vec<Value> = (0..=MOST_CALLS).map(|n| json!({ "index": n, "id": format!("c{n}"), "function": { "name": "look", "arguments": "{}" } })).collect();
+    let (address, _asked) = server(vec![(200, events(&[json!({ "choices": [{ "delta": { "tool_calls": calls }, "finish_reason": "tool_calls" }] })]))]);
+    assert!(run(&web(Kind::OpenAi, &address, false), "q").1.unwrap().to_string().contains("too many tools"));
+    let piece = |text: &str, end: &str| json!({ "choices": [{ "delta": { "content": text }, "finish_reason": end }] });
+    let (address, _asked) = server(vec![(200, events(&[piece("a", ""), piece("b", "stop")]))]);
+    let (all, wrong) = run(&web(Kind::OpenAi, &address, false), "q");
+    assert_eq!((texts(&all).as_str(), wrong), ("ab", None));
+}
+
+#[test]
+fn an_address_is_saved_as_it_will_be_read_and_a_yes_is_for_one_address() {
+    for typed in ["https://a.org/v1//chat/completions", "https://a.org/v1/messages/models/", "https://a.org/v1//", "https://a.org/models"] {
+        assert!(Source::new("own-1", Kind::OpenAi, typed, "m", "32000", false).unwrap().is_good(), "{typed}");
+    }
+    let known = |address: &str| web(Kind::OpenAi, address, false).provider().known_as();
+    assert_ne!(known("https://a.org/v1"), known("https://b.org/v1"));
+    assert!(!Source::new("own-1", Kind::OpenAi, "http://localhost:11434/v1", "big:120b-Cloud", "32000", false).unwrap().is_here());
+}
+
+#[test]
 fn an_address_is_safe_or_refused() {
     let good = |typed: &str| Source::new("own-1", Kind::OpenAi, typed, "m", "32 000", false).map(|s| (s.address.clone(), s.is_here()));
     assert_eq!(good(" HTTPS://api.example.org/v1/chat/completions/ "), Ok(("https://api.example.org/v1".into(), false)));

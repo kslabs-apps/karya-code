@@ -115,7 +115,7 @@ impl Turn {
     /// asked leaves the computer, and they have not been told for this project.
     pub fn untold<'a>(ledger: &Ledger, providers: &'a Providers, thread: &ThreadId, model: &ModelRef) -> Result<Option<(ProjectId, &'a Provider)>> {
         let (Some(provider), Some(thread)) = (providers.elsewhere(model), ledger.thread(thread)?) else { return Ok(None) };
-        Ok((!ledger.agreed(&thread.project)?.contains(&provider.id)).then_some((thread.project, provider)))
+        Ok((!ledger.agreed(&thread.project)?.contains(&provider.known_as())).then_some((thread.project, provider)))
     }
 
     fn ask(&mut self, ledger: &mut Ledger) -> Result<Next> {

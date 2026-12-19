@@ -118,7 +118,11 @@ pub(crate) async fn keep_model_key(source: &Source, key: &Secret, cx: &AsyncApp)
     write.await.map_err(|e| e.to_string())?;
     match model_key(source, cx).await {
         Some(kept) if kept.reveal() == key.reveal() => Ok(()),
-        _ => Err("the key store did not keep the key".into()),
+        _ => {
+            // Nothing will point to it: it must not stay behind.
+            let _ = forget_model_key(source, cx).await;
+            Err("the key store did not keep the key".into())
+        }
     }
 }
 

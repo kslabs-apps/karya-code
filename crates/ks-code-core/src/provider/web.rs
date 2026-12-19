@@ -8,14 +8,15 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
-use super::program::{Running, Shared, Stopper, stopper_of};
+use super::program::{Running, Shared, Stopper, is_stopped, stopper_of};
 use super::{Adapter, Answer, Delta, Model, Problem, Provider, ProviderError, Replier, Said, Tier};
 use crate::context::Request;
 use crate::ledger::Role;
@@ -25,6 +26,12 @@ use crate::tools::Use;
 const MOST_ROUNDS: usize = 25;
 /// What is kept of an answer that is no stream of events: it says what is wrong.
 const MOST_REST: usize = 64 << 10;
+/// Everything one answer may send, its signs and names included. The longest real ones stay far below.
+const MOST_HEARD: usize = 256 << 20;
+/// The tools of one round.
+const MOST_CALLS: usize = 100;
+/// `curl` takes no line of its settings above 10 MB.
+const MOST_ASKED: usize = 9 << 20;
 /// The line that `curl` writes last.
 const STATUS: &str = "karya-status:";
 /// What every model of this kind has to know besides the app's own words.
@@ -144,7 +151,7 @@ impl Source {
     /// Nothing leaves this computer: its address is here, and it is no name under which a local program
     /// only passes everything on.
     pub fn is_here(&self) -> bool {
-        is_loopback(&self.host()) && !self.model.contains("cloud")
+        is_loopback(&self.host()) && !self.model.to_ascii_lowercase().contains("cloud")
     }
 
     fn url(&self) -> String {
@@ -159,8 +166,9 @@ impl Source {
 /// The address without what is too much at its end, and its host.
 fn check(typed: &str) -> Result<(String, String), Wrong> {
     let mut address = typed.trim().trim_end_matches('/');
-    for end in ["/chat/completions", "/messages", "/models"] {
-        address = address.strip_suffix(end).unwrap_or(address);
+    // Until nothing is left to take away: what is saved has to pass here unchanged.
+    while let Some(less) = ["/", "/chat/completions", "/messages", "/models"].iter().find_map(|end| address.strip_suffix(end)) {
+        address = less;
     }
     if address.len() > 500 || !address.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/[]%".contains(&b)) {
         return Err(Wrong::Address);
@@ -207,7 +215,7 @@ impl Web {
             tools: false,
             tier: Tier::Standard,
         };
-        let provider = Provider::added(&source.id, &host, source.is_here(), model);
+        let provider = Provider::added(&source.id, &host, source.is_here(), &source.address, model);
         Web { provider, source, key }
     }
 }
@@ -247,6 +255,7 @@ impl Adapter for Web {
             replies,
             waits: None,
             rounds: 0,
+            bytes: 0,
             over: false,
         };
         if let (Kind::Anthropic, Some(last)) = (self.source.kind, talk.messages.last_mut()) {
@@ -294,6 +303,8 @@ struct Talk {
     replies: Receiver<(bool, String)>,
     waits: Option<Call>,
     rounds: usize,
+    /// What has arrived in all rounds.
+    bytes: usize,
     over: bool,
 }
 
@@ -351,7 +362,11 @@ impl Talk {
             });
             header(&line);
         }
-        input.push_str(&format!("data-raw = {}\n", quoted(&ascii(&self.body().to_string()))));
+        let body = quoted(&ascii(&self.body().to_string()));
+        if body.len() > MOST_ASKED {
+            return Err(error(Problem::Rejected, "the conversation is too long to be sent in one piece"));
+        }
+        input.push_str(&format!("data-raw = {body}\n"));
         let mut command = Command::new(curl().map_err(|e| error(Problem::NoProgram, e.to_string()))?);
         // No settings file, no other address after the first one, and only the kind of connection that was checked.
         command.args(["--disable", "--silent", "--show-error", "--no-buffer", "--globoff", "--max-redirs", "0", "--connect-timeout", "15"]);
@@ -376,10 +391,12 @@ impl Talk {
             _ => Problem::Rejected,
         };
         // Some say part of the key when they do not take it.
-        let mut detail = if problem == Problem::NotAllowed { String::new() } else { said.chars().take(500).collect() };
+        let mut detail = if problem == Problem::NotAllowed { String::new() } else { said.to_owned() };
+        // First the key, then the length: a key cut in two would not be found.
         if let Some(key) = &self.key {
             detail = detail.replace(key.reveal(), "…");
         }
+        let detail: String = detail.chars().take(500).collect();
         let status = if status == 0 { String::new() } else { format!("HTTP {status} ") };
         error(problem, format!("{status}{detail}").trim())
     }
@@ -481,7 +498,14 @@ impl Answer for Talk {
     fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
         loop {
             if let Some(call) = self.waits.take() {
-                let Ok((good, text)) = self.replies.recv() else { return Err(error(Problem::Unreachable, "stopped")) };
+                let (good, text) = loop {
+                    match self.replies.recv_timeout(Duration::from_millis(100)) {
+                        Ok(said) => break said,
+                        // Stop counts also while whoever could reply is still there.
+                        Err(RecvTimeoutError::Timeout) if !is_stopped(&self.place) => {}
+                        Err(_) => return Err(error(Problem::Unreachable, "stopped")),
+                    }
+                };
                 self.results.push((call.clone(), good, text.clone()));
                 return Ok(Some(Delta::ToolEnded { id: call.id, good, output: text }));
             }
@@ -509,8 +533,15 @@ impl Answer for Talk {
             let Some(line) = running.line().map_err(|e| error(Problem::Broken, e.to_string()))? else {
                 return Err(error(Problem::Unreachable, running.complaint()));
             };
+            self.bytes += line.len();
+            if self.bytes > MOST_HEARD {
+                return Err(error(Problem::Broken, "the answer is too long"));
+            }
             if self.read(&line)? {
                 self.calls = self.heard.calls(self.rounds).into();
+                if self.calls.len() > MOST_CALLS {
+                    return Err(error(Problem::Broken, "the model asked for too many tools at once"));
+                }
                 self.over = self.calls.is_empty();
             }
         }
@@ -601,7 +632,10 @@ impl Heard {
                         };
                         let piece = delta[from].as_str()?;
                         let block = self.blocks.get_mut(said["index"].as_u64()? as usize)?;
-                        block[to] = json!(format!("{}{piece}", block[to].as_str().unwrap_or_default()));
+                        match &mut block[to] {
+                            Value::String(text) => text.push_str(piece),
+                            empty => *empty = json!(piece),
+                        }
                         return (to == "text").then(|| piece.into());
                     }
                     "message_delta" => self.stop(said["delta"]["stop_reason"].as_str(), &["end_turn", "tool_use", "stop_sequence"]),
@@ -629,7 +663,8 @@ impl Heard {
     }
 
     fn stop(&mut self, word: Option<&str>, good: &[&str]) {
-        let Some(word) = word else { return };
+        // Some servers write an empty word where others write nothing.
+        let Some(word) = word.filter(|w| !w.is_empty()) else { return };
         self.ended = true;
         if !good.contains(&word) {
             self.stopped = Some(match word {

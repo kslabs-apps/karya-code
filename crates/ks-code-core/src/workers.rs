@@ -170,7 +170,7 @@ impl Workers {
             return Err("A helper needs a title and a task.".into());
         }
         let word = text(&call.input, "tier");
-        let known = |m: &ModelRef| m.provider == self.parent.provider || providers.elsewhere(m).is_none_or(|p| self.agreed.contains(&p.id));
+        let known = |m: &ModelRef| m.provider == self.parent.provider || providers.elsewhere(m).is_none_or(|p| self.agreed.contains(&p.known_as()));
         let all: Vec<(ModelRef, &Model)> = providers.models().filter(|(m, _)| known(m)).collect();
         let found = if word == "review" {
             let other = all.iter().find(|(m, _)| m.provider != self.parent.provider).or(all.iter().find(|(m, _)| *m != self.parent));
@@ -430,6 +430,12 @@ impl Job {
                         replier.reply(&ask, if allowed { Reply::Allow } else { Reply::Deny });
                     }
                 }
+                // A helper is offered none of the app's tools. A server may still ask for one, and would wait.
+                Some(Delta::Uses(call)) => {
+                    if let Some(replier) = &replier {
+                        replier.result(&call.id, false, "There is no such tool here.");
+                    }
+                }
                 Some(_) => {}
                 None => return Ok(text),
             }
@@ -603,6 +609,18 @@ mod tests {
 
     fn call(name: &str, input: Value) -> Use {
         Use { id: "u".into(), name: name.into(), input }
+    }
+
+    #[test]
+    fn a_helper_that_asks_for_a_tool_it_has_not_goes_on() {
+        let place = Place::new("uninvited");
+        let (mut w, p) = workers(&place);
+        assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "t", "task": "/uninvited", "tier": "fast" })), &p, None), Wants::Said(true, _)));
+        let end = Instant::now() + Duration::from_secs(10);
+        while w.all().iter().any(|h| h.state == HelperState::Running) {
+            assert!(Instant::now() < end, "it waits for a reply that nobody gives");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

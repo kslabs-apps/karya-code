@@ -19,6 +19,9 @@ pub struct Provider {
     /// Nothing that it is given leaves this computer. Without a word about it, it does.
     #[serde(default)]
     pub on_this_computer: bool,
+    /// Where it is, when the person said so themselves.
+    #[serde(skip)]
+    pub address: Option<String>,
     pub models: Vec<Model>,
 }
 
@@ -56,8 +59,14 @@ impl Provider {
     }
 
     /// The one model of an address that the person added.
-    pub(super) fn added(id: &str, name: &str, on_this_computer: bool, model: Model) -> Provider {
-        Provider { format: FORMAT, id: id.into(), name: name.into(), on_this_computer, models: vec![model] }
+    pub(super) fn added(id: &str, name: &str, on_this_computer: bool, address: &str, model: Model) -> Provider {
+        Provider { format: FORMAT, id: id.into(), name: name.into(), on_this_computer, address: Some(address.into()), models: vec![model] }
+    }
+
+    /// What the person agrees to when they let a project's work go there. An address belongs to it: the settings
+    /// are a file, and a yes for one address is none for another.
+    pub fn known_as(&self) -> String {
+        self.address.as_ref().map_or_else(|| self.id.clone(), |address| format!("{} {address}", self.id))
     }
 
     fn check(&self) -> Result<(), String> {

@@ -55,6 +55,10 @@ pub(super) struct Slot {
     stopped: bool,
 }
 
+pub(super) fn is_stopped(place: &Shared) -> bool {
+    place.lock().unwrap_or_else(PoisonError::into_inner).stopped
+}
+
 /// Ends the program and everything it started, at the latest when it is dropped. Nothing happens when the
 /// program has ended by itself.
 pub struct Stopper(Shared);

@@ -415,7 +415,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         if !self.may_write()? {
             return Ok(false);
         }
-        let untold = Turn::untold(&self.ledger, &self.providers, thread, model)?.map(|(project, p)| (project, p.id.clone(), p.name.clone()));
+        let untold = Turn::untold(&self.ledger, &self.providers, thread, model)?.map(|(project, p)| (project, p.known_as(), p.name.clone()));
         if let Some((project, id, name)) = untold {
             self.say(&format!("\n{}", self.l.with("leaves.text", "provider", &name)))?;
             if !self.person {

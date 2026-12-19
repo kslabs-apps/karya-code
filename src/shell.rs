@@ -574,7 +574,7 @@ impl Shell {
             cx.notify();
             return false;
         }
-        let untold = Turn::untold(&self.ledger, &self.providers, &thread, model).map(|u| u.map(|(project, p)| (project, (p.id.clone(), p.name.clone()))));
+        let untold = Turn::untold(&self.ledger, &self.providers, &thread, model).map(|u| u.map(|(project, p)| (project, (p.known_as(), p.name.clone()))));
         match self.ok(untold) {
             None => return false,
             Some(Some((project, provider))) => {
@@ -811,11 +811,14 @@ impl Shell {
         self.save_settings();
     }
 
-    fn save_settings(&mut self) {
-        let Some(path) = &self.settings_path else { return };
-        if let Err(e) = self.settings.save(path) {
+    /// Whether they are saved; what went wrong is shown.
+    fn save_settings(&mut self) -> bool {
+        let Some(path) = &self.settings_path else { return true };
+        let saved = self.settings.save(path);
+        if let Err(e) = &saved {
             self.error = Some(self.language().with("error.settings", "reason", &e.to_string()));
         }
+        saved.is_ok()
     }
 
     // ---- Focus, popups, settings ----

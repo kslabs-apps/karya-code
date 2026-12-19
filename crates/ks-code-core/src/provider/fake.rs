@@ -106,6 +106,10 @@ impl Adapter for Fake {
                 pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Change, what, detail: "written by a helper\n".into(), files: false }));
                 write = Some(file);
             }
+        } else if question.starts_with("/uninvited") {
+            // A server may ask for a tool that it was not offered.
+            pieces.push_back(Delta::Uses(Use { id: "t0".into(), name: "spawn_worker".into(), input: serde_json::Value::Null }));
+            words(&mut pieces, "It went on.");
         } else if question.starts_with("/long") {
             for n in 1..=200 {
                 words(&mut pieces, &format!("Line {n} of a long test answer.\n"));
