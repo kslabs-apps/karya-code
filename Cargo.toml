@@ -37,7 +37,7 @@ ks-code-core = { path = "crates/ks-code-core" }
 # Only what is said between the app and the log helper, which is a program of its own.
 ks-code-logs = { path = "crates/ks-code-logs" }
 # First-party shared helpers (KS-Suite), pinned to a tag: atomic file writing and the theme choice.
-ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.32.1", features = ["signed-update"] }
+ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.33.0", features = ["signed-update"] }
 serde = { version = "1", features = ["derive"] }
 # Wipes the ledger's key from memory.
 zeroize = "1.9"
