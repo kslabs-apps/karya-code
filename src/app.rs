@@ -92,7 +92,7 @@ fn open(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App)
             Ok(ledger) => open_window(at.as_ref(), Some(folder.clone()), showing, cx, move |window, cx| {
                 {
                     let updater = Updater::of_this_build(&folder);
-                    Shell::new(ledger, Providers::of_this_build(), updater, settings, Some(folder.join("settings.toml")), system, window, cx)
+                    Shell::new(ledger, Providers::of_this_build(&folder), updater, settings, Some(folder.join("settings.toml")), system, window, cx)
                 }
             }),
             Err((key, reason)) => open_window(at.as_ref(), Some(folder), showing, cx, move |window, cx| Trouble::new(language, key, &reason, window, cx)),

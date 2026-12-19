@@ -10,9 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::{Value, json};
 
 use super::program::{self, Running, Stopper};
-use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, plainly};
-use crate::context::{Part, Request};
-use crate::ledger::Role;
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, as_text, plainly};
+use crate::context::Request;
 
 /// What it may use in a project's folder when it only reads.
 const READING: &str = "Read,Glob,Grep";
@@ -58,29 +57,6 @@ impl Adapter for Claude {
         let running = Running::start(&mut command, input, asks).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asked: Arc::default() }))
     }
-}
-
-/// The conversation as one text. The program takes only what a person says, so who said what is written down.
-fn as_text(request: &Request) -> String {
-    let text = |parts: &[Part]| {
-        let part = |p: &Part| match p {
-            Part::Text(t) => t.clone(),
-            Part::ToolCall { name, input, .. } => format!("[Tool call: {name} {input}]"),
-            Part::ToolResult { output, .. } => format!("[Tool result: {output}]"),
-        };
-        parts.iter().map(part).collect::<Vec<_>>().join("\n\n")
-    };
-    let Some((last, before)) = request.messages.split_last() else { return String::new() };
-    if before.is_empty() {
-        return text(&last.parts);
-    }
-    let mut out = String::from("The conversation so far, for information:\n\n");
-    for message in before {
-        let who = if message.role == Role::User { "Person" } else { "You" };
-        out.push_str(&format!("{who}:\n{}\n\n", text(&message.parts)));
-    }
-    out.push_str(&format!("The person's message to answer now:\n\n{}", text(&last.parts)));
-    out
 }
 
 struct Reading {
@@ -281,8 +257,8 @@ fn problem(word: &str, detail: &str) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::Message;
-    use crate::ledger::ModelRef;
+    use crate::context::{Message, Part};
+    use crate::ledger::{ModelRef, Role};
 
     fn read(lines: &[Value]) -> (Vec<Delta>, Result<bool, ProviderError>) {
         let (mut script, mut out) = (Script::default(), VecDeque::new());

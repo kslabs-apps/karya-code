@@ -5,16 +5,19 @@ mod claude;
 mod description;
 #[cfg(any(test, feature = "fake-provider"))]
 mod fake;
+#[cfg_attr(not(feature = "gemini"), allow(dead_code))]
+mod gemini;
 mod program;
 
 use std::fmt;
 use std::sync::Arc;
 
-use crate::context::Request;
-use crate::ledger::ModelRef;
+use crate::context::{Part, Request};
+use crate::ledger::{ModelRef, Role};
 
 pub use claude::Claude;
 pub use description::{Model, Provider};
+pub use gemini::Gemini;
 pub use program::Stopper;
 #[cfg(any(test, feature = "fake-provider"))]
 pub use fake::Fake;
@@ -64,6 +67,29 @@ impl Replier {
     }
 }
 
+/// The conversation as one text. The program takes only what a person says, so who said what is written down.
+fn as_text(request: &Request) -> String {
+    let text = |parts: &[Part]| {
+        let part = |p: &Part| match p {
+            Part::Text(t) => t.clone(),
+            Part::ToolCall { name, input, .. } => format!("[Tool call: {name} {input}]"),
+            Part::ToolResult { output, .. } => format!("[Tool result: {output}]"),
+        };
+        parts.iter().map(part).collect::<Vec<_>>().join("\n\n")
+    };
+    let Some((last, before)) = request.messages.split_last() else { return String::new() };
+    if before.is_empty() {
+        return text(&last.parts);
+    }
+    let mut out = String::from("The conversation so far, for information:\n\n");
+    for message in before {
+        let who = if message.role == Role::User { "Person" } else { "You" };
+        out.push_str(&format!("{who}:\n{}\n\n", text(&message.parts)));
+    }
+    out.push_str(&format!("The person's message to answer now:\n\n{}", text(&last.parts)));
+    out
+}
+
 /// A text of a model for the eyes of a person who decides by it: signs that are invisible or turn the
 /// order of the others around are written out.
 pub fn plainly(text: &str) -> String {
@@ -106,6 +132,8 @@ pub enum Problem {
     Broken,
     /// The provider's own program is not on this computer.
     NoProgram,
+    /// It is there, but too old for this app.
+    OldProgram,
     /// The person is not signed in to the provider's own program.
     SignedOut,
 }
@@ -127,6 +155,7 @@ impl Problem {
             Problem::Rejected => "rejected",
             Problem::Broken => "broken",
             Problem::NoProgram => "no-program",
+            Problem::OldProgram => "old-program",
             Problem::SignedOut => "signed-out",
         }
     }
@@ -170,12 +199,17 @@ impl Providers {
         Providers(adapters)
     }
 
-    /// What this build has. The test provider comes first in the builds that have it.
-    pub fn of_this_build() -> Providers {
+    /// What this build has. The test provider comes first in the builds that have it. `folder` is the app's
+    /// own data folder, for what an engine keeps apart from the person's own use of it.
+    pub fn of_this_build(folder: &std::path::Path) -> Providers {
+        #[cfg(not(feature = "gemini"))]
+        let _ = folder;
         Providers::new(vec![
             #[cfg(feature = "fake-provider")]
             Arc::new(Fake::new(std::time::Duration::from_millis(25))),
             Arc::new(Claude::installed()),
+            #[cfg(feature = "gemini")]
+            Arc::new(Gemini::installed(folder.join("antigravity"))),
         ])
     }
 
@@ -201,9 +235,10 @@ mod tests {
 
     #[test]
     fn a_build_has_the_test_provider_only_with_its_feature() {
-        let all = Providers::of_this_build();
+        let all = Providers::of_this_build(std::path::Path::new("/nowhere"));
         assert_eq!(all.models().any(|(m, _)| m.provider == "fake"), cfg!(feature = "fake-provider"));
         assert!(all.models().any(|(m, _)| m.provider == "claude"));
+        assert_eq!(all.models().any(|(m, _)| m.provider == "gemini"), cfg!(feature = "gemini"));
     }
 
     #[test]

@@ -40,6 +40,16 @@ Code: `provider/claude.rs`, and `provider/program.rs` for any provider's own pro
 
 Tested with programs of our own that stand for it, and with what version 2.1.332 really says when it is signed out. The questions and replies were tested with the real program and a server on the same computer that plays the model (`the_real_program_asks_before_it_changes_something`). **Not tested: a real answer**, because the program on the test Mac was signed out on 2026-12-19.
 
+## Gemini, through Antigravity
+
+Code: `provider/gemini.rs`. The person installs Google's Antigravity program (`agy`, 1.5.1 or newer) and signs in to it themselves. The app starts `agy acp --process-per-session` and speaks the [Agent Client Protocol](https://agentclientprotocol.com/protocol/initialization), version 1.
+
+- **Only in DEV builds** (feature `gemini`) until it has been tried with the real program. So far only programs of our own have stood for it.
+- **Asks before it changes something.** In Quick and Build the app sets the program's mode to `default`, in Plan and Review to `plan`. In those two every question of the program is refused without asking the person. Only `allow_once` and `reject_once` are ever chosen: the program would remember the others.
+- **Does nothing for the program.** It is told that the app reads, writes and runs nothing for it; a request to do so is refused.
+- **Its own profile**, `antigravity` in the app's data folder, by `GEMINI_HOME`. This is so that a setting like "always proceed" of the person's own profile does not count here. **To prove with the real program:** its public documentation does not name this variable. If the program ignores it, Gemini must not change files in a release.
+- Errors: code `-32000` is "signed out"; an older program has its own sentence.
+
 ## Rules for every real provider
 
 1. **Keys** live only in the macOS login keychain or Windows' DPAPI. Never in the ledger, the settings, a description, an environment variable the app writes, a log, an error detail or a crash message. The type that holds one has no `Debug` or `Display` and is not given to the context compiler.

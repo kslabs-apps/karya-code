@@ -1,0 +1,12 @@
+# The person's own Antigravity program (specs/providers.md, "Gemini"). One entry: the model that is set in that
+# program. Its documentation names models but not how much they take, so the app keeps to 200,000 tokens.
+format = 1
+id = "gemini"
+name = "Antigravity"
+
+[[models]]
+id = "default"
+name = "Gemini"
+context_window = 200000
+max_output = 32000
+tools = true
