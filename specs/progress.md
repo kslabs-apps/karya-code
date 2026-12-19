@@ -35,7 +35,7 @@
 - **2026-12-19, on the Windows test laptop:** a release program cross-built on the Mac (shaders compiled on the laptop, `GPUI_SHADERS_DIR`) passed all 18 steps of the self-test in 3 of 3 runs, the check of the real Credential Manager, and the `karya` command with an encrypted ledger.
 
 - **2026-12-19, models of one's own** ([providers](providers.md#models-of-ones-own)): an address and a key, three ways of speaking, Settings in both languages. The release DEV programs pass the self-test 3 of 3 on the Mac and on the Windows test laptop, and a model's key is kept, given back for its own address only, and removed in the real Keychain and Credential Manager.
-- **2026-12-19, Codex** ([providers](providers.md#codex)): the adapter, with a profile of its own, only in DEV builds. Tested with programs of our own that follow the published types. The app now checks every file of a change that it allows for a helper, not only the first.
+- **2026-12-19, Codex** ([providers](providers.md#codex)): the adapter, with a profile of its own, only in DEV builds. Tested with programs of our own that follow the published types. The app now checks every file of a change that it allows for a helper, not only the first. A separate review found 9 points; the ones that could be settled without the real program are fixed, the rest is under "To prove" in providers. Round of `8b2ce10`: Mac 3 of 3 and the Keychain, Windows test laptop 3 of 3, Credential Manager and 12 commands; a question to Codex is not sent before the person agreed.
 
 **Not verified yet:** a real answer from Claude (the program on the test Mac was signed out); The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
 
