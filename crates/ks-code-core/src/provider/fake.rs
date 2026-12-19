@@ -87,7 +87,7 @@ impl Adapter for Fake {
             words(&mut pieces, "I will run a test command.");
             if request.may_change {
                 pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "Bash".into(), input: "{\"command\": \"cargo test\"}".into() });
-                pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Command, what: "cargo test".into(), detail: String::new(), files: false }));
+                pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Command, what: "cargo test".into(), also: Vec::new(), detail: String::new(), files: false }));
             }
         } else if !uses.is_empty() {
             words(&mut pieces, "I will ask for help.");
@@ -103,7 +103,7 @@ impl Adapter for Fake {
                 let file = folder.join("helper.txt");
                 let what = file.to_string_lossy().into_owned();
                 pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "Write".into(), input: "{}".into() });
-                pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Change, what, detail: "written by a helper\n".into(), files: false }));
+                pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Change, what, also: Vec::new(), detail: "written by a helper\n".into(), files: false }));
                 write = Some(file);
             }
         } else if question.starts_with("/uninvited") {

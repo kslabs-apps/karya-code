@@ -81,11 +81,11 @@ impl Language {
 
     /// Why there is no whole answer. `detail` is what the ledger has: a word, and the reason behind a colon.
     pub fn failure(self, detail: &str) -> SharedString {
-        let word = detail.split_once(':').map_or(detail, |(word, _)| word);
+        let (word, why) = detail.split_once(':').unwrap_or((detail, ""));
         let key = format!("problem.{}", word.replace('-', "_"));
         let reason = self.t(&key);
         // A word of a newer version has no text here: what was written down is shown.
-        format!("{} {}", self.t("turn.failed"), if reason.as_ref() == key { detail } else { reason.as_ref() }).into()
+        format!("{} {}", self.t("turn.failed"), if reason.as_ref() == key { detail.into() } else { reason.replace("{command}", why.trim()) }).into()
     }
 
     /// What the person is asked to decide.
@@ -144,6 +144,14 @@ mod tests {
 
     fn both() -> [(&'static Table, Language); 2] {
         [Language::English, Language::Hindi].map(|l| (table(l), l))
+    }
+
+    #[test]
+    fn a_profile_without_a_sign_in_shows_the_command_whole() {
+        for l in [Language::English, Language::Hindi] {
+            let said = l.failure("signed-out-here: CODEX_HOME='/a: b' codex login");
+            assert!(said.ends_with("\nCODEX_HOME='/a: b' codex login") && !said.contains('{'), "{said}");
+        }
     }
 
     #[test]

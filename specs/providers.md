@@ -7,7 +7,7 @@ tags: [providers, adapters, security, keys, network]
 
 # Providers
 
-**Two ways to a real model:** a company's own program that the person installed and signed in to (Claude; Gemini in DEV builds), and models that the person adds with an address and, where needed, a key. The first kind keeps its sign-in to itself; for the second the app sends the requests. The test provider is only in tests and DEV builds.
+**Two ways to a real model:** a company's own program that the person installed and signed in to (Claude; Codex and Gemini in DEV builds), and models that the person adds with an address and, where needed, a key. The first kind keeps its sign-in to itself; for the second the app sends the requests. The test provider is only in tests and DEV builds.
 
 ## Description
 
@@ -20,8 +20,9 @@ A TOML file compiled into the app (`crates/ks-code-core/providers/`): `format`, 
 - `Turn` (`turn.rs`) writes what arrives to the ledger and says what to ask next. Tool calls are written down as "not run": no tool is run in this version.
 - A provider's own program runs its tools itself: `ToolStarted` and `ToolEnded` are written down with the result. A call that never ended is written down as failed when the turn ends.
 - `Answer::stopper` ends an answer from another thread. Stop and closing the window drop it, so a program that is silent ends at once too.
+- `Ask::also` names the other files of a change. Whoever allows a change for the person, as the app does for helpers, checks every file.
 - `Delta::Asks` is a question of that program to the person, and `Answer::replier` takes the reply. Nothing is read meanwhile: the window waits for the person, not a thread.
-- Errors have one of seven words (`Problem`), for which the app has sentences in both languages, and a detail for a person.
+- Errors have one of nine words (`Problem`), for which the app has sentences in both languages, and a detail for a person.
 
 ## The test provider
 
@@ -39,6 +40,19 @@ Code: `provider/claude.rs`, and `provider/program.rs` for any provider's own pro
 - **Says what is wrong:** not installed, signed out, limit reached and refused each have a sentence.
 
 Tested with programs of our own that stand for it, and with what version 2.1.332 really says when it is signed out. The questions and replies were tested with the real program and a server on the same computer that plays the model (`the_real_program_asks_before_it_changes_something`). **Not tested: a real answer**, because the program on the test Mac was signed out on 2026-12-19.
+
+## Codex
+
+Code: `provider/codex.rs`, tests `provider/codex_tests.rs`. The person installs OpenAI's Codex and signs in to it themselves. The app starts `codex app-server` and speaks its [protocol](https://developers.openai.com/codex/app-server): JSON, one message per line. The field names are those of the [published types](https://github.com/openai/codex/tree/rust-v0.179.0/codex-rs/app-server-protocol/schema/typescript/v2) of version 0.179.0.
+
+- **Only in DEV builds** (feature `codex`) until it has been tried with the real program. So far only programs of our own have stood for it.
+- **Its own profile**, `codex` in the app's data folder, by `CODEX_HOME`. In the person's own profile, a command that they once allowed for good runs without a question and outside the sandbox, and `app-server` has no switch against that. The price is one sign-in for this profile: the app shows the command (`CODEX_HOME='…' codex login`) and the person runs it. The app writes the profile's settings before each start (`providers/codex-profile.toml`): no other tools, hooks, plugins, skills, memories, web search, analytics or history. It never opens the sign-in beside them, which Codex keeps in the Keychain or Credential Manager where it can.
+- **Asks before it changes something.** The sandbox is `read-only` without a network. In Quick and Build what does not fit in is asked (`on-request`), in Plan and Review it is refused (`never`). `approvalsReviewer` is `user`: otherwise another model may decide. The app reads in the program's answer that it keeps these limits, and asks nothing when it does not.
+- **A yes is for one time.** `acceptForSession` and the rules that the program offers to remember are never chosen. Refused without asking the person: a change whose files are not known, writing into a program that already runs, the network, more rights, and whatever this version of the app does not know.
+- **The app's own tools** are its `dynamicTools`. These, and a thread without a folder (`environments: []`), are parts of the protocol that OpenAI calls experimental.
+- **Keeps nothing** (`ephemeral`), as with Claude.
+- **Found** as Claude is, also as the program inside the npm package, since npm itself only puts a script in the folder.
+- **To prove with the real program:** that the settings above do what they say; that Stop also ends a command that is running; how Windows behaves with and without Codex's own sandbox. **A known limit:** commands that only read run without a question, and can read outside the project's folder.
 
 ## Gemini, through Antigravity
 

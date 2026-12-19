@@ -248,7 +248,7 @@ fn ask(said: &Value) -> Ask {
         _ => (AskKind::Other, name, input.to_string()),
     };
     let files = kind == AskKind::Change && all_files(request).is_some();
-    Ask { id: word(&said["request_id"]), call: word(&request["tool_use_id"]), kind, what: plainly(&what), detail: plainly(&detail), files }
+    Ask { id: word(&said["request_id"]), call: word(&request["tool_use_id"]), kind, what: plainly(&what), also: Vec::new(), detail: plainly(&detail), files }
 }
 
 /// The program's own offer to take further changes of files in the folder as allowed.

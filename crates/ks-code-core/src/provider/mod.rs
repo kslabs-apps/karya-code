@@ -2,6 +2,8 @@
 //! See `specs/providers.md`, also for the rules a real one has to keep (keys, network).
 
 mod claude;
+#[cfg_attr(not(feature = "codex"), allow(dead_code))]
+mod codex;
 mod description;
 #[cfg(any(test, feature = "fake-provider"))]
 mod fake;
@@ -19,6 +21,7 @@ use crate::tools::Use;
 use crate::workers::Helpers;
 
 pub use claude::Claude;
+pub use codex::Codex;
 pub use description::{Model, Provider, Tier};
 pub use gemini::Gemini;
 pub use web::{Kind, PRESETS, Secret, Source, Web, Wrong};
@@ -36,6 +39,8 @@ pub struct Ask {
     pub kind: AskKind,
     /// The command, the file, or the tool's name.
     pub what: String,
+    /// The other files of the same change. Who allows it for a person checks each.
+    pub also: Vec<String>,
     /// What is written to the file, or the whole input of another tool.
     pub detail: String,
     /// Whether [`Reply::AllowFiles`] is possible.
@@ -160,6 +165,8 @@ pub enum Problem {
     OldProgram,
     /// The person is not signed in to the provider's own program.
     SignedOut,
+    /// The same for the profile that the program has for this app. The detail is the command that signs in.
+    SignedOutHere,
 }
 
 /// `detail` is for a person who looks for the cause. It must never hold a key or a header.
@@ -181,6 +188,7 @@ impl Problem {
             Problem::NoProgram => "no-program",
             Problem::OldProgram => "old-program",
             Problem::SignedOut => "signed-out",
+            Problem::SignedOutHere => "signed-out-here",
         }
     }
 }
@@ -257,12 +265,14 @@ impl Providers {
     /// What this build has. The test provider comes first in the builds that have it. `folder` is the app's
     /// own data folder, for what an engine keeps apart from the person's own use of it.
     pub fn of_this_build(folder: &std::path::Path) -> Providers {
-        #[cfg(not(feature = "gemini"))]
+        #[cfg(not(any(feature = "codex", feature = "gemini")))]
         let _ = folder;
         Providers::new(vec![
             #[cfg(feature = "fake-provider")]
             Arc::new(Fake::new(std::time::Duration::from_millis(25))),
             Arc::new(Claude::installed()),
+            #[cfg(feature = "codex")]
+            Arc::new(Codex::installed(folder.join("codex"))),
             #[cfg(feature = "gemini")]
             Arc::new(Gemini::installed(folder.join("antigravity"))),
         ])
@@ -305,6 +315,7 @@ mod tests {
         let all = Providers::of_this_build(std::path::Path::new("/nowhere"));
         assert_eq!(all.models().any(|(m, _)| m.provider == "fake"), cfg!(feature = "fake-provider"));
         assert!(all.models().any(|(m, _)| m.provider == "claude"));
+        assert_eq!(all.models().any(|(m, _)| m.provider == "codex"), cfg!(feature = "codex"));
         assert_eq!(all.models().any(|(m, _)| m.provider == "gemini"), cfg!(feature = "gemini"));
     }
 

@@ -126,7 +126,7 @@ impl Workers {
         if call.name == WAIT.name {
             return self.wait(call, replier);
         }
-        let ask = |kind, what: String, detail: String| Wants::Person(Box::new(Ask { id: format!("own:{}", call.id), call: String::new(), kind, what, detail, files: false }));
+        let ask = |kind, what: String, detail: String| Wants::Person(Box::new(Ask { id: format!("own:{}", call.id), call: String::new(), kind, what, also: Vec::new(), detail, files: false }));
         if call.name == APPLY.name {
             return match self.change(call) {
                 Err(reason) => Wants::Said(false, reason),
@@ -443,18 +443,22 @@ impl Job {
     }
 }
 
-/// Whether it asks to change a file of its own copy, also when a link in the project leads elsewhere.
+/// Whether it asks to change only files of its own copy, also when a link in the project leads elsewhere.
 fn is_change_in(copy: &Path, ask: &Ask) -> bool {
-    let (file, Ok(copy)) = (Path::new(&ask.what), copy.canonicalize()) else { return false };
+    let Ok(copy) = copy.canonicalize() else { return false };
+    ask.kind == AskKind::Change && std::iter::once(&ask.what).chain(&ask.also).all(|f| is_in(&copy, Path::new(f)))
+}
+
+fn is_in(copy: &Path, file: &Path) -> bool {
     let file = copy.join(file);
-    if ask.kind != AskKind::Change || file.components().any(|c| matches!(c, std::path::Component::ParentDir) || c.as_os_str().eq_ignore_ascii_case(".git")) {
+    if file.components().any(|c| matches!(c, std::path::Component::ParentDir) || c.as_os_str().eq_ignore_ascii_case(".git")) {
         return false;
     }
     // A file that is a link leads to where it points, also when nothing is there yet.
     if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
         return false;
     }
-    file.ancestors().skip(1).find(|f| f.exists()).and_then(|f| f.canonicalize().ok()).is_some_and(|f| f.starts_with(&copy))
+    file.ancestors().skip(1).find(|f| f.exists()).and_then(|f| f.canonicalize().ok()).is_some_and(|f| f.starts_with(copy))
 }
 
 fn shortened(report: String) -> String {
@@ -661,10 +665,12 @@ mod tests {
     fn only_files_of_the_copy_may_be_changed() {
         let place = Place::new("inside");
         let copy = place.project();
-        let ask = |kind, what: &Path| Ask { id: String::new(), call: String::new(), kind, what: what.to_string_lossy().into(), detail: String::new(), files: true };
+        let ask = |kind, what: &Path| Ask { id: String::new(), call: String::new(), kind, what: what.to_string_lossy().into(), also: Vec::new(), detail: String::new(), files: true };
         let may = |what: &Path| is_change_in(&copy, &ask(AskKind::Change, what));
         assert!(may(&copy.join("a.txt")) && may(&copy.join("new/deep/b.txt")) && may(Path::new("a.txt")));
         assert!(!is_change_in(&copy, &ask(AskKind::Command, Path::new("a.txt"))));
+        let both = |other: &str| is_change_in(&copy, &Ask { also: vec![other.into()], ..ask(AskKind::Change, Path::new("a.txt")) });
+        assert!(both("new.txt") && !both("../b.txt") && !both("/etc/b.txt"), "every file of a change counts");
         for bad in [place.0.join("x"), copy.join("../x"), copy.join(".git/config"), copy.join(".GIT/config"), PathBuf::from("/etc/hosts")] {
             assert!(!may(&bad), "{bad:?}");
         }

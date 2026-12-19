@@ -1,0 +1,32 @@
+# Written by Karya Code each time it starts Codex: changes made here are lost. Codex reads this only for
+# Karya Code; your own settings in ~/.codex stay as they are and do not count here.
+cli_auth_credentials_store = "auto"
+approval_policy = "on-request"
+approvals_reviewer = "user"
+sandbox_mode = "read-only"
+web_search = "disabled"
+project_doc_max_bytes = 0
+check_for_update_on_startup = false
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[history]
+persistence = "none"
+
+[skills]
+include_instructions = false
+
+[skills.bundled]
+enabled = false
+
+[features]
+apps = false
+hooks = false
+image_generation = false
+memories = false
+multi_agent = false
+plugins = false

@@ -22,5 +22,7 @@ zeroize = "1.9"
 default = []
 # A provider that answers by itself, for tests and DEV builds. A production build never turns it on.
 fake-provider = []
+# Codex through the person's own program. Not in a release before it was tried with the real one.
+codex = []
 # Gemini through the person's Antigravity program. Not in a release before it was tried with the real one.
 gemini = []

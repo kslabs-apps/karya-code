@@ -269,7 +269,8 @@ impl Talk {
             (AskKind::Other, title.to_owned(), whole())
         };
         let id = number.to_string();
-        let ask = Ask { id: id.clone(), call: call.to_owned(), kind, what: plainly(&what), detail: plainly(&detail), files: false };
+        let also = diffs.iter().skip(1).map(|d| d["path"].as_str().unwrap_or("?").to_owned()).collect();
+        let ask = Ask { id: id.clone(), call: call.to_owned(), kind, what: plainly(&what), also, detail: plainly(&detail), files: false };
         self.questions.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (number.clone(), params["options"].clone()));
         self.ready.push_back(Delta::Asks(ask));
     }
@@ -376,7 +377,7 @@ cat > /dev/null"#;
         let stand = Stand::new("asks", "1.5.1", MODE, EDITS);
         let (pieces, end) = stand.run(true, Reply::Allow);
         assert_eq!(end, Ok(()));
-        let ask = Ask { id: "\"q\"".into(), call: "t".into(), kind: AskKind::Change, what: "/p/a.txt".into(), detail: "- one\n+ two\n".into(), files: false };
+        let ask = Ask { id: "\"q\"".into(), call: "t".into(), kind: AskKind::Change, what: "/p/a.txt".into(), also: Vec::new(), detail: "- one\n+ two\n".into(), files: false };
         assert_eq!(
             pieces,
             [

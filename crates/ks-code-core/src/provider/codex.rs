@@ -1,0 +1,462 @@
+//! Codex through the person's own, unmodified program (`specs/providers.md`, "Codex"), spoken to with its
+//! `app-server`: one JSON message per line. The app sees no password or sign-in token.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde_json::{Value, json};
+
+use super::program::{self, Running, Stopper};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
+use crate::context::Request;
+use crate::tools::{Tool, Use};
+
+/// The settings of the app's own profile.
+const SETTINGS: &str = include_str!("../../providers/codex-profile.toml");
+
+pub struct Codex {
+    provider: Provider,
+    /// The program's own profile for this app. In the person's profile, commands that they once allowed for
+    /// good would run here without a question, and their tools and hooks would start.
+    profile: PathBuf,
+    /// Only in tests.
+    program: Option<PathBuf>,
+}
+
+impl Codex {
+    pub fn installed(profile: PathBuf) -> Codex {
+        Codex { provider: Provider::parse(include_str!("../../providers/codex.toml")).expect("a description that is part of the app"), profile, program: None }
+    }
+
+    /// The profile as this version of the app wants it, whatever was written there since.
+    fn prepare(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(self.profile.join("empty"))?;
+        let settings = self.profile.join("config.toml");
+        if std::fs::read(&settings).is_ok_and(|there| there == SETTINGS.as_bytes()) {
+            return Ok(());
+        }
+        // Whole or not at all: another answer may be starting the program right now.
+        let new = self.profile.join(format!("config-{}.new", std::process::id()));
+        std::fs::write(&new, SETTINGS)?;
+        std::fs::rename(&new, &settings)
+    }
+}
+
+fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
+    ProviderError { problem, detail: detail.into() }
+}
+
+/// The program itself. npm puts a script in front of it, which needs Node.js and, on Windows, a shell.
+fn find() -> Option<PathBuf> {
+    let found = program::find("codex", &[".local/bin", "AppData/Local/Programs/OpenAI/Codex/bin"]).map(|p| p.canonicalize().unwrap_or(p));
+    match found {
+        Some(script) if script.extension().is_some_and(|e| e == "js") => in_package(script.parent()?.parent()?),
+        Some(program) => Some(program),
+        None if cfg!(windows) => {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            std::env::split_paths(&path).filter(|f| f.is_absolute()).find_map(|f| in_package(&f.join("node_modules/@openai/codex")))
+        }
+        None => None,
+    }
+}
+
+/// Where the npm package `@openai/codex` has the program: in a package of its own for each system, which npm
+/// puts inside or beside it.
+fn in_package(package: &Path) -> Option<PathBuf> {
+    let (system, kind) = if cfg!(windows) { ("win32", "pc-windows-msvc") } else { ("darwin", "apple-darwin") };
+    let file = format!("codex{}", std::env::consts::EXE_SUFFIX);
+    [("arm64", "aarch64"), ("x64", "x86_64")].into_iter().find_map(|(name, arch)| {
+        let own = format!("codex-{system}-{name}");
+        let inside = format!("vendor/{arch}-{kind}/bin");
+        [package.join("node_modules/@openai").join(&own), package.with_file_name(&own), package.to_path_buf()]
+            .into_iter()
+            .map(|p| p.join(&inside).join(&file))
+            .find(|p| p.is_file())
+    })
+}
+
+/// What the person runs once in a terminal, so that the app's profile is signed in.
+fn sign_in(profile: &Path) -> String {
+    let profile = profile.to_string_lossy();
+    if cfg!(windows) {
+        format!("$env:CODEX_HOME='{}'; codex login", profile.replace('\'', "''"))
+    } else {
+        format!("CODEX_HOME='{}' codex login", profile.replace('\'', r"'\''"))
+    }
+}
+
+impl Adapter for Codex {
+    fn provider(&self) -> &Provider {
+        &self.provider
+    }
+
+    fn takes_tools(&self) -> bool {
+        true
+    }
+
+    fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        let program = self.program.clone().or_else(find).ok_or_else(|| error(Problem::NoProgram, "codex"))?;
+        self.prepare().map_err(|e| error(Problem::NoProgram, e.to_string()))?;
+        let folder = request.folder.clone().unwrap_or_else(|| self.profile.join("empty"));
+        let mut command = Command::new(program);
+        command.arg("app-server").env("CODEX_HOME", &self.profile).current_dir(&folder);
+        let running = Running::start(&mut command, String::new(), true).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
+        let input = running.input().ok_or_else(|| error(Problem::Broken, "no input"))?;
+        let asks = request.may_change && request.folder.is_some();
+        let mut begin = json!({
+            "model": request.model.model,
+            "cwd": folder,
+            // Reading runs by itself; what changes something is kept from it until the person says yes.
+            "approvalPolicy": if asks { "on-request" } else { "never" },
+            "approvalsReviewer": "user",
+            "sandbox": "read-only",
+            "ephemeral": true,
+            "baseInstructions": request.system,
+            "dynamicTools": request.tools.iter().map(|t| described(t)).collect::<Vec<_>>(),
+        });
+        if request.folder.is_none() {
+            // Nowhere to read, and no commands.
+            begin["environments"] = json!([]);
+        }
+        Ok(Box::new(Talk {
+            running,
+            input,
+            begin: Some((begin, as_text(request))),
+            asks,
+            folder,
+            sign_in: sign_in(&self.profile),
+            thread: String::new(),
+            asked: 0,
+            ready: VecDeque::new(),
+            changes: HashMap::new(),
+            open: HashSet::new(),
+            wrote: None,
+            told: HashSet::new(),
+            waiting: Waiting::default(),
+            over: false,
+        }))
+    }
+}
+
+fn described(tool: &Tool) -> Value {
+    json!({ "type": "function", "name": tool.name, "description": tool.about, "inputSchema": serde_json::from_str::<Value>(tool.input).unwrap_or_default() })
+}
+
+/// The numbers of the program's requests that wait for the person or for one of the app's tools.
+type Waiting = Arc<Mutex<HashMap<String, Value>>>;
+
+struct Talk {
+    running: Running,
+    input: Sender<String>,
+    /// How the thread starts, and the text of the question, until it is asked.
+    begin: Option<(Value, String)>,
+    /// Whether the person is asked. Otherwise nothing is allowed.
+    asks: bool,
+    folder: PathBuf,
+    sign_in: String,
+    thread: String,
+    /// The number of the app's last request.
+    asked: u64,
+    ready: VecDeque<Delta>,
+    /// What each open change would do.
+    changes: HashMap<String, Value>,
+    open: HashSet<String>,
+    /// The message that wrote last, until a tool starts.
+    wrote: Option<String>,
+    /// The messages that came in pieces: each comes once more as a whole.
+    told: HashSet<String>,
+    waiting: Waiting,
+    over: bool,
+}
+
+impl Answer for Talk {
+    fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+        if let Some((begin, text)) = self.begin.take() {
+            self.start(begin, &text)?;
+        }
+        loop {
+            if let Some(piece) = self.ready.pop_front() {
+                return Ok(Some(piece));
+            }
+            if self.over {
+                return Ok(None);
+            }
+            self.read()?;
+        }
+    }
+
+    fn stopper(&self) -> Option<Stopper> {
+        Some(self.running.stopper())
+    }
+
+    fn replier(&self) -> Option<Replier> {
+        let (input, waiting) = (self.input.clone(), self.waiting.clone());
+        Some(Replier::new(move |said| {
+            let (id, result) = match said {
+                // Only ever this one time: the program would remember the others.
+                Said::Reply(ask, reply) => (ask.id.as_str(), decision(reply != Reply::Deny)),
+                Said::Result { id, good, text } => (id, json!({ "contentItems": [{ "type": "inputText", "text": text }], "success": good })),
+            };
+            let number = waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+            if let Some(number) = number {
+                // When the program has ended, the answer says so.
+                let _ = input.send(answer(&number, result));
+            }
+        }))
+    }
+}
+
+fn decision(allow: bool) -> Value {
+    json!({ "decision": if allow { "accept" } else { "decline" } })
+}
+
+fn answer(number: &Value, result: Value) -> String {
+    format!("{}\n", json!({ "id": number, "result": result }))
+}
+
+impl Talk {
+    fn start(&mut self, begin: Value, text: &str) -> Result<(), ProviderError> {
+        let client = json!({ "name": "karya_code", "title": "Karya Code", "version": env!("CARGO_PKG_VERSION") });
+        // The app's tools and the thread without a folder are experimental parts of the protocol.
+        self.call("initialize", json!({ "clientInfo": client, "capabilities": { "experimentalApi": true, "requestAttestation": false } }))?;
+        self.send(&json!({ "method": "initialized" }))?;
+        let account = self.call("account/read", json!({ "refreshToken": false }))?;
+        if account["account"].is_null() && account["requiresOpenaiAuth"] != false {
+            return Err(self.signed_out());
+        }
+        let wanted = begin["approvalPolicy"].clone();
+        let thread = self.call("thread/start", begin)?;
+        // An older program does not know who decides and would let a model do it; a computer's administrator
+        // may have set other limits. Nothing is asked then.
+        if thread["approvalsReviewer"].is_null() {
+            return Err(error(Problem::OldProgram, "no approvalsReviewer"));
+        }
+        let limits = &thread["sandbox"];
+        if thread["approvalsReviewer"] != "user" || thread["approvalPolicy"] != wanted || limits["type"] != "readOnly" || limits["networkAccess"] == true {
+            return Err(error(Problem::Rejected, "the program does not keep the limits of this app"));
+        }
+        self.thread = thread["thread"]["id"].as_str().ok_or_else(|| error(Problem::Broken, "no thread"))?.to_owned();
+        let params = json!({ "threadId": self.thread, "input": [{ "type": "text", "text": text, "text_elements": [] }] });
+        self.request("turn/start", params)
+    }
+
+    fn signed_out(&self) -> ProviderError {
+        error(Problem::SignedOutHere, &self.sign_in)
+    }
+
+    fn send(&mut self, message: &Value) -> Result<(), ProviderError> {
+        self.input.send(format!("{message}\n")).map_err(|_| self.ended())
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<(), ProviderError> {
+        self.asked += 1;
+        self.send(&json!({ "id": self.asked, "method": method, "params": params }))
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, ProviderError> {
+        self.request(method, params)?;
+        loop {
+            if let Some(result) = self.read()? {
+                return Ok(result);
+            }
+        }
+    }
+
+    fn ended(&mut self) -> ProviderError {
+        let complaint = self.running.complaint();
+        error(Problem::Broken, if complaint.is_empty() { "the program ended without an answer".into() } else { complaint })
+    }
+
+    /// Reads one line; the result of the app's last request when it is that.
+    fn read(&mut self) -> Result<Option<Value>, ProviderError> {
+        let line = self.running.line().map_err(|e| error(Problem::Broken, e.to_string()))?;
+        let Some(line) = line else { return Err(self.ended()) };
+        let Ok(mut said) = serde_json::from_str::<Value>(&line) else { return Ok(None) };
+        let Some(method) = said["method"].as_str().map(str::to_owned) else {
+            return match said["id"] == self.asked {
+                false => Ok(None),
+                true if said["error"].is_object() => Err(error(Problem::Rejected, said["error"]["message"].as_str().unwrap_or_default())),
+                true => Ok(Some(said["result"].take())),
+            };
+        };
+        let (number, params) = (said["id"].take(), said["params"].take());
+        // Another thread would be a helper of the program, and it has none here.
+        let ours = !self.thread.is_empty() && params["threadId"] == self.thread;
+        if !number.is_null() {
+            self.asked_by_program(&method, &number, &params, ours);
+        } else if ours {
+            self.news(&method, &params)?;
+        }
+        Ok(None)
+    }
+
+    fn news(&mut self, method: &str, params: &Value) -> Result<(), ProviderError> {
+        let item = &params["item"];
+        let id = || item["id"].as_str().or(params["itemId"].as_str()).unwrap_or_default().to_owned();
+        match method {
+            "item/agentMessage/delta" => self.text(id(), params["delta"].as_str().unwrap_or_default()),
+            "item/fileChange/patchUpdated" => {
+                self.changes.insert(id(), params["changes"].clone());
+            }
+            "item/started" => self.started(id(), item),
+            "item/completed" if item["type"] == "agentMessage" => {
+                if !self.told.contains(&id()) {
+                    self.text(id(), item["text"].as_str().unwrap_or_default());
+                }
+            }
+            "item/completed" => {
+                self.started(id(), item);
+                self.completed(id(), item);
+            }
+            "serverRequest/resolved" => {
+                let id = params["requestId"].to_string();
+                if self.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&id).is_some() {
+                    self.ready.push_back(Delta::AskGone(id));
+                }
+            }
+            "turn/completed" => match params["turn"]["status"].as_str() {
+                Some("completed") => self.over = true,
+                Some("failed") => return Err(self.problem(&params["turn"]["error"])),
+                other => return Err(error(Problem::Rejected, other.unwrap_or("no status"))),
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn text(&mut self, id: String, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        // Another message after the last one, with no tool between them, starts a new paragraph.
+        if self.wrote.as_ref().is_some_and(|last| *last != id) {
+            self.ready.push_back(Delta::Text("\n\n".into()));
+        }
+        self.told.insert(id.clone());
+        self.wrote = Some(id);
+        self.ready.push_back(Delta::Text(text.into()));
+    }
+
+    fn started(&mut self, id: String, item: &Value) {
+        let (name, input) = match item["type"].as_str() {
+            Some("commandExecution") => ("command".to_owned(), json!({ "command": item["command"], "cwd": item["cwd"] })),
+            Some("fileChange") => {
+                self.changes.insert(id.clone(), item["changes"].clone());
+                ("edit".to_owned(), json!({ "changes": item["changes"] }))
+            }
+            Some("dynamicToolCall") => (item["tool"].as_str().unwrap_or("tool").to_owned(), item["arguments"].clone()),
+            Some("mcpToolCall") => (format!("{} {}", item["server"].as_str().unwrap_or("?"), item["tool"].as_str().unwrap_or("?")), item["arguments"].clone()),
+            Some("webSearch") => ("web_search".to_owned(), json!({ "query": item["query"] })),
+            _ => return,
+        };
+        if self.open.insert(id.clone()) {
+            self.wrote = None;
+            self.ready.push_back(Delta::ToolStarted { id, name, input: input.to_string() });
+        }
+    }
+
+    fn completed(&mut self, id: String, item: &Value) {
+        if !self.open.remove(&id) {
+            return;
+        }
+        self.changes.remove(&id);
+        let output = match item["type"].as_str() {
+            Some("commandExecution") => item["aggregatedOutput"].as_str().unwrap_or_default().to_owned(),
+            Some("dynamicToolCall") => item["contentItems"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"),
+            Some("mcpToolCall") => if item["error"].is_null() { &item["result"] } else { &item["error"] }.to_string(),
+            _ => String::new(),
+        };
+        let good = !matches!(item["status"].as_str(), Some("failed" | "declined")) && item["success"] != false;
+        self.ready.push_back(Delta::ToolEnded { id, good, output });
+    }
+
+    /// The program wants something of the app. Whatever is not known here is refused.
+    fn asked_by_program(&mut self, method: &str, number: &Value, params: &Value, ours: bool) {
+        let id = number.to_string();
+        let call = params["itemId"].as_str().unwrap_or_default().to_owned();
+        let piece = match method {
+            "item/tool/call" if ours => {
+                let name = params["tool"].as_str().unwrap_or_default().to_owned();
+                Some(Delta::Uses(Use { id: id.clone(), name, input: params["arguments"].clone() }))
+            }
+            "item/commandExecution/requestApproval" if ours && self.asks => self.command(params).map(|(what, detail)| ask(id.clone(), call, AskKind::Command, &what, Vec::new(), &detail)),
+            "item/fileChange/requestApproval" if ours && self.asks && params["grantRoot"].is_null() => {
+                self.changes.get(&call).and_then(change).map(|(what, also, detail)| ask(id.clone(), call, AskKind::Change, &what, also, &detail))
+            }
+            _ => None,
+        };
+        if let Some(piece) = piece {
+            self.waiting.lock().unwrap_or_else(PoisonError::into_inner).insert(id, number.clone());
+            self.ready.push_back(piece);
+            return;
+        }
+        let refused = match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => answer(number, decision(false)),
+            "item/permissions/requestApproval" => answer(number, json!({ "permissions": {}, "scope": "turn" })),
+            "mcpServer/elicitation/request" => answer(number, json!({ "action": "decline", "content": null, "_meta": null })),
+            _ => format!("{}\n", json!({ "id": number, "error": { "code": -32601, "message": "Method not found" } })),
+        };
+        let _ = self.input.send(refused);
+    }
+
+    /// A command as it will run, and where, unless that is the project's folder. None when it is something
+    /// else that the program wants, such as writing into a program that already runs, or the network alone.
+    fn command(&self, params: &Value) -> Option<(String, String)> {
+        let command = params["command"].as_str().filter(|c| !c.trim().is_empty())?;
+        if !matches!(params["kind"].as_str(), None | Some("command")) || !params["networkApprovalContext"].is_null() {
+            return None;
+        }
+        let place = params["cwd"].as_str().filter(|c| Path::new(c) != self.folder).map(|c| format!("cwd: {c}"));
+        Some((command.to_owned(), place.unwrap_or_default()))
+    }
+
+    fn problem(&self, said: &Value) -> ProviderError {
+        let (why, detail) = (&said["codexErrorInfo"], said["message"].as_str().unwrap_or_default());
+        // Some have the number of the provider's answer inside.
+        let number = why.as_object().and_then(|o| o.values().next()).and_then(|v| v["httpStatusCode"].as_u64());
+        let problem = match (why.as_str(), number) {
+            (Some("unauthorized"), _) | (_, Some(401)) => return self.signed_out(),
+            (Some("usageLimitExceeded" | "rateLimitExceeded" | "sessionBudgetExceeded"), _) | (_, Some(429)) => Problem::LimitReached,
+            (Some(word), _) if word.ends_with("SpendLimitExceeded") => Problem::LimitReached,
+            (Some("serverOverloaded" | "internalServerError"), _) => Problem::Unreachable,
+            (None, _) if why.is_object() => Problem::Unreachable,
+            _ => Problem::Rejected,
+        };
+        error(problem, detail)
+    }
+}
+
+fn ask(id: String, call: String, kind: AskKind, what: &str, also: Vec<String>, detail: &str) -> Delta {
+    Delta::Asks(Ask { id, call, kind, what: plainly(what), also, detail: plainly(detail), files: false })
+}
+
+/// The first file, the others, and what happens to each. None when that is not known: nobody can allow it then.
+fn change(changes: &Value) -> Option<(String, Vec<String>, String)> {
+    let changes = changes.as_array().filter(|c| !c.is_empty())?;
+    let (mut files, mut detail) = (Vec::new(), String::new());
+    for one in changes {
+        let (path, kind, diff) = (one["path"].as_str()?, &one["kind"], one["diff"].as_str()?);
+        let moved = kind["move_path"].as_str();
+        let (sign, note) = match kind["type"].as_str()? {
+            "add" => ("+ ", String::new()),
+            "delete" => ("- ", " (deleted)".to_owned()),
+            "update" => ("", moved.map(|to| format!(" -> {to}")).unwrap_or_default()),
+            _ => return None,
+        };
+        if changes.len() > 1 || !note.is_empty() {
+            detail.push_str(&format!("{path}{note}\n"));
+        }
+        diff.lines().for_each(|l| detail.push_str(&format!("{sign}{l}\n")));
+        files.push(path.to_owned());
+        files.extend(moved.map(str::to_owned));
+    }
+    let what = files.remove(0);
+    Some((what, files, detail))
+}
+
+#[cfg(all(test, unix))]
+#[path = "codex_tests.rs"]
+mod tests;
