@@ -42,8 +42,12 @@ fn an_app_that_ends_without_doing_anything_is_a_failure() {
 #[test]
 fn gpuis_resize_is_not_used_on_windows() {
     let mut calls = 0;
-    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
-        let path = file.unwrap().path();
+    let mut paths = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+    while let Some(path) = paths.pop() {
+        if path.is_dir() {
+            paths.extend(std::fs::read_dir(path).unwrap().map(|f| f.unwrap().path()));
+            continue;
+        }
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         for (i, _) in lines.iter().enumerate().filter(|(_, l)| l.contains("window.resize(")) {
