@@ -261,8 +261,6 @@ jobs:
       ks-utility: ${{ needs.version.outputs.ks-utility }}
       # Checked in the build jobs themselves, so publish starts no Mac and no Windows runner.
       verified: ${{ needs.mac.outputs.verified }}${{ needs.windows.outputs.verified }}
-      # Windows is a beta until the owner has tested the app by hand on a real PC.
-      beta-platforms: "windows"
       signing: "macOS: signed with the suite's own certificate, not by Apple. Windows: not signed."
       files: >-
         ${{ needs.version.outputs.platform != 'windows' && format('{0}-macos-arm64.dmg', needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version)) || '' }}
