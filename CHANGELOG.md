@@ -10,9 +10,12 @@ The first version, for macOS (Apple silicon) and Windows.
 
 - **Projects and threads:** open a folder as a project, keep several threads in it, search them all, and branch a thread from any message. A thread can go on with another model at any time.
 - **Claude with your own plan:** through the Claude Code program that you install and sign in to yourself. It reads the project, and changes files and runs commands only as you allow: ask first (as it starts), allow file changes, or allow everything, for one thread and until the app closes.
+- **Gemini with your own plan:** through Google's Antigravity program (`agy` 1.6.1 or newer) that you install and sign in to yourself. It asks before each change and each command, like Claude.
 - **Models of your own:** on your computer (Ollama, LM Studio, llama.cpp) or with your own key (NVIDIA Cloud, OpenAI, Anthropic, Google, OpenRouter, DeepSeek, GLM, Qwen). They read the project's files and answer; they do not change files.
-- **Plan → Spec → Build → Review:** let a model write a plan, turn it into a spec that can be tested, and lock it. Karya Code saves the locked spec in your project as `specs/<name>.md`, never over another file. The build keeps to it, and another model reviews the work against it with one click. You can also approve a plan and build it at once.
-- **Helpers:** a model can give parts of the work to up to three others, each in its own copy of the project. You decide what comes in.
+- **Plan → Spec → Build → Review:** let a model write a plan, turn it into a spec that can be tested, and lock it. Karya Code saves the locked spec in your project as `specs/<name>.md`, never over another file. The build keeps to it, and another model reviews the work against it with one click. When the spec changes later, **Update spec** shows what changes in that file before it is written, and the build keeps the file up to date with the work. You can also approve a plan and build it at once.
+- **Helpers:** a model can give parts of the work to several others at once, each in its own copy of the project: 5, or 3, 8 or 12 as you choose in Settings. You decide what comes in.
+- **Files:** the project's files beside your chats, with a preview, a button that puts a file's path into your question, and the git branch with the number of changed files. It works with any git host.
+- **Your connectors, off until you turn them on:** a switch for each provider lets models use the MCP servers and connectors that you set up in its own program. You are asked before every call.
 - **In the terminal too:** the `karya` command goes on with the same threads, and `karya://` links open them.
 - **Log helper:** an extension that puts debug logs on the right line, and lists, comments and removes them.
 - **Your conversations are encrypted** on your computer. The one key is in the Keychain or the Credential Manager; without it they cannot be read, so back it up with your user account.
