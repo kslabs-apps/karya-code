@@ -37,7 +37,9 @@ On macOS, for both variants: the app and the disk image are made, signed ad hoc 
 
 On GitHub's Windows computer (2026-12-17): the suite rules, all tests and clippy of both variants, and the release build of the DEV program. A second run opened a real window on a usable graphics adapter and passed the self-test up to `languages`; it stopped at `window-resized` because of CD-003, so nothing after that has run.
 
-**Never run:** the release and bump workflows, WiX on `installer.wxs`, the installation on Windows, the certificate signing, and the start check of the production app (it would have taken the focus of the Mac it was made on).
+On the Windows test laptop (2026-12-19): DEV installers made with WiX 3.14.1 from a program cross-built on the Mac, with the same `installer.wxs`. Installing, the Start menu, `karya-dev` by name, a link with the app closed and open, the upgrade to a newer version, the refusal of an older one and uninstalling all work; the chats stay and the `PATH` is as before ([progress](progress.md)). When another installation is running, Windows Installer answers 1618 and changes nothing: try again later.
+
+**Never run:** the release and bump workflows, `make-msi.sh` with the program the Microsoft tools make, the certificate signing, and the start check of the production app (it would have taken the focus of the Mac it was made on).
 
 ## The window on Windows
 
