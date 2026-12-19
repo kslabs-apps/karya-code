@@ -30,6 +30,8 @@ Code: `src/selftest.rs`. The first process only watches. It starts the same prog
 
 **The real key store is never touched.** The first part makes a key and hands it to the watching process, which gives it to the next parts through their environment. What that leaves open is in [encryption](encryption.md).
 
+The real store has a check of its own, for a person's own computer and never for CI: `KS_CODE_KEY_STORE_CHECK=1` on the same DEV build. One process makes a key and a ledger in a temporary folder, a second one reads both, removes the key and sees that it is gone. It opens no window and prints `KEY_STORE PASS`.
+
 Keys go through the app's key bindings and the system's text input. Between the parts the saved window place has to stay exactly the same: a window that grows by its title bar with every start fails here.
 
 ## No focus

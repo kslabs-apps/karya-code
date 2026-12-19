@@ -1,6 +1,6 @@
 //! Saved conversations are encrypted, seen from outside: only the public interface and the files.
 
-use ks_code_core::ledger::{Key, Ledger, LedgerError, Locked, ModelRef, TurnOutcome};
+use ks_code_core::ledger::{Key, Ledger, LedgerError, Locked, Mode, ModelRef, TurnOutcome};
 
 // issue: CD-001
 #[test]
@@ -20,7 +20,7 @@ fn saved_conversations_cannot_be_read_without_the_key() {
     let project = ledger.add_project(texts[2], Some(texts[3])).unwrap();
     let thread = ledger.start_thread(&project, None).unwrap();
     let model = ModelRef::new("provider", "model");
-    let turn = ledger.begin_turn(&thread, texts[0], &model).unwrap();
+    let turn = ledger.begin_turn(&thread, texts[0], &model, Mode::Quick).unwrap();
     ledger.end_turn(&thread, &turn, &model, texts[1], TurnOutcome::Done, "").unwrap();
     assert!(!readable(), "while it is open");
     drop(ledger);

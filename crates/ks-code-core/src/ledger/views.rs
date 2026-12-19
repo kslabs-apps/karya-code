@@ -8,7 +8,7 @@ use super::event::*;
 use super::seal::{End, Place, Seal};
 use super::{LedgerError, schema, search};
 
-const TABLES: &[&str] = &["search", "turns", "model_switches", "tool_calls", "messages", "threads", "projects"];
+const TABLES: &[&str] = &["search", "specs", "turns", "model_switches", "tool_calls", "messages", "threads", "projects"];
 
 const CREATE: &str = "
 CREATE TABLE projects (
@@ -40,10 +40,14 @@ CREATE TABLE model_switches (
 CREATE INDEX model_switches_by_thread ON model_switches(thread, seq);
 CREATE TABLE turns (
     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, thread TEXT NOT NULL REFERENCES threads(id),
-    provider TEXT NOT NULL, model TEXT NOT NULL, outcome TEXT, detail TEXT, ended_seq INTEGER
+    provider TEXT NOT NULL, model TEXT NOT NULL, outcome TEXT, detail TEXT, ended_seq INTEGER, mode TEXT NOT NULL
 ) STRICT;
 CREATE INDEX turns_by_thread ON turns(thread, seq);
 CREATE UNIQUE INDEX one_open_turn ON turns(thread) WHERE outcome IS NULL;
+CREATE TABLE specs (
+    seq INTEGER PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id), text TEXT NOT NULL
+) STRICT;
+CREATE INDEX specs_by_thread ON specs(thread, seq);
 CREATE VIRTUAL TABLE search USING fts5(
     body, thread UNINDEXED, tokenize = \"unicode61 categories 'L* N* Co Mn Mc'\"
 );";
@@ -213,13 +217,17 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
                 "no such open tool call",
             )
         }
-        Event::TurnStarted { thread, turn, model } => {
+        Event::TurnStarted { thread, turn, model, mode } => {
             touch(tx, seq, thread)?;
             insert(
                 tx,
-                "INSERT INTO turns VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL)",
-                params![seq, turn.0, thread.0, model.provider, model.model],
+                "INSERT INTO turns VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6)",
+                params![seq, turn.0, thread.0, model.provider, model.model, mode.word()],
             )
+        }
+        Event::SpecFrozen { thread, text } => {
+            touch(tx, seq, thread)?;
+            insert(tx, "INSERT INTO specs VALUES (?1, ?2, ?3)", params![seq, thread.0, text])
         }
         Event::TurnEnded { thread, turn, outcome, detail } => {
             touch(tx, seq, thread)?;
@@ -273,6 +281,7 @@ fn entry_in_lineage(conn: &Connection, thread: &ThreadId, seq: Seq) -> Result<bo
                 "SELECT EXISTS (SELECT 1 FROM messages WHERE seq = ?1 AND thread = ?2)
                      OR EXISTS (SELECT 1 FROM tool_calls WHERE seq = ?1 AND thread = ?2)
                      OR EXISTS (SELECT 1 FROM model_switches WHERE seq = ?1 AND thread = ?2)
+                     OR EXISTS (SELECT 1 FROM specs WHERE seq = ?1 AND thread = ?2)
                      OR EXISTS (SELECT 1 FROM turns WHERE ended_seq = ?1 AND thread = ?2)",
             )?
             .query_row(params![seq, part.thread.0], |r| r.get(0))?;

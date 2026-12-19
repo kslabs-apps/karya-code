@@ -20,6 +20,7 @@ A TOML file compiled into the app (`crates/ks-code-core/providers/`): `format`, 
 - `Turn` (`turn.rs`) writes what arrives to the ledger and says what to ask next. Tool calls are written down as "not run": no tool is run in this version.
 - A provider's own program runs its tools itself: `ToolStarted` and `ToolEnded` are written down with the result. A call that never ended is written down as failed when the turn ends.
 - `Answer::stopper` ends an answer from another thread. Stop and closing the window drop it, so a program that is silent ends at once too.
+- `Delta::Asks` is a question of that program to the person, and `Answer::replier` takes the reply. Nothing is read meanwhile: the window waits for the person, not a thread.
 - Errors have one of seven words (`Problem`), for which the app has sentences in both languages, and a detail for a person.
 
 ## The test provider
@@ -32,12 +33,12 @@ Code: `provider/claude.rs`, and `provider/program.rs` for any provider's own pro
 
 - **Found** by its full path: the absolute folders of `PATH`, `~/.local/bin`, `~/.claude/local`, and on macOS the two Homebrew folders. Only `claude.exe` on Windows, never a `.cmd`. Looked for at every question, so nothing starts with the app.
 - **Started** without a shell in the project's folder, in `--print` mode with JSON lines. The conversation goes through the input; the arguments hold only the app's own words, where other programs could read them.
-- **May only read.** `--restricted`, `--tools Read,Glob,Grep`, `--strict-mcp-config` and `--permission-prompts none`: no command, no change of a file, no MCP server, and no settings or hooks of a project. Without a project folder it has no tools. Building comes with its own approvals later.
+- **Asks before it changes something.** `--restricted`, `--strict-mcp-config` and `--permission-mode manual`: no MCP server, and no settings, hooks or stored permissions of a person or project. In Quick and Build it also has `Edit`, `Write` and `Bash`; the program then sends a `control_request` (`can_use_tool`) before each change, its input stays open, and the person's reply goes back as `control_response` ([ways of working](modes.md)). In Plan and Review it has only `Read`, `Glob` and `Grep` and nobody is asked (`--permission-prompts none`). Without a project folder it has no tools.
 - **Keeps nothing** (`--no-session-persistence`): the ledger is the only place a conversation is saved, so a thread can go on with another model. Each question sends the compiled conversation again.
 - **Ends** with everything it started: its own process group on macOS, `taskkill /T` on Windows. If the app itself is killed, macOS leaves the program to finish its answer; a Windows job object is still to come.
 - **Says what is wrong:** not installed, signed out, limit reached and refused each have a sentence.
 
-Tested with programs of our own that stand for it, and with what version 2.1.332 really says when it is signed out. **Not tested: a real answer**, because the program on the test Mac was signed out on 2026-12-19.
+Tested with programs of our own that stand for it, and with what version 2.1.332 really says when it is signed out. The questions and replies were tested with the real program and a server on the same computer that plays the model (`the_real_program_asks_before_it_changes_something`). **Not tested: a real answer**, because the program on the test Mac was signed out on 2026-12-19.
 
 ## Rules for every real provider
 

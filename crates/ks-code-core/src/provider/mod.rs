@@ -19,6 +19,63 @@ pub use program::Stopper;
 #[cfg(any(test, feature = "fake-provider"))]
 pub use fake::Fake;
 
+/// The provider's own program wants to do something that the person has to allow. It waits for the reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub id: String,
+    /// The call it is about, as in [`Delta::ToolStarted`].
+    pub call: String,
+    pub kind: AskKind,
+    /// The command, the file, or the tool's name.
+    pub what: String,
+    /// What is written to the file, or the whole input of another tool.
+    pub detail: String,
+    /// Whether [`Reply::AllowFiles`] is possible.
+    pub files: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskKind {
+    Command,
+    Change,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reply {
+    Allow,
+    /// This one and every later change of a file in the project's folder, until the turn ends.
+    AllowFiles,
+    Deny,
+}
+
+/// Takes the person's replies to the waiting program. When it is dropped, nobody will reply any more.
+pub struct Replier(Box<ReplyTo>);
+
+type ReplyTo = dyn Fn(&Ask, Reply) + Send;
+
+impl Replier {
+    pub(super) fn new(send: impl Fn(&Ask, Reply) + Send + 'static) -> Replier {
+        Replier(Box::new(send))
+    }
+
+    pub fn reply(&self, ask: &Ask, reply: Reply) {
+        (self.0)(ask, reply);
+    }
+}
+
+/// A text of a model for the eyes of a person who decides by it: signs that are invisible or turn the
+/// order of the others around are written out.
+pub fn plainly(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(c as u32, 0xAD | 0x61C | 0x180E | 0x200B | 0x200E..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xE0000..=0xE007F);
+        if hidden { out.extend(c.escape_unicode()) } else { out.push(c) }
+    }
+    out
+}
+
 /// One piece of an answer, in the order the model gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delta {
@@ -28,6 +85,10 @@ pub enum Delta {
     /// The provider's own program runs a tool itself. `id` is the program's own and names the call in `ToolEnded`.
     ToolStarted { id: String, name: String, input: String },
     ToolEnded { id: String, good: bool, output: String },
+    /// A tool waits for the person.
+    Asks(Ask),
+    /// The program does not wait for the reply to this question any more.
+    AskGone(String),
 }
 
 /// Why a provider gave no answer. The app has a sentence for each in both languages.
@@ -85,6 +146,10 @@ pub trait Answer: Send {
     fn next(&mut self) -> Result<Option<Delta>, ProviderError>;
     /// What ends the answer from another thread while `next` waits. None: `next` never waits long.
     fn stopper(&self) -> Option<Stopper> {
+        None
+    }
+    /// What takes replies to [`Delta::Asks`] while `next` waits.
+    fn replier(&self) -> Option<Replier> {
         None
     }
 }

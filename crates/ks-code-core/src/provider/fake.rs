@@ -1,13 +1,15 @@
 //! The test provider: it answers by itself, always the same to the same request, and says what it was
 //! given, so a test or a person can see what reached the model.
 //!
-//! The question may start with `/tool` (call a tool first), `/fail` (stop with an error in the
+//! The question may start with `/tool` (call a tool first), `/ask` (ask the person first, as
+//! a provider's own program does), `/fail` (stop with an error in the
 //! middle) or `/long` (a long answer, to stop it by hand).
 
 use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use super::{Adapter, Answer, Delta, Problem, Provider, ProviderError};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply};
 use crate::context::{Part, Request};
 use crate::text::contains_devanagari;
 
@@ -45,6 +47,12 @@ impl Adapter for Fake {
         } else if question.starts_with("/tool") {
             words(&mut pieces, "I will call a test tool.");
             pieces.push_back(Delta::ToolCall { name: "test_tool".into(), input: "{\"path\": \"README.md\"}".into() });
+        } else if question.starts_with("/ask") {
+            words(&mut pieces, "I will run a test command.");
+            if request.may_change {
+                pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "Bash".into(), input: "{\"command\": \"cargo test\"}".into() });
+                pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Command, what: "cargo test".into(), detail: String::new(), files: false }));
+            }
         } else if question.starts_with("/long") {
             for n in 1..=200 {
                 words(&mut pieces, &format!("Line {n} of a long test answer.\n"));
@@ -57,7 +65,8 @@ impl Adapter for Fake {
         } else {
             words(&mut pieces, &format!("This is a test answer. I was given {count} messages of this thread. You asked:\n{question}"));
         }
-        Ok(Box::new(FakeAnswer { pieces, fails, pace: self.pace }))
+        let (send, replies) = channel();
+        Ok(Box::new(FakeAnswer { pieces, fails, pace: self.pace, send: Some(send), replies, waits: false }))
     }
 }
 
@@ -70,6 +79,10 @@ struct FakeAnswer {
     pieces: VecDeque<Delta>,
     fails: bool,
     pace: Duration,
+    send: Option<Sender<Reply>>,
+    replies: Receiver<Reply>,
+    /// The last piece was a question to the person.
+    waits: bool,
 }
 
 impl Answer for FakeAnswer {
@@ -77,9 +90,26 @@ impl Answer for FakeAnswer {
         if !self.pace.is_zero() {
             std::thread::sleep(self.pace);
         }
+        if std::mem::take(&mut self.waits) {
+            self.send = None;
+            // Nobody replies any more when the turn was stopped.
+            let allowed = self.replies.recv().is_ok_and(|r| r != Reply::Deny);
+            self.pieces.push_back(Delta::ToolEnded { id: "t1".into(), good: allowed, output: if allowed { "ok" } else { "not allowed" }.into() });
+            words(&mut self.pieces, if allowed { "The test command ran." } else { "I went on without the test command." });
+        }
         match self.pieces.pop_front() {
             None if self.fails => Err(ProviderError { problem: Problem::Unreachable, detail: "test failure".into() }),
-            piece => Ok(piece),
+            piece => {
+                self.waits = matches!(piece, Some(Delta::Asks(_)));
+                Ok(piece)
+            }
         }
+    }
+
+    fn replier(&self) -> Option<Replier> {
+        let send = self.send.clone()?;
+        Some(Replier::new(move |_, reply| {
+            let _ = send.send(reply);
+        }))
     }
 }

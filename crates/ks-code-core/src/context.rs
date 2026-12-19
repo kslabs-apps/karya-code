@@ -18,6 +18,8 @@ pub struct Request {
     pub messages: Vec<Message>,
     /// The project's folder, for a provider that works in it with its own program.
     pub folder: Option<PathBuf>,
+    /// Whether the model may ask to change files and run commands there. It asks each time.
+    pub may_change: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,9 +128,14 @@ enum Saving {
     LeaveOutTask,
 }
 
-/// Turns the conversation into a request to `model`. `instructions` is the app's own system text.
-pub fn compile(entries: &[Entry], model: &Model, target: &ModelRef, instructions: &str) -> Result<Compiled, CompileError> {
-    let exchanges = exchanges(entries);
+/// Turns the conversation into a request to `model`. `instructions` is the app's own system text. The
+/// approved plan stands before the last question, whole, whatever is left out.
+pub fn compile(entries: &[Entry], model: &Model, target: &ModelRef, instructions: &str, spec: Option<&str>) -> Result<Compiled, CompileError> {
+    let spec = spec.map(|text| format!("[The plan I approved, to keep to:]\n{text}\n[End of the plan.]"));
+    let mut exchanges = exchanges(entries);
+    if let (Some(spec), Some(last)) = (&spec, exchanges.last_mut().filter(|x| !x.questions.is_empty())) {
+        last.questions.insert(0, spec);
+    }
     let last = exchanges.last().ok_or(CompileError::NoQuestion)?;
     if last.questions.is_empty() || !matches!(last.steps.last(), None | Some(Step::Tool { .. })) {
         return Err(CompileError::NoQuestion);
@@ -177,7 +184,8 @@ fn exchanges(entries: &[Entry]) -> Vec<Exchange<'_>> {
                 Step::Tool { name, input, result: result.as_ref().map(|(status, output)| (*status, output.as_str())) }
             }
             Body::TurnEnded { outcome, .. } => Step::Cut(*outcome),
-            Body::ModelSwitched { .. } => continue, // the system text says who wrote what
+            // The system text says who wrote what; the approved plan is given by itself.
+            Body::ModelSwitched { .. } | Body::Spec { .. } => continue,
         };
         match out.last_mut() {
             Some(x) => x.steps.push(step),
@@ -296,7 +304,7 @@ fn render(all: &[Exchange<'_>], savings: &[Saving], tools: bool) -> Compiled {
             }
         }
     }
-    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages, folder: None };
+    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages, folder: None, may_change: false };
     Compiled { request, left_out, shortened }
 }
 

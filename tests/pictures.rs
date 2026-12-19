@@ -9,7 +9,7 @@ use ks_code::settings::Settings;
 use ks_code::shell::updates_view::Updater;
 use ks_code::shell::Shell;
 use ks_code::strings::{Language, LanguageChoice};
-use ks_code_core::ledger::{Ledger, ModelRef, ToolStatus, TurnOutcome};
+use ks_code_core::ledger::{Ledger, Mode, ModelRef, ToolStatus, TurnOutcome};
 use ks_code_core::provider::Providers;
 use ks_code_core::provider::Fake;
 use ks_utility::theme::ThemeMode;
@@ -23,15 +23,15 @@ fn filled() -> (Ledger, String) {
     let other = l.add_project("website", Some("/work/website")).unwrap();
     for (project, question) in [(&folder, "Why does the build stop?"), (&folder, "ऐप की भाषा कैसे बदलें और सेटिंग्स कहां रखें?"), (&other, "Make the first page load faster on a slow connection")] {
         let t = l.start_thread(project, None).unwrap();
-        let turn = l.begin_turn(&t, question, &model).unwrap();
+        let turn = l.begin_turn(&t, question, &model, Mode::Quick).unwrap();
         l.end_turn(&t, &turn, &model, "Yes.", TurnOutcome::Done, "").unwrap();
     }
     let t = l.start_thread(&folder, None).unwrap();
-    let turn = l.begin_turn(&t, "बिल्ड स्क्रिप्ट ठीक करें", &model).unwrap();
+    let turn = l.begin_turn(&t, "बिल्ड स्क्रिप्ट ठीक करें", &model, Mode::Quick).unwrap();
     let call = l.call_tool(&t, &model, "I will look at the file first.", "read_file", "{\"path\": \"build.sh\"}").unwrap();
     l.finish_tool(&t, &call, ToolStatus::NotRun, "This version does not run tools.").unwrap();
     l.end_turn(&t, &turn, &model, ANSWER, TurnOutcome::Done, "").unwrap();
-    let turn = l.begin_turn(&t, "And on Windows?", &model).unwrap();
+    let turn = l.begin_turn(&t, "And on Windows?", &model, Mode::Quick).unwrap();
     l.end_turn(&t, &turn, &model, "On Windows the", TurnOutcome::Failed, "unreachable: no route").unwrap();
     (l, t.0)
 }
@@ -46,6 +46,10 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("en-dark-model", Language::English, ThemeMode::Dark, (1080., 720.), "tab enter"),
         ("en-dark-update", Language::English, ThemeMode::Dark, (1080., 720.), "update"),
         ("hi-light-update-small", Language::Hindi, ThemeMode::Light, (560., 420.), "update"),
+        ("en-light-ask", Language::English, ThemeMode::Light, (1080., 720.), "ask"),
+        ("hi-dark-ask-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "ask"),
+        ("hi-light-plan", Language::Hindi, ThemeMode::Light, (1080., 720.), "plan"),
+        ("en-dark-mode", Language::English, ThemeMode::Dark, (1080., 720.), "tab tab enter"),
         ("en-light-settings", Language::English, ThemeMode::Light, (1080., 900.), "cmd-,"),
         ("hi-light-settings", Language::Hindi, ThemeMode::Light, (1080., 720.), "cmd-, tab"),
         ("en-dark-first", Language::English, ThemeMode::Dark, (1080., 720.), "first"),
@@ -54,6 +58,12 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(()), gpui_platform::current_headless_renderer);
         cx.update(ks_code::app::bind_keys);
         let (ledger, thread) = if keys == "first" { (Ledger::in_memory().unwrap(), None) } else { let (l, t) = filled(); (l, Some(t)) };
+        let mut ledger = ledger;
+        if keys == "plan" {
+            let (t, model) = (ks_code_core::ledger::ThreadId(thread.clone().unwrap()), ModelRef::new("fake", "wide"));
+            let turn = ledger.begin_turn(&t, "Make a plan", &model, Mode::Plan).unwrap();
+            ledger.end_turn(&t, &turn, &model, "Goal: the build runs on both systems.\n\n1. build.sh: stop at the first fault.\n2. build.ps1: the same for Windows.\n\nCheck: both scripts end with code 0.", TurnOutcome::Done, "").unwrap();
+        }
         let providers = if keys == "none" { Providers::default() } else { Providers::new(vec![Arc::new(Fake::instant())]) };
         let mut settings = Settings { language: LanguageChoice::Fixed(language), theme, thread, ..Default::default() };
         let mut updater = Updater::of_this_build(&std::env::temp_dir().join("ks-code-pictures"));
@@ -63,7 +73,19 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         }
         let window = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| Shell::new(ledger, providers, updater, settings, None, Language::English, window, cx))).unwrap();
         cx.run_until_parked();
-        for key in keys.split(' ').filter(|k| !["", "first", "none", "update"].contains(k)) {
+        if keys == "ask" {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                for key in ["/", "a", "s", "k", "enter"] {
+                    let mut keystroke = gpui::Keystroke::parse(key).unwrap();
+                    keystroke.key_char = (key != "enter").then(|| key.into());
+                    window.dispatch_keystroke(keystroke, cx);
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan"].contains(k)) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let keystroke = gpui::Keystroke::parse(key).unwrap();

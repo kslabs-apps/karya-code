@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
-pub use event::{CallId, EVENT_VERSION, Event, MessageId, ModelRef, ProjectId, Role, Seq, ThreadId, ToolStatus, TurnId, TurnOutcome};
+pub use event::{CallId, EVENT_VERSION, Event, MessageId, Mode, ModelRef, ProjectId, Role, Seq, ThreadId, ToolStatus, TurnId, TurnOutcome};
 pub use schema::APPLICATION_ID;
 pub use seal::Key;
 pub use search::Hit;
@@ -119,12 +119,25 @@ pub struct Entry {
     pub body: Body,
 }
 
+/// Where a thread stands between its turns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// What the next question is, unless the person says otherwise.
+    pub mode: Mode,
+    /// A plan that waits for approval.
+    pub plan: Option<String>,
+    /// The plan that was approved last.
+    pub spec: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
     Message { id: MessageId, role: Role, text: String, model: Option<ModelRef> },
     /// `result` is none while it runs, and in a branch that starts before it ended.
     Tool { id: CallId, name: String, input: String, result: Option<(ToolStatus, String)> },
     ModelSwitched { to: ModelRef },
+    /// The plan the person approved.
+    Spec { text: String },
     /// Only for a turn that did not end well.
     TurnEnded { outcome: TurnOutcome, detail: String },
 }
@@ -462,21 +475,63 @@ impl Ledger {
     }
 
     /// Writes down a question and that a turn starts for it, together. The first question gives a
-    /// thread without a title its title.
-    pub fn begin_turn(&mut self, thread: &ThreadId, text: &str, model: &ModelRef) -> Result<TurnId> {
+    /// thread without a title its title. A review is done by another model and the thread keeps its own.
+    pub fn begin_turn(&mut self, thread: &ThreadId, text: &str, model: &ModelRef, mode: Mode) -> Result<TurnId> {
         let now = self.thread(thread)?.ok_or(LedgerError::Refused("no such thread"))?;
         let (message, turn) = (MessageId(self.new_id()?), TurnId(self.new_id()?));
         let mut events = Vec::new();
-        if now.model.as_ref() != Some(model) {
+        if now.model.as_ref() != Some(model) && mode != Mode::Review {
             events.push(Event::ModelSwitched { thread: thread.clone(), model: model.clone() });
         }
         if now.title.is_empty() {
             events.push(Event::ThreadRenamed { thread: thread.clone(), title: title_from(text) });
         }
         events.push(Event::MessageAdded { thread: thread.clone(), message, role: Role::User, text: text.into(), model: None });
-        events.push(Event::TurnStarted { thread: thread.clone(), turn: turn.clone(), model: model.clone() });
+        events.push(Event::TurnStarted { thread: thread.clone(), turn: turn.clone(), model: model.clone(), mode });
         self.append(&events)?;
         Ok(turn)
+    }
+
+    /// The person approves the plan that [`Standing::plan`] shows: from now on it is the thread's spec.
+    pub fn approve_plan(&mut self, thread: &ThreadId) -> Result<()> {
+        let text = self.standing(thread)?.plan.ok_or(LedgerError::Refused("no plan to approve"))?;
+        self.append(&[Event::SpecFrozen { thread: thread.clone(), text }])?;
+        Ok(())
+    }
+
+    /// Where the thread stands between its turns.
+    pub fn standing(&self, thread: &ThreadId) -> Result<Standing> {
+        let mut out = Standing::default();
+        let mut last_turn: Option<(Seq, Mode, bool, Option<String>)> = None;
+        let mut spec_at = 0;
+        for views::Part { thread: id, until } in views::lineage(&self.conn, thread)? {
+            let turn = self.conn.prepare_cached(
+                "SELECT t.seq, t.mode, t.outcome = 'done' AND t.ended_seq <= ?2,
+                        (SELECT m.text FROM messages m WHERE m.thread = ?1 AND m.seq > t.seq AND m.seq < t.ended_seq AND m.role = 'assistant' ORDER BY m.seq DESC LIMIT 1)
+                 FROM turns t WHERE t.thread = ?1 AND t.seq <= ?2 AND t.mode <> 'review' ORDER BY t.seq DESC LIMIT 1",
+            )?
+            .query_row(params![id.0, until], |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, Option<bool>>(2)?.unwrap_or(false), r.get(3)?)))
+            .optional()?;
+            if let Some((seq, mode, done, text)) = turn {
+                let mode = Mode::from_word(&mode).ok_or(LedgerError::Refused("an unknown mode"))?;
+                last_turn = Some((seq, mode, done, text));
+            }
+            let spec = self.conn.prepare_cached("SELECT seq, text FROM specs WHERE thread = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT 1")?
+                .query_row(params![id.0, until], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((seq, text)) = spec {
+                (spec_at, out.spec) = (seq, Some(text));
+            }
+        }
+        if let Some((seq, mode, done, text)) = last_turn {
+            out.mode = mode;
+            if mode == Mode::Plan && spec_at > seq {
+                out.mode = Mode::Build;
+            } else if mode == Mode::Plan && done {
+                out.plan = text;
+            }
+        }
+        Ok(out)
     }
 
     /// Ends a turn; `rest` is the model's text that is not written down yet, if any.
@@ -574,6 +629,7 @@ impl Ledger {
                 "SELECT s.*, e.at_ms FROM model_switches s JOIN disk.events e USING (seq) WHERE s.thread = ?1 AND s.seq <= ?2",
                 &|r| Ok(Body::ModelSwitched { to: ModelRef { provider: r.get("provider")?, model: r.get("model")? } }),
             )?;
+            push("SELECT s.*, e.at_ms FROM specs s JOIN disk.events e USING (seq) WHERE s.thread = ?1 AND s.seq <= ?2", &|r| Ok(Body::Spec { text: r.get("text")? }))?;
             push(
                 "SELECT t.ended_seq AS seq, t.outcome, t.detail, e.at_ms
                  FROM turns t JOIN disk.events e ON e.seq = t.ended_seq

@@ -81,7 +81,7 @@ fn whole_conversations() {
         ("an answer first", vec![says(other(), "a"), user("r")], true, "user: [The conversation starts with an answer.]\nassistant: a\nuser: r"),
     ];
     for (name, bodies, tools, expected) in table {
-        let c = compile(&talk(bodies), &model(100_000, tools), &target(), "").unwrap();
+        let c = compile(&talk(bodies), &model(100_000, tools), &target(), "", None).unwrap();
         assert_eq!(text_of(&c.request), expected, "{name}");
         assert_eq!((c.left_out, c.shortened), (0, 0), "{name}");
     }
@@ -90,16 +90,16 @@ fn whole_conversations() {
 #[test]
 fn the_system_text_names_the_other_models_once() {
     let bodies = vec![user("q"), says(other(), "a"), user("q"), says(other(), "b"), user("q"), says(target(), "c"), user("r")];
-    let with = compile(&talk(bodies), &model(100_000, true), &target(), "Be kind.").unwrap().request;
+    let with = compile(&talk(bodies), &model(100_000, true), &target(), "Be kind.", None).unwrap().request;
     assert!(with.system.starts_with("Be kind.\n\n") && with.system.matches("one/a").count() == 1 && !with.system.contains("two/b"), "{}", with.system);
-    let without = compile(&talk(vec![user("q"), says(target(), "a"), user("r")]), &model(100_000, true), &target(), "Be kind.").unwrap().request;
+    let without = compile(&talk(vec![user("q"), says(target(), "a"), user("r")]), &model(100_000, true), &target(), "Be kind.", None).unwrap().request;
     assert_eq!(without.system, "Be kind.");
 }
 
 #[test]
 fn nothing_to_answer_is_an_error() {
     for bodies in [vec![], vec![user("q"), says(other(), "a")], vec![says(other(), "a")], vec![user("q"), Body::TurnEnded { outcome: TurnOutcome::Failed, detail: String::new() }]] {
-        assert_eq!(compile(&talk(bodies), &model(100_000, true), &target(), ""), Err(CompileError::NoQuestion));
+        assert_eq!(compile(&talk(bodies), &model(100_000, true), &target(), "", None), Err(CompileError::NoQuestion));
     }
 }
 
@@ -112,7 +112,7 @@ fn what_goes_first_when_it_is_too_much() {
     }
     bodies.push(user("the last question"));
     let all = talk(bodies);
-    let at = |window| compile(&all, &model(window, true), &target(), "").unwrap();
+    let at = |window| compile(&all, &model(window, true), &target(), "", None).unwrap();
 
     let full = at(100_000);
     assert_eq!((full.left_out, full.shortened), (0, 0));
@@ -130,11 +130,11 @@ fn what_goes_first_when_it_is_too_much() {
 #[test]
 fn the_question_is_never_cut() {
     let all = talk(vec![user("old"), says(other(), "a"), user(&"क्षत्रिय ".repeat(500))]);
-    match compile(&all, &model(2_000, true), &target(), "") {
+    match compile(&all, &model(2_000, true), &target(), "", None) {
         Err(CompileError::TooLong { needed, budget }) => assert!(needed > budget && budget == 1_500),
         r => panic!("{r:?}"),
     }
-    let c = compile(&all, &model(8_000, true), &target(), "").unwrap();
+    let c = compile(&all, &model(8_000, true), &target(), "", None).unwrap();
     assert!(text_of(&c.request).ends_with(&"क्षत्रिय ".repeat(500)));
 }
 
@@ -194,8 +194,8 @@ fn the_rules_hold_for_any_conversation() {
         bodies.extend((0..steps).map(|n| tool("step", Some(dice.text(&format!("s{n}:")).as_str()))));
         let all = talk(bodies);
         let m = model([700, 1_500, 6_000, 200_000][dice.roll(4)], dice.roll(2) == 0);
-        let result = compile(&all, &m, &target(), "Be kind.");
-        assert_eq!(result, compile(&all, &m, &target(), "Be kind."), "seed {seed}: always the same");
+        let result = compile(&all, &m, &target(), "Be kind.", None);
+        assert_eq!(result, compile(&all, &m, &target(), "Be kind.", None), "seed {seed}: always the same");
         let c = match result {
             Ok(c) => c,
             Err(CompileError::TooLong { needed, budget }) => {

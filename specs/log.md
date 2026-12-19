@@ -8,3 +8,4 @@
 * **Shared ledger**: ownership with a fencing number, reading along, take-over ([ledger](ledger.md)).
 * **Updates** and "Report a problem" ([updates](updates.md)).
 * **Claude**: the first real provider, through the person's own program ([providers](providers.md)).
+* **Ways of working**: Quick, Plan, Build, Review, the approved plan and the person's decisions ([modes](modes.md)).

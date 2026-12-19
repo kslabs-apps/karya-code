@@ -68,6 +68,12 @@ impl Keys {
         }
     }
 
+    /// Takes a key out of the system's store: only for the check that put it there.
+    #[cfg(feature = "ks-selftest")]
+    pub async fn forget(&self, id: &str, cx: &AsyncApp) -> Result<(), NoKey> {
+        cx.update(|cx| cx.delete_credentials(&name(id))).await.map_err(refused)
+    }
+
     async fn write(&self, key: &Key, cx: &AsyncApp) -> Result<(), NoKey> {
         match self {
             Keys::System => cx.update(|cx| cx.write_credentials(&name(key.id()), APP_NAME, key.secret())).await.map_err(refused),

@@ -25,8 +25,10 @@
 
 - **2026-12-19, updates and "Report a problem" in Settings:** [updates](updates.md). It uses ks-utility's next tag (`v0.33.0`), which is not published: until then the app builds only with `--config 'patch."https://github.com/kslabs-apps/ks-utility".ks-utility.path="../ks-utility/rust"'`, and the pin in `Cargo.toml`, `Cargo.lock` and `package.json` has to be moved when it is.
 
-**Not verified yet:** a real answer from Claude (the program on the test Mac was signed out); the real Keychain and Credential Manager, since every test uses a key store in memory; the encrypted ledger on Windows, beyond compiling. The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
+- **2026-12-19:** Quick, Plan, Build and Review ([ways of working](modes.md)): an approved plan is kept word for word, another model reviews with one click, and the person decides about every change and command. Checked with the real Claude Code program against a server that plays the model. The real macOS Keychain was checked by two processes (`KS_CODE_KEY_STORE_CHECK`, [self-test](self-test.md)).
+
+**Not verified yet:** a real answer from Claude (the program on the test Mac was signed out); the real Credential Manager; the encrypted ledger on Windows, beyond compiling. The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
 
 ## Next step
 
-Merge this work, then start a DEV build by hand once on each system, quit it and start it again, to see the real key store work. Then, before any release: Gemini, and building with approvals.
+Gemini through the person's own Antigravity program; the `karya` command; workers; the Windows build with the real key store.

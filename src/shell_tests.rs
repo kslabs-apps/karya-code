@@ -56,6 +56,7 @@ fn lines(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
             Body::Message { text, .. } => text.clone(),
             Body::Tool { name, .. } => format!("tool {name}"),
             Body::ModelSwitched { to } => format!("model {}", to.model),
+            Body::Spec { .. } => "approved".into(),
             Body::TurnEnded { outcome, .. } => format!("ended {}", outcome.word()),
         };
         s.entries.iter().map(line).collect()
@@ -368,8 +369,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, new thread, one thread, open folder, settings, copy and branch twice, composer, model, send.
-    assert_eq!(stops, 12);
+    // Search, new thread, one thread, open folder, settings, copy and branch twice, composer, model, mode, review, send.
+    assert_eq!(stops, 14);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }
@@ -471,8 +472,8 @@ fn an_update_found_while_an_answer_is_written_waits_for_the_next_start(cx: &mut 
     shell.update_in(cx, |s, window, cx| {
         let project = s.ledger.add_project("demo", None).unwrap();
         let thread = s.ledger.start_thread(&project, None).unwrap();
-        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "/long", &ModelRef::new("fake", "wide")).unwrap().unwrap();
-        s.running.insert(thread.0, Running { turn, stopper: None, _task: Task::ready(()) });
+        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "/long", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
+        s.running.insert(thread.0, Running { turn, stopper: None, replier: None, decided: None, _task: Task::ready(()) });
         s.look_for_updates(false, window, cx);
     });
     cx.run_until_parked();
@@ -491,4 +492,56 @@ fn an_update_found_while_an_answer_is_written_waits_for_the_next_start(cx: &mut 
 fn the_problem_form_has_the_version_and_nothing_of_a_thread() {
     let url = problem_url("1.0.0-dev+7");
     assert!(url.starts_with("https://github.com/kslabs-apps/karya-code/issues/new?body=Karya%20Code%201.0.0-dev%2B7%2C%20"), "{url}");
+}
+
+// ---- Modes ----
+
+fn click(shell: &Entity<Shell>, cx: &mut VisualTestContext, what: fn(&mut Shell, &mut Window, &mut Context<Shell>)) {
+    cx.update(|window, cx| shell.update(cx, |s, cx| what(s, window, cx)));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_command_waits_for_the_person_and_typing_does_not_allow_it(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    say(cx, "/ask");
+    let asks = |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).map(|a| a.what.clone()));
+    assert_eq!(asks(cx).as_deref(), Some("cargo test"));
+    let heard = spoken(cx);
+    assert!(heard.contains("The model wants to run this command:") && heard.contains("Don't allow"), "{heard}");
+    say(cx, "go on");
+    cx.run_until_parked();
+    assert!(asks(cx).is_some(), "Enter in the composer decides nothing");
+    // Back from the composer: the last button of the panel.
+    cx.simulate_keystrokes("shift-tab");
+    press_enter(cx);
+    cx.run_until_parked();
+    let said = lines(&shell, cx);
+    assert_eq!(said.last().unwrap(), "I went on without the test command.", "{said:?}");
+    assert!(spoken(cx).contains("Not allowed by you"));
+}
+
+#[gpui::test]
+fn a_plan_is_approved_built_and_reviewed_by_another_model(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    click(&shell, cx, |s, window, cx| {
+        s.popup = Some((Popup::Mode, 1));
+        s.choose(window, cx);
+    });
+    say(cx, "make a plan");
+    cx.run_until_parked();
+    assert!(spoken(cx).contains("Approve and build"));
+    shell.read_with(cx, |s, _| assert_eq!((s.mode(), s.standing.spec.is_some()), (Mode::Plan, false)));
+    click(&shell, cx, Shell::approve_plan);
+    let said = lines(&shell, cx);
+    assert!(said.contains(&"approved".to_owned()) && said.contains(&"Build the approved plan.".to_owned()), "{said:?}");
+    shell.read_with(cx, |s, _| assert_eq!((s.mode(), s.standing.plan.is_some()), (Mode::Build, false)));
+    let before = shell.read_with(cx, |s, _| (s.model().unwrap(), s.reviewer().unwrap()));
+    assert_ne!(before.0, before.1);
+    click(&shell, cx, Shell::review);
+    shell.read_with(cx, |s, _| {
+        let Some(Body::Message { model, .. }) = s.entries.last().map(|e| &e.body) else { panic!() };
+        assert_eq!(model.as_ref(), Some(&before.1), "another model answers");
+        assert_eq!((s.model(), s.mode()), (Some(before.0.clone()), Mode::Build), "the thread stays as it was");
+    });
 }

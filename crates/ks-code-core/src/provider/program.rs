@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
@@ -90,11 +91,13 @@ pub(super) struct Running {
     child: Shared,
     lines: BufReader<ChildStdout>,
     complaint: Option<JoinHandle<String>>,
+    /// More for its input, as long as that is open.
+    more: Option<Sender<String>>,
 }
 
 impl Running {
-    /// Starts it and gives it `input`, which is all it gets.
-    pub fn start(command: &mut Command, input: String) -> io::Result<Running> {
+    /// Starts it and gives it `input`. That is all it gets, unless it is `open` for more.
+    pub fn start(command: &mut Command, input: String, open: bool) -> io::Result<Running> {
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(command, 0);
         no_window(command);
@@ -104,9 +107,26 @@ impl Running {
         let missing = || io::Error::other("the program has no pipes");
         let (mut stdin, stdout, stderr) = (stdin.ok_or_else(missing)?, stdout.ok_or_else(missing)?, stderr.ok_or_else(missing)?);
         // Beside the reading: a program that writes before it has read everything would wait for us, and we for it.
-        std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let (more, coming): (Sender<String>, Receiver<String>) = channel();
+        std::thread::spawn(move || {
+            for text in std::iter::once(input).chain(coming) {
+                if stdin.write_all(text.as_bytes()).and_then(|()| stdin.flush()).is_err() {
+                    break;
+                }
+            }
+        });
         let complaint = std::thread::spawn(move || last_of(stderr));
-        Ok(Running { child: running, lines: BufReader::new(stdout), complaint: Some(complaint) })
+        Ok(Running { child: running, lines: BufReader::new(stdout), complaint: Some(complaint), more: open.then_some(more) })
+    }
+
+    /// A way to its input for another thread. None once that is closed.
+    pub fn input(&self) -> Option<Sender<String>> {
+        self.more.clone()
+    }
+
+    /// Ends its input, when no other thread holds it either.
+    pub fn close_input(&mut self) {
+        self.more = None;
     }
 
     pub fn stopper(&self) -> Stopper {

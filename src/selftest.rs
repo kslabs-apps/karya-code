@@ -59,10 +59,21 @@ const RESIZED: (f32, f32) = (760.0, 540.0);
 
 type Step<T = ()> = Result<T, String>;
 
+/// Set to 1, the DEV build checks the system's real key store instead, which the self-test never touches:
+/// one process makes a key and a ledger, a second one reads both and then removes the key.
+const KEY_STORE: &str = "KS_CODE_KEY_STORE_CHECK";
+const KEY_STORE_PARTS: [&str; 2] = ["key-store-new", "key-store-again"];
+
 /// None when nobody asked for the self-test; else the exit code.
 pub fn run() -> Option<i32> {
     if let (Some(part), Some(folder)) = (std::env::var_os(PART), std::env::var_os(FOLDER)) {
+        if KEY_STORE_PARTS.iter().any(|p| part == *p) {
+            return Some(key_store_part(part == KEY_STORE_PARTS[0], folder.into()));
+        }
         return Some(part_main(&part.to_string_lossy(), folder.into()));
+    }
+    if std::env::var_os(KEY_STORE).is_some_and(|v| v == "1") {
+        return Some(key_store());
     }
     let config = Config::from_env(None)?;
     let mut report = match Report::new("ks-code", env!("CARGO_PKG_VERSION")) {
@@ -79,6 +90,61 @@ pub fn run() -> Option<i32> {
     }
     let published = report.publish(config.out.as_deref());
     Some(i32::from(!(report.passed() && published.is_ok())))
+}
+
+// ---- The real key store ----
+
+fn key_store() -> i32 {
+    let run = || -> Step {
+        let sandbox = Sandbox::new("ks-code").map_err(|e| e.to_string())?;
+        let folder = sandbox.resolve("data").map_err(|e| e.to_string())?;
+        sandbox.create_dir_all("data").map_err(|e| e.to_string())?;
+        for part in KEY_STORE_PARTS {
+            let status = std::env::current_exe().and_then(|exe| Command::new(exe).env(PART, part).env(FOLDER, &folder).status());
+            check(status.as_ref().is_ok_and(|s| s.success()), (part, &status))?;
+        }
+        sandbox.close().map_err(|e| e.to_string())
+    };
+    let result = run();
+    println!("KEY_STORE {}", result.as_ref().err().map_or("PASS", |e| e));
+    i32::from(result.is_err())
+}
+
+fn key_store_part(new: bool, folder: PathBuf) -> i32 {
+    let app = gpui_platform::application();
+    let app = if cfg!(target_os = "macos") { app.with_windowing(WindowingRequest::Headless) } else { app };
+    app.run(move |cx| {
+        cx.spawn(async move |cx| {
+            let result = key_store_steps(new, &folder, cx).await;
+            if let Err(e) = &result {
+                println!("{e}");
+            }
+            std::process::exit(i32::from(result.is_err()));
+        })
+        .detach();
+    });
+    0
+}
+
+async fn key_store_steps(new: bool, folder: &Path, cx: &AsyncApp) -> Step {
+    let said = |e: crate::keys::NoKey| format!("{e:?}");
+    let open = || Locked::open(folder).map_err(|e| e.to_string());
+    let start = Instant::now();
+    let locked = open()?;
+    check(locked.key_id().is_none() == new, "a key id only the second time")?;
+    let key = Keys::System.key_for(&locked, cx).await.map_err(said)?;
+    println!("the key took {} ms", start.elapsed().as_millis());
+    let mut ledger = locked.unlock(&key).map_err(|e| e.to_string())?;
+    if new {
+        return ledger.add_project("key store", None).map(|_| ()).map_err(|e| e.to_string());
+    }
+    let projects = ledger.projects().map_err(|e| e.to_string());
+    drop(ledger);
+    // Whatever was found, the key does not stay behind.
+    Keys::System.forget(key.id(), cx).await.map_err(said)?;
+    check(projects?.len() == 1, "the project of the first process")?;
+    let gone = Keys::System.key_for(&open()?, cx).await.err();
+    check(gone == Some(crate::keys::NoKey::Missing), gone)
 }
 
 // ---- The process that watches ----

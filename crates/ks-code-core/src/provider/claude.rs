@@ -2,19 +2,22 @@
 //! app starts it, gives it the conversation and reads its answer. It never sees a password or a sign-in
 //! token, and never signs in for the person.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 
 use super::program::{self, Running, Stopper};
-use super::{Adapter, Answer, Delta, Problem, Provider, ProviderError};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, plainly};
 use crate::context::{Part, Request};
 use crate::ledger::Role;
 
-/// What it may use in a project's folder: it reads, and changes and runs nothing.
+/// What it may use in a project's folder when it only reads.
 const READING: &str = "Read,Glob,Grep";
+/// And when it may also change files and run commands: the program then asks the app each time.
+const CHANGING: &str = "Read,Glob,Grep,Edit,Write,Bash";
 
 pub struct Claude {
     provider: Provider,
@@ -43,15 +46,17 @@ impl Adapter for Claude {
         let mut command = Command::new(program);
         // Only the app's own words are arguments: others can read them. The conversation goes through the input.
         command.args(["--print", "--verbose", "--include-partial-messages", "--input-format", "stream-json", "--output-format", "stream-json"]);
-        command.args(["--no-session-persistence", "--restricted", "--strict-mcp-config", "--permission-prompts", "none"]);
+        command.args(["--no-session-persistence", "--restricted", "--strict-mcp-config", "--permission-mode", "manual"]);
+        let asks = request.may_change && request.folder.is_some();
+        command.args(if asks { &["--permission-prompts", "host", "--permission-prompt-tool", "stdio"][..] } else { &["--permission-prompts", "none"] });
         command.args(["--model", &request.model.model, "--system-prompt", &request.system]);
-        command.args(["--tools", if request.folder.is_some() { READING } else { "" }]);
+        command.args(["--tools", if asks { CHANGING } else if request.folder.is_some() { READING } else { "" }]);
         command.current_dir(request.folder.clone().unwrap_or_else(std::env::temp_dir));
         // Set when the app itself was started from Claude Code, which then refuses to start another one.
         command.env_remove("CLAUDECODE");
         let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": as_text(request) }] } }));
-        let running = Running::start(&mut command, input).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
-        Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false }))
+        let running = Running::start(&mut command, input, asks).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
+        Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asked: Arc::default() }))
     }
 }
 
@@ -83,7 +88,11 @@ struct Reading {
     script: Script,
     ready: VecDeque<Delta>,
     over: bool,
+    /// The questions that wait for a reply, as the program put them.
+    asked: Asked,
 }
+
+type Asked = Arc<Mutex<HashMap<String, Value>>>;
 
 impl Answer for Reading {
     fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
@@ -100,11 +109,30 @@ impl Answer for Reading {
                 return Err(error(Problem::Broken, if complaint.is_empty() { "the program ended without an answer".into() } else { complaint }));
             };
             self.over = self.script.read(&line, &mut self.ready)?;
+            // Before the question goes out: the reply may come at once.
+            if let Some(request) = self.script.asked.take() {
+                let id = request["request_id"].as_str().unwrap_or_default().to_owned();
+                self.asked.lock().unwrap_or_else(PoisonError::into_inner).insert(id, request);
+            }
+            if self.over {
+                self.running.close_input();
+            }
         }
     }
 
     fn stopper(&self) -> Option<Stopper> {
         Some(self.running.stopper())
+    }
+
+    fn replier(&self) -> Option<Replier> {
+        let (input, asked) = (self.running.input()?, self.asked.clone());
+        Some(Replier::new(move |ask, reply| {
+            let request = asked.lock().unwrap_or_else(PoisonError::into_inner).remove(&ask.id);
+            if let Some(request) = request {
+                // When the program has ended, the answer says so.
+                let _ = input.send(format!("{}\n", said_to(&request, reply)));
+            }
+        }))
     }
 }
 
@@ -116,6 +144,8 @@ struct Script {
     /// Whether any text came in pieces: whole messages repeat it.
     pieces: bool,
     calls: HashSet<String>,
+    /// The last question of the program to the person, whole.
+    asked: Option<Value>,
 }
 
 impl Script {
@@ -158,6 +188,11 @@ impl Script {
                     }
                 }
             }
+            Some("control_request") if said["request"]["subtype"] == "can_use_tool" => {
+                out.push_back(Delta::Asks(ask(&said)));
+                self.asked = Some(said);
+            }
+            Some("control_cancel_request") => out.push_back(Delta::AskGone(said["request_id"].as_str().unwrap_or_default().into())),
             Some("result") => {
                 if said["is_error"].as_bool() == Some(true) {
                     let detail = said["result"].as_str().or_else(|| said["subtype"].as_str()).unwrap_or_default();
@@ -187,6 +222,40 @@ impl Script {
             out.push_back(Delta::Text(text.into()));
         }
     }
+}
+
+/// The program's question in the app's words.
+fn ask(said: &Value) -> Ask {
+    let (request, word) = (&said["request"], |v: &Value| v.as_str().unwrap_or_default().to_owned());
+    let (name, input) = (word(&request["tool_name"]), &request["input"]);
+    let (kind, what, detail) = match name.as_str() {
+        "Bash" | "PowerShell" if input["command"].is_string() => (AskKind::Command, word(&input["command"]), String::new()),
+        "Write" if input["content"].is_string() => (AskKind::Change, word(&input["file_path"]), word(&input["content"])),
+        "Edit" if input["new_string"].is_string() => {
+            let lines = |sign: &str, text: &Value| text.as_str().unwrap_or_default().lines().map(|l| format!("{sign} {l}\n")).collect::<String>();
+            (AskKind::Change, word(&input["file_path"]), lines("-", &input["old_string"]) + &lines("+", &input["new_string"]))
+        }
+        _ => (AskKind::Other, name, input.to_string()),
+    };
+    let files = kind == AskKind::Change && all_files(request).is_some();
+    Ask { id: word(&said["request_id"]), call: word(&request["tool_use_id"]), kind, what: plainly(&what), detail: plainly(&detail), files }
+}
+
+/// The program's own offer to take further changes of files in the folder as allowed.
+fn all_files(request: &Value) -> Option<&Value> {
+    request["permission_suggestions"].as_array()?.iter().find(|s| s["type"] == "setMode" && s["mode"] == "acceptEdits" && s["destination"] == "session")
+}
+
+fn said_to(said: &Value, reply: Reply) -> Value {
+    let request = &said["request"];
+    let mut response = match reply {
+        Reply::Deny => json!({ "behavior": "deny", "message": "The person did not allow this. Go on without it, or say what you need and why." }),
+        _ => json!({ "behavior": "allow", "updatedInput": request["input"] }),
+    };
+    if let (Reply::AllowFiles, Some(all)) = (reply, all_files(request)) {
+        response["updatedPermissions"] = json!([all]);
+    }
+    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": said["request_id"], "response": response } })
 }
 
 /// A tool's result is a text, or a list of blocks of which the texts count.
@@ -293,7 +362,7 @@ mod tests {
     }
 
     fn request(messages: Vec<Message>) -> Request {
-        Request { model: ModelRef::new("claude", "haiku"), max_output: 100, system: "Help.".into(), messages, folder: None }
+        Request { model: ModelRef::new("claude", "haiku"), max_output: 100, system: "Help.".into(), messages, folder: None, may_change: false }
     }
 
     fn message(role: Role, text: &str) -> Message {
@@ -346,6 +415,53 @@ mod tests {
             assert!(length.parse::<usize>().unwrap() > long.len());
             assert!(arguments.contains("--restricted") && arguments.contains("--model haiku") && !arguments.contains("पहला"), "{arguments}");
             assert_eq!(answer.next(), Ok(None));
+        }
+
+        /// The program asks, waits, and goes on with the reply; its input ends with the answer.
+        #[test]
+        fn the_program_asks_and_gets_the_reply() {
+            let line = |v: Value| v.to_string();
+            let wants = json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "can_use_tool", "tool_name": "Write", "tool_use_id": "t1",
+                "input": { "file_path": "/p/a.txt", "content": "one\u{202e}two" }, "permission_suggestions": [{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }] } });
+            for (reply, has, not) in [(Reply::Allow, "updatedInput", "updatedPermissions"), (Reply::AllowFiles, "acceptEdits", "deny"), (Reply::Deny, "deny", "updatedInput")] {
+                let script = format!("read question; printf '%s\\n' '{}'; read reply; printf '%s' \"$reply\" | sed 's/\"/\\\\\"/g; s/.*/{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"&\"}}]}}}}/'; echo; echo '{{\"type\":\"result\"}}'; cat >/dev/null", line(wants.clone()));
+                let c = claude(&format!("asks-{}", has), &script);
+                let asking = Request { folder: Some(std::env::temp_dir()), may_change: true, ..request(vec![message(Role::User, "a")]) };
+                let mut answer = c.ask(&asking).unwrap();
+                let Ok(Some(Delta::Asks(ask))) = answer.next() else { panic!() };
+                assert_eq!((ask.kind, ask.what.as_str(), ask.detail.as_str(), ask.files), (AskKind::Change, "/p/a.txt", "one\\u{202e}two", true));
+                let replier = answer.replier().unwrap();
+                let waiting = std::thread::spawn(move || (answer.next(), answer.next()));
+                replier.reply(&ask, reply);
+                let (said, end) = waiting.join().unwrap();
+                let Ok(Some(Delta::Text(said))) = said else { panic!("{said:?}") };
+                assert!(said.contains("r1") && said.contains(has) && !said.contains(not), "{said}");
+                assert_eq!(end, Ok(None));
+            }
+        }
+
+        /// The program on this computer, with the model played by a server of the person who runs this: it first
+        /// calls `Write` for `new.txt`, then `Bash`, then says it is done (`ANTHROPIC_BASE_URL`, `KS_CODE_CLAUDE_FOLDER`).
+        #[test]
+        #[ignore = "needs the real program and a server that plays the model"]
+        fn the_real_program_asks_before_it_changes_something() {
+            let folder = PathBuf::from(std::env::var_os("KS_CODE_CLAUDE_FOLDER").unwrap());
+            for (may_change, replies, made) in [(true, [Reply::Allow, Reply::Deny], true), (true, [Reply::Deny, Reply::Deny], false), (false, [Reply::Deny; 2], false)] {
+                let asking = Request { folder: Some(folder.clone()), may_change, ..request(vec![message(Role::User, "go")]) };
+                let mut answer = Claude::installed().ask(&asking).unwrap();
+                let (replier, mut replies, mut seen) = (answer.replier(), replies.into_iter(), Vec::new());
+                while let Some(piece) = answer.next().unwrap() {
+                    if let Delta::Asks(ask) = &piece {
+                        replier.as_ref().unwrap().reply(ask, replies.next().unwrap());
+                    }
+                    seen.push(piece);
+                }
+                let asked = seen.iter().filter(|p| matches!(p, Delta::Asks(_))).count();
+                assert_eq!(asked, if may_change { 2 } else { 0 }, "{seen:#?}");
+                assert_eq!(folder.join("new.txt").exists(), made, "{seen:#?}");
+                let _ = std::fs::remove_file(folder.join("new.txt"));
+                assert!(!folder.join("b.txt").exists());
+            }
         }
 
         #[test]

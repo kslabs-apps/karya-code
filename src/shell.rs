@@ -5,14 +5,15 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FollowMode, Global, KeyBinding, ListAlignment, ListState, MouseButton, PathPromptOptions,
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
-use ks_code_core::ledger::{Body, Entry, Hit, Ledger, ModelRef, Project, ProjectId, Role as Writer, Seq, Thread, ThreadId, TurnOutcome};
-use ks_code_core::provider::{Delta, ProviderError, Providers, Stopper};
+use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, Standing, Thread, ThreadId, TurnOutcome};
+use ks_code_core::provider::{AskKind, Delta, ProviderError, Providers, Replier, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
 use ks_utility::theme::ThemeMode;
 
@@ -70,6 +71,7 @@ pub fn system_is_dark(window: &Window) -> bool {
 /// A list that opens under a button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Popup {
+    Mode,
     Model,
     Language,
     Theme,
@@ -80,6 +82,10 @@ struct Running {
     turn: Turn,
     /// Ends a provider's own program at once, also while it is silent.
     stopper: Option<Stopper>,
+    /// Takes the person's replies to that program.
+    replier: Option<Replier>,
+    /// What to wake when the person has decided.
+    decided: Option<Waker>,
     _task: Task<()>,
 }
 
@@ -94,6 +100,10 @@ pub struct Shell {
     /// What the open thread is a branch of.
     parent: Option<SharedString>,
     entries: Vec<Entry>,
+    /// Where the open thread stands between its turns.
+    standing: Standing,
+    /// What the person chose for the next question of a thread, when it is not what the thread is at.
+    modes: HashMap<String, Mode>,
     list: ListState,
     /// What is written but not sent, for each thread but the open one. Not stored.
     drafts: HashMap<String, String>,
@@ -160,6 +170,8 @@ impl Shell {
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             drafts: HashMap::new(),
             running: HashMap::new(),
+            standing: Standing::default(),
+            modes: HashMap::new(),
             composer,
             search,
             hits: None,
@@ -236,12 +248,13 @@ impl Shell {
     /// Reads the open thread again after something was written to it.
     fn reload_thread(&mut self) {
         let Some(id) = self.open.as_ref().map(|t| t.id.clone()) else { return };
-        let read = self.ledger.thread(&id).and_then(|t| Ok((t, self.ledger.entries(&id)?)));
-        let Some((Some(thread), entries)) = self.ok(read) else { return };
+        let read = self.ledger.thread(&id).and_then(|t| Ok((t, self.ledger.entries(&id)?, self.ledger.standing(&id)?)));
+        let Some((Some(thread), entries, standing)) = self.ok(read) else { return };
         // Only what is new or different is measured again, so the list does not jump.
         let same = self.entries.iter().zip(&entries).take_while(|(a, b)| a == b).count();
         self.entries = entries;
         self.open = Some(thread);
+        self.standing = standing;
         let rows = self.rows();
         self.list.splice(same..self.list.item_count(), rows - same);
     }
@@ -405,21 +418,84 @@ impl Shell {
         if !self.can_send(cx) {
             return;
         }
-        let (Some(thread), Some(model)) = (self.open.as_ref().map(|t| t.id.clone()), self.model()) else { return };
+        let Some(model) = self.model() else { return };
         let question = self.composer.read(cx).text().to_owned();
-        let started = Turn::start(&mut self.ledger, &self.providers, &thread, &question, &model);
-        if let Some(Some((turn, next))) = self.ok(started) {
+        if self.begin(&question, &model, self.mode(), window, cx) {
             self.composer.update(cx, |f, cx| f.set("", cx));
-            if let Next::Ask(..) = next {
-                let task = self.ask(thread.clone(), next, cx);
-                self.running.insert(thread.0, Running { turn, stopper: None, _task: task });
-            }
+        }
+    }
+
+    /// Starts a turn of the open thread; false when it could not be written down.
+    fn begin(&mut self, question: &str, model: &ModelRef, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return false };
+        let started = Turn::start(&mut self.ledger, &self.providers, &thread, question, model, mode);
+        let Some(Some((turn, next))) = self.ok(started) else {
+            cx.notify();
+            return false;
+        };
+        if let Next::Ask(..) = next {
+            let task = self.ask(thread.clone(), next, cx);
+            self.running.insert(thread.0, Running { turn, stopper: None, replier: None, decided: None, _task: task });
         }
         self.reload_sidebar();
         self.reload_thread();
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
         self.set_title(window);
+        cx.notify();
+        true
+    }
+
+    // ---- Modes ----
+
+    /// What the next question of the open thread is.
+    fn mode(&self) -> Mode {
+        let chosen = self.open.as_ref().and_then(|t| self.modes.get(t.id.as_str())).copied();
+        chosen.filter(|m| self.modes_here().contains(m)).unwrap_or(self.standing.mode)
+    }
+
+    /// Something can only be built when a plan is approved. A review is a button, not a way to ask.
+    fn modes_here(&self) -> &'static [Mode] {
+        if self.standing.spec.is_some() { &[Mode::Quick, Mode::Plan, Mode::Build] } else { &[Mode::Quick, Mode::Plan] }
+    }
+
+    /// The plan that is shown becomes the thread's spec, and the thread's model starts to build it.
+    fn approve_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(thread), Some(model), None) = (self.open.as_ref().map(|t| t.id.clone()), self.model(), self.open_turn()) else { return };
+        let approved = self.ledger.approve_plan(&thread);
+        if self.ok(approved).is_some() {
+            self.modes.remove(thread.as_str());
+            let question = self.language().t("plan.build_question");
+            self.begin(&question, &model, Mode::Build, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Who reviews the last answer: a model of another provider, else another one of the same.
+    fn reviewer(&self) -> Option<ModelRef> {
+        let wrote = self.entries.iter().rev().find_map(|e| if let Body::Message { model: Some(m), .. } = &e.body { Some(m) } else { None })?;
+        let others: Vec<ModelRef> = self.providers.models().map(|(m, _)| m).filter(|m| m != wrote).collect();
+        others.iter().find(|m| m.provider != wrote.provider).or(others.first()).cloned()
+    }
+
+    fn review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(model), None) = (self.reviewer(), self.open_turn()) else { return };
+        let question = self.language().t("review.question");
+        self.begin(&question, &model, Mode::Review, window, cx);
+    }
+
+    /// The person decides what the open thread's program asked. `id` is the question they saw.
+    fn reply(&mut self, id: &str, reply: Reply, cx: &mut Context<Self>) {
+        let Some(open) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        if let Some(running) = self.running.get_mut(open.as_str())
+            && let Some(ask) = running.turn.decide(id, reply != Reply::Deny)
+            && let Some(replier) = &running.replier
+        {
+            replier.reply(&ask, reply);
+            if let Some(waker) = running.decided.take() {
+                waker.wake();
+            }
+        }
         cx.notify();
     }
 
@@ -433,12 +509,21 @@ impl Shell {
                     Ok(answer) => answer,
                     Err(e) => return drop(this.update(cx, |this, cx| this.failed(&thread, &e, cx))),
                 };
-                let stopper = answer.stopper();
-                let going_on = this.update(cx, |this, _| this.running.get_mut(thread.as_str()).map(|r| r.stopper = stopper).is_some());
+                let (stopper, replier) = (answer.stopper(), answer.replier());
+                let going_on = this.update(cx, |this, _| this.running.get_mut(thread.as_str()).map(|r| (r.stopper, r.replier) = (stopper, replier)).is_some());
                 if !matches!(going_on, Ok(true)) {
                     return;
                 }
                 next = loop {
+                    // The program says nothing new before the person has decided, so no thread waits for it.
+                    std::future::poll_fn(|task| {
+                        let waits = this.update(cx, |this, _| {
+                            let running = this.running.get_mut(thread.as_str()).filter(|r| r.turn.asked().is_some());
+                            running.map(|r| r.decided = Some(task.waker().clone())).is_some()
+                        });
+                        if matches!(waits, Ok(true)) { Poll::Pending } else { Poll::Ready(()) }
+                    })
+                    .await;
                     let (same, piece) = background
                         .spawn(async move {
                             let piece = answer.next();
@@ -608,6 +693,7 @@ impl Shell {
     fn choices(&self, popup: Popup) -> Vec<(SharedString, bool)> {
         let l = self.language();
         match popup {
+            Popup::Mode => self.modes_here().iter().map(|m| (l.t(&format!("mode.{}", m.word())), *m == self.mode())).collect(),
             Popup::Model => {
                 let now = self.model();
                 self.providers.models().map(|(m, d)| (SharedString::from(d.name.clone()), Some(&m) == now.as_ref())).collect()
@@ -620,6 +706,11 @@ impl Shell {
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((popup, at)) = self.popup else { return };
         match popup {
+            Popup::Mode => {
+                if let (Some(thread), Some(mode)) = (&self.open, self.modes_here().get(at)) {
+                    self.modes.insert(thread.id.0.clone(), *mode);
+                }
+            }
             Popup::Model => {
                 let model = self.providers.models().nth(at).map(|(m, _)| m);
                 if let Some(model) = model {
@@ -647,6 +738,7 @@ impl Shell {
         let Look { language: l, colors: c } = *cx.global::<Look>();
         // The composer is at the bottom, so its list opens upwards.
         let (id, label, above) = match popup {
+            Popup::Mode => ("mode", l.t("composer.mode"), true),
             Popup::Model => ("model", l.t("composer.model"), true),
             Popup::Language => ("language", l.t("settings.language"), false),
             Popup::Theme => ("theme", l.t("settings.theme"), false),
@@ -745,10 +837,11 @@ impl Shell {
                 }
                 for thread in threads {
                     let (id, title) = (thread.id.clone(), self.title_of(&thread.title));
-                    let busy = self.running.contains_key(thread.id.as_str());
+                    let turn = self.running.get(thread.id.as_str()).map(|r| &r.turn);
+                    let (busy, waits) = (turn.is_some(), turn.is_some_and(|t| t.asked().is_some()));
                     rows.push(
                         row(ElementId::Name(format!("thread-{}", thread.id.as_str()).into()), title.clone(), open == Some(&thread.id), c)
-                            .when(busy, |d| d.aria_description(l.t("turn.waiting")))
+                            .when(busy, |d| d.aria_description(l.t(if waits { "turn.asks" } else { "turn.waiting" })))
                             .on_click(cx.listener(move |this, _, window, cx| this.show(&id, window, cx)))
                             .child(
                                 div()
@@ -756,7 +849,7 @@ impl Shell {
                                     .items_center()
                                     .gap_2()
                                     .child(div().flex_1().min_w_0().truncate().child(title))
-                                    .when(busy, |d| d.child(div().size(px(8.)).rounded_full().bg(c.accent))),
+                                    .when(busy, |d| d.child(div().size(px(8.)).rounded_full().bg(if waits { c.warning } else { c.accent }))),
                             )
                             .into_any_element(),
                     );
@@ -838,7 +931,7 @@ impl Shell {
             None => {
                 // The answer that is arriving.
                 let Some(turn) = self.open_turn() else { return div().into_any_element() };
-                let body = if turn.text.is_empty() { note(l.t("turn.waiting")) } else { message_text(n, &turn.text, c) };
+                let body = if turn.text.is_empty() { note(l.t(if turn.asked().is_some() { "turn.asks" } else { "turn.waiting" })) } else { message_text(n, &turn.text, c) };
                 div().child(who(self.model_name(&turn.model), c)).child(body)
             }
             Some(entry) => match &entry.body {
@@ -872,6 +965,7 @@ impl Shell {
                     };
                     div().child(note(format!("{} - {state}", l.with("tool.call", "name", name)).into())).child(code(("tool", n), shown, c))
                 }
+                Body::Spec { .. } => note(l.t("plan.approved")),
                 Body::ModelSwitched { to } => note(l.with("turn.switched", "model", &self.model_name(to))),
                 Body::TurnEnded { outcome, detail } => {
                     let mut said = l.t(&format!("turn.{}", outcome.word())).to_string();
@@ -925,16 +1019,72 @@ impl Shell {
             send
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
+        let mode = self.mode();
+        let review = (self.open_turn().is_none() && self.standing.plan.is_none()).then(|| self.reviewer()).flatten().map(|model| {
+            button("review", l.t("review.button"), c)
+                .aria_label(l.with("review.by", "model", &self.model_name(&model)))
+                .border_color(c.border)
+                .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
+        });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().child(self.composer.clone()).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.decision(l, c, cx)).child(self.composer.clone()).child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .child(self.drop_down(Popup::Model, name, cx))
-                    .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(c.muted).child(l.t("composer.hint")))
-                    .child(act),
+                    .child(self.drop_down(Popup::Mode, l.t(&format!("mode.{}", mode.word())), cx))
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(c.muted).truncate().child(l.t("composer.hint")))
+                    .child(div().ml_auto().flex().gap_2().children(review).child(act)),
             ),
+        )
+    }
+
+    /// What waits for the person above the composer: a program that asks, or a plan. Nothing here takes
+    /// the focus by itself, so a key that is being typed never allows something.
+    fn decision(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let panel = |id: &'static str, label: SharedString| {
+            div().id(id).role(Role::Alert).aria_label(label).flex().flex_col().gap_2().p_3().rounded(px(8.)).border_1().border_color(c.accent).bg(c.raised)
+        };
+        let row = || div().flex().flex_wrap().gap_2();
+        if let Some(ask) = self.open_turn().and_then(Turn::asked) {
+            let question = l.t(match ask.kind {
+                AskKind::Command => "ask.command",
+                AskKind::Change => "ask.change",
+                AskKind::Other => "ask.other",
+            });
+            let act = |id: &'static str, text: SharedString, reply: Reply| {
+                let ask = ask.id.clone();
+                button(id, text, c).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| this.reply(&ask, reply, cx)))
+            };
+            return Some(
+                panel("asks", question.clone())
+                    .child(div().child(text!(question)))
+                    .child(
+                        div()
+                            .id("asks-what")
+                            .max_h(px(180.))
+                            .overflow_y_scroll()
+                            .child(code("asks-text", ask.what.clone(), c))
+                            .when(!ask.detail.is_empty(), |d| d.child(code("asks-detail", ask.detail.clone(), c))),
+                    )
+                    .child(
+                        row()
+                            .child(act("allow", l.t("ask.allow"), Reply::Allow))
+                            .when(ask.files, |d| d.child(act("allow-files", l.t("ask.allow_files"), Reply::AllowFiles)))
+                            .child(act("deny", l.t("ask.deny"), Reply::Deny)),
+                    ),
+            );
+        }
+        if self.open_turn().is_some() || self.standing.plan.is_none() || self.model().is_none() {
+            return None;
+        }
+        let text = l.t("plan.ready");
+        Some(
+            panel("plan", text.clone())
+                .child(div().child(text!(text)))
+                .child(row().child(primary("approve-plan", l.t("plan.approve"), c).on_click(cx.listener(|this, _, window, cx| this.approve_plan(window, cx))))),
         )
     }
 

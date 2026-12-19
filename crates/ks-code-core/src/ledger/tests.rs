@@ -82,7 +82,7 @@ fn texts(ledger: &Ledger, thread: &ThreadId) -> Vec<String> {
 }
 
 fn ask(ledger: &mut Ledger, thread: &ThreadId, question: &str, answer: &str) {
-    let turn = ledger.begin_turn(thread, question, &a()).unwrap();
+    let turn = ledger.begin_turn(thread, question, &a(), Mode::Quick).unwrap();
     ledger.end_turn(thread, &turn, &a(), answer, TurnOutcome::Done, "").unwrap();
 }
 
@@ -99,7 +99,7 @@ fn a_conversation_reads_back_in_order_after_reopening() {
         let mut l = dir.open().unwrap();
         project = l.add_project("काम", Some("/tmp/a b")).unwrap();
         thread = l.start_thread(&project, Some(a())).unwrap();
-        let turn = l.begin_turn(&thread, "\n  पहला सवाल\nmore", &a()).unwrap();
+        let turn = l.begin_turn(&thread, "\n  पहला सवाल\nmore", &a(), Mode::Quick).unwrap();
         let call = l.call_tool(&thread, &a(), "Let me look.", "read", "{\"path\":\"x\"}").unwrap();
         l.finish_tool(&thread, &call, ToolStatus::Failed, "no such file").unwrap();
         l.end_turn(&thread, &turn, &a(), "It is not there.", TurnOutcome::Done, "").unwrap();
@@ -175,7 +175,7 @@ fn a_branch_in_the_middle_of_a_tool_call_does_not_know_its_result() {
     let mut l = Ledger::in_memory().unwrap();
     let p = l.add_project("p", None).unwrap();
     let main = l.start_thread(&p, Some(a())).unwrap();
-    let turn = l.begin_turn(&main, "q", &a()).unwrap();
+    let turn = l.begin_turn(&main, "q", &a(), Mode::Quick).unwrap();
     let call = l.call_tool(&main, &a(), "", "read", "{}").unwrap();
     l.finish_tool(&main, &call, ToolStatus::Done, "secret of later").unwrap();
     l.end_turn(&main, &turn, &a(), "done", TurnOutcome::Done, "").unwrap();
@@ -204,14 +204,14 @@ fn what_makes_no_sense_is_refused_as_a_whole() {
     let mut l = Ledger::in_memory().unwrap();
     let p = l.add_project("p", None).unwrap();
     let t = l.start_thread(&p, Some(a())).unwrap();
-    let turn = l.begin_turn(&t, "q", &a()).unwrap();
+    let turn = l.begin_turn(&t, "q", &a(), Mode::Quick).unwrap();
     let call = l.call_tool(&t, &a(), "", "read", "{}").unwrap();
     l.finish_tool(&t, &call, ToolStatus::Done, "").unwrap();
     let before = (views::dump(&l.conn), count(&l));
 
     let nobody = ThreadId("nobody".into());
-    assert!(matches!(l.begin_turn(&t, "second", &a()), Err(LedgerError::Refused(_))), "one turn at a time");
-    assert!(matches!(l.begin_turn(&nobody, "q", &a()), Err(LedgerError::Refused(_))));
+    assert!(matches!(l.begin_turn(&t, "second", &a(), Mode::Quick), Err(LedgerError::Refused(_))), "one turn at a time");
+    assert!(matches!(l.begin_turn(&nobody, "q", &a(), Mode::Quick), Err(LedgerError::Refused(_))));
     assert!(matches!(l.finish_tool(&t, &call, ToolStatus::Done, ""), Err(LedgerError::Refused(_))), "ended already");
     assert!(matches!(l.start_thread(&ProjectId("none".into()), None), Err(LedgerError::Refused(_))));
     assert!(matches!(l.end_turn(&nobody, &turn, &a(), "x", TurnOutcome::Done, ""), Err(LedgerError::Refused(_))));
@@ -256,7 +256,7 @@ fn use_at_random(l: &mut Ledger, dice: &mut Dice, steps: usize) -> Vec<ThreadId>
                 l.append(&[Event::ThreadArchived { thread: t, archived: dice.roll(2) == 0 }]).unwrap();
             }
             _ => {
-                let turn = l.begin_turn(&t, &format!("सवाल question {n}"), &a()).unwrap();
+                let turn = l.begin_turn(&t, &format!("सवाल question {n}"), &a(), Mode::Quick).unwrap();
                 for _ in 0..dice.roll(3) {
                     let call = l.call_tool(&t, &a(), "looking", "read", "{}").unwrap();
                     l.finish_tool(&t, &call, ToolStatus::Done, "output").unwrap();
@@ -425,7 +425,7 @@ fn a_second_app_reads_along_and_writes_nothing() {
     assert!(!second.refresh().unwrap(), "nothing new");
     let project = first.add_project("p", None).unwrap();
     let thread = first.start_thread(&project, Some(a())).unwrap();
-    first.begin_turn(&thread, "question", &a()).unwrap();
+    first.begin_turn(&thread, "question", &a(), Mode::Quick).unwrap();
     assert!(second.refresh().unwrap());
     same(&first, &second);
     assert_eq!(second.conn.query_row("SELECT count(*) FROM turns WHERE outcome IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "a running turn of the owner is left alone");
@@ -459,7 +459,7 @@ fn an_owner_that_was_taken_over_from_can_write_nothing_more() {
     let mut second = dir.open().unwrap();
     let project = first.add_project("p", None).unwrap();
     let thread = first.start_thread(&project, Some(a())).unwrap();
-    let turn = first.begin_turn(&thread, "question", &a()).unwrap();
+    let turn = first.begin_turn(&thread, "question", &a(), Mode::Quick).unwrap();
     second.take_over().unwrap();
     assert_eq!(second.recovered(), 1, "the turn of the one before is marked as interrupted");
     ask(&mut second, &thread, "another", "answer");
@@ -563,7 +563,7 @@ fn secrets(l: &mut Ledger) -> ThreadId {
     let model = ModelRef::new("provider", "secret-model");
     let p = l.add_project("गुप्त-प्रोजेक्ट", Some("/secret/folder")).unwrap();
     let t = l.start_thread(&p, Some(model.clone())).unwrap();
-    let turn = l.begin_turn(&t, "secret question", &model).unwrap();
+    let turn = l.begin_turn(&t, "secret question", &model, Mode::Quick).unwrap();
     let call = l.call_tool(&t, &model, "", "secret_tool", "secret input").unwrap();
     l.finish_tool(&t, &call, ToolStatus::Done, "secret output").unwrap();
     l.end_turn(&t, &turn, &model, "गुप्त जवाब", TurnOutcome::Done, "").unwrap();
@@ -840,7 +840,7 @@ fn crash_writer() {
     };
     let start = l.entries(&thread).unwrap().len();
     for n in start..start + 1_000_000 {
-        let turn = l.begin_turn(&thread, &format!("q{n} {}", "लंबा ".repeat(400)), &a()).unwrap();
+        let turn = l.begin_turn(&thread, &format!("q{n} {}", "लंबा ".repeat(400)), &a(), Mode::Quick).unwrap();
         writeln!(std::io::stdout(), "saved q{n} ").unwrap();
         l.end_turn(&thread, &turn, &a(), &format!("a{n} {}", "x".repeat(3000)), TurnOutcome::Done, "").unwrap();
         writeln!(std::io::stdout(), "saved a{n} ").unwrap();

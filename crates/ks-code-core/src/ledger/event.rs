@@ -87,6 +87,8 @@ words!(/// How a tool call ended.
         Failed = "failed",
         /// The app did not run it.
         NotRun = "not-run",
+        /// The person did not allow it.
+        Denied = "denied",
     });
 words!(/// How a turn ended.
     TurnOutcome {
@@ -97,6 +99,31 @@ words!(/// How a turn ended.
         /// The app closed or crashed before the end.
         Interrupted = "interrupted",
     });
+
+words!(/// What a person wants from a turn (`specs/modes.md`).
+    #[derive(Default)]
+    Mode {
+        /// An answer or a small change at once.
+        #[default]
+        Quick = "quick",
+        /// A plan to approve; nothing is changed.
+        Plan = "plan",
+        /// The work of the approved plan.
+        Build = "build",
+        /// Another model looks at the work; nothing is changed.
+        Review = "review",
+    });
+
+impl Mode {
+    /// Whether a model may ask to change files and run commands. It asks each time.
+    pub fn may_change(self) -> bool {
+        matches!(self, Mode::Quick | Mode::Build)
+    }
+
+    fn is_quick(&self) -> bool {
+        *self == Mode::Quick
+    }
+}
 
 /// The version of the payload format written today (column `version` of `events`). A change that old
 /// code cannot read gets a new number and a branch in [`Event::decode`].
@@ -169,6 +196,13 @@ pub enum Event {
         thread: ThreadId,
         turn: TurnId,
         model: ModelRef,
+        #[serde(default, skip_serializing_if = "Mode::is_quick")]
+        mode: Mode,
+    },
+    /// The person approved a plan. The text is kept as it was then.
+    SpecFrozen {
+        thread: ThreadId,
+        text: String,
     },
     TurnEnded {
         thread: ThreadId,
@@ -214,7 +248,9 @@ mod tests {
             Event::MessageAdded { thread: thread.clone(), message: MessageId("x".into()), role: Role::Assistant, text: text.into(), model: Some(model.clone()) },
             Event::ToolCalled { thread: thread.clone(), call: CallId("c".into()), name: text.into(), input: text.into() },
             Event::ToolFinished { thread: thread.clone(), call: CallId("c".into()), status: ToolStatus::NotRun, output: text.into() },
-            Event::TurnStarted { thread: thread.clone(), turn: TurnId("r".into()), model },
+            Event::TurnStarted { thread: thread.clone(), turn: TurnId("r".into()), model: model.clone(), mode: Mode::Quick },
+            Event::TurnStarted { thread: thread.clone(), turn: TurnId("r".into()), model, mode: Mode::Plan },
+            Event::SpecFrozen { thread: thread.clone(), text: text.into() },
             Event::TurnEnded { thread, turn: TurnId("r".into()), outcome: TurnOutcome::Interrupted, detail: text.into() },
         ]
     }
