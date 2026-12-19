@@ -4,6 +4,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::provider::{find, no_window};
 
@@ -29,6 +30,13 @@ pub(crate) struct Change {
     /// `git diff --stat`.
     pub files: String,
     pub diff: String,
+}
+
+/// Git reads the list of all copies when it makes or removes one, or deletes a branch, and fails when another git
+/// changes that list meanwhile. Helpers start and end together, so they take turns.
+pub(crate) fn copies() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) fn git(folder: &Path, arguments: &[&str]) -> io::Result<String> {
@@ -58,10 +66,12 @@ impl Repository {
 
     /// Makes `to`, with the last commit in it. What the person has not committed is not there.
     pub fn copy(&self, to: &Path, branch: &str) -> io::Result<Copy> {
+        let path = to.to_str().ok_or_else(|| io::Error::other("the folder's name is no Unicode text"))?;
+        let turn = copies();
         // Copies of a run that crashed are gone from the disk; git forgets them here.
         git(&self.root, &["worktree", "prune"])?;
-        let path = to.to_str().ok_or_else(|| io::Error::other("the folder's name is no Unicode text"))?;
         git(&self.root, &["worktree", "add", "--quiet", "-b", branch, path, "HEAD"])?;
+        drop(turn);
         let copy = Copy { root: self.root.clone(), branch: branch.into(), folder: to.join(&self.inside), whole: to.into() };
         // A folder that is not in the last commit has nothing to work on.
         if copy.folder.is_dir() { Ok(copy) } else { Err(io::Error::other("this folder is not in the last commit")) }
@@ -75,6 +85,7 @@ impl Repository {
         let _ = std::fs::remove_file(file);
         done?;
         // The change is in the files now. A branch that stays does no harm.
+        let _turn = copies();
         let _ = git(&self.root, &["branch", "--quiet", "-D", &change.branch]);
         Ok(())
     }
@@ -97,6 +108,7 @@ impl Copy {
 impl Drop for Copy {
     /// The copy goes. Its branch stays only when there is a change on it.
     fn drop(&mut self) {
+        let _turn = copies();
         let _ = git(&self.root, &["worktree", "remove", "--force", &self.whole.to_string_lossy()]);
         if !self.branch.is_empty() {
             let _ = git(&self.root, &["branch", "--quiet", "-D", &self.branch]);

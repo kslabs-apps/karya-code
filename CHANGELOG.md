@@ -24,4 +24,4 @@ The first version, for macOS (Apple silicon) and Windows.
 
 ## [1.0.0] - 2026-12-19
 
-Not published: the last check of the Windows installer started the `karya` command in place of the app. 1.0.1 is the same app; only the product name inside `karya.exe` is another.
+Not published: the last check of the Windows installer started the `karya` command in place of the app. 1.0.1 is the same app, with another product name inside `karya.exe`, and helpers that always clean up after themselves when several stop at once.

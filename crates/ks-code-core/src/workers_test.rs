@@ -205,6 +205,37 @@ fn no_more_than_allowed_run_and_all_end_with_the_turn() {
     assert_eq!(place.branches(), 0, "half a change is kept nowhere");
 }
 
+// issue: CD-012
+#[test]
+fn copies_are_made_and_removed_one_at_a_time() {
+    let place = Place::new("turns");
+    let repository = Repository::of(&place.project()).unwrap();
+    let (told, hears) = std::sync::mpsc::channel();
+    let soon = Duration::from_millis(400);
+    let turn = crate::git::copies();
+    std::thread::scope(|s| {
+        let go = s.spawn(|| {
+            let copy = repository.copy(&place.helpers().folder.join("one/w1"), "karya/one-w1").unwrap();
+            told.send("made").unwrap();
+            copy
+        });
+        assert!(hears.recv_timeout(soon).is_err(), "made while git was busy with another");
+        drop(turn);
+        let copy = go.join().unwrap();
+        assert_eq!((hears.recv().unwrap(), place.branches()), ("made", 1));
+        let turn = crate::git::copies();
+        let told = told.clone();
+        s.spawn(move || {
+            drop(copy);
+            told.send("removed").unwrap();
+        });
+        assert!(hears.recv_timeout(soon).is_err(), "removed while git was busy with another");
+        drop(turn);
+        assert_eq!(hears.recv_timeout(Duration::from_secs(10)), Ok("removed"));
+    });
+    assert_eq!(place.branches(), 0);
+}
+
 #[test]
 fn what_a_crash_left_is_removed_and_what_runs_is_not() {
     let place = Place::new("crash");
