@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 const FOLDER: &str = "specs";
 /// Signs of a name, with its number and without `.md`.
@@ -89,8 +90,13 @@ fn beside(folder: &Path, name: &str) -> PathBuf {
 }
 
 fn replace_through(beside: &Path, file: &Path, text: &str) -> io::Result<()> {
+    // Windows refuses a replacement of a file while another one of it is under way.
+    static TURN: Mutex<()> = Mutex::new(());
     let kept = fs::metadata(file)?.permissions();
-    let done = fill(beside, text).and_then(|()| fs::set_permissions(beside, kept)).and_then(|()| fs::rename(beside, file));
+    let done = fill(beside, text).and_then(|()| fs::set_permissions(beside, kept)).and_then(|()| {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        fs::rename(beside, file)
+    });
     if done.is_err() {
         let _ = fs::remove_file(beside);
     }
