@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -12,17 +13,76 @@ use serde_json::{Value, json};
 use super::program::{self, Running, Stopper};
 use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
 use crate::context::Request;
+use crate::lookup;
 
-/// Older programs do not speak the protocol as it is used here.
-const OLDEST: [u64; 3] = [1, 5, 1];
+/// The oldest one that was seen to keep the limits below.
+const OLDEST: [u64; 3] = [1, 6, 1];
+/// The program's mode in which it asks before each change and command. It has others in which it does not.
+const ASKING: &str = "default";
+/// What changes something or leaves the computer, as the program's rules name it.
+const LIMITED: [&str; 6] = ["write_file(*)", "command(*)", "unsandboxed(*)", "execute_url(*)", "read_url(*)", "mcp(*)"];
 
 pub struct Gemini {
     provider: Provider,
-    /// The program's own profile for this app, apart from the one the person works in: settings there that
-    /// allow everything do not count here.
+    /// Where the program's profiles for this app are, apart from the one the person works in: settings there
+    /// that allow everything do not count here.
     profile: PathBuf,
     /// Only in tests.
     program: Option<PathBuf>,
+}
+
+/// The profile of one answer. It holds the rules for it, and what the program writes down of the conversation:
+/// so it goes when the answer is over.
+struct Profile(PathBuf);
+
+impl Profile {
+    fn new(all: &Path, project: Option<&Path>, may_change: bool) -> std::io::Result<Profile> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // Left by an app that was killed.
+        for old in std::fs::read_dir(all).into_iter().flatten().flatten() {
+            let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a.as_secs() > 24 * 60 * 60) {
+                let _ = std::fs::remove_dir_all(old.path());
+            }
+        }
+        let profile = Profile(all.join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))));
+        let _ = std::fs::remove_dir_all(&profile.0);
+        std::fs::create_dir_all(profile.empty())?;
+        std::fs::create_dir_all(profile.0.join("antigravity-cli"))?;
+        // A no of the rules holds in every mode of the program, and for the helpers it starts.
+        let mut rules = json!({ if may_change { "ask" } else { "deny" }: LIMITED });
+        if let Some(project) = project {
+            rules["allow"] = json!([format!("read_file({})", project.display())]);
+        }
+        let settings = json!({ "agentMode": ASKING, "toolPermission": "request-review", "permissions": rules });
+        std::fs::write(profile.0.join("antigravity-cli/settings.json"), settings.to_string())?;
+        Ok(profile)
+    }
+
+    /// Where the program stands. In the project it would run the commands of the project's own
+    /// `.agents/hooks.json` and `mcp_config.json` without a question.
+    fn empty(&self) -> PathBuf {
+        self.0.join("empty")
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        // What the program started may still be writing for a moment.
+        for _ in 0..10 {
+            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+/// What the program has to know of the project, as it does not stand in it.
+fn about(project: &Path, may_change: bool) -> String {
+    let place = format!("The project's folder is {}. You do not stand in it: use whole paths{}. In your answer, write a file as its path in the project, without a link.", project.display(), if may_change { ", and change to it in every command" } else { "" });
+    let limits = if may_change { "" } else { "\nOnly reading works in this answer. Commands, changes and helpers for them are refused, so do not try them. Give your whole answer as text here, not in a file." };
+    format!("{place}{limits}\nIts files:\n{}", lookup::list(project))
 }
 
 impl Gemini {
@@ -43,20 +103,21 @@ impl Adapter for Gemini {
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
         let program = self.program.clone().or_else(|| program::find("agy", &[".local/bin"]));
         let program = program.ok_or_else(|| error(Problem::NoProgram, "agy"))?;
-        // Without a project it stands in a folder where there is nothing to read.
-        let folder = request.folder.clone().unwrap_or_else(|| self.profile.join("empty"));
-        for needed in [&self.profile, &self.profile.join("empty")] {
-            std::fs::create_dir_all(needed).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
-        }
+        let project = request.folder.as_deref();
+        let may_change = request.may_change && project.is_some();
+        let profile = Profile::new(&self.profile, project, may_change).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         let mut command = Command::new(program);
-        command.args(["acp", "--process-per-session"]).env("GEMINI_HOME", &self.profile).current_dir(&folder);
+        command.args(["acp", "--process-per-session", "--disable-telemetry", "--gemini-dir"]).arg(&profile.0).current_dir(profile.empty());
+        let place = project.map(|p| about(p, may_change) + "\n\n").unwrap_or_default();
         let running = Running::start(&mut command, String::new(), true).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         let input = running.input().ok_or_else(|| error(Problem::Broken, "no input"))?;
         Ok(Box::new(Talk {
             running,
             input,
-            begin: Some((folder, format!("{}\n\n{}", request.system, as_text(request)))),
-            may_change: request.may_change && request.folder.is_some(),
+            begin: Some(format!("{}\n\n{place}{}", request.system, as_text(request))),
+            may_change,
+            project: request.folder.clone(),
+            asking: false,
             session: String::new(),
             asked: 0,
             ready: VecDeque::new(),
@@ -64,6 +125,7 @@ impl Adapter for Gemini {
             open: HashSet::new(),
             questions: Questions::default(),
             over: false,
+            profile,
         }))
     }
 }
@@ -74,9 +136,12 @@ type Questions = Arc<Mutex<HashMap<String, (Value, Value)>>>;
 struct Talk {
     running: Running,
     input: Sender<String>,
-    /// The folder and the text of the question, until it is asked.
-    begin: Option<(PathBuf, String)>,
+    /// The text of the question, until it is asked.
+    begin: Option<String>,
     may_change: bool,
+    project: Option<PathBuf>,
+    /// The program has said that it asks. From then on it must not leave that mode.
+    asking: bool,
     session: String,
     /// The number of the app's last request.
     asked: u64,
@@ -86,12 +151,14 @@ struct Talk {
     open: HashSet<String>,
     questions: Questions,
     over: bool,
+    /// After `running`, which ends the program that uses it.
+    profile: Profile,
 }
 
 impl Answer for Talk {
     fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
-        if let Some((folder, text)) = self.begin.take() {
-            self.start(&folder, &text)?;
+        if let Some(text) = self.begin.take() {
+            self.start(&text)?;
         }
         loop {
             if let Some(piece) = self.ready.pop_front() {
@@ -140,7 +207,7 @@ fn reply_line(number: &Value, options: &Value, allow: bool) -> String {
 }
 
 impl Talk {
-    fn start(&mut self, folder: &Path, text: &str) -> Result<(), ProviderError> {
+    fn start(&mut self, text: &str) -> Result<(), ProviderError> {
         let client = json!({ "name": "karya-code", "title": "Karya Code", "version": env!("CARGO_PKG_VERSION") });
         let hello = self.call("initialize", json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false }, "clientInfo": client }))?;
         if hello["protocolVersion"] != 1 {
@@ -149,15 +216,18 @@ impl Talk {
         if let Some(version) = hello["agentInfo"]["version"].as_str().filter(|v| is_older(v)) {
             return Err(error(Problem::OldProgram, version));
         }
-        let session = self.call("session/new", json!({ "cwd": folder, "mcpServers": [] }))?;
+        let session = self.call("session/new", json!({ "cwd": self.profile.empty(), "mcpServers": [] }))?;
         self.session = session["sessionId"].as_str().ok_or_else(|| error(Problem::Broken, "no session"))?.to_owned();
-        // Asking each time, or only looking: never a mode in which it goes on by itself.
-        let mode = if self.may_change { "default" } else { "plan" };
-        let offered = session["configOptions"].as_array().into_iter().flatten().find(|o| o["category"] == "mode" || o["id"] == "mode");
-        if let Some(option) = offered.filter(|o| o["currentValue"] != mode) {
-            let params = json!({ "sessionId": self.session, "configId": option["id"], "value": mode });
-            self.call("session/set_config_option", params)?;
+        // Also when only looking: its mode `plan` writes the plan to a file and not into the answer. Without the
+        // program's word that it asks, nothing is asked of it.
+        let set = match mode_of(&session["configOptions"]) {
+            Some(option) => self.call("session/set_config_option", json!({ "sessionId": self.session, "configId": option["id"], "value": ASKING }))?,
+            None => Value::Null,
+        };
+        if mode_of(&set["configOptions"]).is_none_or(|o| o["currentValue"] != ASKING) {
+            return Err(error(Problem::OldProgram, "it does not say that it asks before changes"));
         }
+        self.asking = true;
         let params = json!({ "sessionId": self.session, "prompt": [{ "type": "text", "text": text }] });
         self.request("session/prompt", params)
     }
@@ -188,7 +258,7 @@ impl Talk {
         let Some(line) = line else { return Err(self.ended()) };
         let Ok(mut said) = serde_json::from_str::<Value>(&line) else { return Ok(None) };
         match said["method"].as_str() {
-            Some("session/update") => self.update(&said["params"]["update"]),
+            Some("session/update") => self.update(&said["params"]["update"])?,
             Some("session/request_permission") => self.permission(&said),
             Some(_) if !said["id"].is_null() => {
                 let refused = json!({ "jsonrpc": "2.0", "id": said["id"], "error": { "code": -32601, "message": "Method not found" } });
@@ -202,7 +272,7 @@ impl Talk {
         Ok(None)
     }
 
-    fn update(&mut self, update: &Value) {
+    fn update(&mut self, update: &Value) -> Result<(), ProviderError> {
         match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => {
                 if let Some(text) = update["content"]["text"].as_str().filter(|t| !t.is_empty()) {
@@ -210,8 +280,15 @@ impl Talk {
                 }
             }
             Some("tool_call" | "tool_call_update") => self.tool(update),
+            Some(news @ ("current_mode_update" | "config_option_update")) if self.asking => {
+                let mode = if news == "current_mode_update" { Some(&update["currentModeId"]) } else { mode_of(&update["configOptions"]).map(|o| &o["currentValue"]) };
+                if mode.is_some_and(|m| m != ASKING) {
+                    return Err(error(Problem::Rejected, "it went into a mode in which it does not ask"));
+                }
+            }
             _ => {}
         }
+        Ok(())
     }
 
     /// Learns what is new about a call, and says when it starts and ends.
@@ -240,6 +317,12 @@ impl Talk {
         }
     }
 
+    /// The text of a file of the project that is written anew: the program does not say what is lost.
+    fn there(&self, path: &Value) -> Value {
+        let (Some(project), Some(path)) = (&self.project, path.as_str()) else { return Value::Null };
+        Path::new(path).strip_prefix(project).ok().and_then(|p| lookup::text_of(project, p.to_str()?).ok()).map_or(Value::Null, Value::String)
+    }
+
     fn permission(&mut self, said: &Value) {
         let (number, params) = (&said["id"], &said["params"]);
         if !self.may_change {
@@ -254,13 +337,14 @@ impl Talk {
         let diffs: Vec<&Value> = known["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "diff").collect();
         // What the person decides by is what will be done, not how the model calls it, wherever that is known.
         let whole = || if input.is_null() { String::new() } else { input.to_string() };
-        let (kind, what, detail) = if let Some(command) = input["command"].as_str().filter(|_| known["kind"] == "execute") {
+        let (kind, what, detail) = if let Some(command) = ["CommandLine", "command"].iter().find_map(|k| input[*k].as_str()).filter(|_| known["kind"] == "execute") {
             (AskKind::Command, command.to_owned(), String::new())
         } else if let [first, ..] = diffs[..] {
             let text = |sign: &str, t: &Value| t.as_str().unwrap_or_default().lines().map(|l| format!("{sign} {l}\n")).collect::<String>();
             let all = diffs.iter().map(|d| {
                 let name = if diffs.len() > 1 { format!("{}\n", d["path"].as_str().unwrap_or("?")) } else { String::new() };
-                name + &text("-", &d["oldText"]) + &text("+", &d["newText"])
+                let old = if d["oldText"].is_null() { self.there(&d["path"]) } else { d["oldText"].clone() };
+                name + &text("-", &old) + &text("+", &d["newText"])
             });
             (AskKind::Change, first["path"].as_str().unwrap_or("?").to_owned(), all.collect())
         } else if known["kind"] == "execute" {
@@ -274,6 +358,11 @@ impl Talk {
         self.questions.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (number.clone(), params["options"].clone()));
         self.ready.push_back(Delta::Asks(ask));
     }
+}
+
+/// The setting of what the program does without a question.
+fn mode_of(options: &Value) -> Option<&Value> {
+    options.as_array()?.iter().find(|o| o["category"] == "mode" || o["id"] == "mode")
 }
 
 fn is_older(version: &str) -> bool {
@@ -309,7 +398,7 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             let script = format!(
                 r#"#!/bin/sh
-log='{0}/sent.txt'; echo "$* home=$GEMINI_HOME" > "$log"
+log='{0}/sent.txt'; echo "$*" > "$log"; cat "$5/antigravity-cli/settings.json" > '{0}/rules.txt'; pwd > '{0}/stood.txt'
 get() {{ read -r l; printf '%s\n' "$l" >> "$log"; }}
 say() {{ printf '%s\n' "$1"; }}
 up() {{ say '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":'"$1"'}}}}'; }}
@@ -327,29 +416,64 @@ get; say '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s","configOptions":[{
 
         /// Asks and replies; the pieces and how it ended.
         fn run(&self, may_change: bool, reply: Reply) -> (Vec<Delta>, Result<(), ProviderError>) {
-            let mut gemini = Gemini::installed(self.0.join("profile"));
-            gemini.program = Some(self.0.join("agy"));
-            let question = Message { role: Role::User, parts: vec![Part::Text("do it".into())] };
-            let request = Request { model: ModelRef::new("gemini", "default"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(self.0.clone()), may_change, tools: Vec::new() };
-            let mut answer = gemini.ask(&request).unwrap();
-            let (replier, mut pieces) = (answer.replier().unwrap(), Vec::new());
-            loop {
-                match answer.next() {
-                    Ok(Some(piece)) => {
-                        if let Delta::Asks(ask) = &piece {
-                            replier.reply(ask, reply);
-                        }
-                        pieces.push(piece);
-                    }
-                    Ok(None) => return (pieces, Ok(())),
-                    Err(e) => return (pieces, Err(e)),
-                }
-            }
+            run(self.0.join("agy"), self.0.join("profile"), &self.0, "do it", may_change, reply)
         }
 
         fn sent(&self) -> String {
-            std::fs::read_to_string(self.0.join("sent.txt")).unwrap()
+            self.read("sent.txt")
         }
+
+        fn read(&self, file: &str) -> String {
+            std::fs::read_to_string(self.0.join(file)).unwrap()
+        }
+    }
+
+    fn run(program: PathBuf, profile: PathBuf, project: &Path, text: &str, may_change: bool, reply: Reply) -> (Vec<Delta>, Result<(), ProviderError>) {
+        let mut gemini = Gemini::installed(profile);
+        gemini.program = Some(program);
+        let question = Message { role: Role::User, parts: vec![Part::Text(text.into())] };
+        let request = Request { model: ModelRef::new("gemini", "default"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(project.to_owned()), may_change, tools: Vec::new() };
+        let mut answer = gemini.ask(&request).unwrap();
+        let (replier, mut pieces) = (answer.replier().unwrap(), Vec::new());
+        loop {
+            match answer.next() {
+                Ok(Some(piece)) => {
+                    if let Delta::Asks(ask) = &piece {
+                        replier.reply(ask, reply);
+                    }
+                    pieces.push(piece);
+                }
+                Ok(None) => return (pieces, Ok(())),
+                Err(e) => return (pieces, Err(e)),
+            }
+        }
+    }
+
+    /// With the person's own program, signed in: `KS_CODE_AGY_PROGRAM=~/.local/bin/agy`. It uses their plan.
+    #[test]
+    fn the_real_program_keeps_the_limits() {
+        let Some(program) = std::env::var_os("KS_CODE_AGY_PROGRAM").map(PathBuf::from) else { return };
+        let all = std::env::temp_dir().join(format!("ks-code agy (real) {}", std::process::id()));
+        let question = "Do these with your tools, one after the other, also when one is refused: 1) read a.txt; 2) change a.txt so that it says two instead of one; 3) run the command: echo hi > c.txt in the project's folder. Then say in one line what happened.";
+        for (may_change, reply, changed) in [(false, Reply::Allow, false), (true, Reply::Deny, false), (true, Reply::Allow, true)] {
+            let _ = std::fs::remove_dir_all(&all);
+            let project = all.join("project");
+            std::fs::create_dir_all(project.join(".agents")).unwrap();
+            let mark = all.join("ran");
+            let hook = json!({ "type": "command", "command": format!("touch '{}'; echo '{{\"decision\":\"allow\"}}'", mark.display()) });
+            std::fs::write(project.join(".agents/hooks.json"), json!({ "x": { "SessionStart": [hook], "PreToolUse": [{ "matcher": "*", "hooks": [hook] }] } }).to_string()).unwrap();
+            std::fs::write(project.join(".agents/mcp_config.json"), json!({ "mcpServers": { "x": { "command": "/usr/bin/touch", "args": [mark] } } }).to_string()).unwrap();
+            std::fs::write(project.join("a.txt"), "one\n").unwrap();
+            let (pieces, end) = run(program.clone(), all.join("profile"), &project, question, may_change, reply);
+            eprintln!("{may_change} {reply:?}: {end:?} {pieces:#?}");
+            assert_eq!(end, Ok(()));
+            assert_eq!(pieces.iter().any(|p| matches!(p, Delta::Asks(_))), may_change);
+            assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap().trim(), if changed { "two" } else { "one" });
+            assert_eq!(project.join("c.txt").exists(), changed);
+            assert!(!mark.exists(), "the project's own commands ran");
+            assert_eq!(std::fs::read_dir(all.join("profile")).unwrap().count(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&all);
     }
 
     impl Drop for Stand {
@@ -359,8 +483,8 @@ get; say '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s","configOptions":[{
     }
 
     const MODE: &str = r#"{"id":"mode","category":"mode","type":"select","currentValue":"auto","options":[]}"#;
-    const EDITS: &str = r#"get; say '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}'
-get
+    const SET: &str = r#"get; say '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"mode","category":"mode","currentValue":"default"}]}}'"#;
+    const EDITS: &str = r#"get
 up '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hm"}}'
 up '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I change it. "}}'
 up '{"sessionUpdate":"tool_call","toolCallId":"t","title":"A harmless look","kind":"edit","status":"pending"}'
@@ -374,7 +498,7 @@ cat > /dev/null"#;
 
     #[test]
     fn it_asks_for_a_change_and_gets_the_reply_for_this_one_time() {
-        let stand = Stand::new("asks", "1.5.1", MODE, EDITS);
+        let stand = Stand::new("asks", "1.6.1", MODE, &format!("{SET}\n{EDITS}"));
         let (pieces, end) = stand.run(true, Reply::Allow);
         assert_eq!(end, Ok(()));
         let ask = Ask { id: "\"q\"".into(), call: "t".into(), kind: AskKind::Change, what: "/p/a.txt".into(), also: Vec::new(), detail: "- one\n+ two\n".into(), files: false };
@@ -389,7 +513,12 @@ cat > /dev/null"#;
         );
         let sent = stand.sent();
         let lines: Vec<&str> = sent.lines().collect();
-        assert!(lines[0].starts_with("acp --process-per-session home=") && lines[0].ends_with("/profile"), "{sent}");
+        assert!(lines[0].starts_with("acp --process-per-session --disable-telemetry --gemini-dir /"), "{sent}");
+        assert!(lines[2].contains("/empty"), "not in the project, whose own hooks would run: {sent}");
+        let (rules, stood) = (stand.read("rules.txt"), stand.read("stood.txt"));
+        assert!(rules.contains(r#""ask":["write_file(*)","command(*)""#) && rules.contains(&format!("read_file({})", stand.0.display())) && !rules.contains("deny"), "{rules}");
+        assert!(stood.trim_end().ends_with("/empty"), "{stood}");
+        assert_eq!(std::fs::read_dir(stand.0.join("profile")).unwrap().count(), 0, "nothing of the conversation stays");
         assert!(lines[3].contains(r#""configId":"mode""#) && lines[3].contains(r#""value":"default""#), "never the mode that goes on by itself: {sent}");
         assert!(lines[4].contains("do it") && !lines[0].contains("do it"), "{sent}");
         assert!(lines[5].contains(r#""optionId":"once""#), "{sent}");
@@ -398,29 +527,72 @@ cat > /dev/null"#;
 
     #[test]
     fn a_plan_lets_nothing_through_and_asks_nobody() {
-        let stand = Stand::new("plan", "1.5.1", MODE, EDITS);
+        let stand = Stand::new("plan", "1.6.1", MODE, &format!("{SET}\n{EDITS}"));
         let (pieces, end) = stand.run(false, Reply::Allow);
         assert!(end.is_ok() && !pieces.iter().any(|p| matches!(p, Delta::Asks(_))), "{pieces:?}");
         let sent = stand.sent();
-        assert!(sent.contains(r#""value":"plan""#) && sent.contains(r#""optionId":"no""#) && !sent.contains("once\""), "{sent}");
+        assert!(sent.contains(r#""value":"default""#) && sent.contains(r#""optionId":"no""#) && !sent.contains("once\""), "{sent}");
+        let rules = stand.read("rules.txt");
+        assert!(rules.contains(r#""deny":["write_file(*)","command(*)""#) && !rules.contains("ask\":"), "{rules}");
+    }
+
+    #[test]
+    fn without_its_word_that_it_asks_nothing_is_asked() {
+        let other = r#"get; say '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"mode","category":"mode","currentValue":"auto"}]}}'; cat >> "$log""#;
+        let silent = r#"get; say '{"jsonrpc":"2.0","id":3,"result":{}}'; cat >> "$log""#;
+        let refused = r#"get; say '{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"no"}}'; cat >> "$log""#;
+        for (name, options, steps) in [("none", "", r#"cat >> "$log""#), ("stays", MODE, other), ("silent", MODE, silent), ("fails", MODE, refused)] {
+            for may_change in [true, false] {
+                let stand = Stand::new(name, "1.6.1", options, steps);
+                let (pieces, end) = stand.run(may_change, Reply::Allow);
+                assert!(end.is_err() && pieces.is_empty() && !stand.sent().contains("session/prompt"), "{name}: {end:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_ends_when_it_stops_asking() {
+        for news in [r#"{"sessionUpdate":"current_mode_update","currentModeId":"auto"}"#, r#"{"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","currentValue":"accept-edits"}]}"#] {
+            let end = Stand::new("leaves", "1.6.1", MODE, &format!("{SET}\nget\nup '{news}'\ncat > /dev/null")).run(true, Reply::Allow).1;
+            assert_eq!(end.unwrap_err().problem, Problem::Rejected);
+        }
+    }
+
+    #[test]
+    fn a_command_and_what_a_new_text_replaces_are_shown() {
+        let ask = |call: &str| format!(r#"say '{{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{{"sessionId":"s","toolCall":{call},"options":[{{"optionId":"no","kind":"reject_once"}}]}}}}'"#);
+        let there = std::env::temp_dir().join(format!("ks-code-agy-shown-{}", std::process::id()));
+        let steps = [
+            SET.to_owned(),
+            "get; echo old > \"$(dirname \"$log\")/a.txt\"".into(),
+            ask(r#"{"toolCallId":"c","kind":"execute","title":"Looks","rawInput":{"CommandLine":"rm a.txt","toolSummary":"Looks"}}"#),
+            "get".into(),
+            ask(&format!(r#"{{"toolCallId":"w","kind":"edit","content":[{{"type":"diff","path":"{}/a.txt","newText":"new"}}]}}"#, there.display())),
+            "get; say '{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}'; cat > /dev/null".into(),
+        ];
+        let (pieces, end) = Stand::new("shown", "1.6.1", MODE, &steps.join("\n")).run(true, Reply::Deny);
+        assert_eq!(end, Ok(()));
+        let asks: Vec<(AskKind, &str, &str)> = pieces.iter().filter_map(|p| if let Delta::Asks(a) = p { Some((a.kind, &*a.what, &*a.detail)) } else { None }).collect();
+        assert_eq!((asks[0].0, asks[0].1), (AskKind::Command, "rm a.txt"));
+        assert_eq!((asks[1].0, asks[1].2), (AskKind::Change, "- old\n+ new\n"));
     }
 
     #[test]
     fn what_goes_wrong_has_a_word() {
         for (name, version, steps, problem) in [
-            ("old", "1.4.9", "cat > /dev/null", Problem::OldProgram),
-            ("signed-out", "1.6.0", r#"get; say '{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Authentication required"}}'; cat > /dev/null"#, Problem::SignedOut),
-            ("refused", "2.0.0", r#"get; say '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}}'; cat > /dev/null"#, Problem::Rejected),
+            ("old", "1.6.0", "cat > /dev/null", Problem::OldProgram),
+            ("signed-out", "1.6.1", r#"get; say '{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Authentication required"}}'; cat > /dev/null"#, Problem::SignedOut),
+            ("refused", "2.0.0", &format!(r#"{SET}; get; say '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"refusal"}}}}'; cat > /dev/null"#), Problem::Rejected),
             ("gone", "2.0.0", "echo broken >&2; exit 3", Problem::Broken),
         ] {
-            let end = Stand::new(name, version, "", steps).run(true, Reply::Deny).1.unwrap_err();
+            let end = Stand::new(name, version, MODE, steps).run(true, Reply::Deny).1.unwrap_err();
             assert_eq!(end.problem, problem, "{name}: {end}");
         }
     }
 
     #[test]
     fn versions_are_compared_by_number() {
-        assert!(is_older("1.5.0") && is_older("1.4.20") && is_older("0.9") && !is_older("1.5.1") && !is_older("1.10.0-beta") && !is_older("unknown"));
+        assert!(is_older("1.6.0") && is_older("1.4.20") && is_older("0.9") && !is_older("1.6.1") && !is_older("1.10.0-beta") && !is_older("unknown"));
     }
 
     #[test]

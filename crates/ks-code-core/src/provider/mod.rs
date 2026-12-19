@@ -290,11 +290,14 @@ impl Providers {
         self.adapters.iter().flat_map(|a| a.provider().models.iter().map(|m| (ModelRef::new(&a.provider().id, &m.id), m)))
     }
 
-    /// Who reviews the last answer: a model of another provider, else another one of the same.
+    /// Who reviews the last answer: a model of another provider, the last one of the conversation when there was
+    /// one, else another model of the same.
     pub fn reviewer(&self, entries: &[Entry]) -> Option<ModelRef> {
         let wrote = entries.iter().rev().find_map(|e| if let Body::Message { model: Some(m), .. } = &e.body { Some(m) } else { None })?;
         let others: Vec<ModelRef> = self.models().map(|(m, _)| m).filter(|m| m != wrote).collect();
-        others.iter().find(|m| m.provider != wrote.provider).or(others.first()).cloned()
+        let spoke = entries.iter().rev().filter_map(|e| if let Body::Message { model: Some(m), .. } = &e.body { Some(m) } else { None });
+        let known = spoke.filter(|m| m.provider != wrote.provider).find(|m| others.contains(m));
+        known.or_else(|| others.iter().find(|m| m.provider != wrote.provider)).or(others.first()).cloned()
     }
 
     /// The provider of a model when what it is given leaves this computer.
@@ -320,6 +323,15 @@ mod tests {
         assert!(all.models().any(|(m, _)| m.provider == "claude"));
         assert_eq!(all.models().any(|(m, _)| m.provider == "codex"), cfg!(feature = "codex"));
         assert_eq!(all.models().any(|(m, _)| m.provider == "gemini"), cfg!(feature = "gemini"));
+    }
+
+    #[test]
+    fn who_planned_reviews_what_another_one_built() {
+        let all = Providers::new(vec![Arc::new(Fake::instant()), Arc::new(Claude::installed()), Arc::new(Gemini::installed("/nowhere".into()))]);
+        let said = |provider: &str, model: &str| Entry { seq: 1, at_ms: 0, inherited: false, body: Body::Message { id: crate::ledger::MessageId("m".into()), role: Role::Assistant, text: String::new(), model: Some(ModelRef::new(provider, model)) } };
+        assert_eq!(all.reviewer(&[said("gemini", "default"), said("claude", "haiku")]), Some(ModelRef::new("gemini", "default")));
+        assert_eq!(all.reviewer(&[said("gone", "x"), said("claude", "haiku")]), Some(ModelRef::new("fake", "wide")), "one that is not there any more does not");
+        assert_eq!(all.reviewer(&[]), None);
     }
 
     #[test]

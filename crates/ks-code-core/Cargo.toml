@@ -24,5 +24,5 @@ default = []
 fake-provider = []
 # Codex through the person's own program. Not in a release before it was tried with the real one.
 codex = []
-# Gemini through the person's Antigravity program. Not in a release before it was tried with the real one.
+# Gemini through the person's Antigravity program. In every build of the app since it was tried with the real one.
 gemini = []

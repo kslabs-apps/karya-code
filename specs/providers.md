@@ -7,7 +7,7 @@ tags: [providers, adapters, security, keys, network]
 
 # Providers
 
-**Two ways to a real model:** a company's own program that the person installed and signed in to (Claude; Codex and Gemini in DEV builds), and models that the person adds with an address and, where needed, a key. The first kind keeps its sign-in to itself; for the second the app sends the requests. The test provider is only in tests and DEV builds.
+**Two ways to a real model:** a company's own program that the person installed and signed in to (Claude and Gemini; Codex in DEV builds), and models that the person adds with an address and, where needed, a key. The first kind keeps its sign-in to itself; for the second the app sends the requests. The test provider is only in tests and DEV builds.
 
 ## Description
 
@@ -60,13 +60,17 @@ Code: `provider/codex.rs`, tests `provider/codex_tests.rs`. The person installs 
 
 ## Gemini, through Antigravity
 
-Code: `provider/gemini.rs`. The person installs Google's Antigravity program (`agy`, 1.5.1 or newer) and signs in to it themselves. The app starts `agy acp --process-per-session` and speaks the [Agent Client Protocol](https://agentclientprotocol.com/protocol/initialization), version 1.
+Code: `provider/gemini.rs`. The person installs Google's Antigravity program (`agy`, 1.6.1 or newer) and signs in to it themselves; the app needs no sign-in of its own. It starts `agy acp --process-per-session --disable-telemetry` and speaks the [Agent Client Protocol](https://agentclientprotocol.com/protocol/initialization), version 1. There is one entry, "Antigravity: Gemini": the model is the program's own choice, Gemini Neon (High) on 2026-12-19.
 
-- **Only in DEV builds** (feature `gemini`) until it has been tried with the real program. So far only programs of our own have stood for it.
-- **Asks before it changes something.** In Quick and Build the app sets the program's mode to `default`, in Plan, Spec and Review to `plan`. In those three every question of the program is refused without asking the person. Only `allow_once` and `reject_once` are ever chosen: the program would remember the others.
+- **No answer without its word that it asks.** The program also has modes that change files and run commands by themselves (`auto`, `accept-edits`). The app sets `default` in every mode of its own and reads back what the program says. When it offers no such setting, refuses it or says anything else, the question is not asked at all; when it leaves that mode later, the answer ends.
+- **Rules of the app besides.** Each answer has a profile of its own with a `settings.json`: in Quick and Build writing, commands, the network and MCP are `ask`, in Plan, Spec and Review `deny`. These rules also hold for helpers that the program starts. In Plan, Spec and Review every question of the program is refused as well, without asking the person. Only `allow_once` and `reject_once` are ever chosen: the program would remember the others.
+- **It does not stand in the project.** There it would run the commands of the project's own `.agents/hooks.json` and `.agents/mcp_config.json` without any question, also in `default`: seen with 1.6.1. It stands in an empty folder, may read the project by a rule, and is told the project's path and files. So the project's `AGENTS.md` and `GEMINI.md` are not loaded by themselves; the model can read them.
+- **The profile** is a folder in `antigravity` in the app's data folder, given by `--gemini-dir` (`GEMINI_HOME`, which was used before, is ignored by the program). The program writes the conversation down there, so the folder is removed when the answer is over; what an app that was killed left goes after a day. The person's own profile is neither read nor changed.
+- **Its mode `plan` is not used:** it writes the plan to a file of its own and not into the answer.
 - **Does nothing for the program.** It is told that the app reads, writes and runs nothing for it; a request to do so is refused.
-- **Its own profile**, `antigravity` in the app's data folder, by `GEMINI_HOME`. This is so that a setting like "always proceed" of the person's own profile does not count here. **To prove with the real program:** its public documentation does not name this variable. If the program ignores it, Gemini must not change files in a release.
-- Errors: code `-32000` is "signed out"; an older program has its own sentence.
+- Errors: code `-32000` is "signed out"; an older program, or one that does not say that it asks, has its own sentence.
+- **Proven with the real program** (1.6.1 on a Mac, 2026-12-19): in Plan nothing changes and nobody is asked; a no changes nothing; a yes changes just that; a project's own hooks and servers do not run; helpers are held by the same rules; nothing stays in the profile. To repeat: `the_real_program_keeps_the_limits` with `KS_CODE_AGY_PROGRAM`.
+- **Known limits:** searching the web runs without a question. After a no the program ends its answer without a word. In Plan, Spec and Review it cannot search in files, only read them; of a project whose list of files is longer than 20 KB it is told only the folders. **Not proven:** Windows with the program installed.
 
 ## Models of one's own
 

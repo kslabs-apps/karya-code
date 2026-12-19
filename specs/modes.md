@@ -39,7 +39,7 @@ Karya Code itself writes `<project>/specs/<name>.md`, never the model, and only 
 
 ## Review
 
-**Review** asks the first model of another provider than the one that wrote the last answer. With one provider it is another model of the same one; with one model there is no button. The reviewer reads the files itself, and says which requirements of the locked spec are not met. There is no button while a plan or a spec waits.
+**Review** asks a model of another provider than the one that wrote the last answer: the last one that spoke in the conversation, such as the one that planned, else the first there is. With one provider it is another model of the same one; with one model there is no button. The reviewer reads the files itself, and says which requirements of the locked spec are not met. There is no button while a plan or a spec waits.
 
 ## Deciding
 
