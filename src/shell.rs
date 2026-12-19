@@ -1661,5 +1661,5 @@ pub mod updates_view;
 pub mod selftest;
 
 #[cfg(test)]
-#[path = "shell_tests.rs"]
+#[path = "shell_test.rs"]
 mod tests;

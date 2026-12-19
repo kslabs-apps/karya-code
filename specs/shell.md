@@ -63,7 +63,7 @@ Size, position, display and maximized or full screen come back. A window always 
 
 ## Tests, without taking the screen
 
-- `src/shell_tests.rs` types, clicks and reads the accessibility tree in gpui's test window.
+- `src/shell_test.rs` types, clicks and reads the accessibility tree in gpui's test window.
 - `field.rs` is tested with the real macOS fonts.
 - `tests/pictures.rs` draws the window in both languages and themes into pictures, with the real fonts and the GPU but without a window. `KS_CODE_PICTURES=<folder> cargo test --test pictures` keeps them for a look by eye.
 - `tests/hindi_shaping.rs` is the spike's shaping check.
