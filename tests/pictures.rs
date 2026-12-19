@@ -53,6 +53,8 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("hi-dark-helper-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "helper"),
         ("en-dark-logs", Language::English, ThemeMode::Dark, (1080., 720.), "logs"),
         ("hi-light-logs-small", Language::Hindi, ThemeMode::Light, (560., 420.), "logs"),
+        ("en-light-files", Language::English, ThemeMode::Light, (1080., 720.), "files"),
+        ("hi-dark-files-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "files"),
         ("en-dark-leaves", Language::English, ThemeMode::Dark, (1080., 720.), "leaves"),
         ("hi-light-leaves-small", Language::Hindi, ThemeMode::Light, (560., 420.), "leaves"),
         ("hi-light-plan", Language::Hindi, ThemeMode::Light, (1080., 720.), "plan"),
@@ -79,6 +81,17 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
             std::fs::write(project.join("src/cart.ts"), "function total(items) {\n  console.log(\"[karya 1] cart.ts:2 total() items:\", items);\n  //~ console.log(\"[karya 2] cart.ts:3 total() items.length:\", items.length);\n  return items.length;\n}\n").unwrap();
             std::fs::write(project.join("report.py"), "a = 1\nprint(\"[karya 1] report.py:2 a:\", a)\n").unwrap();
             let id = ledger.add_project("shop", project.to_str()).unwrap();
+            thread = Some(ledger.start_thread(&id, None).unwrap().0);
+        }
+        if keys == "files" {
+            std::fs::create_dir_all(project.join("src/cart")).unwrap();
+            std::fs::create_dir_all(project.join("docs")).unwrap();
+            for (path, text) in [("src/cart/total.rs", "/// What the person pays.\npub fn total(items: &[Item]) -> u64 {\n    items.iter().map(|i| i.price * i.count).sum()\n}\n\n// यहाँ कर जोड़ा जाता है।\npub fn with_tax(sum: u64) -> u64 {\n    sum + sum * 18 / 100\n}\n"), ("src/main.rs", ""), ("README.md", ""), ("a long file name that does not fit into the sidebar.txt", "")] {
+                std::fs::write(project.join(path), text).unwrap();
+            }
+            let git = std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&project).status();
+            assert!(git.unwrap().success());
+            let id = ledger.add_project("cart", project.to_str()).unwrap();
             thread = Some(ledger.start_thread(&id, None).unwrap().0);
         }
         if keys == "helper" {
@@ -138,6 +151,15 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 cx.run_until_parked();
             }
         }
+        if keys == "files" {
+            window.update(&mut cx, |s, _, cx| s.look_at_file("src/cart/total.rs", cx)).unwrap();
+            let begun = std::time::Instant::now();
+            while !window.update(&mut cx, |s, _, _| s.files_ready()).unwrap() {
+                assert!(begun.elapsed().as_secs() < 20, "the files are never read");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                cx.run_until_parked();
+            }
+        }
         if keys == "logs" {
             // Through the program itself, as in the app.
             window.update(&mut cx, |s, window, cx| s.open_logs(window, cx)).unwrap();
@@ -148,7 +170,7 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 cx.run_until_parked();
             }
         }
-        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "spec", "locked", "helper", "leaves", "logs"].contains(k)) {
+        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "spec", "locked", "helper", "leaves", "logs", "files"].contains(k)) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let keystroke = gpui::Keystroke::parse(key).unwrap();

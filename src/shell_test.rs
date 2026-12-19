@@ -383,8 +383,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, new thread, one thread, open folder, logs, settings, private, copy and branch twice, composer, model, mode, trust, review, send.
-    assert_eq!(stops, 17);
+    // Search, chats, files, new thread, one thread, open folder, logs, settings, private, copy and branch twice, composer, model, mode, trust, review, send.
+    assert_eq!(stops, 19);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }
@@ -979,4 +979,55 @@ fn a_model_that_cannot_be_saved_is_not_added(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.read_with(cx, |s, _| assert!(s.settings.own.is_empty() && s.own.said.is_none() && s.error.is_some() && s.choices(Popup::Model).iter().all(|(name, _)| !name.starts_with("some-model"))));
     std::fs::remove_file(&file).unwrap();
+}
+
+#[gpui::test]
+fn files_are_listed_previewed_and_named_in_the_question(cx: &mut TestAppContext) {
+    let (place, shell, cx) = in_folder(cx, "window-files");
+    std::fs::create_dir_all(place.join("src/my parts")).unwrap();
+    std::fs::write(place.join("src/main.rs"), "fn main() {\n\tprintln!();\n}\n").unwrap();
+    std::fs::write(place.join("src/my parts/a b.txt"), "x").unwrap();
+    std::fs::write(place.join("logo.bin"), [0, 1]).unwrap();
+    shell.read_with(cx, |s, _| assert!(!s.files.shown && s.files.git.is_none() && s.files.levels.is_empty(), "nothing is read before it is asked for"));
+    cx.simulate_keystrokes("secondary-shift-e");
+    until(&shell, cx, "the files", |s| s.files.git.is_some() && s.files.levels.contains_key(""));
+    let said = spoken(cx);
+    assert!(said.contains("logo.bin") && said.contains("\"src\"") && !said.contains("main.rs"), "one level: {said}");
+    assert!(said.contains("Not in Git"));
+    click(&shell, cx, |s, _, cx| s.turn_folder("src", cx));
+    until(&shell, cx, "the folder", |s| s.files.levels.contains_key("src"));
+    assert!(spoken(cx).contains("main.rs"));
+
+    click(&shell, cx, |s, _, cx| s.open_preview("src/main.rs", cx));
+    until(&shell, cx, "the text", |s| s.files.preview.as_ref().unwrap().lines.is_some());
+    shell.read_with(cx, |s, _| assert_eq!(s.files.preview.as_ref().unwrap().lines.clone().unwrap().unwrap(), ["fn main() {", "    println!();", "}"]));
+    assert!(spoken(cx).contains("Add path"));
+    // Where the cursor is, and as one word also with a space in it.
+    cx.simulate_input("Look at");
+    click(&shell, cx, Shell::add_path);
+    assert_eq!(draft(&shell, cx), "Look at src/main.rs ");
+    click(&shell, cx, |s, window, cx| {
+        s.open_preview("src/my parts/a b.txt", cx);
+        s.add_path(window, cx);
+    });
+    assert_eq!(draft(&shell, cx), "Look at src/main.rs `src/my parts/a b.txt` ");
+    click(&shell, cx, |s, _, cx| s.open_preview("logo.bin", cx));
+    until(&shell, cx, "the word for it", |s| s.files.preview.as_ref().unwrap().lines.is_some());
+    assert!(spoken(cx).contains("Binary file"));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert!(s.files.preview.is_none() && s.files_shown(), "Escape closes the file only"));
+
+    // What an answer wrote is there when it ends.
+    std::fs::write(place.join("new.txt"), "").unwrap();
+    say(cx, "Hello");
+    until(&shell, cx, "the new file", |s| s.files.levels[""].as_ref().unwrap().items.iter().any(|i| i.name == "new.txt"));
+    // A search is for threads; the same key goes back.
+    shell.update(cx, |s, cx| s.search.update(cx, |f, cx| f.set("Hello", cx)));
+    click(&shell, cx, |s, _, cx| s.find(cx));
+    shell.read_with(cx, |s, _| assert!(!s.files_shown()));
+    cx.simulate_keystrokes("secondary-shift-e");
+    shell.read_with(cx, |s, _| assert!(s.files_shown() && s.hits.is_none()));
+    cx.simulate_keystrokes("secondary-shift-e");
+    shell.read_with(cx, |s, _| assert!(!s.files_shown()));
+    std::fs::remove_dir_all(&place).unwrap();
 }

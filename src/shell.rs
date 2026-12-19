@@ -19,6 +19,7 @@ use ks_code_core::workers::HelperState;
 use ks_utility::theme::ThemeMode;
 
 use self::updates_view::{Updater, Updating};
+use files_view::Files;
 use logs_view::LogsPage;
 use models_view::OwnForm;
 use crate::app::set_menus;
@@ -29,7 +30,7 @@ use crate::settings::{APP_NAME, Settings};
 use crate::strings::{Language, LanguageChoice};
 use crate::theme::{BODY_LINE, COMPACT_LINE, Colors, code_font, ui_font};
 
-actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ShowSettings, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose]);
+actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose]);
 
 pub fn bind_keys(cx: &mut App) {
     let shell = Some("Shell");
@@ -38,6 +39,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(main_key!("n"), NewThread, shell),
         KeyBinding::new(main_key!("o"), OpenFolder, shell),
         KeyBinding::new(main_key!("f"), Find, shell),
+        KeyBinding::new(main_key!("shift-e"), ToggleFiles, shell),
         KeyBinding::new(main_key!(","), ShowSettings, shell),
         KeyBinding::new(main_key!("."), Stop, shell),
         KeyBinding::new("ctrl-tab", NextThread, shell),
@@ -168,6 +170,7 @@ pub struct Shell {
     search: Entity<Field>,
     hits: Option<Vec<Hit>>,
     settings_shown: bool,
+    files: Files,
     logs_page: LogsPage,
     logs_filter: Entity<Field>,
     /// Where a log goes: file, line and name.
@@ -261,6 +264,7 @@ impl Shell {
             search,
             hits: None,
             settings_shown: false,
+            files: Files::default(),
             logs_page: LogsPage::default(),
             logs_filter,
             logs_place,
@@ -462,6 +466,9 @@ impl Shell {
         self.composer.update(cx, |f, cx| f.set(&draft, cx));
         self.settings_shown = false;
         self.logs_page.shown = false;
+        self.files.preview = None;
+        // Of another project, if it is one.
+        self.refresh_files(cx);
         self.popup = None;
         self.set_title(window);
         self.focus_main(window, cx);
@@ -873,6 +880,7 @@ impl Shell {
         self.reload_sidebar();
         if self.is_open(thread) {
             self.reload_thread();
+            self.refresh_files(cx);
         }
         cx.notify();
     }
@@ -931,6 +939,8 @@ impl Shell {
             self.logs_page = LogsPage { plain: self.logs_page.plain, ..Default::default() };
             self.focus_main(window, cx);
             cx.notify();
+        } else if self.files.preview.is_some() {
+            self.close_preview(window, cx);
         } else {
             self.stop(&Stop, window, cx);
         }
@@ -1119,6 +1129,8 @@ impl Shell {
                         .into_any_element(),
                 );
             }
+        } else if self.files_shown() {
+            rows = self.files_rows(l, c, cx);
         } else {
             for (n, (project, threads)) in self.projects.iter().enumerate() {
                 let id = project.id.clone();
@@ -1172,11 +1184,12 @@ impl Shell {
             .border_color(c.hairline)
             .bg(c.surface)
             .child(div().p_2().child(self.search.clone()))
+            .children(self.files_switch(l, c, cx))
             .child(
                 div()
                     .id("threads")
                     .role(Role::Navigation)
-                    .aria_label(l.t("sidebar.projects"))
+                    .aria_label(l.t(if self.files_shown() { "sidebar.files" } else { "sidebar.projects" }))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -1704,7 +1717,10 @@ impl Render for Shell {
             div().size_full().child(self.logs_page(l, c, cx))
         } else {
             let top = match &self.open {
-                Some(thread) => self.conversation(thread, l, c, cx),
+                Some(thread) => match &self.files.preview {
+                    Some(shown) => self.preview_page(shown, l, c, cx),
+                    None => self.conversation(thread, l, c, cx),
+                },
                 None => self.welcome(l, c, cx),
             };
             let bottom = if self.providers.is_empty() {
@@ -1765,6 +1781,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::show_settings))
+            .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::stop))
             .on_action(cx.listener(|this, _: &Find, window, cx| window.focus(&this.search.focus_handle(cx), cx)))
             .on_action(cx.listener(|this, _: &NextThread, window, cx| this.step_thread(1, window, cx)))
@@ -1783,6 +1800,8 @@ impl Render for Shell {
     }
 }
 
+#[path = "files_view.rs"]
+mod files_view;
 #[path = "logs_view.rs"]
 mod logs_view;
 #[path = "models_view.rs"]

@@ -18,6 +18,7 @@ okf_version: "0.2"
 * [The karya command](cli.md) - The same threads in a terminal, sharing them with the window, links, and installing it.
 * [Updates](updates.md) - Looking for a newer version, what is checked before it is installed, and "Report a problem".
 * [Window](shell.md) - The gpui window, its keys, text field, settings and how it is tested without taking the screen.
+* [Files view](files.md) - The project's files in the sidebar, the preview, where git stands, and what is read when.
 * [Self-test](self-test.md) - The built-in self-test of a DEV build, what it leaves unproven, and the proof that production has none.
 * [Building and releasing](release.md) - CI, the macOS disk image, the Windows installer, the release workflow, and what of it has never run.
 * [Dependencies](dependencies.md) - Why each direct dependency is there, and the licence audit of shipped, build-only and test-only crates.

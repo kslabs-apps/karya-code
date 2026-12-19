@@ -5,6 +5,8 @@
 
 # 2026-12-19
 
+* **Gemini**: through the person's own Antigravity program, with rules that the app sets and checks ([providers](providers.md#gemini-through-antigravity)).
+* **Files view**: the project's files, a preview and where git stands ([files](files.md)).
 * **Shared ledger**: ownership with a fencing number, reading along, take-over ([ledger](ledger.md)).
 * **Updates** and "Report a problem" ([updates](updates.md)).
 * **Claude**: the first real provider, through the person's own program ([providers](providers.md)).

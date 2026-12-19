@@ -5,6 +5,7 @@
 
 pub mod context;
 pub mod edit;
+pub mod files;
 mod git;
 pub mod ledger;
 pub mod lookup;

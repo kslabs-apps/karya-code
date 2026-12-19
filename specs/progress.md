@@ -38,11 +38,14 @@
 - **2026-12-19, Codex** ([providers](providers.md#codex)): the adapter, with a profile of its own, only in DEV builds. Tested with programs of our own that follow the published types. The app now checks every file of a change that it allows for a helper, not only the first. A separate review found 9 points; the ones that could be settled without the real program are fixed, the rest is under "To prove" in providers. Round of `8b2ce10`: Mac 3 of 3 and the Keychain, Windows test laptop 3 of 3, Credential Manager and 12 commands; a question to Codex is not sent before the person agreed.
 - **2026-12-19, the real Codex** ([what is proven](providers.md#codex)): version 0.179.0 on a Mac, with a server on the same computer that plays the model. The limits hold, with GPT-5.5 and with three newer models that write scripts. One fault found and fixed: Stop left an approved command running. Round of `575821d`: Mac 3 of 3 and the Keychain, Windows test laptop 3 of 3, Credential Manager and 12 commands. Codex itself has not run on Windows.
 
+- **2026-12-19, the real Gemini** ([what is proven](providers.md#gemini-through-antigravity)): Antigravity 1.6.1 on a Mac. The earlier adapter would have gone on in a mode that does not ask, if the program had offered none, and the variable for a profile of its own was ignored. Now no question is asked before the program says that it asks, the app's own rules hold besides, and it does not stand in the project, whose own hooks it would run. One thread, live: Gemini planned, wrote the spec, it was locked, Claude built and committed with the repository's own author and a Bitbucket remote, Gemini reviewed. A no, a yes and Stop were tried as well. It is in every build now; Codex stays in DEV builds.
+- **2026-12-19, the Files view** ([files](files.md)).
+
 **Not verified yet:** a real answer from Claude in the window (the adapter has had one, [providers](providers.md)). The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
 
 ## Next step
 
-The DEV round on the Mac and the Windows test laptop with everything above; a real answer from Claude, Codex and Gemini; a real model by address, here and elsewhere; then the model roles.
+The DEV round on the Mac and the Windows test laptop with everything above; a real answer from Codex; a real model by address, here and elsewhere; then the model roles.
 - **2026-12-19, real models of NVIDIA Cloud**, with a real key and a made-up sample project: seven questions each (a word in a file, arithmetic from a document, a rule with an exception, a Python trap, Hindi, two about a code file), through `karya` in a release DEV program, one model at a time. Seconds for the whole answer, median (slowest):
 
   | Model | Right | Seconds |
