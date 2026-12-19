@@ -383,8 +383,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, new thread, one thread, open folder, logs, settings, private, copy and branch twice, composer, model, mode, trust, review, send.
-    assert_eq!(stops, 17);
+    // Search, chats, files, new thread, one thread, open folder, logs, settings, private, copy and branch twice, composer, model, mode, trust, review, send.
+    assert_eq!(stops, 19);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }
@@ -669,6 +669,66 @@ fn a_spec_is_locked_without_building_and_waits_when_its_file_cannot_be_written(c
     assert_eq!(lines(&shell, cx).len(), asked + 1, "locked, and nothing was asked");
     shell.read_with(cx, |s, _| assert_eq!((s.mode(), s.standing.draft.is_some()), (Mode::Build, false)));
     assert!(place.join("specs/a-dark-mode.md").is_file());
+    let _ = std::fs::remove_dir_all(place);
+}
+
+#[gpui::test]
+fn a_revised_spec_updates_the_locked_file_once_its_changes_were_shown(cx: &mut TestAppContext) {
+    let (place, shell, cx) = in_folder(cx, "update");
+    let spec = |cx: &mut VisualTestContext, what: &str| {
+        click(&shell, cx, |s, window, cx| {
+            s.popup = Some((Popup::Mode, 2));
+            s.choose(window, cx);
+        });
+        say(cx, what);
+        cx.run_until_parked();
+    };
+    spec(cx, "a dark mode");
+    let said = spoken(cx);
+    assert!(said.contains("Lock spec & build") && !said.contains("Update spec"));
+    click(&shell, cx, |s, window, cx| s.lock_spec(false, window, cx));
+    spec(cx, "a light mode too");
+    let said = spoken(cx);
+    assert!(said.contains("Update spec") && said.contains("Lock new spec") && !said.contains("Lock spec & build"), "{said}");
+    let file = place.join("specs/a-dark-mode.md");
+    let before = std::fs::read_to_string(&file).unwrap();
+    click(&shell, cx, |s, _, cx| s.compare_spec(cx));
+    let said = spoken(cx);
+    assert!(said.contains("This is what changes in specs/a-dark-mode.md:") && said.contains("Update spec & build") && said.contains("a light mode too"), "{said}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "looking changes nothing");
+    // Someone else was faster: nothing is written over, and the person looks again.
+    std::fs::write(&file, "other").unwrap();
+    click(&shell, cx, |s, window, cx| s.update_spec(true, window, cx));
+    shell.read_with(cx, |s, _| assert!(s.error.is_some() && s.spec_change.is_none() && s.standing.draft.is_some()));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "other");
+    click(&shell, cx, |s, _, cx| s.compare_spec(cx));
+    click(&shell, cx, |s, window, cx| s.update_spec(true, window, cx));
+    cx.run_until_parked();
+    assert!(std::fs::read_to_string(&file).unwrap().contains("a light mode too"));
+    assert_eq!(std::fs::read_dir(place.join("specs")).unwrap().count(), 1);
+    let said = lines(&shell, cx);
+    assert!(said.contains(&"Build the locked spec.".to_owned()), "{said:?}");
+    shell.read_with(cx, |s, _| {
+        let specs: Vec<usize> = s.entries.iter().enumerate().filter(|(_, e)| matches!(e.body, Body::Spec { .. })).map(|(n, _)| n).collect();
+        assert_eq!(specs.iter().map(|n| is_update(&s.entries, *n)).collect::<Vec<_>>(), [false, true]);
+    });
+    let _ = std::fs::remove_dir_all(place);
+}
+
+#[gpui::test]
+fn every_provider_with_a_program_has_its_own_connector_switch_and_all_are_off(cx: &mut TestAppContext) {
+    let (place, shell, cx) = in_folder(cx, "connectors");
+    let data = place.clone();
+    shell.update(cx, |s, cx| {
+        s.providers = Providers::of_this_build(&data);
+        s.settings_shown = true;
+        cx.notify();
+    });
+    let said = spoken(cx);
+    for name in ["Claude connectors & MCP servers", "Antigravity plugins & MCP servers"] {
+        assert!(said.contains(name), "{said}");
+    }
+    shell.read_with(cx, |s, _| assert_eq!(s.settings.connectors, Connectors::default()));
     let _ = std::fs::remove_dir_all(place);
 }
 
@@ -979,4 +1039,55 @@ fn a_model_that_cannot_be_saved_is_not_added(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.read_with(cx, |s, _| assert!(s.settings.own.is_empty() && s.own.said.is_none() && s.error.is_some() && s.choices(Popup::Model).iter().all(|(name, _)| !name.starts_with("some-model"))));
     std::fs::remove_file(&file).unwrap();
+}
+
+#[gpui::test]
+fn files_are_listed_previewed_and_named_in_the_question(cx: &mut TestAppContext) {
+    let (place, shell, cx) = in_folder(cx, "window-files");
+    std::fs::create_dir_all(place.join("src/my parts")).unwrap();
+    std::fs::write(place.join("src/main.rs"), "fn main() {\n\tprintln!();\n}\n").unwrap();
+    std::fs::write(place.join("src/my parts/a b.txt"), "x").unwrap();
+    std::fs::write(place.join("logo.bin"), [0, 1]).unwrap();
+    shell.read_with(cx, |s, _| assert!(!s.files.shown && s.files.git.is_none() && s.files.levels.is_empty(), "nothing is read before it is asked for"));
+    cx.simulate_keystrokes("secondary-shift-e");
+    until(&shell, cx, "the files", |s| s.files.git.is_some() && s.files.levels.contains_key(""));
+    let said = spoken(cx);
+    assert!(said.contains("logo.bin") && said.contains("\"src\"") && !said.contains("main.rs"), "one level: {said}");
+    assert!(said.contains("Not in Git"));
+    click(&shell, cx, |s, _, cx| s.turn_folder("src", cx));
+    until(&shell, cx, "the folder", |s| s.files.levels.contains_key("src"));
+    assert!(spoken(cx).contains("main.rs"));
+
+    click(&shell, cx, |s, _, cx| s.open_preview("src/main.rs", cx));
+    until(&shell, cx, "the text", |s| s.files.preview.as_ref().unwrap().lines.is_some());
+    shell.read_with(cx, |s, _| assert_eq!(s.files.preview.as_ref().unwrap().lines.clone().unwrap().unwrap(), ["fn main() {", "    println!();", "}"]));
+    assert!(spoken(cx).contains("Add path"));
+    // Where the cursor is, and as one word also with a space in it.
+    cx.simulate_input("Look at");
+    click(&shell, cx, Shell::add_path);
+    assert_eq!(draft(&shell, cx), "Look at src/main.rs ");
+    click(&shell, cx, |s, window, cx| {
+        s.open_preview("src/my parts/a b.txt", cx);
+        s.add_path(window, cx);
+    });
+    assert_eq!(draft(&shell, cx), "Look at src/main.rs `src/my parts/a b.txt` ");
+    click(&shell, cx, |s, _, cx| s.open_preview("logo.bin", cx));
+    until(&shell, cx, "the word for it", |s| s.files.preview.as_ref().unwrap().lines.is_some());
+    assert!(spoken(cx).contains("Binary file"));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert!(s.files.preview.is_none() && s.files_shown(), "Escape closes the file only"));
+
+    // What an answer wrote is there when it ends.
+    std::fs::write(place.join("new.txt"), "").unwrap();
+    say(cx, "Hello");
+    until(&shell, cx, "the new file", |s| s.files.levels[""].as_ref().unwrap().items.iter().any(|i| i.name == "new.txt"));
+    // A search is for threads; the same key goes back.
+    shell.update(cx, |s, cx| s.search.update(cx, |f, cx| f.set("Hello", cx)));
+    click(&shell, cx, |s, _, cx| s.find(cx));
+    shell.read_with(cx, |s, _| assert!(!s.files_shown()));
+    cx.simulate_keystrokes("secondary-shift-e");
+    shell.read_with(cx, |s, _| assert!(s.files_shown() && s.hits.is_none()));
+    cx.simulate_keystrokes("secondary-shift-e");
+    shell.read_with(cx, |s, _| assert!(!s.files_shown()));
+    std::fs::remove_dir_all(&place).unwrap();
 }

@@ -12,13 +12,14 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FollowMode, Global, KeyBinding, ListAlignment, ListState, MouseButton, PathPromptOptions, Pixels,
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
-use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, Standing, Thread, ThreadId, TurnOutcome};
-use ks_code_core::provider::{Ask, AskKind, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
+use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, SpecChange, Standing, Thread, ThreadId, TurnOutcome};
+use ks_code_core::provider::{Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
-use ks_code_core::workers::HelperState;
+use ks_code_core::workers::{AT_ONCE, HelperState};
 use ks_utility::theme::ThemeMode;
 
 use self::updates_view::{Updater, Updating};
+use files_view::Files;
 use logs_view::LogsPage;
 use models_view::OwnForm;
 use crate::app::set_menus;
@@ -29,7 +30,7 @@ use crate::settings::{APP_NAME, Settings};
 use crate::strings::{Language, LanguageChoice};
 use crate::theme::{BODY_LINE, COMPACT_LINE, Colors, code_font, ui_font};
 
-actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ShowSettings, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose]);
+actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose]);
 
 pub fn bind_keys(cx: &mut App) {
     let shell = Some("Shell");
@@ -38,6 +39,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(main_key!("n"), NewThread, shell),
         KeyBinding::new(main_key!("o"), OpenFolder, shell),
         KeyBinding::new(main_key!("f"), Find, shell),
+        KeyBinding::new(main_key!("shift-e"), ToggleFiles, shell),
         KeyBinding::new(main_key!(","), ShowSettings, shell),
         KeyBinding::new(main_key!("."), Stop, shell),
         KeyBinding::new("ctrl-tab", NextThread, shell),
@@ -83,6 +85,7 @@ enum Popup {
     Model,
     Language,
     Theme,
+    Helpers,
     Preset,
 }
 
@@ -153,6 +156,10 @@ pub struct Shell {
     standing: Standing,
     /// The file that the spec which waits would be locked into.
     spec_place: Option<SharedString>,
+    /// The thread has a locked spec in a file, which the waiting one can take the place of.
+    spec_there: bool,
+    /// What that would change, while the person looks at it.
+    spec_change: Option<SpecChange>,
     /// What the person chose for the next question of a thread, when it is not what the thread is at.
     modes: HashMap<String, Mode>,
     trusts: HashMap<String, Trust>,
@@ -168,6 +175,7 @@ pub struct Shell {
     search: Entity<Field>,
     hits: Option<Vec<Hit>>,
     settings_shown: bool,
+    files: Files,
     logs_page: LogsPage,
     logs_filter: Entity<Field>,
     /// Where a log goes: file, line and name.
@@ -253,6 +261,8 @@ impl Shell {
             running: HashMap::new(),
             standing: Standing::default(),
             spec_place: None,
+            spec_there: false,
+            spec_change: None,
             modes: HashMap::new(),
             trusts: HashMap::new(),
             elsewhere: false,
@@ -261,6 +271,7 @@ impl Shell {
             search,
             hits: None,
             settings_shown: false,
+            files: Files::default(),
             logs_page: LogsPage::default(),
             logs_filter,
             logs_place,
@@ -428,6 +439,12 @@ impl Shell {
         self.open = Some(thread);
         // Where the file cannot be written, locking says why.
         self.spec_place = standing.draft.is_some().then(|| self.ledger.spec_place(&id).ok().flatten()).flatten().map(Into::into);
+        let change = self.ledger.spec_change(&id).ok().flatten();
+        self.spec_there = change.is_some();
+        // What is shown stays true, or it is not shown.
+        if self.spec_change != change {
+            self.spec_change = None;
+        }
         self.standing = standing;
         let rows = self.rows();
         self.list.splice(same..self.list.item_count(), rows - same);
@@ -462,6 +479,9 @@ impl Shell {
         self.composer.update(cx, |f, cx| f.set(&draft, cx));
         self.settings_shown = false;
         self.logs_page.shown = false;
+        self.files.preview = None;
+        // Of another project, if it is one.
+        self.refresh_files(cx);
         self.popup = None;
         self.set_title(window);
         self.focus_main(window, cx);
@@ -625,7 +645,7 @@ impl Shell {
             Some(None) => {}
         }
         let helpers = self.settings_path.as_deref().and_then(Path::parent).and_then(|data| self.settings.helpers(data));
-        let providers = self.providers.clone().with_helpers(helpers);
+        let providers = self.providers.clone().with_helpers(helpers).with_connectors(self.settings.connectors);
         let started = Turn::start(&mut self.ledger, &providers, &thread, question, model, mode);
         let Some(Some((turn, next))) = self.ok(started) else {
             cx.notify();
@@ -722,6 +742,33 @@ impl Shell {
         cx.notify();
     }
 
+    /// Shows what the waiting spec changes in the file of the locked one. Nothing is written.
+    pub fn compare_spec(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        let change = self.ledger.spec_change(&thread);
+        self.spec_change = self.ok(change).flatten();
+        cx.notify();
+    }
+
+    /// The person has seen what changes: the waiting spec takes the place of the locked one.
+    fn update_spec(&mut self, build: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(thread), None) = (self.open.as_ref().map(|t| t.id.clone()), self.open_turn()) else { return };
+        if !self.may_write() {
+            return cx.notify();
+        }
+        let Some(seen) = self.spec_change.take() else { return };
+        let updated = self.ledger.update_spec(&thread, &seen);
+        if self.ok(updated).is_some() {
+            self.modes.remove(thread.as_str());
+            if let (true, Some(model)) = (build, self.model()) {
+                let question = self.language().t("spec.build_question");
+                self.begin(&question, &model, Mode::Build, window, cx);
+            }
+        }
+        self.reload_thread();
+        cx.notify();
+    }
+
     /// Who reviews the last answer: a model of another provider, else another one of the same.
     fn reviewer(&self) -> Option<ModelRef> {
         self.providers.reviewer(&self.entries)
@@ -753,7 +800,9 @@ impl Shell {
     fn allow_trusted(&mut self, thread: &ThreadId) {
         let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
         let Some(running) = self.running.get_mut(thread.as_str()) else { return };
-        while let Some(id) = running.turn.asked().filter(|a| trust.allows(a)).map(|a| a.id.clone()) {
+        // What the person allowed was for the work. A plan, a spec and a review still ask for each tool of a server.
+        let looks = !running.turn.mode.may_change();
+        while let Some(id) = running.turn.asked().filter(|a| trust.allows(a) && !(looks && a.kind == AskKind::Other)).map(|a| a.id.clone()) {
             running.turn.decide(&id, Reply::Allow);
         }
     }
@@ -873,6 +922,7 @@ impl Shell {
         self.reload_sidebar();
         if self.is_open(thread) {
             self.reload_thread();
+            self.refresh_files(cx);
         }
         cx.notify();
     }
@@ -931,6 +981,8 @@ impl Shell {
             self.logs_page = LogsPage { plain: self.logs_page.plain, ..Default::default() };
             self.focus_main(window, cx);
             cx.notify();
+        } else if self.files.preview.is_some() {
+            self.close_preview(window, cx);
         } else {
             self.stop(&Stop, window, cx);
         }
@@ -981,6 +1033,7 @@ impl Shell {
             }
             Popup::Language => LanguageChoice::ALL.map(|c| (l.t(&format!("settings.language.{}", c.word())), c == self.settings.language)).to_vec(),
             Popup::Theme => THEMES.map(|t| (theme_name(l, t), t == self.settings.theme)).to_vec(),
+            Popup::Helpers => AT_ONCE.map(|n| (n.to_string().into(), n == self.settings.at_once())).to_vec(),
             Popup::Preset => PRESETS.iter().enumerate().map(|(n, p)| (p.name.into(), n == self.own.preset)).collect(),
         }
     }
@@ -1018,6 +1071,7 @@ impl Shell {
             }
             Popup::Language => self.settings.language = LanguageChoice::ALL[at],
             Popup::Theme => self.settings.theme = THEMES[at],
+            Popup::Helpers => self.settings.max_helpers = AT_ONCE[at],
             Popup::Preset => self.own.choose(at, cx),
         }
         self.save_settings();
@@ -1037,6 +1091,7 @@ impl Shell {
             Popup::Model => ("model", l.t("composer.model"), true),
             Popup::Language => ("language", l.t("settings.language"), false),
             Popup::Theme => ("theme", l.t("settings.theme"), false),
+            Popup::Helpers => ("helpers-most", l.t("helpers.most"), false),
             Popup::Preset => ("preset", l.t("models.from"), false),
         };
         let open = self.popup.filter(|(p, _)| *p == popup).map(|(_, at)| at);
@@ -1119,6 +1174,8 @@ impl Shell {
                         .into_any_element(),
                 );
             }
+        } else if self.files_shown() {
+            rows = self.files_rows(l, c, cx);
         } else {
             for (n, (project, threads)) in self.projects.iter().enumerate() {
                 let id = project.id.clone();
@@ -1172,11 +1229,12 @@ impl Shell {
             .border_color(c.hairline)
             .bg(c.surface)
             .child(div().p_2().child(self.search.clone()))
+            .children(self.files_switch(l, c, cx))
             .child(
                 div()
                     .id("threads")
                     .role(Role::Navigation)
-                    .aria_label(l.t("sidebar.projects"))
+                    .aria_label(l.t(if self.files_shown() { "sidebar.files" } else { "sidebar.projects" }))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -1213,6 +1271,7 @@ impl Shell {
                 .child(setting("settings.theme", theme))
                 .child(self.own_section(l, c, cx))
                 .child(self.helpers_section(l, c, cx))
+                .child(self.connectors_section(l, c, cx))
                 .children(self.notes_section(l, c, cx))
                 .child(self.extensions_section(l, c, cx))
                 .child(self.updates_section(l, c, cx))
@@ -1222,10 +1281,32 @@ impl Shell {
         )
     }
 
+    /// For each provider of this build whether the person's own servers and connectors may be used.
+    fn connectors_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let line = |provider: &'static str| {
+            let label = l.t(&format!("connectors.{provider}"));
+            let change = switch(provider, label.clone(), self.settings.connectors.of(provider), c).on_click(cx.listener(move |this, _, _, cx| {
+                this.settings.connectors.switch(provider);
+                this.save_settings();
+                cx.notify();
+            }));
+            div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(label)).child(change)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_6()
+            .child(heading("connectors-title", l.t("connectors.title")))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("connectors.text"))))
+            .children(Connectors::PROVIDERS.into_iter().filter(|p| self.providers.has(p)).map(line))
+    }
+
     /// Whether a model may give tasks to others, and when the person is asked.
     fn helpers_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         let (on, ask) = (!self.settings.no_helpers, !self.settings.helpers_unasked);
-        let line = |label: SharedString, switch: Stateful<Div>| div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(label)).child(switch);
+        let line = |label: SharedString, control: AnyElement| div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(label)).child(control);
+        let most = self.drop_down(Popup::Helpers, self.settings.at_once().to_string().into(), cx);
         let first = switch("helpers-on", l.t("helpers.on"), on, c).on_click(cx.listener(|this, _, _, cx| {
             this.settings.no_helpers ^= true;
             this.save_settings();
@@ -1242,9 +1323,9 @@ impl Shell {
             .gap_2()
             .pt_6()
             .child(heading("helpers-title", l.t("helpers.title")))
-            .child(line(l.t("helpers.on"), first))
+            .child(line(l.t("helpers.on"), first.into_any_element()))
             .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("helpers.text"))))
-            .when(on, |d| d.child(line(l.t("helpers.ask"), second)))
+            .when(on, |d| d.child(line(l.t("helpers.most"), most.into_any_element())).child(line(l.t("helpers.ask"), second.into_any_element())))
     }
 
     /// What models noted for the open thread's project.
@@ -1283,10 +1364,10 @@ impl Shell {
                 HelperState::Failed => "failed",
             }));
             let line = SharedString::from(format!("{}: {} ({})", h.title, state, self.model_name(&h.model)));
-            div().truncate().child(text!(id = ("helper", n), line))
+            div().flex_none().truncate().child(text!(id = ("helper", n), line))
         });
         let lines: Vec<_> = said.collect();
-        (!lines.is_empty()).then(|| div().id("helpers").role(Role::Status).aria_label(l.t("helpers.title")).flex().flex_col().text_size(px(13.)).text_color(c.subtle).children(lines))
+        (!lines.is_empty()).then(|| div().id("helpers").role(Role::Status).aria_label(l.t("helpers.title")).max_h(px(120.)).overflow_y_scroll().flex().flex_col().text_size(px(13.)).text_color(c.subtle).children(lines))
     }
 
     /// How to have the command in a terminal.
@@ -1358,7 +1439,7 @@ impl Shell {
                     };
                     div().child(note(format!("{} - {state}", l.with("tool.call", "name", name)).into())).child(code(("tool", n), shown, c))
                 }
-                Body::Spec { path: Some(path), .. } => note(l.with("spec.locked", "file", path)),
+                Body::Spec { path: Some(path), .. } => note(l.with(if is_update(&self.entries, n) { "spec.updated" } else { "spec.locked" }, "file", path)),
                 Body::Spec { path: None, .. } => note(l.t("plan.approved")),
                 Body::ModelSwitched { to } => note(l.with("turn.switched", "model", &self.model_name(to))),
                 Body::TurnEnded { outcome, detail } => {
@@ -1409,7 +1490,6 @@ impl Shell {
 
     fn composer(&self, l: Language, c: Colors, height: Pixels, cx: &Context<Self>) -> Div {
         // What is asked about scrolls in a fifth of the window, so the buttons and the title stay in view.
-        let tall = px(180.).min(height * 0.2);
         let name = self.model().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(&m));
         let act = if self.open_turn().is_some() {
             button("stop", l.t("composer.stop"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.stop(&Stop, window, cx)))
@@ -1433,7 +1513,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.decision(l, c, tall, cx)).child(self.composer.clone()).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.decision(l, c, height, cx)).child(self.composer.clone()).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -1457,7 +1537,8 @@ impl Shell {
     /// What waits for the person above the composer: a program that asks, a plan or a spec. Nothing here takes
     /// the focus by itself, so a key that is being typed never allows something. Its buttons go away when they
     /// are pressed, so each gives the focus back: without one, no shortcut works.
-    fn decision(&self, l: Language, c: Colors, tall: Pixels, cx: &Context<Self>) -> Option<Stateful<Div>> {
+    fn decision(&self, l: Language, c: Colors, height: Pixels, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let tall = px(180.).min(height * 0.2);
         let panel = |id: &'static str, label: SharedString| {
             div().id(id).role(Role::Alert).aria_label(label).flex().flex_col().gap_2().p_3().rounded(px(8.)).border_1().border_color(c.accent).bg(c.raised)
         };
@@ -1514,6 +1595,27 @@ impl Shell {
         if self.open_turn().is_some() || self.model().is_none() {
             return None;
         }
+        if let Some(change) = &self.spec_change {
+            let text = l.with("spec.changes", "file", &change.file);
+            let act = |button: Stateful<Div>, build: bool| {
+                button.on_click(cx.listener(move |this, _, window, cx| {
+                    this.update_spec(build, window, cx);
+                    this.focus_main(window, cx);
+                }))
+            };
+            let back = button("update-back", l.t("settings.back"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| {
+                this.spec_change = None;
+                this.focus_main(window, cx);
+                cx.notify();
+            }));
+            let shown = change.shown();
+            return Some(
+                panel("spec-changes", text.clone())
+                    .child(div().child(text!(text)))
+                    .child(div().id("spec-diff").max_h((height * 0.5 - px(150.)).clamp(px(60.), px(320.))).overflow_y_scroll().child(code("spec-diff-text", shown, c)))
+                    .child(row().child(act(primary("update-build", l.t("spec.update_build"), c), true)).child(act(button("update", l.t("spec.update"), c).border_color(c.border), false)).child(back)),
+            );
+        }
         if self.standing.draft.is_some() {
             let text = self.spec_place.as_ref().map_or_else(|| l.t("spec.ready"), |file| l.with("spec.ready_file", "file", file));
             let act = |button: Stateful<Div>, build: bool| {
@@ -1522,9 +1624,16 @@ impl Shell {
                     this.focus_main(window, cx);
                 }))
             };
-            return Some(panel("spec", text.clone()).child(div().child(text!(text))).child(
-                row().child(act(primary("lock-build", l.t("spec.lock_build"), c), true)).child(act(button("lock", l.t("spec.lock"), c).border_color(c.border), false)),
-            ));
+            if !self.spec_there {
+                return Some(panel("spec", text.clone()).child(div().child(text!(text))).child(
+                    row().child(act(primary("lock-build", l.t("spec.lock_build"), c), true)).child(act(button("lock", l.t("spec.lock"), c).border_color(c.border), false)),
+                ));
+            }
+            let compare = primary("compare", l.t("spec.update"), c).on_click(cx.listener(|this, _, window, cx| {
+                this.compare_spec(cx);
+                this.focus_main(window, cx);
+            }));
+            return Some(panel("spec", text.clone()).child(div().child(text!(text))).child(row().child(compare).child(act(button("lock", l.t("spec.lock_new"), c).border_color(c.border), false))));
         }
         self.standing.plan.as_ref()?;
         let text = l.t("plan.ready");
@@ -1598,6 +1707,13 @@ fn switch(id: &'static str, label: SharedString, on: bool, c: Colors) -> Statefu
         .focus_visible(|s| s.border_color(c.text))
         .cursor_pointer()
         .child(div().size(px(18.)).rounded_full().bg(if on { c.on_accent } else { c.subtle }))
+}
+
+/// Whether the spec at this place took the place of one in the same file.
+pub(crate) fn is_update(entries: &[Entry], at: usize) -> bool {
+    let file = |e: &Entry| if let Body::Spec { path, .. } = &e.body { path.clone() } else { None };
+    let Some(this) = entries.get(at).and_then(file) else { return false };
+    entries[..at].iter().any(|e| file(e).as_ref() == Some(&this))
 }
 
 fn button(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
@@ -1704,7 +1820,10 @@ impl Render for Shell {
             div().size_full().child(self.logs_page(l, c, cx))
         } else {
             let top = match &self.open {
-                Some(thread) => self.conversation(thread, l, c, cx),
+                Some(thread) => match &self.files.preview {
+                    Some(shown) => self.preview_page(shown, l, c, cx),
+                    None => self.conversation(thread, l, c, cx),
+                },
                 None => self.welcome(l, c, cx),
             };
             let bottom = if self.providers.is_empty() {
@@ -1765,6 +1884,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::show_settings))
+            .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::stop))
             .on_action(cx.listener(|this, _: &Find, window, cx| window.focus(&this.search.focus_handle(cx), cx)))
             .on_action(cx.listener(|this, _: &NextThread, window, cx| this.step_thread(1, window, cx)))
@@ -1783,6 +1903,8 @@ impl Render for Shell {
     }
 }
 
+#[path = "files_view.rs"]
+mod files_view;
 #[path = "logs_view.rs"]
 mod logs_view;
 #[path = "models_view.rs"]

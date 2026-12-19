@@ -25,21 +25,25 @@ The text that counts is always the last message of a turn that ended well.
 
 - **After a Plan turn:** **Approve & build** is the short way: the plan goes to the ledger as `spec-frozen` and a Build turn starts. **Generate spec** starts a Spec turn that turns the plan into a spec.
 - **After a Spec turn:** the panel names the file, and **Lock spec & build** or **Lock spec** locks it. A message instead asks for changes, and the next spec takes its place.
+- **After a Spec turn in a thread that already has a locked file**, also after a Review: **Update spec** shows line by line what changes in that file. Only then it can be written, with or without a build. **Lock new spec** gives the new one a file of its own.
 
-What is locked is never changed; a new plan or spec has to be approved or locked again. Build and Review get it word for word from the ledger before the last question, whatever else of the thread has to be left out ([context](context.md)). So a model that did not write it, or a shorter one, builds the same thing, also when the file was changed since.
+What was locked stays in the ledger word for word; a new plan or spec has to be approved, locked or updated by the person. Build and Review get the spec whole before the last question, whatever else of the thread has to be left out ([context](context.md)). So a model that did not write it, or a shorter one, builds the same thing.
+
+**The file lives on.** The file is the source of truth: Spec, Build and Review get it as it is now, also when the person or a model has changed it since. A Build turn is told to change the file together with the work whenever the work intentionally leaves the spec; like every change, that asks. When the file is gone, or is a link, the text in the ledger counts.
 
 ## The file of a spec
 
-Karya Code itself writes `<project>/specs/<name>.md`, never the model, and only when the person locks the spec. It holds `type: Specification`, `status: locked`, the day, and the text. The ledger keeps the same text and the file's place. A plan that is approved at once gets no file, and a thread without a folder has its spec in the ledger only.
+Karya Code itself writes `<project>/specs/<name>.md` when the person locks or updates the spec. It holds `type: Specification`, `status: locked`, the day, and the text. The ledger keeps the same text and the file's place. A plan that is approved at once gets no file, and a thread without a folder has its spec in the ledger only.
 
 - **Name:** from the first heading, else the thread's title, else `spec`: only `a-z`, `0-9` and single hyphens, at most 60 signs, and none of the names that Windows keeps for devices.
 - **Never over another file:** a name that is there, also as a link to nothing, gets `-2`, `-3`. Two apps at once get two names.
+- **An update** (`spec_file::update`) keeps the lines at the top of the file, the person's own too, and adds `updated:` with the day. It writes only over a regular file directly in `specs` whose name is one that the app gives, never through a link, and never makes a file that was deleted. When the file is another one than the person saw, nothing is written.
 - **Never outside the project:** `specs` has to be a real folder directly in the project. When it is a link or a file, nothing is locked and the app says why.
 - **Whole or not at all:** written beside its place and then renamed. If the file or the ledger cannot be written, neither is kept.
 
 ## Review
 
-**Review** asks the first model of another provider than the one that wrote the last answer. With one provider it is another model of the same one; with one model there is no button. The reviewer reads the files itself, and says which requirements of the locked spec are not met. There is no button while a plan or a spec waits.
+**Review** asks a model of another provider than the one that wrote the last answer: the last one that spoke in the conversation, such as the one that planned, else the first there is. With one provider it is another model of the same one; with one model there is no button. The reviewer reads the files itself, and says which requirements of the locked spec are not met. There is no button while a plan or a spec waits.
 
 ## Deciding
 

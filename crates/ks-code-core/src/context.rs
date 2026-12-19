@@ -21,6 +21,8 @@ pub struct Request {
     pub folder: Option<PathBuf>,
     /// Whether the model may ask to change files and run commands there. It asks each time.
     pub may_change: bool,
+    /// Whether the person's own servers and connectors of the provider's program may be used. Each call asks.
+    pub connectors: bool,
     /// The app's own tools, for a provider whose program can call them.
     pub tools: Vec<&'static Tool>,
 }
@@ -312,7 +314,7 @@ fn render(all: &[Exchange<'_>], savings: &[Saving], tools: bool) -> Compiled {
             }
         }
     }
-    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages, folder: None, may_change: false, tools: Vec::new() };
+    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages, folder: None, may_change: false, connectors: false, tools: Vec::new() };
     Compiled { request, left_out, shortened }
 }
 

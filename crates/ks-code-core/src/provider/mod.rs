@@ -4,6 +4,7 @@
 mod claude;
 #[cfg_attr(not(feature = "codex"), allow(dead_code))]
 mod codex;
+mod connectors;
 mod description;
 #[cfg(any(test, feature = "fake-provider"))]
 mod fake;
@@ -22,6 +23,7 @@ use crate::workers::Helpers;
 
 pub use claude::Claude;
 pub use codex::Codex;
+pub use connectors::Connectors;
 pub use description::{Model, Provider, Tier};
 pub use gemini::Gemini;
 pub use web::{Kind, PRESETS, Secret, Source, Web, Wrong};
@@ -234,16 +236,31 @@ pub trait Adapter: Send + Sync {
 pub struct Providers {
     adapters: Vec<Arc<dyn Adapter>>,
     helpers: Option<Helpers>,
+    connectors: Connectors,
 }
 
 impl Providers {
     pub fn new(adapters: Vec<Arc<dyn Adapter>>) -> Providers {
-        Providers { adapters, helpers: None }
+        Providers { adapters, ..Providers::default() }
     }
 
     /// Lets models start helpers, or not.
     pub fn with_helpers(self, helpers: Option<Helpers>) -> Providers {
         Providers { helpers, ..self }
+    }
+
+    /// What the person allows of their own servers and connectors.
+    pub fn with_connectors(self, connectors: Connectors) -> Providers {
+        Providers { connectors, ..self }
+    }
+
+    pub fn connectors(&self) -> Connectors {
+        self.connectors
+    }
+
+    /// Whether this build has the provider.
+    pub fn has(&self, id: &str) -> bool {
+        self.adapters.iter().any(|a| a.provider().id == id)
     }
 
     /// And the models that the person added, after those of the build.
@@ -290,11 +307,14 @@ impl Providers {
         self.adapters.iter().flat_map(|a| a.provider().models.iter().map(|m| (ModelRef::new(&a.provider().id, &m.id), m)))
     }
 
-    /// Who reviews the last answer: a model of another provider, else another one of the same.
+    /// Who reviews the last answer: a model of another provider, the last one of the conversation when there was
+    /// one, else another model of the same.
     pub fn reviewer(&self, entries: &[Entry]) -> Option<ModelRef> {
         let wrote = entries.iter().rev().find_map(|e| if let Body::Message { model: Some(m), .. } = &e.body { Some(m) } else { None })?;
         let others: Vec<ModelRef> = self.models().map(|(m, _)| m).filter(|m| m != wrote).collect();
-        others.iter().find(|m| m.provider != wrote.provider).or(others.first()).cloned()
+        let spoke = entries.iter().rev().filter_map(|e| if let Body::Message { model: Some(m), .. } = &e.body { Some(m) } else { None });
+        let known = spoke.filter(|m| m.provider != wrote.provider).find(|m| others.contains(m));
+        known.or_else(|| others.iter().find(|m| m.provider != wrote.provider)).or(others.first()).cloned()
     }
 
     /// The provider of a model when what it is given leaves this computer.
@@ -320,6 +340,15 @@ mod tests {
         assert!(all.models().any(|(m, _)| m.provider == "claude"));
         assert_eq!(all.models().any(|(m, _)| m.provider == "codex"), cfg!(feature = "codex"));
         assert_eq!(all.models().any(|(m, _)| m.provider == "gemini"), cfg!(feature = "gemini"));
+    }
+
+    #[test]
+    fn who_planned_reviews_what_another_one_built() {
+        let all = Providers::new(vec![Arc::new(Fake::instant()), Arc::new(Claude::installed()), Arc::new(Gemini::installed("/nowhere".into()))]);
+        let said = |provider: &str, model: &str| Entry { seq: 1, at_ms: 0, inherited: false, body: Body::Message { id: crate::ledger::MessageId("m".into()), role: Role::Assistant, text: String::new(), model: Some(ModelRef::new(provider, model)) } };
+        assert_eq!(all.reviewer(&[said("gemini", "default"), said("claude", "haiku")]), Some(ModelRef::new("gemini", "default")));
+        assert_eq!(all.reviewer(&[said("gone", "x"), said("claude", "haiku")]), Some(ModelRef::new("fake", "wide")), "one that is not there any more does not");
+        assert_eq!(all.reviewer(&[]), None);
     }
 
     #[test]

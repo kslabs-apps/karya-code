@@ -167,6 +167,12 @@ impl Field {
         cx.notify();
     }
 
+    /// Writes something at the cursor, as if it was typed.
+    pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit.insert(text);
+        self.changed(window, cx);
+    }
+
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.column = None;
         if self.secret && !self.edit.text().bytes().all(|b| b.is_ascii_graphic()) {

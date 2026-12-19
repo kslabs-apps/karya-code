@@ -133,7 +133,7 @@ fn cut(text: &str) -> String {
 }
 
 /// A place in the project, also when a link is on the way.
-fn inside(folder: &Path, path: &str) -> io::Result<PathBuf> {
+pub(crate) fn inside(folder: &Path, path: &str) -> io::Result<PathBuf> {
     let outside = || io::Error::other("This is not in the project.");
     if Path::new(path).components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
         return Err(outside());
@@ -142,7 +142,7 @@ fn inside(folder: &Path, path: &str) -> io::Result<PathBuf> {
     if found.starts_with(folder) { Ok(found) } else { Err(outside()) }
 }
 
-fn text_of(folder: &Path, path: &str) -> io::Result<String> {
+pub(crate) fn text_of(folder: &Path, path: &str) -> io::Result<String> {
     let file = inside(folder, path)?;
     if std::fs::metadata(&file)?.len() > LARGEST_FILE {
         return Err(io::Error::other("This file is too large."));
@@ -230,13 +230,32 @@ fn lines(folder: &Path, path: &str, from: u64) -> io::Result<String> {
     Ok(format!("{path}, lines {first} to {} of {all}\n\n{out}{more}", next - 1))
 }
 
-fn map(folder: &Path, within: &str) -> io::Result<String> {
-    let here = inside(folder, within)?;
-    // What git does not know or ignores is no part of the project.
-    let files = match git(&here, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"]) {
+/// What git does not know or ignores is no part of the project.
+fn files(here: &Path) -> Vec<String> {
+    match git(here, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"]) {
         Ok(all) => all.split('\0').filter(|f| !f.is_empty()).map(str::to_owned).collect(),
-        Err(_) => walk(&here),
-    };
+        Err(_) => walk(here),
+    }
+}
+
+/// Every file of the project, for a program that cannot call these tools. Of a large project its folders
+/// with the number of their files.
+pub(crate) fn list(folder: &Path) -> String {
+    let mut files = files(folder);
+    files.sort_unstable();
+    let all = files.join("\n");
+    if all.len() <= LONGEST {
+        return all;
+    }
+    let mut folders: BTreeMap<&str, usize> = BTreeMap::new();
+    for file in &files {
+        *folders.entry(file.rsplit_once('/').map_or(".", |(folder, _)| folder)).or_default() += 1;
+    }
+    cut(&folders.iter().map(|(folder, count)| format!("{folder}/ {count} files")).collect::<Vec<_>>().join("\n"))
+}
+
+fn map(folder: &Path, within: &str) -> io::Result<String> {
+    let files = files(&inside(folder, within)?);
     let (mut folders, mut single): (BTreeMap<&str, Vec<&str>>, Vec<&str>) = Default::default();
     for file in &files {
         match file.split_once('/') {

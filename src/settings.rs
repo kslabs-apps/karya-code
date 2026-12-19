@@ -5,8 +5,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ks_code_core::ledger::ModelRef;
-use ks_code_core::provider::Source;
-use ks_code_core::workers::Helpers;
+use ks_code_core::provider::{Connectors, Source};
+use ks_code_core::workers::{AT_ONCE, Helpers, USUAL};
 use ks_utility::atomic::write_atomic;
 use ks_utility::theme::ThemeMode;
 use serde::{Deserialize, Serialize};
@@ -33,8 +33,10 @@ struct File {
     window: Option<Place>,
     updates: Memory,
     no_helpers: bool,
+    max_helpers: usize,
     helpers_unasked: bool,
     logs: Extension,
+    connectors: Connectors,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     own: Vec<Source>,
 }
@@ -49,10 +51,14 @@ pub struct Settings {
     pub updates: Memory,
     /// Models may not give tasks to other models.
     pub no_helpers: bool,
+    /// What the person chose; see [`Settings::at_once`].
+    pub max_helpers: usize,
     /// The strongest models start as helpers without asking the person.
     pub helpers_unasked: bool,
     /// The log helper.
     pub logs: Extension,
+    /// The person's own servers and connectors, for each provider.
+    pub connectors: Connectors,
     /// Models that the person added.
     pub own: Vec<Source>,
 }
@@ -71,8 +77,10 @@ impl Settings {
                 window: f.window,
                 updates: f.updates,
                 no_helpers: f.no_helpers,
+                max_helpers: f.max_helpers,
                 helpers_unasked: f.helpers_unasked,
                 logs: f.logs,
+                connectors: f.connectors,
                 own: f.own,
             },
             Err(_) => {
@@ -91,8 +99,10 @@ impl Settings {
             window: self.window.clone(),
             updates: self.updates.clone(),
             no_helpers: self.no_helpers,
+            max_helpers: self.max_helpers,
             helpers_unasked: self.helpers_unasked,
             logs: self.logs,
+            connectors: self.connectors,
             own: self.own.clone(),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
@@ -103,7 +113,12 @@ impl Settings {
 impl Settings {
     /// What models may do with helpers, for an app with this data folder.
     pub fn helpers(&self, data: &Path) -> Option<Helpers> {
-        (!self.no_helpers).then(|| Helpers { folder: data.join("helpers"), ask_first: !self.helpers_unasked })
+        (!self.no_helpers).then(|| Helpers { folder: data.join("helpers"), ask_first: !self.helpers_unasked, at_once: self.at_once() })
+    }
+
+    /// How many helpers may run at the same time. A number that is no choice counts as none.
+    pub fn at_once(&self) -> usize {
+        if AT_ONCE.contains(&self.max_helpers) { self.max_helpers } else { USUAL }
     }
 }
 
@@ -149,14 +164,23 @@ mod tests {
             window: Some(Place { display: Some("d".into()), x: 1.5, y: -20.0, width: 900.0, height: 600.0, shape: Shape::Maximized }),
             updates: toml::from_str("automatic = true\nlast_success = 5").unwrap(),
             no_helpers: true,
+            max_helpers: 12,
             helpers_unasked: true,
             logs: Extension::Off,
+            connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
         std::fs::write(&path, "theme = \"dark\"\nfuture = 1\n").unwrap();
         assert_eq!(Settings::load(&path).theme, ThemeMode::Dark, "a field of a newer app does no harm");
+        assert_eq!(Settings::load(&path).connectors, Connectors::default(), "off until the person turns them on");
+        std::fs::write(&path, "[connectors]\nclaude = true\n").unwrap();
+        assert_eq!(Settings::load(&path).connectors, Connectors { claude: true, ..Default::default() });
+        for (said, counts) in [("", 5), ("max_helpers = 3", 3), ("max_helpers = 12", 12), ("max_helpers = 500", 5)] {
+            std::fs::write(&path, said).unwrap();
+            assert_eq!(Settings::load(&path).helpers(&dir).unwrap().at_once, counts, "{said}");
+        }
         std::fs::write(&path, "theme = ").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
         assert_eq!(std::fs::read_to_string(dir.join("settings-unreadable.toml")).unwrap(), "theme = ");

@@ -256,6 +256,7 @@ pub fn set_menus(language: Language, cx: &App) {
         ]),
         Menu::new(language.t("menu.view")).items([
             item("menu.find", Box::new(shell::Find)),
+            item("sidebar.files", Box::new(shell::ToggleFiles)),
             item("menu.next_thread", Box::new(shell::NextThread)),
             item("menu.previous_thread", Box::new(shell::PreviousThread)),
             MenuItem::separator(),

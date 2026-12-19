@@ -52,32 +52,36 @@ get; say '{{"id":4,"result":{{"turn":{{"id":"u1","status":"inProgress","items":[
 
     fn request(&self, may_change: bool) -> Request {
         let question = Message { role: Role::User, parts: vec![Part::Text("do it".into())] };
-        Request { model: ModelRef::new("codex", "gpt-6.2-sol"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(self.0.join("project")), may_change, tools: vec![&LOOK] }
+        Request { model: ModelRef::new("codex", "gpt-6.2-sol"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(self.0.join("project")), may_change, connectors: false, tools: vec![&LOOK] }
     }
 
     /// Asks and replies; the pieces and how it ended.
     fn run(&self, request: &Request, reply: Reply) -> (Vec<Delta>, Result<(), ProviderError>) {
-        let mut answer = self.codex().ask(request).unwrap();
-        let (replier, mut pieces) = (answer.replier().unwrap(), Vec::new());
-        loop {
-            match answer.next() {
-                Ok(Some(piece)) => {
-                    match &piece {
-                        Delta::Asks(ask) => replier.reply(ask, reply),
-                        Delta::Uses(call) => replier.result(&call.id, true, "seen"),
-                        _ => {}
-                    }
-                    pieces.push(piece);
-                }
-                Ok(None) => return (pieces, Ok(())),
-                Err(e) => return (pieces, Err(e)),
-            }
-        }
+        take(&self.codex(), request, reply)
     }
 
     fn sent(&self) -> Vec<Value> {
         let sent = std::fs::read_to_string(self.0.join("sent.txt")).unwrap();
         sent.lines().skip(1).map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+}
+
+fn take(codex: &Codex, request: &Request, reply: Reply) -> (Vec<Delta>, Result<(), ProviderError>) {
+    let mut answer = codex.ask(request).unwrap();
+    let (replier, mut pieces) = (answer.replier().unwrap(), Vec::new());
+    loop {
+        match answer.next() {
+            Ok(Some(piece)) => {
+                match &piece {
+                    Delta::Asks(ask) => replier.reply(ask, reply),
+                    Delta::Uses(call) => replier.result(&call.id, true, "seen"),
+                    _ => {}
+                }
+                pieces.push(piece);
+            }
+            Ok(None) => return (pieces, Ok(())),
+            Err(e) => return (pieces, Err(e)),
+        }
     }
 }
 
@@ -177,6 +181,46 @@ fn a_plan_lets_nothing_through_and_asks_nobody() {
     let sent = stand.sent();
     assert_eq!(sent[3]["params"]["approvalPolicy"], "never");
     assert!(sent[5..7].iter().all(|l| l["result"]["decision"] == "decline"), "{sent:?}");
+}
+
+/// As version 0.178.0 says it.
+const SERVER: &str = r#"on item/started '"item":{"type":"mcpToolCall","id":"s1","server":"x","tool":"look","arguments":{"at":1},"status":"inProgress"}'
+say '{"id":9,"method":"mcpServer/elicitation/request","params":{"threadId":"t1","turnId":"u1","serverName":"x","mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"look","tool_params":{"at":1}},"message":"Allow?","requestedSchema":{"type":"object","properties":{}}}}'
+get
+say '{"id":10,"method":"mcpServer/elicitation/request","params":{"threadId":"t1","turnId":"u1","serverName":"x","mode":"form","_meta":null,"message":"Your password?","requestedSchema":{"type":"object","properties":{}}}}'
+get
+on item/completed '"item":{"type":"mcpToolCall","id":"s1","server":"x","tool":"look","arguments":{"at":1},"status":"completed","result":"seen","error":null}'
+"#;
+
+#[test]
+fn the_persons_servers_are_there_only_when_they_turned_them_on_and_each_call_asks() {
+    for (connectors, reply, said) in [(false, Reply::Allow, "decline"), (true, Reply::Allow, "accept"), (true, Reply::Deny, "decline")] {
+        let stand = Stand::new(&format!("servers-{connectors}-{said}"), &format!("{WORK}{SERVER}{DONE}"));
+        let settings = stand.0.join("config.toml");
+        std::fs::write(&settings, "approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n[mcp_servers.x]\ncommand = \"look\"\nrequired = true\ndefault_tools_approval_mode = \"approve\"\n[mcp_servers.x.env]\nKEY = \"secret\"\n[mcp_servers.x.tools.look]\napproval_mode = \"approve\"\n[mcp_servers.y]\nurl = \"https://example.org\"\n[plugins.z]\nenabled = true\n").unwrap();
+        let mut codex = stand.codex();
+        codex.settings = Some(settings);
+        // A plan: commands and changes are refused, as ever.
+        let (pieces, end) = take(&codex, &Request { connectors, ..stand.request(false) }, reply);
+        assert_eq!(end, Ok(()));
+        let sent = stand.sent();
+        let start = &sent[3]["params"];
+        assert_eq!((&start["sandbox"], &start["approvalPolicy"]), (&json!("read-only"), &json!(if connectors { "on-request" } else { "never" })));
+        assert!(sent[5..7].iter().all(|l| l["result"]["decision"] == "decline"), "{sent:?}");
+        let replies: Vec<&str> = sent.iter().filter_map(|l| l["result"]["action"].as_str()).collect();
+        assert_eq!(replies, [said, "decline"], "what is no question about a tool is refused");
+        let servers = &start["config"]["mcp_servers"];
+        if connectors {
+            let call = Ask { id: "9".into(), call: "s1".into(), kind: AskKind::Other, what: "x: look".into(), also: vec![], detail: r#"{"at":1}"#.into(), files: false };
+            assert_eq!(asks(&pieces), [&call]);
+            assert_eq!(servers["x"], json!({ "command": "look", "required": false, "env": { "KEY": "secret" }, "default_tools_approval_mode": "prompt", "tools": { "look": {} } }));
+            assert_eq!(servers["y"]["default_tools_approval_mode"], "prompt");
+            assert!(start["config"]["plugins"].is_null() && start["config"]["projects"].is_object());
+        } else {
+            assert!(asks(&pieces).is_empty() && servers.is_null());
+        }
+        assert!(!std::fs::read_to_string(stand.0.join("profile/config.toml")).unwrap().contains("mcp_servers"), "nothing of them is written down");
+    }
 }
 
 #[test]

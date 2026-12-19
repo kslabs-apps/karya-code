@@ -1,5 +1,4 @@
-//! The file of a locked spec: `<project>/specs/<name>.md`. The app writes it itself, whole or not at all, always
-//! under a name that is free, and never outside the project's folder (`specs/modes.md`).
+//! The file of a locked spec: `<project>/specs/<name>.md`. The app writes it itself, whole or not at all, and never outside the project's folder (`specs/modes.md`). A new spec gets a name that is free; only [`update`] writes over a file.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -10,6 +9,8 @@ const FOLDER: &str = "specs";
 const LONGEST: usize = 60;
 /// So many specs of one name are more than a person makes.
 const MOST: usize = 999;
+/// A file that is larger is no spec that a model can be given.
+const LARGEST: u64 = 1024 * 1024;
 
 pub(crate) struct Written {
     /// As the person sees it and the ledger keeps it, with `/` on every system.
@@ -51,6 +52,83 @@ pub(crate) fn write(project: &Path, text: &str, title: &str, date: &str) -> io::
         return Ok(Written { relative: format!("{FOLDER}/{name}"), file });
     }
     Err(too_many())
+}
+
+/// Writes a locked spec's new text over its file, whole or not at all. What the person or another app wrote at
+/// the file's top stays, and it gets the day of the update. `relative` is as [`Written::relative`].
+pub(crate) fn update(project: &Path, relative: &str, text: &str, date: &str) -> io::Result<Written> {
+    let (file, before) = there(project, relative)?;
+    replace(&file, &renewed(&before, text, date))?;
+    Ok(Written { relative: relative.into(), file })
+}
+
+/// What the file holds, and what it holds after [`update`].
+pub(crate) fn revision(project: &Path, relative: &str, text: &str, date: &str) -> io::Result<(String, String)> {
+    let (_, before) = there(project, relative)?;
+    let after = renewed(&before, text, date);
+    Ok((before, after))
+}
+
+/// The spec as it is in its file now, without the lines at the top that are about the file.
+pub(crate) fn read(project: &Path, relative: &str) -> io::Result<String> {
+    there(project, relative).map(|(_, text)| body(&text).trim_end().to_owned())
+}
+
+/// Puts a text in place of a file's, in one step.
+pub(crate) fn replace(file: &Path, text: &str) -> io::Result<()> {
+    let name = file.file_name().and_then(|n| n.to_str()).ok_or(ErrorKind::InvalidInput)?;
+    let beside = file.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let kept = fs::metadata(file)?.permissions();
+    let done = fill(&beside, text).and_then(|()| fs::set_permissions(&beside, kept)).and_then(|()| fs::rename(&beside, file));
+    if done.is_err() {
+        let _ = fs::remove_file(&beside);
+    }
+    done
+}
+
+/// The file of a spec that was written before, and its text. Only names that [`write`] makes are taken, so none
+/// leads out of the folder, and a link is refused.
+fn there(project: &Path, relative: &str) -> io::Result<(PathBuf, String)> {
+    let stem = relative.strip_prefix(FOLDER).and_then(|r| r.strip_prefix('/')).and_then(|r| r.strip_suffix(".md")).unwrap_or("");
+    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        return Err(io::Error::new(ErrorKind::InvalidInput, format!("\"{relative}\" is no file of a spec")));
+    }
+    let file = specs(&project.canonicalize()?, false)?.ok_or(ErrorKind::NotFound)?.join(format!("{stem}.md"));
+    let about = fs::symlink_metadata(&file)?;
+    if !about.is_file() || about.len() > LARGEST {
+        return Err(io::Error::other(format!("\"{relative}\" is a link, no file, or too large")));
+    }
+    let text = fs::read_to_string(&file)?;
+    Ok((file, text))
+}
+
+/// A file's text without the lines at the top that are about the file.
+pub(crate) fn body(text: &str) -> &str {
+    parts(text).1.trim_start()
+}
+
+/// The lines between the two `---` at the top of a file, and what comes after them.
+fn parts(text: &str) -> (Option<&str>, &str) {
+    let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"));
+    let Some(rest) = rest else { return (None, text) };
+    let mut at = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            return (Some(&rest[..at]), &rest[at + line.len()..]);
+        }
+        at += line.len();
+    }
+    (None, text)
+}
+
+/// A file's text with another spec in it.
+fn renewed(before: &str, text: &str, date: &str) -> String {
+    let about = parts(before).0.unwrap_or("type: Specification\nstatus: locked\n");
+    let mut lines: Vec<&str> = about.lines().filter(|l| !l.starts_with("updated:")).collect();
+    let updated = format!("updated: {date}");
+    lines.push(&updated);
+    // A model that has seen the file may repeat its top.
+    format!("---\n{}\n---\n\n{}\n", lines.join("\n"), parts(text).1.trim())
 }
 
 fn fill(file: &Path, text: &str) -> io::Result<()> {
@@ -192,6 +270,56 @@ mod tests {
     }
 
     #[test]
+    fn an_update_replaces_the_text_and_keeps_the_top() {
+        let p = Project::new("update");
+        let first = write(&p.app(), "# Dark mode\n\none", "", "2026-12-19").unwrap();
+        let updated = update(&p.app(), &first.relative, "# Dark mode\n\nदो\n\n", "2026-12-20").unwrap();
+        assert_eq!((&updated.relative, &updated.file), (&first.relative, &first.file));
+        let said = |date: &str, text: &str| format!("---\ntype: Specification\nstatus: locked\ndate: 2026-12-19\nupdated: {date}\n---\n\n# Dark mode\n\n{text}\n");
+        assert_eq!(fs::read_to_string(&first.file).unwrap(), said("2026-12-20", "दो"));
+        // The same day's line is replaced, and a top that the model repeats is not there twice.
+        assert_eq!(revision(&p.app(), &first.relative, "---\nstatus: free\n---\n# Dark mode\n\nthree", "2026-12-21").unwrap(), (said("2026-12-20", "दो"), said("2026-12-21", "three")));
+        assert_eq!(read(&p.app(), &first.relative).unwrap(), "# Dark mode\n\nदो");
+        // The person's own lines stay; a file without any gets the usual ones.
+        for (before, top) in [("---\r\nowner: me\r\n---\r\nold", "owner: me\n"), ("old", "type: Specification\nstatus: locked\n"), ("---\nno end", "type: Specification\nstatus: locked\n")] {
+            fs::write(&first.file, before).unwrap();
+            update(&p.app(), &first.relative, "new", "2026-12-20").unwrap();
+            assert_eq!(fs::read_to_string(&first.file).unwrap(), format!("---\n{top}updated: 2026-12-20\n---\n\nnew\n"));
+        }
+        assert_eq!(names(&p.app().join("specs")), ["dark-mode.md"], "nothing is left beside it");
+    }
+
+    #[test]
+    fn an_update_that_fails_leaves_the_file_as_it_was() {
+        let p = Project::new("atomic");
+        let first = write(&p.app(), "# A\n\none", "", "2026-12-19").unwrap();
+        let before = fs::read_to_string(&first.file).unwrap();
+        // Something stands where the new text is written first.
+        let beside = p.app().join("specs").join(format!(".a.md.{}.tmp", std::process::id()));
+        fs::create_dir(&beside).unwrap();
+        assert!(update(&p.app(), &first.relative, "two", "2026-12-20").is_err());
+        assert_eq!(fs::read_to_string(&first.file).unwrap(), before);
+    }
+
+    #[test]
+    fn an_update_reaches_only_a_spec_that_is_there() {
+        let p = Project::new("outside");
+        write(&p.app(), "# A", "", "2026-12-19").unwrap();
+        for file in ["readme.md", "app/secret.md", "app/specs.md", "app/specs/a.txt"] {
+            fs::write(p.0.join(file), "mine").unwrap();
+        }
+        fs::create_dir(p.app().join("specs/folder.md")).unwrap();
+        for bad in ["../readme.md", "secret.md", "specs.md", "specs/../secret.md", "specs/../../readme.md", "specs/a.txt", "specs/./a.md", "specs//a.md", "specs\\a.md", "specs/a.md:x", "specs/.md", "specs/", "", "specs/folder.md", "specs/gone.md"] {
+            assert!(update(&p.app(), bad, "x", "2026-12-20").is_err() && read(&p.app(), bad).is_err(), "{bad}");
+        }
+        let whole = p.app().join("specs/a.md");
+        assert!(update(&p.app(), whole.to_str().unwrap(), "x", "2026-12-20").is_err(), "a full path");
+        assert!(["readme.md", "app/secret.md", "app/specs.md", "app/specs/a.txt"].iter().all(|f| fs::read_to_string(p.0.join(f)).unwrap() == "mine"));
+        assert!(!p.app().join("specs/gone.md").exists(), "what the person deleted is not made again");
+        assert!(update(&p.0.join("nothing"), "specs/a.md", "x", "2026-12-20").is_err());
+    }
+
+    #[test]
     fn two_at_once_get_two_names() {
         let p = Project::new("both");
         let app = p.app();
@@ -230,5 +358,12 @@ mod tests {
         symlink(outside.join("a.md"), p.app().join("specs/a.md")).unwrap();
         assert_eq!(write(&p.app(), "# A", "", "2026-12-19").unwrap().relative, "specs/a-2.md");
         assert_eq!(names(&outside), [""; 0]);
+        // An update follows no link either, of the file or of the folder.
+        fs::write(outside.join("a.md"), "mine").unwrap();
+        assert!(update(&p.app(), "specs/a.md", "x", "2026-12-20").is_err() && read(&p.app(), "specs/a.md").is_err());
+        fs::remove_dir_all(p.app().join("specs")).unwrap();
+        symlink(&outside, p.app().join("specs")).unwrap();
+        assert!(update(&p.app(), "specs/a.md", "x", "2026-12-20").is_err());
+        assert_eq!(fs::read_to_string(outside.join("a.md")).unwrap(), "mine");
     }
 }

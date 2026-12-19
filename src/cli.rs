@@ -134,7 +134,7 @@ fn talk(opened: Opened, wish: Wish, l: Language) -> i32 {
     let person = io::stdin().is_terminal();
     // Ctrl+C then ends the engine's program together with this one.
     share_terminal();
-    let mut talk = Talk { ledger, providers: Providers::of_this_build(data).with_own(own).with_helpers(settings.helpers(data)), l, data: data.into(), here, model: settings.model, person, input: io::stdin().lock(), out: io::stdout().lock() };
+    let mut talk = Talk { ledger, providers: Providers::of_this_build(data).with_own(own).with_helpers(settings.helpers(data)).with_connectors(settings.connectors), l, data: data.into(), here, model: settings.model, person, input: io::stdin().lock(), out: io::stdout().lock() };
     match talk.run(wish) {
         Ok(code) => code,
         // The other end of a pipe was closed: nobody reads any more.
@@ -283,6 +283,8 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                 "/private" => self.private(&mut thread)?,
                 "/notes" => self.notes()?,
                 "/approve" => self.approve(&mut thread, &mut mode)?,
+                "/update-spec" => self.update_spec(thread.as_ref(), &mut mode)?,
+                "/lock" if rest.trim() == "--update" => self.update_spec(thread.as_ref(), &mut mode)?,
                 "/lock" => drop(self.lock(thread.as_ref(), &mut mode)?),
                 "/review" => self.review(&mut thread)?,
                 _ if word.starts_with('/') && !word[1..].contains('/') => self.say(&self.l.t("cli.commands"))?,
@@ -386,6 +388,30 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         }
         *mode = None;
         Ok(true)
+    }
+
+    /// Shows what the spec that waits changes in the locked one's file, and writes it after a yes.
+    fn update_spec(&mut self, thread: Option<&Thread>, mode: &mut Option<Mode>) -> Done {
+        let Some(t) = thread else { return self.say(&self.l.t("cli.no_spec_file")) };
+        let change = match self.ledger.spec_change(&t.id) {
+            Ok(Some(change)) => change,
+            Ok(None) | Err(LedgerError::File(_)) => return self.say(&self.l.t("cli.no_spec_file")),
+            Err(e) => return Err(e.into()),
+        };
+        self.say(&format!("\n{}\n\n{}", self.l.with("spec.changes", "file", &change.file), change.shown()))?;
+        self.say(&self.l.with("cli.spec_update", "file", &change.file))?;
+        if self.yes_or_no(false)? == Reply::Deny || !self.may_write()? {
+            return Ok(());
+        }
+        match self.ledger.update_spec(&t.id, &change) {
+            Ok(()) => {
+                *mode = None;
+                self.say(&self.l.with("spec.updated", "file", &change.file))
+            }
+            // The talk goes on: the spec still waits.
+            Err(e @ LedgerError::File(_)) => self.say(&self.l.with("error.save", "reason", &e.to_string())),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn private(&mut self, thread: &mut Option<Thread>) -> Done {
@@ -517,7 +543,11 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                     Ok(Some(file)) => self.l.with("spec.ready_file", "file", &file),
                     _ => self.l.t("spec.ready"),
                 };
-                self.say(&format!("{said}\n{}", self.l.t("cli.spec_ready")))?;
+                let next = match self.ledger.spec_change(thread) {
+                    Ok(Some(change)) => self.l.with("cli.spec_ready_again", "file", &change.file),
+                    _ => self.l.t("cli.spec_ready"),
+                };
+                self.say(&format!("{said}\n{next}"))?;
             }
         }
         Ok(true)
@@ -697,6 +727,24 @@ mod tests {
         std::fs::write(here.join("specs"), "").unwrap();
         let (code, said, _) = talk_in(&here, Fake::instant(), l, true, "/spec\nagain\n/lock\n/exit\n", wish("-c"));
         assert!(code == 0 && said.contains("could not be saved") | said.contains("is a link or no folder"), "{said}");
+        let _ = std::fs::remove_dir_all(here);
+    }
+
+    #[test]
+    fn a_locked_spec_is_updated_in_its_file_after_a_look_at_the_changes() {
+        let here = std::env::temp_dir().join(format!("ks-code-cli-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&here);
+        std::fs::create_dir_all(&here).unwrap();
+        let typed = "/update-spec\n/spec\n# Dark mode\n/update-spec\n/lock\n/spec\n# Dark mode, for all\n/update-spec\nn\n/lock --update\ny\n/exit\n";
+        let (code, said, l) = talk_in(&here, Fake::instant(), Ledger::in_memory().unwrap(), true, typed, Wish::default());
+        assert!(code == 0 && said.matches("no locked spec file that it could update").count() == 2, "{said}");
+        assert!(said.contains("/update-spec shows what changes in specs/dark-mode.md") && said.matches("This is what changes in specs/dark-mode.md:").count() == 2, "{said}");
+        assert!(said.contains("\n- # Dark mode\n") && said.contains("\n+ # Dark mode, for all\n") && said.matches("You updated this spec: specs/dark-mode.md").count() == 1, "{said}");
+        assert!(std::fs::read_to_string(here.join("specs/dark-mode.md")).unwrap().contains("# Dark mode, for all"));
+        assert_eq!(std::fs::read_dir(here.join("specs")).unwrap().count(), 1);
+        let project = l.projects().unwrap().remove(0).id;
+        let thread = l.threads(&project, false).unwrap().remove(0);
+        assert_eq!(l.standing(&thread.id).unwrap().mode, Mode::Build);
         let _ = std::fs::remove_dir_all(here);
     }
 
