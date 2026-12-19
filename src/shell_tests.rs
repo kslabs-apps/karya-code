@@ -369,8 +369,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, new thread, one thread, open folder, settings, private, copy and branch twice, composer, model, mode, review, send.
-    assert_eq!(stops, 15);
+    // Search, new thread, one thread, open folder, logs, settings, private, copy and branch twice, composer, model, mode, review, send.
+    assert_eq!(stops, 16);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }
@@ -668,4 +668,50 @@ fn notes_can_be_removed_and_a_thread_made_private(cx: &mut TestAppContext) {
         cx.notify();
     });
     assert!(!spoken(cx).contains("Notes of this project"));
+}
+
+/// The log helper's page: what is shown is what a button acts on, every step can be taken back, and without
+/// the extension nothing of it is there.
+#[gpui::test]
+fn logs_are_added_listed_and_removed_in_the_window(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-window-logs-{}", std::process::id()));
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let code = "const total = 1;\nconsole.log('mine');\n";
+    std::fs::write(project.join("a.js"), code).unwrap();
+    let read = || std::fs::read_to_string(project.join("a.js")).unwrap();
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), Some(dir.join("settings.toml")));
+    cx.executor().allow_parking();
+    shell.update_in(cx, |s, window, cx| s.add_folder(project.clone(), window, cx));
+    shell.update_in(cx, |s, window, cx| s.open_logs(window, cx));
+    cx.run_until_parked();
+    assert!(spoken(cx).contains("There are no logs here."), "those of others only when the person wants them");
+    shell.update(cx, |s, cx| {
+        s.logs_place.update(cx, |f, cx| f.set("a.js:1 total", cx));
+        s.add_log(cx);
+    });
+    cx.run_until_parked();
+    assert!(read().contains("[karya 1] a.js:2 total:"));
+    let shown = spoken(cx);
+    assert!(shown.contains("Remove 1") && shown.contains("Comment 1") && shown.contains("Changed: 1."), "{shown}");
+    shell.update(cx, |s, cx| {
+        s.logs_page.plain = true;
+        cx.notify();
+        assert_eq!(s.logs_shown(cx).len(), 2);
+        s.logs_filter.update(cx, |f, cx| f.set("mine", cx));
+        assert_eq!(s.logs_shown(cx).iter().map(|g| g.line).collect::<Vec<_>>(), [3]);
+        s.ask_logs(ks_code_logs::Request::Undo, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(read(), code);
+    cx.simulate_keystrokes("escape");
+    assert!(shell.read_with(cx, |s, _| !s.logs_page.shown));
+    assert!(spoken(cx).contains("\"Logs\""));
+    shell.update(cx, |s, cx| {
+        s.settings.logs = crate::logs::Extension::Removed;
+        cx.notify();
+    });
+    assert!(!spoken(cx).contains("\"Logs\""));
+    close(shell, cx);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

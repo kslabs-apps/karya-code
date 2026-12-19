@@ -18,6 +18,7 @@ A dependency needs the owner's approval. Standard library and our own code come 
 | `serde_json` | the language files, and what a provider's own program says |
 | `serde`, `toml` | settings and provider descriptions |
 | `unicode-segmentation` | akshar boundaries |
+| `tree-sitter`, `tree-sitter-language`, and the grammars for JavaScript, TypeScript, Python and PHP (MIT) | where a log goes; only in the [log helper](logs.md)'s own program |
 | `ks-utility` (first-party, pinned to a tag) | atomic file writing, theme choice, self-test, shared texts and [updates](updates.md). Its feature `signed-update` brings `ed25519-dalek` 2.2.0 (BSD-3-Clause), verification only; in `package.json` the same tag gives the suite's check tools, which are never shipped |
 
 **The key store needs no crate.** gpui's own safe credential functions write to the macOS Keychain and to the Windows Credential Manager, which Windows protects with DPAPI. Looked at and not taken: `windows-dpapi` 0.2.0 (a direct DPAPI call, but one author and the old `winapi` 0.3) and `keyring` (the same Credential Manager, with more crates).

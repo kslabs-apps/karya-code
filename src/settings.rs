@@ -10,6 +10,7 @@ use ks_utility::atomic::write_atomic;
 use ks_utility::theme::ThemeMode;
 use serde::{Deserialize, Serialize};
 
+use crate::logs::Extension;
 use crate::place::Place;
 use crate::strings::LanguageChoice;
 use crate::updates::Memory;
@@ -32,6 +33,7 @@ struct File {
     updates: Memory,
     no_helpers: bool,
     helpers_unasked: bool,
+    logs: Extension,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -46,6 +48,8 @@ pub struct Settings {
     pub no_helpers: bool,
     /// The strongest models start as helpers without asking the person.
     pub helpers_unasked: bool,
+    /// The log helper.
+    pub logs: Extension,
 }
 
 impl Settings {
@@ -63,6 +67,7 @@ impl Settings {
                 updates: f.updates,
                 no_helpers: f.no_helpers,
                 helpers_unasked: f.helpers_unasked,
+                logs: f.logs,
             },
             Err(_) => {
                 let _ = std::fs::rename(path, path.with_file_name("settings-unreadable.toml"));
@@ -81,6 +86,7 @@ impl Settings {
             updates: self.updates.clone(),
             no_helpers: self.no_helpers,
             helpers_unasked: self.helpers_unasked,
+            logs: self.logs,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         write_atomic(path, text.as_bytes())
@@ -137,6 +143,7 @@ mod tests {
             updates: toml::from_str("automatic = true\nlast_success = 5").unwrap(),
             no_helpers: true,
             helpers_unasked: true,
+            logs: Extension::Off,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);

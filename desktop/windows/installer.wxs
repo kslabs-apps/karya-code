@@ -39,6 +39,7 @@
       <Component Id="Program" Guid="$(var.Component)" Win64="yes">
         <File Id="Program.exe" Name="ks-code.exe" Source="target\release\ks-code.exe" />
         <File Id="Command.exe" Name="$(var.Command).exe" Source="target\release\karya.exe" />
+        <File Id="Logs.exe" Name="karya-logs.exe" Source="target\release\karya-logs.exe" />
         <File Id="License.txt" Name="LICENSE.txt" Source="LICENSE" />
         <File Id="Notices.txt" Name="THIRD-PARTY-LICENSES.txt" Source="$(var.Notices)" />
         <RegistryValue Root="HKCU" Key="Software\KS Labs\$(var.Id)" Name="installed" Type="integer" Value="1" KeyPath="yes" />

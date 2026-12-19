@@ -14,11 +14,12 @@ use gpui::{
 };
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, Standing, Thread, ThreadId, TurnOutcome};
 use ks_code_core::provider::{Delta, ProviderError, Providers, Reply, Stopper};
-use ks_code_core::workers::HelperState;
 use ks_code_core::turn::{Next, Turn};
+use ks_code_core::workers::HelperState;
 use ks_utility::theme::ThemeMode;
 
 use self::updates_view::{Updater, Updating};
+use logs_view::LogsPage;
 use crate::app::set_menus;
 use crate::field::{Field, FieldEvent};
 use crate::handoff;
@@ -129,6 +130,10 @@ pub struct Shell {
     search: Entity<Field>,
     hits: Option<Vec<Hit>>,
     settings_shown: bool,
+    logs_page: LogsPage,
+    logs_filter: Entity<Field>,
+    /// Where a log goes: file, line and name.
+    logs_place: Entity<Field>,
     updating: Updating,
     popup: Option<(Popup, usize)>,
     popup_focus: FocusHandle,
@@ -147,6 +152,8 @@ impl Shell {
         cx.set_global(Look::new(settings.language.language(system), false));
         let composer = cx.new(|cx| Field::new("composer", 10, cx));
         let search = cx.new(|cx| Field::new("search", 1, cx));
+        let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
+        let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
         let subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
                 FieldEvent::Submit => this.send(window, cx),
@@ -165,6 +172,16 @@ impl Shell {
                     this.find(cx);
                     this.focus_main(window, cx);
                 }
+            }),
+            cx.subscribe_in(&logs_filter, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => cx.notify(),
+                FieldEvent::Submit => {}
+                FieldEvent::Cancel => this.dismiss(window, cx),
+            }),
+            cx.subscribe_in(&logs_place, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => {}
+                FieldEvent::Submit => this.add_log(cx),
+                FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
             cx.observe_window_bounds(window, |this, window, cx| this.settings.window = Some(place::current(window, cx))),
@@ -195,6 +212,9 @@ impl Shell {
             search,
             hits: None,
             settings_shown: false,
+            logs_page: LogsPage::default(),
+            logs_filter,
+            logs_place,
             updating: Updating::new(updater, cx),
             popup: None,
             popup_focus: cx.focus_handle(),
@@ -236,6 +256,8 @@ impl Shell {
         cx.set_global(Look::new(l, dark));
         self.composer.update(cx, |f, cx| f.set_words(l.t("composer.label"), l.t("composer.placeholder"), cx));
         self.search.update(cx, |f, cx| f.set_words(l.t("sidebar.search"), l.t("sidebar.search"), cx));
+        self.logs_filter.update(cx, |f, cx| f.set_words(l.t("logs.filter"), l.t("logs.filter"), cx));
+        self.logs_place.update(cx, |f, cx| f.set_words(l.t("logs.add"), l.t("logs.add.example"), cx));
         set_menus(l, cx);
         self.set_title(window);
         self.list.remeasure();
@@ -386,6 +408,7 @@ impl Shell {
         let draft = self.drafts.remove(id.as_str()).unwrap_or_default();
         self.composer.update(cx, |f, cx| f.set(&draft, cx));
         self.settings_shown = false;
+        self.logs_page.shown = false;
         self.popup = None;
         self.set_title(window);
         self.focus_main(window, cx);
@@ -786,7 +809,10 @@ impl Shell {
 
     fn focus_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Focus on something that is not shown would leave the keys without effect.
-        if self.open.is_some() && !self.settings_shown && !self.providers.is_empty() {
+        if self.logs_page.shown {
+            let field = self.logs_filter.focus_handle(cx);
+            window.focus(&field, cx);
+        } else if self.open.is_some() && !self.settings_shown && !self.providers.is_empty() {
             window.focus(&self.composer.focus_handle(cx), cx);
         } else {
             window.focus(&self.focus, cx);
@@ -801,8 +827,9 @@ impl Shell {
             self.close_popup(window, cx);
         } else if self.error.take().is_some() {
             cx.notify();
-        } else if self.settings_shown {
+        } else if self.settings_shown || self.logs_page.shown {
             self.settings_shown = false;
+            self.logs_page = LogsPage { plain: self.logs_page.plain, ..Default::default() };
             self.focus_main(window, cx);
             cx.notify();
         } else {
@@ -812,6 +839,7 @@ impl Shell {
 
     fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_shown = true;
+        self.logs_page.shown = false;
         self.popup = None;
         self.focus_main(window, cx);
         cx.notify();
@@ -1041,6 +1069,7 @@ impl Shell {
                     .border_t_1()
                     .border_color(c.hairline)
                     .child(button("open-folder", l.t("sidebar.open_folder"), c).on_click(cx.listener(|this, _, window, cx| this.open_folder(&OpenFolder, window, cx))))
+                    .children(self.logs_button(l, c, cx))
                     .child(button("settings", l.t("sidebar.settings"), c).on_click(cx.listener(|this, _, window, cx| this.show_settings(&ShowSettings, window, cx)))),
             )
     }
@@ -1061,6 +1090,7 @@ impl Shell {
                 .child(setting("settings.theme", theme))
                 .child(self.helpers_section(l, c, cx))
                 .children(self.notes_section(l, c, cx))
+                .child(self.extensions_section(l, c, cx))
                 .child(self.updates_section(l, c, cx))
                 .child(self.command_section(l, c))
                 .child(self.problem_section(l, c))
@@ -1502,6 +1532,8 @@ impl Render for Shell {
         let Look { language: l, colors: c } = *cx.global::<Look>();
         let main = if self.settings_shown {
             div().size_full().child(self.settings_page(l, c, cx))
+        } else if self.logs_page.shown {
+            div().size_full().child(self.logs_page(l, c, cx))
         } else {
             let top = match &self.open {
                 Some(thread) => self.conversation(thread, l, c, cx),
@@ -1583,6 +1615,8 @@ impl Render for Shell {
     }
 }
 
+#[path = "logs_view.rs"]
+mod logs_view;
 #[path = "updates_view.rs"]
 pub mod updates_view;
 

@@ -51,6 +51,8 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("hi-dark-ask-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "ask"),
         ("en-light-helper", Language::English, ThemeMode::Light, (1080., 720.), "helper"),
         ("hi-dark-helper-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "helper"),
+        ("en-dark-logs", Language::English, ThemeMode::Dark, (1080., 720.), "logs"),
+        ("hi-light-logs-small", Language::Hindi, ThemeMode::Light, (560., 420.), "logs"),
         ("en-dark-leaves", Language::English, ThemeMode::Dark, (1080., 720.), "leaves"),
         ("hi-light-leaves-small", Language::Hindi, ThemeMode::Light, (560., 420.), "leaves"),
         ("hi-light-plan", Language::Hindi, ThemeMode::Light, (1080., 720.), "plan"),
@@ -67,6 +69,13 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         let mut thread = thread;
         let place = std::env::temp_dir().join(format!("ks-code-pictures-{}", std::process::id()));
         let project = place.join("project");
+        if keys == "logs" {
+            std::fs::create_dir_all(project.join("src")).unwrap();
+            std::fs::write(project.join("src/cart.ts"), "function total(items) {\n  console.log(\"[karya 1] cart.ts:2 total() items:\", items);\n  //~ console.log(\"[karya 2] cart.ts:3 total() items.length:\", items.length);\n  return items.length;\n}\n").unwrap();
+            std::fs::write(project.join("report.py"), "a = 1\nprint(\"[karya 1] report.py:2 a:\", a)\n").unwrap();
+            let id = ledger.add_project("shop", project.to_str()).unwrap();
+            thread = Some(ledger.start_thread(&id, None).unwrap().0);
+        }
         if keys == "helper" {
             std::fs::create_dir_all(&project).unwrap();
             for words in [&["init", "-q"][..], &["commit", "-q", "--allow-empty", "-m", "first"]] {
@@ -88,7 +97,7 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
             updater.version = "1.0.0";
             settings.updates = toml::from_str("show_at_start = true\n[found]\nversion = \"1.1.0\"\ntag = \"v1.1.0\"\nasset = \"a.dmg\"\nsummary = [\"Gemini answers too\", \"The app starts faster\"]").unwrap();
         }
-        let window = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| Shell::new(ledger, providers, updater, settings, (keys == "helper").then(|| place.join("settings.toml")), Language::English, window, cx))).unwrap();
+        let window = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| Shell::new(ledger, providers, updater, settings, ["helper", "logs"].contains(&keys).then(|| place.join("settings.toml")), Language::English, window, cx))).unwrap();
         cx.run_until_parked();
         if ["ask", "helper", "leaves"].contains(&keys) {
             cx.update_window(window.into(), |_, window, cx| {
@@ -113,7 +122,17 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 cx.run_until_parked();
             }
         }
-        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "helper", "leaves"].contains(k)) {
+        if keys == "logs" {
+            // Through the program itself, as in the app.
+            window.update(&mut cx, |s, window, cx| s.open_logs(window, cx)).unwrap();
+            let begun = std::time::Instant::now();
+            while !window.update(&mut cx, |s, _, _| s.logs_ready()).unwrap() {
+                assert!(begun.elapsed().as_secs() < 20, "the log helper never answers");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                cx.run_until_parked();
+            }
+        }
+        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "helper", "leaves", "logs"].contains(k)) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let keystroke = gpui::Keystroke::parse(key).unwrap();

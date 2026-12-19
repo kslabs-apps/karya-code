@@ -24,7 +24,7 @@ test("the version goes into this repository's files, once, with either line endi
       setVersion("mac-v3.2.1", folder);
       assert.match(readFileSync(join(folder, "Cargo.toml"), "utf8"), /^version = "3\.2\.1"\r?$/m);
       const lock = readFileSync(join(folder, "Cargo.lock"), "utf8").split(/\r?\n/);
-      for (const name of ["ks-code", "ks-code-core"]) assert.equal(lock[lock.indexOf(`name = "${name}"`) + 1], 'version = "3.2.1"');
+      for (const name of ["ks-code", "ks-code-core", "ks-code-logs"]) assert.equal(lock[lock.indexOf(`name = "${name}"`) + 1], 'version = "3.2.1"');
       assert.equal(lock[lock.indexOf('name = "ks-utility"') + 1], 'version = "0.0.0"');
       assert.throws(() => setVersion("v3.2.2", folder), /no placeholder/);
     } finally {

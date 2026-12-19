@@ -1,5 +1,7 @@
 [workspace]
-members = [".", "crates/ks-code-core"]
+members = [".", "crates/ks-code-core", "crates/ks-code-logs"]
+# What a plain `cargo build` makes: the app, its command, and the log helper beside them.
+default-members = [".", "crates/ks-code-logs"]
 resolver = "3"
 
 [workspace.package]
@@ -32,6 +34,8 @@ ks-selftest = ["dev", "ks-utility/ks-selftest"]
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 ks-code-core = { path = "crates/ks-code-core" }
+# Only what is said between the app and the log helper, which is a program of its own.
+ks-code-logs = { path = "crates/ks-code-logs" }
 # First-party shared helpers (KS-Suite), pinned to a tag: atomic file writing and the theme choice.
 ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.32.1", features = ["signed-update"] }
 serde = { version = "1", features = ["derive"] }

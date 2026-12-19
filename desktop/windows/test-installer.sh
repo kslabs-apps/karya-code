@@ -23,7 +23,7 @@ case "$NAME" in *DEV) COMMAND=karya-dev ;; *) COMMAND=karya ;; esac
 path() { powershell -NoProfile -Command "[Environment]::GetEnvironmentVariable('Path', 'User')"; }
 link() { MSYS2_ARG_CONV_EXCL="*" reg query "HKCU\\Software\\Classes\\$COMMAND\\shell\\open\\command" /ve; }
 msi /i
-for f in "$DIR/ks-code.exe" "$DIR/$COMMAND.exe" "$DIR/LICENSE.txt" "$DIR/THIRD-PARTY-LICENSES.txt" "$LINK"; do
+for f in "$DIR/ks-code.exe" "$DIR/$COMMAND.exe" "$DIR/karya-logs.exe" "$DIR/LICENSE.txt" "$DIR/THIRD-PARTY-LICENSES.txt" "$LINK"; do
   [ -s "$f" ] || { echo "::error::not installed: $f"; exit 1; }
 done
 path | grep -qF "$NAME" || { echo "::error::the command is not on the PATH"; exit 1; }

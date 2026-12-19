@@ -13,6 +13,7 @@ pub mod cli;
 pub mod field;
 pub mod handoff;
 mod keys;
+pub mod logs;
 pub mod place;
 pub mod settings;
 pub mod shell;

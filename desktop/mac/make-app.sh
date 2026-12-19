@@ -20,6 +20,8 @@ APP="$OUT/$NAME.app"
 [ ! -e "$APP" ] || { echo "$APP is already there" >&2; exit 1; }
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$PROGRAM" "$APP/Contents/MacOS/ks-code"
+# The log helper, an extension that runs only while it is used (specs/logs.md).
+cp target/release/karya-logs "$APP/Contents/MacOS/karya-logs"
 cp "desktop/mac/$ICON.icns" "$APP/Contents/Resources/icon.icns"
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 node scripts/licences.mjs notices macos > "$APP/Contents/Resources/THIRD-PARTY-LICENSES.txt"

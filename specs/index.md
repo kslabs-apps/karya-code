@@ -14,6 +14,7 @@ okf_version: "0.2"
 * [Ways of working](modes.md) - Quick, Plan, Build and Review, the approved plan, and deciding about changes and commands.
 * [Helpers](workers.md) - How a model gives tasks to other models, their copies of the project, and what the person decides.
 * [Looking things up, notes and private threads](lookup.md) - The reading tools, project notes, private threads, and the notice before anything leaves the computer.
+* [The log helper](logs.md) - The extension for debug logs, and how an extension stays out of the app.
 * [The karya command](cli.md) - The same threads in a terminal, sharing them with the window, links, and installing it.
 * [Updates](updates.md) - Looking for a newer version, what is checked before it is installed, and "Report a problem".
 * [Window](shell.md) - The gpui window, its keys, text field, settings and how it is tested without taking the screen.

@@ -31,10 +31,11 @@
 
 - **2026-12-19, helpers** ([helpers](workers.md)): up to three side by side, changes in copies, taken over by the person. The way to the tools was tried with the real Claude Code program and a server that plays the model.
 - **2026-12-19, reading tools, notes, private threads, notice** ([lookup](lookup.md)).
+- **2026-12-19, the log helper** ([logs](logs.md)): an extension, a program of its own, in the window and as `karya logs`.
 - **2026-12-19, on the Windows test laptop:** a release program cross-built on the Mac (shaders compiled on the laptop, `GPUI_SHADERS_DIR`) passed all 18 steps of the self-test in 3 of 3 runs, the check of the real Credential Manager, and the `karya` command with an encrypted ledger.
 
 **Not verified yet:** a real answer from Claude (the program on the test Mac was signed out); The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
 
 ## Next step
 
-The log helper; the read-only tools of `karya-context`; saying before the first message what leaves the computer.
+The DEV round on the Mac and the Windows test laptop with everything above; a real answer from Claude and from Gemini; then Codex, the three API adapters and the model roles.

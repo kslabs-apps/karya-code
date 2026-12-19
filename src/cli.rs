@@ -71,6 +71,9 @@ pub fn is_command() -> bool {
 
 pub fn run() -> ! {
     let language = || data_folder().map_or(Language::of_system(), |f| Settings::load(&f.join("settings.toml")).language.language(Language::of_system()));
+    if let Some((request, words)) = crate::logs::request(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(crate::logs::run(request, &words));
+    }
     let wish = match read_arguments(std::env::args().skip(1)) {
         Start::Go(wish) => wish,
         Start::Help => {
