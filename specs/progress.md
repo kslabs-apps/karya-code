@@ -27,8 +27,10 @@
 
 - **2026-12-19:** Quick, Plan, Build and Review ([ways of working](modes.md)): an approved plan is kept word for word, another model reviews with one click, and the person decides about every change and command. Checked with the real Claude Code program against a server that plays the model. The real macOS Keychain was checked by two processes (`KS_CODE_KEY_STORE_CHECK`, [self-test](self-test.md)).
 
+- **2026-12-19, the `karya` command** ([command](cli.md)): the window and the command share one ledger and go back and forth. Tried on a Mac with the real Keychain, in a real terminal: plan, approve, review, a yes and a no, Hindi, Ctrl+C. The list is there in 85 ms. The links, the buttons that open the app or the terminal, and the new parts of the Windows installer have not run on a real system.
+
 **Not verified yet:** a real answer from Claude (the program on the test Mac was signed out); the real Credential Manager; the encrypted ledger on Windows, beyond compiling. The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
 
 ## Next step
 
-Gemini through the person's own Antigravity program; the `karya` command; workers; the Windows build with the real key store.
+Workers; the log helper; the read-only tools of `karya-context`; saying before the first message what leaves the computer.

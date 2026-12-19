@@ -9,7 +9,9 @@ macro_rules! main_key {
 }
 
 pub mod app;
+pub mod cli;
 pub mod field;
+pub mod handoff;
 mod keys;
 pub mod place;
 pub mod settings;

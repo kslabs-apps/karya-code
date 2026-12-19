@@ -154,6 +154,8 @@ pub struct Ledger {
     number: Option<i64>,
     /// Let go of after `conn`, so the next owner finds a closed file.
     lock: Option<File>,
+    /// The lock of `number`, see [`pen`].
+    pen: Option<File>,
     folder: Option<PathBuf>,
     /// `data_version` of the file at the last look: it changes when another app writes.
     seen: i64,
@@ -189,13 +191,41 @@ fn attach(path: &Path) -> Result<Connection> {
 
 const MEMORY: &str = ":memory:";
 
+const OPEN_TURN: &str = "SELECT EXISTS (SELECT 1 FROM turns WHERE outcome IS NULL)";
+
+/// When an app may become the owner.
+#[derive(Clone, Copy)]
+enum When {
+    Now,
+    NoAnswerRuns,
+    OwnerGone,
+}
+
+/// The lock that the owner with this number holds as long as it runs; none when it is held. The one before
+/// may still hold its own, so there are a few that take turns.
+fn pen(folder: Option<&Path>, number: i64) -> Result<Option<File>> {
+    match folder {
+        Some(folder) => lock(&folder.join(format!("owner-{}.lock", number % 4))),
+        None => Ok(None),
+    }
+}
+
+/// The right to show the window: one process at a time has it, until it ends. None: another one has it.
+pub fn only_window(folder: &Path) -> Result<Option<File>> {
+    lock(&folder.join("window.lock"))
+}
+
 /// The owner's lock, or none when a running app has it.
 fn take_lock(folder: &Path) -> Result<Option<File>> {
+    lock(&folder.join(LOCK))
+}
+
+fn lock(path: &Path) -> Result<Option<File>> {
     let mut options = File::options();
     options.create(true).truncate(false).write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = options.open(folder.join(LOCK)).map_err(LedgerError::File)?;
+    let file = options.open(path).map_err(LedgerError::File)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -285,11 +315,12 @@ impl Locked {
         let in_memory = self.folder.as_os_str().is_empty();
         let first = in_memory || self.lock.is_some();
         let mut ledger = Ledger {
-            conn: self.conn, seal, end, number: None, lock: self.lock, folder: (!in_memory).then_some(self.folder),
+            conn: self.conn, seal, end, number: None, lock: self.lock, pen: None, folder: (!in_memory).then_some(self.folder),
             seen, plain_left, clock: self.clock, recovered: 0,
         };
-        if first {
-            ledger.own()?;
+        // The first lock may be free while the owner runs: it took over, and the one before has just let go.
+        if first && !ledger.own(When::NoAnswerRuns)? {
+            ledger.lock = None;
         }
         Ok(ledger)
     }
@@ -325,19 +356,35 @@ impl Ledger {
     pub fn take_over(&mut self) -> Result<()> {
         if !self.is_owner() {
             self.find_lock()?;
-            self.own()?;
+            self.own(When::Now)?;
         }
         Ok(())
+    }
+
+    /// Takes over when that cuts off no answer: no turn is open, or the app that had it has ended. This is
+    /// what an app does before it writes. False: another app is in the middle of an answer.
+    pub fn take_over_if_idle(&mut self) -> Result<bool> {
+        if !self.is_owner() {
+            self.find_lock()?;
+            return self.own(When::NoAnswerRuns);
+        }
+        Ok(true)
+    }
+
+    /// Whether another app is in the middle of an answer, as far as this one has read.
+    pub fn busy_elsewhere(&self) -> Result<bool> {
+        Ok(!self.is_owner() && self.open_turn()?)
+    }
+
+    fn open_turn(&self) -> Result<bool> {
+        Ok(self.conn.query_row(OPEN_TURN, [], |r| r.get(0))?)
     }
 
     /// Takes over when the owner has ended; false when it still runs.
     pub fn take_over_if_free(&mut self) -> Result<bool> {
         if !self.is_owner() {
             self.find_lock()?;
-            if self.lock.is_none() {
-                return Ok(false);
-            }
-            self.own()?;
+            return self.own(When::OwnerGone);
         }
         Ok(true)
     }
@@ -350,16 +397,28 @@ impl Ledger {
     }
 
     /// Reads what others wrote and takes the next number, in one transaction that no other write can
-    /// come between: from its end on, only this app's number is the right one.
-    fn own(&mut self) -> Result<()> {
+    /// come between: from its end on, only this app's number is the right one. False, and nothing is
+    /// changed, when it is not the moment.
+    fn own(&mut self, when: When) -> Result<bool> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let end = views::replay(&tx, &self.seal, self.end)?;
-        let number = schema::owner(&tx)? + 1;
+        let before = schema::owner(&tx)?;
+        let in_the_way = match when {
+            When::Now => false,
+            When::NoAnswerRuns => tx.query_row(OPEN_TURN, [], |r| r.get(0))?,
+            When::OwnerGone => true,
+        };
+        if in_the_way && pen(self.folder.as_deref(), before)?.is_none() {
+            return Ok(false); // what was read goes back with the transaction
+        }
+        let number = before + 1;
+        // Before anyone can see the new number: whoever sees it also finds that its owner runs.
+        let pen = pen(self.folder.as_deref(), number)?;
         schema::set_owner(&tx, number)?;
         tx.commit()?;
-        (self.end, self.number) = (end, Some(number));
+        (self.end, self.number, self.pen) = (end, Some(number), pen);
         self.recovered = self.end_interrupted_turns()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Reads what other apps wrote since the last look. True when there was something, or when this app is
@@ -376,7 +435,7 @@ impl Ledger {
         let end = views::extend(&mut self.conn, &self.seal, self.end)?;
         let lost = self.number.is_some() && self.number != Some(schema::owner(&self.conn)?);
         if lost {
-            (self.number, self.lock) = (None, None);
+            (self.number, self.lock, self.pen) = (None, None, None);
         }
         let new = end != self.end;
         (self.end, self.seen) = (end, seen);
@@ -420,7 +479,7 @@ impl Ledger {
         // that another one took over.
         if self.number != Some(schema::owner(&tx)?) {
             drop(tx);
-            (self.number, self.lock) = (None, None);
+            (self.number, self.lock, self.pen) = (None, None, None);
             return Err(LedgerError::NotOwner);
         }
         let mut places = Vec::with_capacity(events.len());

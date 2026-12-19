@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime};
@@ -13,13 +13,14 @@ use gpui::{
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, Standing, Thread, ThreadId, TurnOutcome};
-use ks_code_core::provider::{AskKind, Delta, ProviderError, Providers, Replier, Reply, Stopper};
+use ks_code_core::provider::{Delta, ProviderError, Providers, Replier, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
 use ks_utility::theme::ThemeMode;
 
 use self::updates_view::{Updater, Updating};
 use crate::app::set_menus;
 use crate::field::{Field, FieldEvent};
+use crate::handoff;
 use crate::place;
 use crate::settings::{APP_NAME, Settings};
 use crate::strings::{Language, LanguageChoice};
@@ -68,6 +69,9 @@ pub fn system_is_dark(window: &Window) -> bool {
     matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
 
+/// How often the window looks whether the `karya` command wrote something or asks for it.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
 /// A list that opens under a button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Popup {
@@ -104,6 +108,8 @@ pub struct Shell {
     standing: Standing,
     /// What the person chose for the next question of a thread, when it is not what the thread is at.
     modes: HashMap<String, Mode>,
+    /// The `karya` command is in the middle of an answer: this window only shows what it writes.
+    elsewhere: bool,
     list: ListState,
     /// What is written but not sent, for each thread but the open one. Not stored.
     drafts: HashMap<String, String>,
@@ -172,6 +178,7 @@ impl Shell {
             running: HashMap::new(),
             standing: Standing::default(),
             modes: HashMap::new(),
+            elsewhere: false,
             composer,
             search,
             hits: None,
@@ -195,6 +202,15 @@ impl Shell {
         if shell.ledger.plain_left() {
             shell.error = Some(shell.language().t("error.plain_left"));
         }
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LOOK_EVERY).await;
+                if this.update_in(cx, |this, window, cx| this.look_around(window, cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
         shell
     }
 
@@ -234,6 +250,73 @@ impl Shell {
                 None
             }
         }
+    }
+
+    // ---- Together with the `karya` command ----
+
+    /// Whether this window may write. It takes over when no other app is in the middle of an answer.
+    fn may_write(&mut self) -> bool {
+        let owner = self.ledger.is_owner();
+        let taken = self.ledger.take_over_if_idle();
+        match self.ok(taken) {
+            Some(true) => {
+                if !owner {
+                    self.read_along();
+                }
+                true
+            }
+            Some(false) => {
+                self.read_along();
+                self.error = Some(self.language().t("elsewhere.busy"));
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Shows what another app wrote. An answer that was still running here was cut off by it.
+    fn read_along(&mut self) {
+        if !self.ledger.is_owner() {
+            self.running.clear();
+        }
+        self.elsewhere = self.ledger.busy_elsewhere().unwrap_or(false);
+        self.reload_sidebar();
+        self.reload_thread();
+    }
+
+    /// The look that the window takes every second: cheap when nothing happened.
+    fn look_around(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let news = self.ledger.refresh();
+        if self.ok(news) == Some(true) {
+            self.read_along();
+            cx.notify();
+        }
+        let asked = self.settings_path.as_deref().and_then(Path::parent).and_then(handoff::asked_to_show);
+        if let Some(thread) = asked {
+            if let Some(id) = thread.filter(|id| self.ledger.thread(id).is_ok_and(|t| t.is_some())) {
+                self.settings_shown = false;
+                self.show(&id, window, cx);
+            }
+            window.activate_window();
+            cx.activate(true);
+        }
+    }
+
+    /// The person goes on here: the answer of the other app is cut off.
+    fn continue_here(&mut self, cx: &mut Context<Self>) {
+        let taken = self.ledger.take_over();
+        self.ok(taken);
+        self.read_along();
+        cx.notify();
+    }
+
+    fn open_terminal(&mut self, cx: &mut Context<Self>) {
+        let (Some(thread), Some(data)) = (&self.open, self.settings_path.as_deref().and_then(Path::parent)) else { return };
+        let project = self.projects.iter().find(|(p, _)| p.id == thread.project).and_then(|(p, _)| p.folder.as_deref());
+        if let Err(e) = handoff::open_terminal(data, project, &thread.id) {
+            self.error = Some(self.language().with("terminal.failed", "reason", &e.to_string()));
+        }
+        cx.notify();
     }
 
     // ---- Projects and threads ----
@@ -298,8 +381,9 @@ impl Shell {
         let empty = self.projects.iter().find(|(p, _)| p.id == *project).and_then(|(_, threads)| {
             threads.iter().find(|t| t.title.is_empty() && t.branch.is_none() && self.ledger.entries(&t.id).is_ok_and(|e| !e.iter().any(|e| matches!(e.body, Body::Message { .. }))))
         });
-        let id = match empty {
-            Some(thread) => Some(thread.id.clone()),
+        let id = match empty.map(|thread| thread.id.clone()) {
+            Some(id) => Some(id),
+            None if !self.may_write() => None,
             None => {
                 let started = self.ledger.start_thread(project, self.default_model());
                 self.ok(started)
@@ -348,6 +432,9 @@ impl Shell {
         };
         let known = self.projects.iter().find(|(p, _)| p.folder.as_deref() == Some(folder)).map(|(p, _)| p.id.clone());
         let project = known.or_else(|| {
+            if !self.may_write() {
+                return None;
+            }
             let name = path.file_name().map_or(folder.into(), |n| n.to_string_lossy());
             let added = self.ledger.add_project(&name, Some(folder));
             self.ok(added)
@@ -375,6 +462,9 @@ impl Shell {
 
     fn branch(&mut self, at: Seq, window: &mut Window, cx: &mut Context<Self>) {
         let Some(from) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        if !self.may_write() {
+            return cx.notify();
+        }
         let made = self.ledger.branch(&from, at);
         if let Some(id) = self.ok(made) {
             self.reload_sidebar();
@@ -428,6 +518,10 @@ impl Shell {
     /// Starts a turn of the open thread; false when it could not be written down.
     fn begin(&mut self, question: &str, model: &ModelRef, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return false };
+        if !self.may_write() {
+            cx.notify();
+            return false;
+        }
         let started = Turn::start(&mut self.ledger, &self.providers, &thread, question, model, mode);
         let Some(Some((turn, next))) = self.ok(started) else {
             cx.notify();
@@ -462,6 +556,9 @@ impl Shell {
     /// The plan that is shown becomes the thread's spec, and the thread's model starts to build it.
     fn approve_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(thread), Some(model), None) = (self.open.as_ref().map(|t| t.id.clone()), self.model(), self.open_turn()) else { return };
+        if !self.may_write() {
+            return cx.notify();
+        }
         let approved = self.ledger.approve_plan(&thread);
         if self.ok(approved).is_some() {
             self.modes.remove(thread.as_str());
@@ -473,9 +570,7 @@ impl Shell {
 
     /// Who reviews the last answer: a model of another provider, else another one of the same.
     fn reviewer(&self) -> Option<ModelRef> {
-        let wrote = self.entries.iter().rev().find_map(|e| if let Body::Message { model: Some(m), .. } = &e.body { Some(m) } else { None })?;
-        let others: Vec<ModelRef> = self.providers.models().map(|(m, _)| m).filter(|m| m != wrote).collect();
-        others.iter().find(|m| m.provider != wrote.provider).or(others.first()).cloned()
+        self.providers.reviewer(&self.entries)
     }
 
     fn review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -715,7 +810,9 @@ impl Shell {
                 let model = self.providers.models().nth(at).map(|(m, _)| m);
                 if let Some(model) = model {
                     // The thread's own model changes now; a running answer ends with the old one.
-                    if let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) {
+                    if let Some(thread) = self.open.as_ref().map(|t| t.id.clone())
+                        && self.may_write()
+                    {
                         let switched = self.ledger.switch_model(&thread, &model);
                         self.ok(switched);
                         self.reload_thread();
@@ -905,9 +1002,24 @@ impl Shell {
                 .child(setting("settings.language", language))
                 .child(setting("settings.theme", theme))
                 .child(self.updates_section(l, c, cx))
+                .child(self.command_section(l, c))
                 .child(self.problem_section(l, c))
                 .child(div().flex().pt_4().child(button("back", l.t("settings.back"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))))),
         )
+    }
+
+    /// How to have the command in a terminal.
+    fn command_section(&self, l: Language, c: Colors) -> Div {
+        let part = div().flex().flex_col().gap_2().pt_6().child(heading("command-title", l.t("command.title")));
+        let note = |text: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(text));
+        match handoff::setup_line() {
+            // The installer put it on the PATH.
+            _ if cfg!(windows) => part.child(note(l.with("command.windows", "command", handoff::COMMAND))),
+            Ok(line) => part
+                .child(note(l.with("command.macos", "command", handoff::COMMAND)))
+                .child(div().flex().child(button("command-copy", l.t("command.copy"), c).border_color(c.border).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(line.clone()))))),
+            Err(_) => part,
+        }
     }
 
     /// Opens GitHub's form with the version and the system filled in. The person reads it and sends it;
@@ -970,11 +1082,7 @@ impl Shell {
                 Body::TurnEnded { outcome, detail } => {
                     let mut said = l.t(&format!("turn.{}", outcome.word())).to_string();
                     if *outcome == TurnOutcome::Failed {
-                        let (word, _) = detail.split_once(':').unwrap_or((detail, ""));
-                        let key = format!("problem.{}", word.replace('-', "_"));
-                        let reason = l.t(&key);
-                        // A word of a newer version has no text here: what was written down is shown.
-                        said = format!("{said} {}", if reason.as_ref() == key { detail } else { reason.as_ref() });
+                        said = l.failure(detail).to_string();
                     }
                     note(said.into()).text_color(if *outcome == TurnOutcome::Failed { c.text } else { c.subtle }).when(*outcome == TurnOutcome::Failed, |d| d.pl_2().border_l_2().border_color(c.warning))
                 }
@@ -1020,6 +1128,9 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
         let mode = self.mode();
+        // Only when nothing runs: the command would have to cut it off. A thread without a question is still empty.
+        let terminal = (self.open_turn().is_none() && !self.entries.is_empty() && self.settings_path.is_some())
+            .then(|| button("terminal", l.t("terminal.button"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))));
         let review = (self.open_turn().is_none() && self.standing.plan.is_none()).then(|| self.reviewer()).flatten().map(|model| {
             button("review", l.t("review.button"), c)
                 .aria_label(l.with("review.by", "model", &self.model_name(&model)))
@@ -1036,7 +1147,7 @@ impl Shell {
                     .child(self.drop_down(Popup::Model, name, cx))
                     .child(self.drop_down(Popup::Mode, l.t(&format!("mode.{}", mode.word())), cx))
                     .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(c.muted).truncate().child(l.t("composer.hint")))
-                    .child(div().ml_auto().flex().gap_2().children(review).child(act)),
+                    .child(div().ml_auto().flex().gap_2().children(terminal).children(review).child(act)),
             ),
         )
     }
@@ -1049,11 +1160,7 @@ impl Shell {
         };
         let row = || div().flex().flex_wrap().gap_2();
         if let Some(ask) = self.open_turn().and_then(Turn::asked) {
-            let question = l.t(match ask.kind {
-                AskKind::Command => "ask.command",
-                AskKind::Change => "ask.change",
-                AskKind::Other => "ask.other",
-            });
+            let question = l.question(ask.kind);
             let act = |id: &'static str, text: SharedString, reply: Reply| {
                 let ask = ask.id.clone();
                 button(id, text, c).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| this.reply(&ask, reply, cx)))
@@ -1076,6 +1183,11 @@ impl Shell {
                             .child(act("deny", l.t("ask.deny"), Reply::Deny)),
                     ),
             );
+        }
+        if self.elsewhere {
+            let text = l.t("elsewhere.text");
+            let act = button("continue-here", l.t("elsewhere.continue"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.continue_here(cx)));
+            return Some(panel("elsewhere", text.clone()).child(div().child(text!(text))).child(row().child(act)));
         }
         if self.open_turn().is_some() || self.standing.plan.is_none() || self.model().is_none() {
             return None;

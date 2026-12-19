@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use gpui::SharedString;
+use ks_code_core::provider::AskKind;
 use ks_utility::lang::{COMMON_EN, COMMON_HI};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,6 +79,24 @@ impl Language {
         self.t(key).replace(&format!("{{{name}}}"), value).into()
     }
 
+    /// Why there is no whole answer. `detail` is what the ledger has: a word, and the reason behind a colon.
+    pub fn failure(self, detail: &str) -> SharedString {
+        let word = detail.split_once(':').map_or(detail, |(word, _)| word);
+        let key = format!("problem.{}", word.replace('-', "_"));
+        let reason = self.t(&key);
+        // A word of a newer version has no text here: what was written down is shown.
+        format!("{} {}", self.t("turn.failed"), if reason.as_ref() == key { detail } else { reason.as_ref() }).into()
+    }
+
+    /// What the person is asked to decide.
+    pub fn question(self, kind: AskKind) -> SharedString {
+        self.t(match kind {
+            AskKind::Command => "ask.command",
+            AskKind::Change => "ask.change",
+            AskKind::Other => "ask.other",
+        })
+    }
+
     /// The language of the system's settings; English unless its first language is Hindi.
     pub fn of_system() -> Language {
         from_system_answer(&ask_system().unwrap_or_default())
@@ -142,7 +161,11 @@ mod tests {
     fn the_code_and_the_files_agree() {
         let mut source = String::new();
         for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
-            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            let path = file.unwrap().path();
+            if path.is_dir() {
+                continue; // `bin`, whose programs only call into the library
+            }
+            let text = std::fs::read_to_string(path).unwrap();
             source.push_str(text.split("#[cfg(test)]").next().unwrap());
         }
         let quoted: BTreeSet<&str> = source.split('"').collect();

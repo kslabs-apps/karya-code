@@ -1,0 +1,555 @@
+//! `karya`: the same threads, models and rules in a terminal (`specs/cli.md`). It has no process of its own in
+//! the background: it opens the ledger, talks, and ends.
+
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+use gpui::{App, AsyncApp, WindowingRequest};
+use ks_code_core::ledger::{Body, Ledger, Locked, Mode, ModelRef, Project, Role, Thread, ThreadId, ToolStatus, TurnOutcome};
+use ks_code_core::provider::{AskKind, Delta, Providers, Reply, plainly, share_terminal};
+use ks_code_core::turn::{Next, Turn};
+
+use crate::handoff;
+use crate::keys::{Keys, NoKey};
+use crate::settings::{APP_NAME, Settings, data_folder};
+use crate::strings::Language;
+
+/// What the command was started with.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Wish {
+    resume: Option<ThreadId>,
+    last: bool,
+    plan: bool,
+    list: bool,
+    model: Option<ModelRef>,
+    question: String,
+}
+
+enum Start {
+    Go(Wish),
+    Help,
+    Version,
+    Wrong(String),
+}
+
+fn read_arguments(all: impl Iterator<Item = String>) -> Start {
+    let (mut wish, mut words, mut all) = (Wish::default(), Vec::new(), all);
+    while let Some(word) = all.next() {
+        match word.as_str() {
+            "-h" | "--help" => return Start::Help,
+            "-V" | "--version" => return Start::Version,
+            "-c" | "--continue" => wish.last = true,
+            "-p" | "--plan" => wish.plan = true,
+            "-l" | "--list" => wish.list = true,
+            "-r" | "--resume" => match all.next().as_deref().and_then(handoff::thread_of) {
+                Some(thread) => wish.resume = Some(thread),
+                None => return Start::Wrong(word),
+            },
+            "-m" | "--model" => match all.next().as_deref().and_then(model) {
+                Some(model) => wish.model = Some(model),
+                None => return Start::Wrong(word),
+            },
+            "--" => words.extend(all.by_ref()),
+            other if other.starts_with('-') => return Start::Wrong(word),
+            _ => words.push(word),
+        }
+    }
+    wish.question = words.join(" ");
+    Start::Go(wish)
+}
+
+/// `provider/model`.
+fn model(text: &str) -> Option<ModelRef> {
+    text.split_once('/').map(|(provider, model)| ModelRef::new(provider, model))
+}
+
+/// Whether the program was started as the command and not as the app: on macOS both are one file.
+pub fn is_command() -> bool {
+    let name = std::env::args_os().next().map(PathBuf::from);
+    name.as_deref().and_then(Path::file_stem).and_then(|n| n.to_str()).is_some_and(|n| n == handoff::COMMAND)
+}
+
+pub fn run() -> ! {
+    let language = || data_folder().map_or(Language::of_system(), |f| Settings::load(&f.join("settings.toml")).language.language(Language::of_system()));
+    let wish = match read_arguments(std::env::args().skip(1)) {
+        Start::Go(wish) => wish,
+        Start::Help => {
+            println!("{}", language().t("cli.help"));
+            std::process::exit(0);
+        }
+        Start::Version => {
+            println!("{APP_NAME} {}", crate::updates::VERSION);
+            std::process::exit(0);
+        }
+        Start::Wrong(word) => {
+            let l = language();
+            eprintln!("{}\n\n{}", l.with("cli.wrong", "word", &plainly(&word)), l.t("cli.help"));
+            std::process::exit(2);
+        }
+    };
+    // The system's key store is asked through gpui, as the app does; it needs no window for that.
+    let app = gpui_platform::application();
+    let app = if cfg!(target_os = "macos") { app.with_windowing(WindowingRequest::Headless) } else { app };
+    app.run(move |cx: &mut App| {
+        cx.spawn(async move |cx| {
+            let l = language();
+            match open(cx).await {
+                // Away from this thread: the system may want something from it meanwhile.
+                Ok((ledger, folder)) => drop(std::thread::spawn(move || std::process::exit(talk(ledger, &folder, wish, l)))),
+                Err((key, reason)) => {
+                    eprintln!("{}\n{}", l.t(&format!("{key}.title")), l.with(&format!("{key}.text"), "reason", &reason));
+                    std::process::exit(1);
+                }
+            }
+        })
+        .detach();
+    });
+    std::process::exit(0)
+}
+
+async fn open(cx: &AsyncApp) -> Result<(Ledger, PathBuf), (&'static str, String)> {
+    let folder = data_folder().map_err(|e| ("error.open", e.to_string()))?;
+    let locked = Locked::open(&folder).map_err(crate::app::said)?;
+    let key = Keys::System.key_for(&locked, cx).await.map_err(NoKey::said)?;
+    Ok((locked.unlock(&key).map_err(crate::app::said)?, folder))
+}
+
+fn talk(ledger: Ledger, data: &Path, wish: Wish, l: Language) -> i32 {
+    let here = std::env::current_dir().and_then(std::fs::canonicalize).unwrap_or_default();
+    let person = io::stdin().is_terminal();
+    // Ctrl+C then ends the engine's program together with this one.
+    share_terminal();
+    let settings = Settings::load(&data.join("settings.toml"));
+    let mut talk = Talk { ledger, providers: Providers::of_this_build(data), l, data: data.into(), here, model: settings.model, person, input: io::stdin().lock(), out: io::stdout().lock() };
+    match talk.run(wish) {
+        Ok(code) => code,
+        // The other end of a pipe was closed: nobody reads any more.
+        Err(Trouble::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => 1,
+        Err(e) => {
+            let reason = match e {
+                Trouble::Io(e) => e.to_string(),
+                Trouble::Ledger(e) => e.to_string(),
+            };
+            eprintln!("{}", l.with("error.save", "reason", &reason));
+            1
+        }
+    }
+}
+
+enum Trouble {
+    Io(io::Error),
+    Ledger(ks_code_core::ledger::LedgerError),
+}
+
+impl From<io::Error> for Trouble {
+    fn from(e: io::Error) -> Trouble {
+        Trouble::Io(e)
+    }
+}
+
+impl From<ks_code_core::ledger::LedgerError> for Trouble {
+    fn from(e: ks_code_core::ledger::LedgerError) -> Trouble {
+        Trouble::Ledger(e)
+    }
+}
+
+type Done<T = ()> = Result<T, Trouble>;
+
+struct Talk<I, O> {
+    ledger: Ledger,
+    providers: Providers,
+    l: Language,
+    /// The app's own folder.
+    data: PathBuf,
+    /// The folder the person stands in: the project.
+    here: PathBuf,
+    /// The model of a new thread.
+    model: Option<ModelRef>,
+    /// Someone is there to ask.
+    person: bool,
+    input: I,
+    out: O,
+}
+
+impl<I: BufRead, O: Write> Talk<I, O> {
+    /// A line of the app's own words, or of a model's, which is never trusted with the terminal.
+    fn say(&mut self, text: &str) -> Done {
+        Ok(writeln!(self.out, "{}", plainly(text))?)
+    }
+
+    fn line(&mut self) -> Done<Option<String>> {
+        let mut line = String::new();
+        Ok((self.input.read_line(&mut line)? > 0).then(|| line.trim().to_owned()))
+    }
+
+    fn project(&self) -> Done<Option<Project>> {
+        Ok(self.ledger.projects()?.into_iter().find(|p| p.folder.as_deref() == self.here.to_str()))
+    }
+
+    /// Whether the command may write now; it says so when the window is in the middle of an answer.
+    fn may_write(&mut self) -> Done<bool> {
+        let may = self.ledger.take_over_if_idle()?;
+        if !may {
+            self.say(&self.l.t("cli.busy"))?;
+        }
+        Ok(may)
+    }
+
+    fn run(&mut self, wish: Wish) -> Done<i32> {
+        if wish.list {
+            return self.list().map(|()| 0);
+        }
+        let last = if wish.last { self.threads()?.into_iter().next() } else { None };
+        let asked_for = wish.resume.is_some() || wish.last;
+        let mut thread = match wish.resume.as_ref() {
+            Some(id) => self.ledger.thread(id)?,
+            None => last,
+        };
+        if asked_for && thread.is_none() {
+            self.say(&self.l.t("cli.no_thread"))?;
+            return Ok(1);
+        }
+        if let Some(model) = &wish.model {
+            if self.providers.find(model).is_none() {
+                self.say(&self.l.with("cli.no_model", "model", &format!("{}/{}", model.provider, model.model)))?;
+                self.models()?;
+                return Ok(1);
+            }
+            self.model = Some(model.clone());
+            if let Some(t) = &mut thread {
+                t.model = Some(model.clone());
+            }
+        }
+        let mut mode = wish.plan.then_some(Mode::Plan);
+        let mut question = wish.question;
+        if question.is_empty() && !self.person {
+            self.input.read_to_string(&mut question)?;
+        }
+        if !question.trim().is_empty() {
+            let good = self.ask(&mut thread, question.trim(), mode)?;
+            return Ok(i32::from(!good));
+        }
+        if !self.person {
+            return Ok(2);
+        }
+        self.say(&self.l.t("cli.hello"))?;
+        if let Some(thread) = &thread {
+            self.show(&thread.id.clone())?;
+        }
+        loop {
+            let at = match (mode, &thread) {
+                (Some(mode), _) => mode,
+                (None, Some(t)) => self.ledger.standing(&t.id)?.mode,
+                _ => Mode::Quick,
+            };
+            write!(self.out, "\n{} > ", self.l.t(&format!("mode.{}", at.word())))?;
+            self.out.flush()?;
+            let Some(line) = self.line()? else { return Ok(0) };
+            let (word, rest) = line.split_once(' ').unwrap_or((&line, ""));
+            match word {
+                "" => {}
+                "/exit" | "/quit" => return Ok(0),
+                "/help" => self.say(&self.l.t("cli.commands"))?,
+                "/quick" => mode = Some(Mode::Quick),
+                "/plan" => mode = Some(Mode::Plan),
+                "/new" => (thread, mode) = (None, None),
+                "/threads" => self.list()?,
+                "/open" => self.open_window(thread.as_ref())?,
+                "/model" => match model(rest).filter(|m| self.providers.find(m).is_some()) {
+                    Some(model) => {
+                        if let Some(t) = &mut thread {
+                            t.model = Some(model.clone());
+                        }
+                        self.model = Some(model);
+                    }
+                    None => self.models()?,
+                },
+                "/approve" => self.approve(&mut thread, &mut mode)?,
+                "/review" => self.review(&mut thread)?,
+                _ if word.starts_with('/') && !word[1..].contains('/') => self.say(&self.l.t("cli.commands"))?,
+                _ => {
+                    self.ask(&mut thread, &line, mode)?;
+                }
+            }
+        }
+    }
+
+    fn threads(&self) -> Done<Vec<Thread>> {
+        let Some(project) = self.project()? else { return Ok(Vec::new()) };
+        Ok(self.ledger.threads(&project.id, false)?.into_iter().filter(|t| !t.title.is_empty()).collect())
+    }
+
+    fn list(&mut self) -> Done {
+        let all = self.threads()?;
+        if all.is_empty() {
+            return self.say(&self.l.t("sidebar.no_threads"));
+        }
+        for thread in all {
+            self.say(&format!("{}  {}", thread.id, thread.title.replace('\n', " ")))?;
+        }
+        Ok(())
+    }
+
+    fn models(&mut self) -> Done {
+        let all: Vec<String> = self.providers.models().map(|(m, d)| format!("{}/{}  {}", m.provider, m.model, d.name)).collect();
+        all.iter().try_for_each(|line| self.say(line))
+    }
+
+    /// The last question and answer, to know where one is.
+    fn show(&mut self, thread: &ThreadId) -> Done {
+        let entries = self.ledger.entries(thread)?;
+        let from = entries.iter().rposition(|e| matches!(e.body, Body::Message { role: Role::User, .. })).unwrap_or(0);
+        for entry in &entries[from..] {
+            if let Body::Message { role, text, .. } = &entry.body {
+                self.say(&if *role == Role::User { format!("> {text}\n") } else { text.clone() })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens the thread in the window, which shows what is written here as it goes.
+    fn open_window(&mut self, thread: Option<&Thread>) -> Done {
+        handoff::ask_to_show(&self.data, thread.map(|t| &t.id))?;
+        if let Err(e) = start_app() {
+            self.say(&self.l.with("cli.no_window", "reason", &e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn approve(&mut self, thread: &mut Option<Thread>, mode: &mut Option<Mode>) -> Done {
+        let plan = match &thread {
+            Some(t) => self.ledger.standing(&t.id)?.plan,
+            None => None,
+        };
+        let (Some(t), Some(_)) = (&thread, plan) else { return self.say(&self.l.t("cli.no_plan")) };
+        if self.may_write()? {
+            self.ledger.approve_plan(&t.id)?;
+            *mode = None;
+            self.ask(thread, &self.l.t("plan.build_question"), None)?;
+        }
+        Ok(())
+    }
+
+    fn review(&mut self, thread: &mut Option<Thread>) -> Done {
+        let reviewer = match &thread {
+            Some(t) => self.providers.reviewer(&self.ledger.entries(&t.id)?),
+            None => None,
+        };
+        match (thread, reviewer) {
+            (Some(t), Some(model)) => self.turn(&t.id.clone(), &self.l.t("review.question"), &model, Mode::Review).map(drop),
+            _ => self.say(&self.l.t("cli.no_review")),
+        }
+    }
+
+    /// Asks in the thread, or in a new one of this folder.
+    fn ask(&mut self, thread: &mut Option<Thread>, question: &str, mode: Option<Mode>) -> Done<bool> {
+        let model = thread.as_ref().and_then(|t| t.model.clone()).or(self.model.clone()).filter(|m| self.providers.find(m).is_some());
+        let Some(model) = model.or_else(|| self.providers.models().next().map(|(m, _)| m)) else {
+            self.say(&self.l.t("provider.none.title"))?;
+            return Ok(false);
+        };
+        if !self.may_write()? {
+            return Ok(false);
+        }
+        let id = match thread {
+            Some(t) => t.id.clone(),
+            None => {
+                let project = match self.project()? {
+                    Some(project) => project.id,
+                    None => {
+                        let name = self.here.file_name().unwrap_or(self.here.as_os_str()).to_string_lossy().into_owned();
+                        self.ledger.add_project(&name, self.here.to_str())?
+                    }
+                };
+                self.ledger.start_thread(&project, Some(model.clone()))?
+            }
+        };
+        let mode = match mode {
+            Some(mode) => mode,
+            None => self.ledger.standing(&id)?.mode,
+        };
+        let good = self.turn(&id, question, &model, mode)?;
+        *thread = self.ledger.thread(&id)?;
+        Ok(good)
+    }
+
+    /// One turn, from the question to its end. True when the answer is whole.
+    fn turn(&mut self, thread: &ThreadId, question: &str, model: &ModelRef, mode: Mode) -> Done<bool> {
+        if !self.may_write()? {
+            return Ok(false);
+        }
+        let Some((mut turn, mut next)) = Turn::start(&mut self.ledger, &self.providers, thread, question, model, mode)? else { return Ok(false) };
+        while let Next::Ask(adapter, request) = next {
+            let mut answer = match adapter.ask(&request) {
+                Ok(answer) => answer,
+                Err(e) => {
+                    turn.fail(&mut self.ledger, &e)?;
+                    break;
+                }
+            };
+            let replier = answer.replier();
+            let mut denied = false;
+            next = loop {
+                match answer.next() {
+                    Ok(Some(piece)) => {
+                        // Who said no knows it.
+                        if !(std::mem::take(&mut denied) && matches!(piece, Delta::ToolEnded { .. })) {
+                            self.show_piece(&piece)?;
+                        }
+                        turn.add(&mut self.ledger, piece)?;
+                        while let Some(ask) = turn.asked().cloned() {
+                            let reply = self.decide(ask.kind, &ask.what, &ask.detail, ask.files)?;
+                            denied = reply == Reply::Deny;
+                            turn.decide(&ask.id, !denied);
+                            if let Some(replier) = &replier {
+                                replier.reply(&ask, reply);
+                            }
+                        }
+                    }
+                    Ok(None) => break turn.finish(&mut self.ledger)?,
+                    Err(e) => {
+                        turn.fail(&mut self.ledger, &e)?;
+                        break Next::Ended;
+                    }
+                }
+            };
+        }
+        self.say("")?;
+        let last = self.ledger.entries(thread)?.pop().map(|e| e.body);
+        if let Some(Body::TurnEnded { outcome: TurnOutcome::Failed, detail }) = &last {
+            self.say(&self.l.failure(detail))?;
+            return Ok(false);
+        }
+        if self.person && self.ledger.standing(thread)?.plan.is_some() {
+            self.say(&self.l.t("cli.plan_ready"))?;
+        }
+        Ok(true)
+    }
+
+    fn show_piece(&mut self, piece: &Delta) -> Done {
+        match piece {
+            Delta::Text(text) => {
+                write!(self.out, "{}", plainly(text))?;
+                self.out.flush()?;
+            }
+            Delta::ToolStarted { name, input, .. } => {
+                let short: String = input.chars().take(160).collect();
+                self.say(&format!("\n* {name} {}", short.replace('\n', " ")))?;
+            }
+            Delta::ToolEnded { good: false, .. } => self.say(&format!("  {}", self.l.t(&format!("tool.{}", ToolStatus::Failed.word()))))?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Only a clear yes is one. With nobody there the answer is no.
+    fn decide(&mut self, kind: AskKind, what: &str, detail: &str, files: bool) -> Done<Reply> {
+        self.say(&format!("\n{}\n\n    {}", self.l.question(kind), what.replace('\n', "\n    ")))?;
+        if !detail.is_empty() {
+            self.say(&format!("\n    {}", detail.trim_end().replace('\n', "\n    ")))?;
+        }
+        if !self.person {
+            self.say(&self.l.t("cli.nobody"))?;
+            return Ok(Reply::Deny);
+        }
+        loop {
+            write!(self.out, "\n{} ", self.l.t(if files { "cli.ask_files" } else { "cli.ask" }))?;
+            self.out.flush()?;
+            match self.line()?.as_deref() {
+                Some("y" | "Y" | "yes") => return Ok(Reply::Allow),
+                Some("a" | "A") if files => return Ok(Reply::AllowFiles),
+                Some("n" | "N" | "no") | None => return Ok(Reply::Deny),
+                Some(_) => {}
+            }
+        }
+    }
+}
+
+/// Starts the app, or brings it to the front, where it looks for what it was asked to show.
+fn start_app() -> io::Result<()> {
+    let program = std::env::current_exe()?.canonicalize()?;
+    if cfg!(target_os = "macos") {
+        // .../Karya Code.app/Contents/MacOS/<this program>
+        let app = program.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).ok_or_else(|| io::Error::other("no app around this command"))?;
+        let done = std::process::Command::new("/usr/bin/open").arg("-a").arg(app).status()?;
+        return if done.success() { Ok(()) } else { Err(io::Error::other(done.to_string())) };
+    }
+    let app = program.with_file_name(format!("ks-code{}", std::env::consts::EXE_SUFFIX));
+    std::process::Command::new(app).spawn().map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ks_code_core::provider::Fake;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    fn talk(ledger: Ledger, person: bool, typed: &str, wish: Wish) -> (i32, String, Ledger) {
+        let mut talk = Talk {
+            ledger, providers: Providers::new(vec![Arc::new(Fake::instant())]), l: Language::English, data: "/nowhere".into(), here: "/work/demo".into(),
+            model: None, person, input: Cursor::new(typed.to_owned()), out: Vec::new(),
+        };
+        let Ok(code) = talk.run(wish) else { panic!() };
+        (code, String::from_utf8(talk.out).unwrap(), talk.ledger)
+    }
+
+    fn wish(words: &str) -> Wish {
+        let Start::Go(wish) = read_arguments(words.split_whitespace().map(str::to_owned)) else { panic!("{words}") };
+        wish
+    }
+
+    #[test]
+    fn arguments_are_read_and_wrong_ones_are_refused() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(wish("-p fix the build"), Wish { plan: true, question: "fix the build".into(), ..Default::default() });
+        assert_eq!(wish(&format!("--resume {}{id}", handoff::LINK)).resume, Some(ThreadId(id.into())));
+        assert_eq!(wish("-m claude/opus -- -x").question, "-x");
+        for bad in ["--resume", "--resume x", "--model opus", "--yes"] {
+            assert!(matches!(read_arguments(bad.split(' ').map(str::to_owned)), Start::Wrong(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn one_question_is_answered_and_the_thread_goes_on_later() {
+        let (code, said, l) = talk(Ledger::in_memory().unwrap(), false, "", wish("hello there"));
+        assert!(code == 0 && said.contains("You asked:\nhello there"), "{said}");
+        let project = l.projects().unwrap().remove(0);
+        assert_eq!((project.name.as_str(), project.folder.as_deref()), ("demo", Some("/work/demo")));
+        let (code, said, l) = talk(l, false, "from a pipe\n", wish("--continue"));
+        assert!(code == 0 && said.contains("I was given 3 messages"), "{said}");
+        let (_, said, l) = talk(l, false, "", wish("--list"));
+        assert!(said.ends_with("  hello there\n") && said.lines().count() == 1, "{said}");
+        let (code, said, _) = talk(l, false, "", wish("/fail"));
+        assert!(code == 1 && said.contains("The provider could not be reached."), "{said}");
+    }
+
+    #[test]
+    fn a_command_needs_a_clear_yes_of_a_person() {
+        for (person, typed, ran) in [(true, "ok\ny\n", true), (true, "n\n", false), (true, "", false), (false, "y\n", false)] {
+            let (code, said, _) = talk(Ledger::in_memory().unwrap(), person, typed, wish("/ask"));
+            assert!(code == 0 && said.contains("The model wants to run this command:\n\n    cargo test"), "{said}");
+            assert_eq!(said.contains("The test command ran."), ran, "{typed}: {said}");
+            assert!(!said.contains("Failed"), "{said}");
+        }
+    }
+
+    #[test]
+    fn plan_approve_build_and_review_in_one_talk() {
+        let (code, said, l) = talk(Ledger::in_memory().unwrap(), true, "/approve\n/review\n/plan\nmake it\n/approve\n/review\n/nonsense\n/exit\n", Wish::default());
+        assert!(code == 0 && said.contains("There is no plan to approve.") && said.contains("Nothing to review yet"), "{said}");
+        assert!(said.contains("Build the approved plan.") && said.contains("Review the work of this conversation."), "{said}");
+        assert!(said.contains("\nBuild > "), "{said}");
+        let project = l.projects().unwrap().remove(0).id;
+        let threads = l.threads(&project, false).unwrap();
+        assert_eq!(threads.len(), 1);
+        let who: Vec<String> = l.entries(&threads[0].id).unwrap().into_iter().filter_map(|e| if let Body::Message { model: Some(m), .. } = e.body { Some(m.model) } else { None }).collect();
+        assert_eq!(who, ["wide", "wide", "narrow"]);
+    }
+
+    #[test]
+    fn what_a_model_writes_cannot_steer_the_terminal() {
+        let (_, said, _) = talk(Ledger::in_memory().unwrap(), false, "", wish("a\u{1b}]0;x\u{7}b"));
+        assert!(!said.contains('\u{1b}') && said.contains("\\u{1b}"), "{said:?}");
+    }
+}

@@ -28,8 +28,8 @@ impl Folder {
 
     /// Every file in the folder, with its name and content.
     fn files(&self) -> Vec<(String, Vec<u8>)> {
-        // The lock is empty, and Windows lets nobody read it while it is held.
-        let mut all: Vec<_> = fs::read_dir(&self.0).unwrap().map(|f| f.unwrap().path()).filter(|p| !p.ends_with(LOCK)).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), fs::read(&p).unwrap())).collect();
+        // The locks are empty, and Windows lets nobody read one while it is held.
+        let mut all: Vec<_> = fs::read_dir(&self.0).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_none_or(|e| e != "lock")).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), fs::read(&p).unwrap())).collect();
         all.sort();
         all
     }
@@ -484,6 +484,43 @@ fn an_owner_that_was_taken_over_from_can_write_nothing_more() {
     assert!(Locked::open(&dir.0).unwrap().has_owner(), "the one that took over has the lock once the other let go");
     drop((first, second));
     assert!(dir.open().is_ok());
+}
+
+/// The window and the command take turns without a word, but never into the middle of an answer.
+#[test]
+fn whoever_writes_takes_over_unless_an_answer_is_running() {
+    let dir = Folder::new("idle");
+    let (mut window, mut command) = (dir.open().unwrap(), dir.open().unwrap());
+    let project = window.add_project("p", None).unwrap();
+    assert!(command.take_over_if_idle().unwrap());
+    let thread = command.start_thread(&project, Some(a())).unwrap();
+    let turn = command.begin_turn(&thread, "question", &a(), Mode::Quick).unwrap();
+    // It has not looked yet, and still does not get in between.
+    assert!(!window.refresh().is_err() && window.busy_elsewhere().unwrap());
+    assert!(!window.take_over_if_idle().unwrap() && !window.is_owner());
+    assert!(!window.take_over_if_free().unwrap(), "the command runs");
+    let third = dir.open().unwrap();
+    assert!(!third.is_owner() && third.busy_elsewhere().unwrap(), "a newcomer cuts off nothing either");
+    drop(third);
+    command.end_turn(&thread, &turn, &a(), "answer", TurnOutcome::Done, "").unwrap();
+    assert!(window.take_over_if_idle().unwrap() && window.recovered() == 0);
+    ask(&mut window, &thread, "another", "answer");
+    command.refresh().unwrap();
+    same(&window, &command);
+    // An answer that a crash cut off holds nobody up.
+    window.begin_turn(&thread, "last", &a(), Mode::Quick).unwrap();
+    drop(window);
+    assert!(command.take_over_if_idle().unwrap() && command.recovered() == 1);
+    assert!(!command.busy_elsewhere().unwrap());
+}
+
+#[test]
+fn one_window_at_a_time() {
+    let dir = Folder::new("window");
+    let first = only_window(&dir.0).unwrap();
+    assert!(first.is_some() && only_window(&dir.0).unwrap().is_none());
+    drop(first);
+    assert!(only_window(&dir.0).unwrap().is_some());
 }
 
 /// Two apps that fight over the ledger from two threads: no event is lost, doubled or written by the wrong one.

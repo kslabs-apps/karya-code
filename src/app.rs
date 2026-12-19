@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{App, AppContext, AsyncApp, Context, GraphicalEnvironment, KeyBinding, Menu, MenuItem, OsAction, QuitMode, Render, TitlebarOptions, Window, WindowOptions, WindowingRequest, actions, div, prelude::*, px, relative, size};
-use ks_code_core::ledger::{Ledger, LedgerError, Locked};
+use ks_code_core::ledger::{self, Ledger, LedgerError, Locked};
 use ks_code_core::provider::Providers;
 use ks_utility::app_update::confirm;
 
 use crate::field;
+use crate::handoff;
 use crate::keys::{Keys, NoKey};
 use crate::place;
 use crate::settings::{APP_ID, APP_NAME, Settings, data_folder};
@@ -20,6 +21,11 @@ use crate::theme::{BODY_LINE, ui_font};
 
 actions!(app, [Quit]);
 
+/// The right to be the one window, see [`ledger::only_window`].
+struct Only(#[allow(dead_code)] Option<std::fs::File>);
+
+impl gpui::Global for Only {}
+
 pub fn run() {
     // An update that was just installed is told that its app has started.
     confirm::on_start();
@@ -28,8 +34,34 @@ pub fn run() {
         std::process::exit(code);
     }
     let folder = data_folder();
+    // Windows starts the app once more for a link, with the link as an argument. macOS tells the open one.
+    let linked = std::env::args().nth(1).and_then(|a| handoff::thread_of(&a));
+    // As long as the window is open, held until the process ends.
+    let mut only = None;
+    if let Ok(folder) = &folder {
+        match ledger::only_window(folder) {
+            Ok(None) => return drop(handoff::ask_to_show(folder, linked.as_ref())),
+            Ok(Some(lock)) => only = Some(lock),
+            // Opening the ledger will say what is wrong.
+            Err(_) => {}
+        }
+        // Of an earlier run: nobody waits for it any more.
+        let _ = handoff::asked_to_show(folder);
+        if let Some(thread) = &linked {
+            let _ = handoff::ask_to_show(folder, Some(thread));
+        }
+    }
     end_when_graphics_fail(folder.as_ref().ok().cloned(), Showing::InFront);
-    gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed).run(|cx: &mut App| {
+    let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    if let Ok(folder) = folder.as_ref().cloned() {
+        app.on_open_urls(move |links| {
+            if let Some(thread) = links.iter().find_map(|l| handoff::thread_of(l)) {
+                let _ = handoff::ask_to_show(&folder, Some(&thread));
+            }
+        });
+    }
+    app.run(move |cx: &mut App| {
+        cx.set_global(Only(only));
         start(folder, Keys::System, Showing::InFront, cx);
         cx.activate(true);
     });
@@ -101,27 +133,22 @@ fn open(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App)
     .detach();
 }
 
+/// The text that says what is wrong with the ledger, and the reason.
+pub(crate) fn said(e: LedgerError) -> (&'static str, String) {
+    let key = match e {
+        LedgerError::InUse => "error.in_use",
+        LedgerError::TooNew { .. } => "error.too_new",
+        LedgerError::WrongKey => "error.wrong_key",
+        _ => "error.open",
+    };
+    (key, e.to_string())
+}
+
 /// The ledger, or the text that says what is wrong, and the reason. The system may ask the person before
 /// it gives the key, and a large ledger takes a moment to read: neither holds up this thread.
 async fn open_ledger(folder: &Path, keys: &Keys, cx: &AsyncApp) -> Result<Ledger, (&'static str, String)> {
-    let said = |e: LedgerError| {
-        let key = match e {
-            LedgerError::InUse => "error.in_use",
-            LedgerError::TooNew { .. } => "error.too_new",
-            LedgerError::WrongKey => "error.wrong_key",
-            _ => "error.open",
-        };
-        (key, e.to_string())
-    };
     let locked = Locked::open(folder).map_err(said)?;
-    if locked.has_owner() {
-        // Reading along and "Continue here" come with the `karya` command.
-        return Err(said(LedgerError::InUse));
-    }
-    let key = keys.key_for(&locked, cx).await.map_err(|e| match e {
-        NoKey::Missing => ("error.key_missing", String::new()),
-        NoKey::Refused(reason) => ("error.key_refused", reason),
-    })?;
+    let key = keys.key_for(&locked, cx).await.map_err(NoKey::said)?;
     cx.background_executor().spawn(async move { locked.unlock(&key) }).await.map_err(said)
 }
 

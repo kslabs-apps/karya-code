@@ -9,3 +9,4 @@
 * **Updates** and "Report a problem" ([updates](updates.md)).
 * **Claude**: the first real provider, through the person's own program ([providers](providers.md)).
 * **Ways of working**: Quick, Plan, Build, Review, the approved plan and the person's decisions ([modes](modes.md)).
+* **The `karya` command**: the same threads in a terminal, window and command on one ledger, links to a thread ([command](cli.md)).

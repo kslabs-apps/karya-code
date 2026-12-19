@@ -16,6 +16,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Karya Code: local-first coding app for many models"
+default-run = "ks-code"
 
 [lib]
 name = "ks_code"

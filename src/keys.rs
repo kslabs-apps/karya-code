@@ -14,6 +14,16 @@ pub(crate) enum NoKey {
     Refused(String),
 }
 
+impl NoKey {
+    /// The text that says what is wrong, and the reason.
+    pub fn said(self) -> (&'static str, String) {
+        match self {
+            NoKey::Missing => ("error.key_missing", String::new()),
+            NoKey::Refused(reason) => ("error.key_refused", reason),
+        }
+    }
+}
+
 pub(crate) enum Keys {
     System,
     /// For tests and the self-test, which never touch the real store.

@@ -7,12 +7,14 @@
     <?define Name = "Karya Code DEV" ?>
     <?define Id = "com.ks.code.dev" ?>
     <?define Icon = "icon-dev.ico" ?>
+    <?define Command = "karya-dev" ?>
     <?define UpgradeCode = "0EE1F17C-C09C-4ED5-BA52-3FC59244B8E5" ?>
     <?define Component = "8A854A6C-4CF7-4DB4-99AD-A905DDC829B6" ?>
   <?else?>
     <?define Name = "Karya Code" ?>
     <?define Id = "com.ks.code" ?>
     <?define Icon = "icon.ico" ?>
+    <?define Command = "karya" ?>
     <?define UpgradeCode = "02942D11-6CD0-4963-829D-AB87B40EFA7C" ?>
     <?define Component = "7B444159-4C5F-4CEB-8269-EDB694DB6BB5" ?>
   <?endif?>
@@ -36,9 +38,18 @@
     <DirectoryRef Id="ProgramFolder">
       <Component Id="Program" Guid="$(var.Component)" Win64="yes">
         <File Id="Program.exe" Name="ks-code.exe" Source="target\release\ks-code.exe" />
+        <File Id="Command.exe" Name="$(var.Command).exe" Source="target\release\karya.exe" />
         <File Id="License.txt" Name="LICENSE.txt" Source="LICENSE" />
         <File Id="Notices.txt" Name="THIRD-PARTY-LICENSES.txt" Source="$(var.Notices)" />
         <RegistryValue Root="HKCU" Key="Software\KS Labs\$(var.Id)" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        <!-- A new terminal finds the command: Windows Installer tells the running programs about the new PATH. -->
+        <Environment Id="Path" Name="PATH" Value="[ProgramFolder]" Action="set" Part="last" Permanent="no" System="no" />
+        <!-- Links to a thread, for this user. -->
+        <RegistryKey Root="HKCU" Key="Software\Classes\$(var.Command)" ForceDeleteOnUninstall="yes">
+          <RegistryValue Type="string" Value="URL:$(var.Name)" />
+          <RegistryValue Name="URL Protocol" Type="string" Value="" />
+          <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#Program.exe]&quot; &quot;%1&quot;" />
+        </RegistryKey>
         <RemoveFolder Id="RemoveProgramFolder" On="uninstall" />
         <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="$(var.Name)" Target="[#Program.exe]" WorkingDirectory="ProgramFolder" Icon="Icon.ico" />
       </Component>

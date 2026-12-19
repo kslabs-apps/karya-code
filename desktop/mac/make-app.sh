@@ -8,8 +8,8 @@ VARIANT=${1:?prod or dev}
 OUT=${2:?output folder}
 cd "$(dirname "$0")/../.."
 case "$VARIANT" in
-  prod) NAME="Karya Code"; ID=com.ks.code; ICON=icon; CHECK="" ;;
-  dev) NAME="Karya Code DEV"; ID=com.ks.code.dev; ICON=icon-dev; CHECK=--dev ;;
+  prod) NAME="Karya Code"; ID=com.ks.code; ICON=icon; CHECK=""; SCHEME=karya ;;
+  dev) NAME="Karya Code DEV"; ID=com.ks.code.dev; ICON=icon-dev; CHECK=--dev; SCHEME=karya-dev ;;
   *) echo "prod or dev, not $VARIANT" >&2; exit 2 ;;
 esac
 PROGRAM=target/release/ks-code
@@ -23,6 +23,6 @@ cp "$PROGRAM" "$APP/Contents/MacOS/ks-code"
 cp "desktop/mac/$ICON.icns" "$APP/Contents/Resources/icon.icns"
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 node scripts/licences.mjs notices macos > "$APP/Contents/Resources/THIRD-PARTY-LICENSES.txt"
-sed "s/@NAME@/$NAME/; s/@ID@/$ID/; s/@VERSION@/$VERSION/" desktop/mac/Info.plist > "$APP/Contents/Info.plist"
+sed "s/@NAME@/$NAME/; s/@ID@/$ID/; s/@SCHEME@/$SCHEME/; s/@VERSION@/$VERSION/" desktop/mac/Info.plist > "$APP/Contents/Info.plist"
 plutil -lint -s "$APP/Contents/Info.plist"
 echo "app: $APP ($VERSION)"

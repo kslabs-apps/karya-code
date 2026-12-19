@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -34,6 +35,14 @@ fn is_program(path: &Path) -> bool {
     #[cfg(not(unix))]
     let may_run = true;
     about.is_file() && may_run
+}
+
+static SHARED: AtomicBool = AtomicBool::new(false);
+
+/// For the command in a terminal: the programs it starts belong to the terminal as it does, so that Ctrl+C
+/// ends them together.
+pub fn share_terminal() {
+    SHARED.store(true, Ordering::Relaxed);
 }
 
 type Shared = Arc<Mutex<Option<Child>>>;
@@ -98,9 +107,11 @@ pub(super) struct Running {
 impl Running {
     /// Starts it and gives it `input`. That is all it gets, unless it is `open` for more.
     pub fn start(command: &mut Command, input: String, open: bool) -> io::Result<Running> {
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(command, 0);
-        no_window(command);
+        if !SHARED.load(Ordering::Relaxed) {
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(command, 0);
+            no_window(command);
+        }
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let running = Arc::new(Mutex::new(Some(child)));

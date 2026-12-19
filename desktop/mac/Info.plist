@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- desktop/mac/make-app.sh fills in @NAME@, @ID@ and @VERSION@. -->
+<!-- desktop/mac/make-app.sh fills in @NAME@, @ID@, @SCHEME@ and @VERSION@. -->
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
@@ -27,6 +27,17 @@
   <array>
     <string>en</string>
     <string>hi</string>
+  </array>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>@ID@</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>@SCHEME@</string>
+      </array>
+    </dict>
   </array>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.developer-tools</string>

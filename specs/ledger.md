@@ -25,12 +25,12 @@ On macOS only the user can read the files (mode 0600).
 
 ## Several apps
 
-Several apps may have the ledger open, and one of them writes: its **owner**. The window uses this only to say "already open" so far; the `karya` command will use the rest.
+Several apps may have the ledger open, and one of them writes: its **owner**. The window and the `karya` command share it this way ([command](cli.md)).
 
 - **Who it is.** The first app to open the ledger. It holds a lock on the empty file `conversations.lock`; the system lets go of it when the app ends, also after a crash. Only the owner makes a new ledger, takes a migration step or moves a plain ledger: until that is done, others get "in use".
 - **Everybody else reads along.** `refresh` reads only the events after the last one it knows (`WHERE seq > ?`), with the same check of the chain as at the start. When nothing was written it costs one `PRAGMA data_version`.
-- **Taking over.** `take_over_if_free` only when the owner has ended; `take_over` also while it runs. In one `BEGIN IMMEDIATE` transaction the new owner reads what it has not seen, so that it goes on from the real last event, and writes the next number into `ledger_meta` (`owner`). Numbers only grow.
-- **The one before can write nothing more.** Every write compares its own number with the one in the file inside its own `BEGIN IMMEDIATE` transaction, so nothing can come between the look and the write. An app that slept through the take-over gets `NotOwner`, its transaction is undone, and it reads along from then on. The number decides, not the lock: the lock only says whether the owner still runs.
+- **Taking over.** `take_over_if_idle` when no turn is open or the owner has ended: what an app does before it writes. `take_over_if_free` only when the owner has ended; `take_over` also in the middle of an answer. In one `BEGIN IMMEDIATE` transaction the new owner reads what it has not seen, so that it goes on from the real last event, and writes the next number into `ledger_meta` (`owner`). Numbers only grow.
+- **The one before can write nothing more.** Every write compares its own number with the one in the file inside its own `BEGIN IMMEDIATE` transaction, so nothing can come between the look and the write. An app that slept through the take-over gets `NotOwner`, its transaction is undone, and it reads along from then on. The number decides, not the lock: the lock only says whether the owner still runs. An owner that took over from a running app cannot have that app's lock, so each number also has its own (`owner-0.lock` to `owner-3.lock`, in turn), taken before the number can be seen.
 - **Open turns.** Whoever becomes the owner marks turns that are still open as `interrupted`.
 - Another app may keep the file busy for up to 5 seconds (`busy_timeout`) before a command fails with "in use".
 

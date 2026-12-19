@@ -13,12 +13,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::context::{Part, Request};
-use crate::ledger::{ModelRef, Role};
+use crate::ledger::{Body, Entry, ModelRef, Role};
 
 pub use claude::Claude;
 pub use description::{Model, Provider};
 pub use gemini::Gemini;
-pub use program::Stopper;
+pub use program::{Stopper, share_terminal};
 #[cfg(any(test, feature = "fake-provider"))]
 pub use fake::Fake;
 
@@ -220,6 +220,13 @@ impl Providers {
     /// Every model of every provider, in the order of the descriptions.
     pub fn models(&self) -> impl Iterator<Item = (ModelRef, &Model)> {
         self.0.iter().flat_map(|a| a.provider().models.iter().map(|m| (ModelRef::new(&a.provider().id, &m.id), m)))
+    }
+
+    /// Who reviews the last answer: a model of another provider, else another one of the same.
+    pub fn reviewer(&self, entries: &[Entry]) -> Option<ModelRef> {
+        let wrote = entries.iter().rev().find_map(|e| if let Body::Message { model: Some(m), .. } = &e.body { Some(m) } else { None })?;
+        let others: Vec<ModelRef> = self.models().map(|(m, _)| m).filter(|m| m != wrote).collect();
+        others.iter().find(|m| m.provider != wrote.provider).or(others.first()).cloned()
     }
 
     /// The adapter and the description of a model; none when this build does not have it (any more).

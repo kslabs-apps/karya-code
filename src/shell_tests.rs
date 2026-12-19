@@ -545,3 +545,43 @@ fn a_plan_is_approved_built_and_reviewed_by_another_model(cx: &mut TestAppContex
         assert_eq!((s.model(), s.mode()), (Some(before.0.clone()), Mode::Build), "the thread stays as it was");
     });
 }
+
+/// The window and the `karya` command on one ledger: reading along, going on here, and the way back.
+#[gpui::test]
+fn the_window_reads_along_with_the_command(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-along-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let (shell, cx) = open_with(cx, Ledger::open(&dir, &key).unwrap(), fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| s.add_folder("/work/demo".into(), window, cx));
+    say(cx, "Hello");
+    let thread = shell.read_with(cx, |s, _| s.open.as_ref().unwrap().id.clone());
+    let look = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(LOOK_EVERY);
+        cx.run_until_parked();
+    };
+    let wide = ModelRef::new("fake", "wide");
+    let mut command = Ledger::open(&dir, &key).unwrap();
+    assert!(command.take_over_if_idle().unwrap());
+    command.begin_turn(&thread, "from the terminal", &wide, Mode::Quick).unwrap();
+    look(cx);
+    assert_eq!(lines(&shell, cx).last().unwrap(), "from the terminal");
+    assert!(spoken(cx).contains("The karya command is answering right now."));
+    // Nothing is written into the middle of it, and the question is kept.
+    say(cx, "not yet");
+    assert_eq!((lines(&shell, cx).last().unwrap().as_str(), draft(&shell, cx).as_str()), ("from the terminal", "not yet"));
+    assert!(shell.read_with(cx, |s, _| s.error.clone()).unwrap().contains("Wait until it is done."));
+    shell.update_in(cx, |s, _, cx| s.continue_here(cx));
+    assert_eq!(lines(&shell, cx).last().unwrap(), "ended interrupted");
+    cx.simulate_keystrokes("enter");
+    assert!(lines(&shell, cx).last().unwrap().ends_with("not yet"));
+    assert!(!command.refresh().is_err() && !command.is_owner());
+    // The command asks for a thread: an older one opens.
+    shell.update_in(cx, |s, window, cx| s.new_thread(&NewThread, window, cx));
+    handoff::ask_to_show(&dir, Some(&thread)).unwrap();
+    look(cx);
+    assert_eq!(shell.read_with(cx, |s, _| s.open.as_ref().unwrap().id.clone()), thread);
+    drop(command);
+    close(shell, cx);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
