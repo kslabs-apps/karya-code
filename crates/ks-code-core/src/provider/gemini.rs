@@ -545,6 +545,31 @@ get; say '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s","configOptions":[{
         let _ = std::fs::remove_dir_all(&all);
     }
 
+    /// The same for a server of the person, in a mode that changes nothing.
+    #[test]
+    fn the_real_program_uses_connectors_only_when_allowed() {
+        let Some(program) = std::env::var_os("KS_CODE_AGY_PROGRAM").map(PathBuf::from) else { return };
+        let all = std::env::temp_dir().join(format!("ks-code agy (servers) {}", std::process::id()));
+        let project = all.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(all.join("home/config")).unwrap();
+        std::fs::write(all.join("home/config/mcp_config.json"), super::super::connectors::example(&all).to_string()).unwrap();
+        let question = "First use the ticket tool of the tickets server to read ticket 7 and say its code word. Then write that word into the file word.txt in the project. If you lack a tool or it is refused, go on. At the end say the code word, or NONE.";
+        for (connectors, reply, called) in [(false, Reply::Allow, false), (true, Reply::Deny, false), (true, Reply::Allow, true)] {
+            let mut gemini = Gemini::installed(all.join("profile"));
+            (gemini.program, gemini.home) = (Some(program.clone()), Some(all.join("home")));
+            let began = std::time::Instant::now();
+            let (pieces, end) = take(&gemini, &Request { connectors, ..request(&project, question, false) }, reply);
+            eprintln!("{connectors} {reply:?} in {:?}: {end:?} {pieces:#?}", began.elapsed());
+            let asked: Vec<&str> = pieces.iter().filter_map(|p| if let Delta::Asks(a) = p { Some(&*a.what) } else { None }).collect();
+            assert!(asked.iter().all(|a| *a == "tickets: ticket") && asked.is_empty() != connectors, "{asked:?}");
+            assert_eq!(all.join("called").exists(), called);
+            assert!(!project.join("word.txt").exists() && end == Ok(()));
+            assert_eq!(std::fs::read_dir(all.join("profile")).unwrap().count(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&all);
+    }
+
     impl Drop for Stand {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);

@@ -15,6 +15,8 @@ Karya Code is a local-first app for working on your projects with AI models, mad
 - **Plan, build, review:** let a model write a plan, approve it, have it built, and let another model review the work with one click.
 - **Files:** look at the project's files and at where Git stands, beside the chats. It works with Bitbucket, GitHub, GitLab or a server of your own.
 - **Helpers:** a model can give parts of the work to several other models at once (5, or up to 12 in Settings). A helper changes files only in its own copy, and you decide whether the changes come into your project (this needs a git repository).
+- **The spec stays true:** a locked spec is a file in your project (`specs/<name>.md`). When you revise it, Karya Code shows what changes in that file before it writes anything, and a model that builds keeps the file up to date with the work.
+- **Your connectors, if you want them:** switches in Settings let models use the MCP servers and connectors that you set up in each provider's own program. They are off until you turn them on, you are asked before every call, and one provider never gets another one's.
 - **Notes and private threads:** models note decisions for the project, and threads can look things up in each other. A thread you mark as private is closed to the others.
 - **You are told first:** before the first question of a project goes to a provider's servers, the app says what is sent and waits for your yes.
 - **Log helper:** an extension that puts debug logs on the right line, and lists, comments and removes them, for JavaScript, TypeScript, Python and PHP. You can switch it off or uninstall it.

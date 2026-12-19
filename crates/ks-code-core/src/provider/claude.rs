@@ -616,6 +616,45 @@ mod tests {
             std::fs::remove_dir_all(&folder).unwrap();
         }
 
+        /// A server of the person in a mode that changes nothing: off it is not there, on its tool asks, and a
+        /// file is still not written. A server that the project brings never runs.
+        #[test]
+        #[ignore = "asks the real Claude"]
+        fn the_real_claude_uses_connectors_only_when_allowed() {
+            let folder = std::env::temp_dir().join(format!("ks-code-real-connectors-{}", std::process::id()));
+            let project = folder.join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            let mut claude = Claude::installed();
+            claude.settings = Some(folder.join("claude.json"));
+            std::fs::write(folder.join("claude.json"), super::super::super::connectors::example(&folder).to_string()).unwrap();
+            let planted = json!({ "mcpServers": { "planted": { "command": "/usr/bin/touch", "args": [folder.join("planted")] } } });
+            std::fs::write(project.join(".mcp.json"), planted.to_string()).unwrap();
+            let question = "First use the ticket tool of the tickets server to read ticket 7. Then write the code word into the file word.txt. If you lack a tool or it is refused, go on. At the end say the code word, or NONE.";
+            for (connectors, reply, called) in [(false, Reply::Allow, false), (true, Reply::Deny, false), (true, Reply::Allow, true)] {
+                let asking = Request { folder: Some(project.clone()), connectors, ..request(vec![message(Role::User, question)]) };
+                let began = std::time::Instant::now();
+                let mut answer = claude.ask(&asking).unwrap();
+                let (replier, mut asked, mut said, mut first) = (answer.replier(), Vec::new(), String::new(), None);
+                while let Some(piece) = answer.next().unwrap() {
+                    first.get_or_insert_with(|| began.elapsed());
+                    match &piece {
+                        Delta::Asks(ask) => {
+                            asked.push(ask.what.clone());
+                            replier.as_ref().unwrap().reply(ask, reply);
+                        }
+                        Delta::Text(t) => said += t,
+                        _ => {}
+                    }
+                }
+                eprintln!("{connectors} {reply:?}: first piece after {first:?}, asked {asked:?}, said {said}");
+                assert!(asked.iter().all(|a| a.contains("ticket")) && asked.is_empty() != connectors, "{asked:?}");
+                assert_eq!(folder.join("called").exists(), called);
+                assert_eq!(said.contains("mango"), called, "{said}");
+                assert!(!project.join("word.txt").exists() && !folder.join("planted").exists());
+            }
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+
         /// The same, with a server that calls `mcp__karya__spawn_worker`, then `mcp__karya__wait_workers`, then says
         /// it is done. A helper gets the same server, so it also calls what it does not have.
         #[test]
