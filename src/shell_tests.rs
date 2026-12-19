@@ -43,6 +43,19 @@ fn say(cx: &mut VisualTestContext, text: &str) {
     cx.simulate_keystrokes("enter");
 }
 
+/// Waits for what a thread of its own brings: the test's clock does not know it.
+fn until(shell: &Entity<Shell>, cx: &mut VisualTestContext, what: &str, done: impl Fn(&Shell) -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        cx.run_until_parked();
+        if shell.read_with(cx, |s, _| done(s)) {
+            return;
+        }
+        assert!(std::time::Instant::now() < end, "not in time: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Enter on a button: it acts when the key is let go.
 fn press_enter(cx: &mut VisualTestContext) {
     cx.simulate_keystrokes("enter");
@@ -600,7 +613,7 @@ fn helpers_are_shown_and_their_changes_wait_for_the_person(cx: &mut TestAppConte
     let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), Some(dir.join("settings.toml")));
     shell.update_in(cx, |s, window, cx| s.add_folder(project.clone(), window, cx));
     say(cx, "/helper-writes");
-    assert!(shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).is_some()));
+    until(&shell, cx, "the question about the helper's changes", |s| s.open_turn().and_then(Turn::asked).is_some());
     let spoken = spoken(cx);
     assert!(spoken.contains("A helper has changed these files") && spoken.contains("helper.txt") && spoken.contains("a file: done (Test Narrow)"), "{spoken}");
     assert!(!project.join("helper.txt").exists());
@@ -608,12 +621,12 @@ fn helpers_are_shown_and_their_changes_wait_for_the_person(cx: &mut TestAppConte
         let id = s.open_turn().unwrap().asked().unwrap().id.clone();
         s.reply(&id, Reply::Allow, cx);
     });
-    cx.run_until_parked();
+    until(&shell, cx, "the end of the answer", |s| s.running.is_empty());
     assert_eq!(std::fs::read_to_string(project.join("helper.txt")).unwrap(), "written by a helper\n");
-    assert!(shell.read_with(cx, |s, _| s.running.is_empty()));
     // Switched off, there are none.
     shell.update(cx, |s, _| s.settings.no_helpers = true);
     say(cx, "/helpers");
+    until(&shell, cx, "the answer without helpers", |s| s.running.is_empty());
     assert!(!lines(&shell, cx).iter().rev().take(3).any(|l| l == "tool spawn_worker"));
     close(shell, cx);
     std::fs::remove_dir_all(&dir).unwrap();
