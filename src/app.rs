@@ -7,11 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui::{App, AppContext, AsyncApp, Context, GraphicalEnvironment, KeyBinding, Menu, MenuItem, OsAction, QuitMode, Render, TitlebarOptions, Window, WindowOptions, WindowingRequest, actions, div, prelude::*, px, relative, size};
 use ks_code_core::ledger::{Ledger, LedgerError, Locked};
 use ks_code_core::provider::Providers;
+use ks_utility::app_update::confirm;
 
 use crate::field;
 use crate::keys::{Keys, NoKey};
 use crate::place;
 use crate::settings::{APP_ID, APP_NAME, Settings, data_folder};
+use crate::shell::updates_view::Updater;
 use crate::shell::{self, Look, Shell};
 use crate::strings::Language;
 use crate::theme::{BODY_LINE, ui_font};
@@ -19,6 +21,8 @@ use crate::theme::{BODY_LINE, ui_font};
 actions!(app, [Quit]);
 
 pub fn run() {
+    // An update that was just installed is told that its app has started.
+    confirm::on_start();
     #[cfg(feature = "ks-selftest")]
     if let Some(code) = shell::selftest::run() {
         std::process::exit(code);
@@ -86,7 +90,10 @@ fn open(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App)
         let ledger = open_ledger(&folder, &keys, cx).await;
         cx.update(|cx| match ledger {
             Ok(ledger) => open_window(at.as_ref(), Some(folder.clone()), showing, cx, move |window, cx| {
-                Shell::new(ledger, Providers::of_this_build(), settings, Some(folder.join("settings.toml")), system, window, cx)
+                {
+                    let updater = Updater::of_this_build(&folder);
+                    Shell::new(ledger, Providers::of_this_build(), updater, settings, Some(folder.join("settings.toml")), system, window, cx)
+                }
             }),
             Err((key, reason)) => open_window(at.as_ref(), Some(folder), showing, cx, move |window, cx| Trouble::new(language, key, &reason, window, cx)),
         });
@@ -139,7 +146,11 @@ fn open_window<V: Render>(at: Option<&place::Place>, folder: Option<PathBuf>, sh
             Some(opening) => opening.await.map(|_| ()).map_err(|e| format!("{e:#}")),
             None => Err("refused, to test this".into()),
         };
-        let Err(mut reason) = opened else { return OPENED.store(true, Ordering::Relaxed) };
+        let Err(mut reason) = opened else { 
+            // Its first picture is drawn: an update that was just installed is a good one.
+            confirm::confirm_startup();
+            return OPENED.store(true, Ordering::Relaxed);
+        };
         if cfg!(windows) && cx.update(|cx| cx.graphical_environment().is_none()) {
             // A process that may not show windows, such as one started by a service, learns from
             // gpui only that it is headless. Asking for windows again gives the cause.

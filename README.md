@@ -10,7 +10,7 @@ Karya Code is a local-first app for working on your projects with AI models, mad
 
 - **Projects and threads:** open a folder as a project and keep several threads in it. Search them all, and branch a thread from any message.
 - **Claude with your own plan:** install [Claude Code](https://code.claude.com) and sign in to it yourself. Karya Code starts that program and shows its answer; it never sees your password or sign-in. In a project's folder it may read files, and changes nothing.
-- **Your threads stay on your computer**, in one local database that survives a crash. When you send a message, the thread goes to the model you chose, through that provider's own program. Karya Code makes no network connection of its own.
+- **Your threads stay on your computer**, in one local database that survives a crash. When you send a message, the thread goes to the model you chose, through that provider's own program. Karya Code itself goes online only to look for a newer version, and only when you ask or turn that on in Settings (it is off at first).
 - **English and Hindi, light and dark:** as your system, or chosen in Settings. Hindi is moved through and deleted by whole letters (akshar).
 - **Keyboard:** everything can be used without a mouse, and every control has a name for screen readers.
 

@@ -11,6 +11,7 @@ okf_version: "0.2"
 * [Encryption](encryption.md) - What is encrypted and what is not, the key, a lost key, moving a plain ledger, and the threat model.
 * [Context compiler](context.md) - From a conversation to a request within a model's budget, also after a model switch.
 * [Providers](providers.md) - Descriptions as data, the adapter interface, and the security rules a real provider has to keep.
+* [Updates](updates.md) - Looking for a newer version, what is checked before it is installed, and "Report a problem".
 * [Window](shell.md) - The gpui window, its keys, text field, settings and how it is tested without taking the screen.
 * [Self-test](self-test.md) - The built-in self-test of a DEV build, what it leaves unproven, and the proof that production has none.
 * [Building and releasing](release.md) - CI, the macOS disk image, the Windows installer, the release workflow, and what of it has never run.

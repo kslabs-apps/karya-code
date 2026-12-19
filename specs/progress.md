@@ -23,8 +23,10 @@
 - **2026-12-19, several apps on one ledger:** one owner writes, the others read along and can take over; a number checked inside every write keeps an old owner out ([ledger](ledger.md#several-apps)). The window does not use it yet.
 - **2026-12-19, the first real provider:** Claude through the person's own Claude Code program, reading only ([providers](providers.md#claude)).
 
+- **2026-12-19, updates and "Report a problem" in Settings:** [updates](updates.md). It uses ks-utility's next tag (`v0.33.0`), which is not published: until then the app builds only with `--config 'patch."https://github.com/kslabs-apps/ks-utility".ks-utility.path="../ks-utility/rust"'`, and the pin in `Cargo.toml`, `Cargo.lock` and `package.json` has to be moved when it is.
+
 **Not verified yet:** a real answer from Claude (the program on the test Mac was signed out); the real Keychain and Credential Manager, since every test uses a key store in memory; the encrypted ledger on Windows, beyond compiling. The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
 
 ## Next step
 
-Merge this work, then start a DEV build by hand once on each system, quit it and start it again, to see the real key store work. Then, before any release: the signed updater, Gemini, and building with approvals.
+Merge this work, then start a DEV build by hand once on each system, quit it and start it again, to see the real key store work. Then, before any release: Gemini, and building with approvals.

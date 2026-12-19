@@ -1,0 +1,175 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use super::*;
+
+// A key made for this test; its private half was thrown away.
+pub(crate) const KEY: &str = "MCowBQYDK2VwAyEA4JL3VXnWoyCnUCrmyfeqIR9BOJ0exVYTjXYpkddN4I8=";
+const FILE: &[u8] = b"the installer of version 2";
+const SUMS: &str = "75673e44451649de586573ac315fab06deab1f9e56104b55ca4699d248200884  ks-code-v2.0.0-macos-arm64.dmg\n75673e44451649de586573ac315fab06deab1f9e56104b55ca4699d248200884  ks-code-v2.0.0-windows-x64.msi\n";
+const SIGNATURE: &str = "icwJaR5YcXsDYuQ25DlKA+ls3QvER3t+tpSz/zMCB/O1Dz2UNiBXXeOAN//kFWvcO/nLb3CrPC6sgARiRlFsDA==";
+const BASE: &str = "https://github.com/kslabs-apps/karya-code/releases/download/v2.0.0/";
+const MAC: Option<Platform> = Some(Platform::MacosArm64);
+
+/// Answers from a list, and remembers what was asked.
+#[derive(Default)]
+pub(crate) struct Answers {
+    pub bodies: Mutex<HashMap<String, Vec<u8>>>,
+    pub asked: Mutex<Vec<String>>,
+}
+
+impl Answers {
+    pub fn put(&self, url: &str, body: impl Into<Vec<u8>>) {
+        self.bodies.lock().unwrap().insert(url.into(), body.into());
+    }
+
+    pub fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+}
+
+impl Net for Answers {
+    fn get(&self, url: &str, _: &[(&str, String)], max: usize) -> io::Result<Vec<u8>> {
+        self.asked.lock().unwrap().push(url.into());
+        let body = self.bodies.lock().unwrap().get(url).cloned().ok_or_else(|| io::Error::other("no answer"))?;
+        assert!(body.len() <= max);
+        Ok(body)
+    }
+
+    fn download(&self, url: &str, to: &Path, progress: &Progress) -> io::Result<()> {
+        let body = self.get(url, &[], usize::MAX)?;
+        progress.percent.store(100, Ordering::Relaxed);
+        std::fs::write(to, body)
+    }
+}
+
+/// Version 2.0.0 as the KS Labs site and its release show it.
+pub(crate) fn release_two() -> Answers {
+    let net = Answers::default();
+    let file = |asset: &str| format!(r#"{{"version":"2.0.0","tag":"v2.0.0","asset":"{asset}","sha256":"{}"}}"#, &SUMS[..64]);
+    let (mac, windows) = ("ks-code-v2.0.0-macos-arm64.dmg", "ks-code-v2.0.0-windows-x64.msi");
+    let app = format!(r#"{{"app":{{"macos":{},"windows":{}}},"summary":["Gemini","Faster start"]}}"#, file(mac), file(windows));
+    net.put(MANIFEST_URL, format!(r#"{{"schema":1,"generated":"2026-12-21T09:00:00Z","apps":{{"karya-code":{app}}}}}"#));
+    net.put(&format!("{BASE}SHA256SUMS"), SUMS);
+    net.put(&format!("{BASE}SHA256SUMS.sig"), SIGNATURE);
+    net.put(&format!("{BASE}{mac}"), FILE);
+    net.put(&format!("{BASE}{windows}"), FILE);
+    net
+}
+
+fn at(hours: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + hours * 3600)
+}
+
+fn learned(net: &Answers, version: &str, asked: bool, hours: u64) -> (Memory, Answer) {
+    let mut m = Memory { automatic: true, ..Memory::default() };
+    let l = check(net, version, MAC, asked, at(hours));
+    let answer = l.answer;
+    m.learn(l);
+    (m, answer)
+}
+
+#[test]
+fn nothing_is_due_with_the_switch_off_or_in_a_dev_build() {
+    let off = Memory::default();
+    assert!(!off.automatic && !off.is_due("1.0.0", at(0)));
+    let on = Memory { automatic: true, ..Memory::default() };
+    assert!(on.is_due("1.0.0", at(0)) && !on.is_due("0.0.0", at(0)) && !on.is_due("1.0.0-dev+1", at(0)));
+}
+
+#[test]
+fn an_answer_counts_for_three_days_and_a_failure_for_one() {
+    let (m, answer) = learned(&release_two(), "1.0.0", false, 0);
+    assert_eq!(answer, Answer::Available);
+    assert!(!m.is_due("1.0.0", at(71)) && m.is_due("1.0.0", at(73)));
+    let nobody = Answers::default();
+    let (m, answer) = learned(&nobody, "1.0.0", false, 0);
+    assert_eq!((answer, nobody.asked()), (Answer::CouldNotCheck, vec![MANIFEST_URL.to_owned()]), "no second request by itself");
+    assert!(!m.is_due("1.0.0", at(23)) && m.is_due("1.0.0", at(25)));
+}
+
+#[test]
+fn an_update_is_known_until_it_runs_and_a_failed_check_forgets_nothing() {
+    let (mut m, _) = learned(&release_two(), "1.0.0", false, 0);
+    assert_eq!(m.known("1.0.0").unwrap().summary, ["Gemini", "Faster start"]);
+    m.learn(check(&Answers::default(), "1.0.0", MAC, false, at(80)));
+    assert!(m.known("1.0.0").is_some() && m.known("2.0.0").is_none() && m.known("0.0.0").is_none());
+    assert_eq!(learned(&release_two(), "2.0.0", true, 0).1, Answer::UpToDate);
+    // Changed by hand: never a part of an address.
+    let m: Memory = toml::from_str("[found]\nversion = \"9.0.0\"\ntag = \"../x\"\nasset = \"a.dmg\"").unwrap();
+    assert!(m.known("1.0.0").is_none());
+}
+
+#[test]
+fn a_person_who_asks_gets_githubs_list_when_the_site_has_no_answer() {
+    let (net, list) = (Answers::default(), repo().releases_api_url());
+    let asset = "ks-code-v2.0.0-macos-arm64.dmg";
+    let body = format!(r#"[{{"tag_name":"v2.0.0","assets":[{{"name":"{asset}","size":26,"browser_download_url":"{BASE}{asset}","digest":"sha256:{}"}}]}}]"#, &SUMS[..64]);
+    net.put(&list, body);
+    let (m, answer) = learned(&net, "1.0.0", true, 0);
+    assert_eq!((answer, net.asked()), (Answer::Available, vec![MANIFEST_URL.to_owned(), list]));
+    assert_eq!(m.known("1.0.0").unwrap().asset, asset);
+    assert_eq!(m.known("1.0.0").unwrap().notes_url(), "https://github.com/kslabs-apps/karya-code/releases/tag/v2.0.0");
+    assert_eq!(learned(&net, "2.0.0", true, 0).1, Answer::UpToDate);
+    assert_eq!(learned(&Answers::default(), "1.0.0", true, 0).1, Answer::CouldNotCheck);
+}
+
+#[test]
+fn only_the_file_of_a_signed_list_stays() {
+    let dir = std::env::temp_dir().join(format!("ks-code-updates-{}", std::process::id()));
+    let found = learned(&release_two(), "1.0.0", true, 0).0.found.unwrap();
+    let get = |net: &Answers, progress: &Progress| download(net, &found, &dir, &[KEY.to_owned()], progress);
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+
+    let update = get(&release_two(), &Progress::default()).unwrap();
+    assert_eq!(std::fs::read(&update.file).unwrap(), FILE);
+    // The suite's own keys did not sign it.
+    assert_eq!(download(&release_two(), &found, &dir, &trust().public_keys, &Progress::default()).unwrap_err(), Trouble::NotVerified);
+    assert_eq!(files(), 0, "the old one is gone and no new one was fetched");
+
+    let net = release_two();
+    net.put(&format!("{BASE}ks-code-v2.0.0-macos-arm64.dmg"), "something else");
+    assert_eq!((get(&net, &Progress::default()).unwrap_err(), files()), (Trouble::Damaged, 0));
+    net.put(&format!("{BASE}SHA256SUMS"), SUMS.replace('7', "8"));
+    assert_eq!(get(&net, &Progress::default()).unwrap_err(), Trouble::NotVerified);
+    assert!(matches!(get(&Answers::default(), &Progress::default()), Err(Trouble::Download(_))));
+
+    let stopped = Progress::default();
+    stopped.stop();
+    assert_eq!((get(&release_two(), &stopped).unwrap_err(), files()), (Trouble::Stopped, 0));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_size_is_the_one_of_the_last_answer() {
+    assert_eq!(content_length("HTTP/2 302\r\ncontent-length: 0\r\n\r\nHTTP/2 200\r\nContent-Length: 1234\r\n\r\n"), Some(1234));
+    assert_eq!(content_length("HTTP/2 302\r\ncontent-length: 0\r\n\r\n"), None);
+}
+
+/// Nothing is asked: a refused address ends before any connection.
+#[test]
+fn curl_is_there_and_takes_https_only() {
+    let refused = Curl.get("http://127.0.0.1:9/", &[], 10).unwrap_err().to_string();
+    assert!(refused.contains("rotocol"), "{refused}");
+}
+
+/// The real network, by hand: `cargo test -- --ignored the_real`.
+#[test]
+#[ignore = "asks github.com and the KS Labs site"]
+fn the_real_network_answers() {
+    let dir = std::env::temp_dir().join(format!("ks-code-net-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = "https://github.com/kslabs-apps/jaiplayer/releases/latest/download/";
+    let sums = Curl.get(&format!("{base}SHA256SUMS"), &[], MAX_SUMS_BYTES).unwrap();
+    let signature = String::from_utf8(Curl.get(&format!("{base}SHA256SUMS.sig"), &[], MAX_SUMS_BYTES).unwrap()).unwrap();
+    let keys = trust().public_keys;
+    assert_eq!(signature::check(&sums, &signature, &keys.iter().map(String::as_str).collect::<Vec<_>>()), Check::Valid);
+    // A small page of ours stands for the installer.
+    let (file, progress) = (dir.join("page.html"), Progress::default());
+    Curl.download("https://kslabs-apps.github.io/", &file, &progress).unwrap();
+    assert!(std::fs::read_to_string(&file).unwrap().contains("KS Labs"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the headers are gone");
+    assert!(Curl.get(&format!("{base}SHA256SUMS"), &[], 10).is_err());
+    assert!(Curl.get(&format!("{base}nothing-here"), &[], 10).unwrap_err().to_string().contains("404"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

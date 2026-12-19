@@ -86,5 +86,9 @@
   "menu.find": "Search threads",
   "menu.next_thread": "Next thread",
   "menu.previous_thread": "Previous thread",
-  "menu.stop": "Stop the answer"
+  "menu.stop": "Stop the answer",
+  "update.dev_build": "Checked just now: DEV builds don't look for production versions. Install the next DEV build by hand.",
+  "problem_report.title": "Report a problem",
+  "problem_report.text": "Opens a form on GitHub in your browser, with the version and your system filled in. You see everything before you send it. Nothing from your threads is in it.",
+  "problem_report.button": "Open the form"
 }

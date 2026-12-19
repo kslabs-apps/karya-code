@@ -1,0 +1,361 @@
+//! The window's part of [updates](crate::updates): the section in Settings and the pop-up.
+
+use gpui::Toggled;
+
+use super::*;
+use crate::updates::{self, Answer, Net, Progress, Trouble};
+use ks_utility::app_update::install::Trust;
+use ks_utility::app_update::{Platform, remove_installed_downloads};
+
+/// What the updater works with. Tests have their own network, version and keys.
+#[derive(Clone)]
+pub struct Updater {
+    pub net: Arc<dyn Net>,
+    /// The version that counts; `0.0.0` never updates.
+    pub version: &'static str,
+    pub platform: Option<Platform>,
+    pub trust: Trust,
+    /// The folder of the downloaded installer, emptied before each.
+    pub folder: PathBuf,
+}
+
+impl Updater {
+    pub fn of_this_build(data: &std::path::Path) -> Updater {
+        // A DEV image gets a release's version while it is being made; it is still no production app.
+        let version = if cfg!(feature = "dev") { "0.0.0" } else { updates::VERSION };
+        Updater { net: Arc::new(updates::Curl), version, platform: Platform::current(), trust: updates::trust(), folder: data.join("updates") }
+    }
+}
+
+/// What the updater is doing, or how the last thing ended.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum Step {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    CouldNotCheck,
+    DevBuild,
+    Downloading,
+    Handed(&'static str),
+    Failed(Trouble),
+}
+
+pub(super) struct Updating {
+    updater: Updater,
+    pub(super) step: Step,
+    pub(super) popup: bool,
+    rolled_back: Option<String>,
+    progress: Arc<Progress>,
+    /// "Not now", "Release notes" and "Install": Tab stays among them.
+    buttons: [FocusHandle; 3],
+    work: Option<Task<()>>,
+    ticks: Option<Task<()>>,
+}
+
+impl Updating {
+    pub(super) fn new(updater: Updater, cx: &mut Context<Shell>) -> Updating {
+        let buttons = std::array::from_fn(|_| cx.focus_handle());
+        Updating { updater, step: Step::Idle, popup: false, rolled_back: None, progress: Arc::default(), buttons, work: None, ticks: None }
+    }
+}
+
+impl Shell {
+    fn version(&self) -> &'static str {
+        self.updating.updater.version
+    }
+
+    /// The app was opened: one check if it is due, and an update that was put off until now.
+    pub(super) fn updates_at_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        remove_installed_downloads(&self.updating.updater.folder, self.version());
+        if updates::is_dev_build(self.version()) {
+            return;
+        }
+        self.updating.rolled_back = updates::rolled_back();
+        if self.settings.updates.show_at_start && self.settings.updates.known(self.version()).is_some() {
+            self.show_update(window, cx);
+        } else if self.settings.updates.is_due(self.version(), SystemTime::now()) {
+            self.look_for_updates(false, window, cx);
+        }
+    }
+
+    /// The pop-up, unless an answer is being written: then at the next start.
+    fn show_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let busy = !self.running.is_empty();
+        if self.settings.updates.show_at_start != busy {
+            self.settings.updates.show_at_start = busy;
+            self.save_settings();
+        }
+        if !busy {
+            self.open_update(window, cx);
+        }
+    }
+
+    fn open_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popup.is_some() {
+            self.close_popup(window, cx);
+        }
+        if self.updating.step != Step::Downloading {
+            self.updating.step = Step::Idle;
+        }
+        self.updating.popup = true;
+        // Not "Install": Enter for something else must not start it.
+        window.focus(&self.updating.buttons[0], cx);
+        cx.notify();
+    }
+
+    /// `asked`: by the person, with "Check for updates".
+    pub(super) fn look_for_updates(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if updates::is_dev_build(self.version()) {
+            self.updating.step = Step::DevBuild;
+            return cx.notify();
+        }
+        if self.updating.work.is_some() {
+            return;
+        }
+        if asked {
+            self.updating.step = Step::Checking;
+        }
+        let u = self.updating.updater.clone();
+        let check = cx.background_executor().spawn(async move { updates::check(&*u.net, u.version, u.platform, asked, SystemTime::now()) });
+        self.updating.work = Some(cx.spawn_in(window, async move |this, cx| {
+            let learned = check.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.updating.work = None;
+                let answer = learned.answer;
+                this.settings.updates.learn(learned);
+                this.save_settings();
+                if asked {
+                    this.updating.step = match answer {
+                        Answer::Available => Step::Idle,
+                        Answer::UpToDate => Step::UpToDate,
+                        Answer::CouldNotCheck => Step::CouldNotCheck,
+                    };
+                }
+                match answer {
+                    Answer::Available if asked => this.open_update(window, cx),
+                    Answer::Available => this.show_update(window, cx),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Closes the pop-up; a download in progress ends.
+    pub(super) fn not_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.updating.step, Step::Handed(_)) {
+            return;
+        }
+        self.updating.progress.stop();
+        self.updating.popup = false;
+        self.updating.step = Step::Idle;
+        if self.settings.updates.show_at_start {
+            self.settings.updates.show_at_start = false;
+            self.save_settings();
+        }
+        self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A download that was stopped may still be ending; it finds out within a moment.
+        if self.updating.step == Step::Downloading || matches!(self.updating.step, Step::Handed(_)) {
+            return;
+        }
+        let Some(found) = self.settings.updates.known(self.version()).cloned() else { return };
+        let (u, progress) = (self.updating.updater.clone(), Arc::new(Progress::default()));
+        self.updating.progress = progress.clone();
+        self.updating.step = Step::Downloading;
+        let now = progress.clone();
+        let work = cx.background_executor().spawn(async move {
+            let update = updates::download(&*u.net, &found, &u.folder, &u.trust.public_keys, &progress)?;
+            updates::install(&update, &u.trust)
+        });
+        // The number moves while it runs.
+        self.updating.ticks = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let going_on = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.updating.step == Step::Downloading
+                });
+                if !matches!(going_on, Ok(true)) {
+                    return;
+                }
+            }
+        }));
+        self.updating.work = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let quit_after = this.update(cx, |this, cx| {
+                if now.is_stopped() && result.is_err() {
+                    return None;
+                }
+                this.updating.work = None;
+                cx.notify();
+                match result {
+                    Ok(handed) => {
+                        this.updating.popup = true;
+                        this.updating.step = Step::Handed(handed.said);
+                        // The answers end and the thread is kept before the app is replaced.
+                        this.end();
+                        Some(handed.quit_after)
+                    }
+                    Err(why) => {
+                        this.updating.step = Step::Failed(why);
+                        None
+                    }
+                }
+            });
+            if let Ok(Some(wait)) = quit_after {
+                cx.background_executor().timer(wait).await;
+                let _ = cx.update(|_, cx| cx.quit());
+            }
+        }));
+        cx.notify();
+    }
+
+    /// Tab in the pop-up.
+    pub(super) fn step_update_focus(&mut self, by: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let buttons = &self.updating.buttons;
+        let at = buttons.iter().position(|b| b.is_focused(window)).map_or(0, |at| (at + by) % buttons.len());
+        window.focus(&buttons[at], cx);
+        cx.notify();
+    }
+
+    /// What the updater has to say now, for Settings and for the pop-up.
+    pub(super) fn update_status(&self, l: Language) -> Option<SharedString> {
+        let news = self.settings.updates.known(self.version());
+        Some(match &self.updating.step {
+            Step::Idle => l.with("common.appUpdate.availableShort", "version", &news?.version),
+            Step::Checking => l.t("common.appUpdate.checking"),
+            Step::UpToDate => l.t("common.appUpdate.upToDateShort"),
+            Step::CouldNotCheck => l.t("common.appUpdate.couldNotCheck"),
+            Step::DevBuild => l.t("update.dev_build"),
+            Step::Downloading => l.with("common.appUpdate.progress", "percent", &self.updating.progress.percent().to_string()),
+            Step::Handed(said) => l.with(said, "app", APP_NAME),
+            Step::Failed(Trouble::Stopped) => return None,
+            Step::Failed(Trouble::Download(detail)) => l.with("common.appUpdate.downloadFailed", "detail", detail),
+            Step::Failed(Trouble::Damaged) => l.t("common.appUpdate.damaged"),
+            Step::Failed(Trouble::NotVerified) => l.t("common.appUpdate.refused"),
+            Step::Failed(Trouble::Open(detail)) => l.with("common.appUpdate.openFailed", "detail", detail),
+        })
+    }
+
+    pub(super) fn updates_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let automatic = self.settings.updates.automatic;
+        let label = l.t("common.appUpdate.auto");
+        let switch = div()
+            .id("updates-automatic")
+            .role(Role::Switch)
+            .aria_label(label.clone())
+            .aria_toggled(Toggled::from(automatic))
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .w(px(44.))
+            .h(px(26.))
+            .p(px(2.))
+            .flex()
+            .when(automatic, |d| d.justify_end().bg(c.accent))
+            .when(!automatic, |d| d.bg(c.raised))
+            .rounded_full()
+            .border_2()
+            .border_color(c.border)
+            .focus_visible(|s| s.border_color(c.text))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings.updates.automatic = !this.settings.updates.automatic;
+                this.settings.updates.show_at_start &= this.settings.updates.automatic;
+                this.save_settings();
+                cx.notify();
+            }))
+            .child(div().size(px(18.)).rounded_full().bg(if automatic { c.on_accent } else { c.subtle }));
+        let check = button("updates-check", l.t("common.appUpdate.checkButton"), c)
+            .border_color(c.border)
+            .on_click(cx.listener(|this, _, window, cx| this.look_for_updates(true, window, cx)));
+        let show = self.settings.updates.known(self.version()).is_some();
+        let status = self.update_status(l).map(|said| div().id("updates-status").role(Role::Status).aria_label(said.clone()).flex_1().min_w_0().child(said));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_6()
+            .child(heading("updates-title", l.t("common.appUpdate.title")))
+            .child(div().text_color(c.subtle).child(text!(l.with("common.appUpdate.version", "version", updates::VERSION))))
+            .child(div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(label)).child(switch))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("common.appUpdate.autoHint"))))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(check)
+                    .when(show, |d| d.child(button("updates-show", l.t("common.appUpdate.install"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.open_update(window, cx)))))
+                    .children(status),
+            )
+            .children(self.updating.rolled_back.as_ref().map(|version| {
+                let said = l.with("common.appUpdate.rolledBack", "version", version);
+                div().flex().items_center().gap_3().child(div().id("updates-rolled-back").role(Role::Alert).aria_label(said.clone()).flex_1().min_w_0().child(said)).child(
+                    button("updates-rolled-back-ok", l.t("common.appUpdate.dismiss"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
+                        ks_utility::app_update::confirm::clear_failed_update(crate::settings::APP_ID);
+                        this.updating.rolled_back = None;
+                        cx.notify();
+                    })),
+                )
+            }))
+    }
+
+    pub(super) fn update_popup(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.updating.popup {
+            return None;
+        }
+        let found = self.settings.updates.known(self.version())?;
+        let title = l.with("common.appUpdate.popupTitle", "version", &found.version);
+        let step = &self.updating.step;
+        let status = if *step == Step::Idle { None } else { self.update_status(l) };
+        let notes = found.notes_url();
+        let [not_now, release_notes, install] = &self.updating.buttons;
+        let handed = matches!(step, Step::Handed(_));
+        let body = div()
+            .id("update-popup")
+            .role(Role::Dialog)
+            .aria_label(title.clone())
+            .occlude()
+            .w_full()
+            .max_w(px(480.))
+            .max_h_full()
+            .overflow_y_scroll()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(c.border)
+            .bg(c.surface)
+            .shadow_md()
+            .child(heading("update-title", title))
+            .when(!found.summary.is_empty(), |d| {
+                d.child(div().text_color(c.subtle).child(text!(l.t("common.appUpdate.whatsNew"))))
+                    .children(found.summary.iter().enumerate().map(|(n, line)| div().flex().gap_2().child("\u{2022}").child(div().flex_1().min_w_0().child(text!(id = ("update-news", n), line.clone())))))
+            })
+            .children(status.map(|said| div().id("update-status").role(Role::Status).aria_label(said.clone()).child(said)))
+            .when(!handed, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_2()
+                        .child(button("update-not-now", l.t("common.appUpdate.notNow"), c).track_focus(not_now).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.not_now(window, cx))))
+                        .child(button("update-notes", l.t("common.appUpdate.releaseNotes"), c).track_focus(release_notes).border_color(c.border).on_click(move |_, _, cx| cx.open_url(&notes)))
+                        .child(primary("update-install", l.t("common.appUpdate.install"), c).track_focus(install).on_click(cx.listener(|this, _, window, cx| this.install_update(window, cx)))),
+                )
+            });
+        // Everything behind it waits.
+        Some(div().id("update-shade").absolute().inset_0().occlude().flex().items_center().justify_center().p_6().bg(gpui::black().opacity(0.45)).child(body).into_any_element())
+    }
+}

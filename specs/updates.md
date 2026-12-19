@@ -1,0 +1,22 @@
+---
+type: Specification
+title: Updates
+description: Looking for a newer version, what is checked before it is installed, and "Report a problem".
+tags: [updates, privacy, security, settings]
+---
+
+# Updates
+
+ks-utility's rules for every app ([app update](https://github.com/kslabs-apps/ks-utility/blob/main/specs/app-update.md), D67). This page says only what is this app's own. Code: `src/updates.rs` (no window) and `src/updates_view.rs` (Settings and the pop-up).
+
+- **Off at first.** With the switch off the app asks nobody until "Check for updates" is pressed. With it on it asks once when it is opened, if the last answer is 3 days old and the last attempt 1 day.
+- **Asked:** `updates.json` on the KS Labs site, under the key `karya-code`. After a check by hand that gets no answer there, GitHub's release list. The headers are `Accept` and `User-Agent: karya-code`, nothing about the person.
+- **The network is the system's `curl`**, started by its full path without its settings file: HTTPS only, also after a redirect, with a limit for every size. "Not now" ends it at once.
+- **Before an installer is opened:** the list of checksums has to be signed by the suite's key, and the file has to match it. Otherwise it is deleted and the app says so. ks-utility then checks the app inside the disk image and replaces the running one; on Windows the installer opens and the app quits.
+- **The pop-up** takes the focus to "Not now", so Enter meant for something else installs nothing. It does not come while an answer is being written, but at the next start.
+- **A DEV build** and one from source look for nothing and say so.
+- Choices and the last answer are in `settings.toml`; a changed file cannot lead to another address.
+
+**Report a problem** opens GitHub's form for a new issue in the browser, with only the version and the system in it.
+
+Tested without a network, with a key made for the tests, and once by hand against the real site (`cargo test --lib -- --ignored the_real`): a signed list of a released KS Labs app, and a page saved as a file. **Not tested:** a whole update, which needs two releases.

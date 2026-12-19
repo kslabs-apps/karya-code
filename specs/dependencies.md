@@ -15,11 +15,14 @@ A dependency needs the owner's approval. Standard library and our own code come 
 | `rusqlite` with SQLite compiled in | the ledger and its full-text search, the same version on both systems |
 | `chacha20poly1305` (MIT or Apache-2.0) | XChaCha20-Poly1305 for the [saved conversations](encryption.md); pure Rust, no OpenSSL. Without its default features: `alloc`, `getrandom`, `zeroize` |
 | `zeroize` (MIT or Apache-2.0) | wipes the key from memory |
+| `serde_json` | the language files, and what a provider's own program says |
 | `serde`, `toml` | settings and provider descriptions |
 | `unicode-segmentation` | akshar boundaries |
-| `ks-utility` (first-party, pinned to a tag) | atomic file writing, theme choice, self-test; in `package.json` the same tag gives the suite's check tools, which are never shipped |
+| `ks-utility` (first-party, pinned to a tag) | atomic file writing, theme choice, self-test, shared texts and [updates](updates.md). Its feature `signed-update` brings `ed25519-dalek` 2.2.0 (BSD-3-Clause), verification only; in `package.json` the same tag gives the suite's check tools, which are never shipped |
 
 **The key store needs no crate.** gpui's own safe credential functions write to the macOS Keychain and to the Windows Credential Manager, which Windows protects with DPAPI. Looked at and not taken: `windows-dpapi` 0.2.0 (a direct DPAPI call, but one author and the old `winapi` 0.3) and `keyring` (the same Credential Manager, with more crates).
+
+**No HTTP crate.** Update checks use the `curl` that is part of macOS and of Windows 10 1803 and later: the system's certificates and proxy settings, nothing more to ship or to keep up to date.
 
 **What the encryption added,** 2026-12-17. New in `Cargo.lock`, four: `chacha20poly1305` 0.11.0, `aead` 0.6.1, `poly1305` 0.9.1, `universal-hash` 0.6.1. Already in the lock file for tests, builds or other systems, and now also in the app, twelve: `zeroize`, `chacha20`, `cipher`, `cpufeatures`, `crypto-common`, `hybrid-array`, `typenum`, `inout`, `block-buffer`, `ctutils`, `cmov`, `rand_core`.
 

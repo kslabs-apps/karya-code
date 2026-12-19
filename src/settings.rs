@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::place::Place;
 use crate::strings::LanguageChoice;
+use crate::updates::Memory;
 
 /// The DEV variant has its own name and folder, so it never touches the threads of the released app.
 pub const APP_ID: &str = if cfg!(feature = "dev") { "com.ks.code.dev" } else { "com.ks.code" };
@@ -27,6 +28,7 @@ struct File {
     model: Option<ModelRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<Place>,
+    updates: Memory,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -36,6 +38,7 @@ pub struct Settings {
     pub thread: Option<String>,
     pub model: Option<ModelRef>,
     pub window: Option<Place>,
+    pub updates: Memory,
 }
 
 impl Settings {
@@ -50,6 +53,7 @@ impl Settings {
                 thread: f.thread,
                 model: f.model,
                 window: f.window,
+                updates: f.updates,
             },
             Err(_) => {
                 let _ = std::fs::rename(path, path.with_file_name("settings-unreadable.toml"));
@@ -65,6 +69,7 @@ impl Settings {
             thread: self.thread.clone(),
             model: self.model.clone(),
             window: self.window.clone(),
+            updates: self.updates.clone(),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         write_atomic(path, text.as_bytes())
@@ -111,6 +116,7 @@ mod tests {
             thread: Some("t".into()),
             model: Some(ModelRef::new("a", "b")),
             window: Some(Place { display: Some("d".into()), x: 1.5, y: -20.0, width: 900.0, height: 600.0, shape: Shape::Maximized }),
+            updates: toml::from_str("automatic = true\nlast_success = 5").unwrap(),
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);

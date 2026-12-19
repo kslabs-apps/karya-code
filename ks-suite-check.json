@@ -1,5 +1,4 @@
 {
-  "no-updater": "no version is released yet, so there is nothing to update from: ks-utility's signed updater comes before the first release (specs/progress.md)",
   "issue-prefix": "CD",
   "no-ffmpeg": true
 }

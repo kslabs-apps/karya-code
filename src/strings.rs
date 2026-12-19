@@ -1,10 +1,11 @@
-//! Every text of the app, in English and Hindi (`lang/*.json`, compiled in), and which of the two a
+//! Every text of the app, in English and Hindi (`lang/*.json` and ks-utility's shared texts, compiled in), and which of the two a
 //! person gets.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use gpui::SharedString;
+use ks_utility::lang::{COMMON_EN, COMMON_HI};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Language {
@@ -45,14 +46,25 @@ impl LanguageChoice {
 
 type Table = HashMap<String, SharedString>;
 
+fn own(language: Language) -> &'static str {
+    match language {
+        Language::English => include_str!("../lang/en.json"),
+        Language::Hindi => include_str!("../lang/hi.json"),
+    }
+}
+
 fn table(language: Language) -> &'static Table {
     static ENGLISH: OnceLock<Table> = OnceLock::new();
     static HINDI: OnceLock<Table> = OnceLock::new();
-    let (cell, source) = match language {
-        Language::English => (&ENGLISH, include_str!("../lang/en.json")),
-        Language::Hindi => (&HINDI, include_str!("../lang/hi.json")),
+    let (cell, shared) = match language {
+        Language::English => (&ENGLISH, COMMON_EN),
+        Language::Hindi => (&HINDI, COMMON_HI),
     };
-    cell.get_or_init(|| parse(source).expect("the language files are checked by a test"))
+    cell.get_or_init(|| {
+        let mut table = parse(shared).expect("ks-utility checks its texts");
+        table.extend(parse(own(language)).expect("the language files are checked by a test"));
+        table
+    })
 }
 
 impl Language {
@@ -98,58 +110,10 @@ fn from_system_answer(answer: &str) -> Language {
     if code.split('-').next().is_some_and(|l| l.eq_ignore_ascii_case("hi")) { Language::Hindi } else { Language::English }
 }
 
-/// Reads a language file: one JSON object of texts, nothing nested.
+/// Reads a language file: one JSON object. Forms for numbers, which are objects, are not used here.
 fn parse(json: &str) -> Result<Table, String> {
-    let mut chars = json.chars().peekable();
-    let mut table = Table::new();
-    expect(&mut chars, '{')?;
-    loop {
-        let key = string(&mut chars)?;
-        expect(&mut chars, ':')?;
-        let text = string(&mut chars)?;
-        if table.insert(key.clone(), text.into()).is_some() {
-            return Err(format!("{key} is there twice"));
-        }
-        space(&mut chars);
-        match chars.next() {
-            Some(',') => {}
-            Some('}') => break,
-            other => return Err(format!("{other:?} after {key}")),
-        }
-    }
-    space(&mut chars);
-    if chars.next().is_some() { Err("text after the end".into()) } else { Ok(table) }
-}
-
-type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
-
-fn space(chars: &mut Chars<'_>) {
-    while chars.next_if(|c| matches!(c, ' ' | '\t' | '\r' | '\n')).is_some() {}
-}
-
-fn expect(chars: &mut Chars<'_>, wanted: char) -> Result<(), String> {
-    space(chars);
-    match chars.next() {
-        Some(c) if c == wanted => Ok(()),
-        other => Err(format!("{other:?} where {wanted:?} belongs")),
-    }
-}
-
-fn string(chars: &mut Chars<'_>) -> Result<String, String> {
-    expect(chars, '"')?;
-    let mut out = String::new();
-    loop {
-        match chars.next().ok_or("the file ends in a text")? {
-            '"' => return Ok(out),
-            '\\' => match chars.next() {
-                Some('n') => out.push('\n'),
-                Some(c @ ('"' | '\\' | '/')) => out.push(c),
-                other => return Err(format!("the escape {other:?} is not used in these files")),
-            },
-            c if c.is_control() => return Err("a control character".into()),
-            c => out.push(c),
-        }
-    }
+    let all: HashMap<String, serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    Ok(all.into_iter().filter_map(|(key, text)| Some((key, text.as_str()?.to_owned().into()))).collect())
 }
 
 #[cfg(test)]
@@ -183,7 +147,7 @@ mod tests {
         }
         let quoted: BTreeSet<&str> = source.split('"').collect();
         let begins = ["problem.", "tool.", "turn.", "settings.language.", "settings.theme."];
-        for key in table(Language::English).keys() {
+        for key in parse(own(Language::English)).unwrap().keys() {
             let part = key.strip_suffix(".title").or_else(|| key.strip_suffix(".text")).unwrap_or(key);
             assert!(quoted.contains(key.as_str()) || (part.starts_with("error.") && quoted.contains(part)) || begins.iter().any(|b| key.starts_with(b) && source.contains(&format!("\"{b}{{"))), "{key} is not used");
         }
@@ -196,10 +160,13 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_language_file_is_an_error() {
-        assert_eq!(parse("{\"a\": \"b \\\"c\\\" \\n\"}").unwrap()["a"], "b \"c\" \n");
-        for bad in ["", "{", "{}", "{\"a\": 1}", "{\"a\": \"b\",}", "{\"a\": \"b\"} x", "{\"a\": \"b\", \"a\": \"c\"}", "{\"a\": \"\\q\"}", "{\"a\": {}}"] {
-            assert!(parse(bad).is_err(), "{bad}");
+    fn only_plain_texts_are_taken_and_a_broken_file_is_an_error() {
+        let t = parse("{\"a\": \"b\", \"n\": {\"one\": \"x\"}}").unwrap();
+        assert_eq!((t["a"].as_ref(), t.len()), ("b", 1));
+        assert!(parse("{\"a\": \"b\",}").is_err());
+        // Every text of the app's own files is a plain one.
+        for l in [Language::English, Language::Hindi] {
+            assert!(serde_json::from_str::<HashMap<String, String>>(own(l)).is_ok());
         }
     }
 

@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FollowMode, Global, KeyBinding, ListAlignment, ListState, MouseButton, PathPromptOptions,
@@ -14,6 +16,7 @@ use ks_code_core::provider::{Delta, ProviderError, Providers, Stopper};
 use ks_code_core::turn::{Next, Turn};
 use ks_utility::theme::ThemeMode;
 
+use self::updates_view::{Updater, Updating};
 use crate::app::set_menus;
 use crate::field::{Field, FieldEvent};
 use crate::place;
@@ -99,6 +102,7 @@ pub struct Shell {
     search: Entity<Field>,
     hits: Option<Vec<Hit>>,
     settings_shown: bool,
+    updating: Updating,
     popup: Option<(Popup, usize)>,
     popup_focus: FocusHandle,
     /// Where the focus goes when the popup closes.
@@ -110,7 +114,8 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new(ledger: Ledger, providers: Providers, settings: Settings, settings_path: Option<PathBuf>, system: Language, window: &mut Window, cx: &mut Context<Self>) -> Shell {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(ledger: Ledger, providers: Providers, updater: Updater, settings: Settings, settings_path: Option<PathBuf>, system: Language, window: &mut Window, cx: &mut Context<Self>) -> Shell {
         // The fields read the look when they are drawn, so it is there before them.
         cx.set_global(Look::new(settings.language.language(system), false));
         let composer = cx.new(|cx| Field::new("composer", 10, cx));
@@ -159,6 +164,7 @@ impl Shell {
             search,
             hits: None,
             settings_shown: false,
+            updating: Updating::new(updater, cx),
             popup: None,
             popup_focus: cx.focus_handle(),
             before_popup: None,
@@ -173,6 +179,7 @@ impl Shell {
             shell.show(&ThreadId(thread), window, cx);
         }
         shell.focus_main(window, cx);
+        shell.updates_at_start(window, cx);
         if shell.ledger.plain_left() {
             shell.error = Some(shell.language().t("error.plain_left"));
         }
@@ -550,7 +557,9 @@ impl Shell {
 
     /// Escape: closes the topmost thing, or stops the answer.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.popup.is_some() {
+        if self.updating.popup {
+            self.not_now(window, cx);
+        } else if self.popup.is_some() {
             self.close_popup(window, cx);
         } else if self.error.take().is_some() {
             cx.notify();
@@ -794,15 +803,32 @@ impl Shell {
         };
         let language = self.drop_down(Popup::Language, l.t(&format!("settings.language.{}", self.settings.language.word())), cx);
         let theme = self.drop_down(Popup::Theme, theme_name(l, self.settings.theme), cx);
-        div().flex().flex_col().size_full().items_center().p_6().child(
+        div().id("settings-page").overflow_y_scroll().flex().flex_col().size_full().items_center().p_6().child(
             div()
+                .flex_none()
                 .w_full()
                 .max_w(px(560.))
                 .child(heading("settings-title", l.t("settings.title")))
                 .child(setting("settings.language", language))
                 .child(setting("settings.theme", theme))
+                .child(self.updates_section(l, c, cx))
+                .child(self.problem_section(l, c))
                 .child(div().flex().pt_4().child(button("back", l.t("settings.back"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))))),
         )
+    }
+
+    /// Opens GitHub's form with the version and the system filled in. The person reads it and sends it;
+    /// nothing of a thread is in it.
+    fn problem_section(&self, l: Language, c: Colors) -> Div {
+        let url = problem_url(crate::updates::VERSION);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_6()
+            .child(heading("problem-title", l.t("problem_report.title")))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("problem_report.text"))))
+            .child(div().flex().child(button("problem-report", l.t("problem_report.button"), c).border_color(c.border).on_click(move |_, _, cx| cx.open_url(&url))))
     }
 
     fn entry(&mut self, n: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -925,6 +951,11 @@ impl Shell {
             el.text_color(c.subtle).child(text!(l.t("welcome.pick")))
         }
     }
+}
+
+fn problem_url(version: &str) -> String {
+    let system = if cfg!(windows) { "Windows" } else { "macOS" };
+    format!("https://github.com/kslabs-apps/karya-code/issues/new?body=Karya%20Code%20{}%2C%20{system}%0A%0A", version.replace('+', "%2B"))
 }
 
 const THEMES: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
@@ -1106,11 +1137,12 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Find, window, cx| window.focus(&this.search.focus_handle(cx), cx)))
             .on_action(cx.listener(|this, _: &NextThread, window, cx| this.step_thread(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousThread, window, cx| this.step_thread(-1, window, cx)))
-            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| if this.updating.popup { this.step_update_focus(1, window, cx) } else { window.focus_next(cx) }))
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| if this.updating.popup { this.step_update_focus(2, window, cx) } else { window.focus_prev(cx) }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .child(self.sidebar(l, c, cx))
             .child(div().flex().flex_col().flex_1().min_w_0().h_full().children(error).child(div().flex_1().min_h_0().child(main)))
+            .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
             // Under an open list: a click beside it only closes it.
             .when(self.popup.is_some(), |d| {
                 let close = cx.listener(|this: &mut Self, _: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| this.close_popup(window, cx));
@@ -1118,6 +1150,9 @@ impl Render for Shell {
             })
     }
 }
+
+#[path = "updates_view.rs"]
+pub mod updates_view;
 
 #[cfg(feature = "ks-selftest")]
 #[path = "selftest.rs"]

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use gpui::{AppContext, HeadlessAppContext, px, size};
 use ks_code::settings::Settings;
+use ks_code::shell::updates_view::Updater;
 use ks_code::shell::Shell;
 use ks_code::strings::{Language, LanguageChoice};
 use ks_code_core::ledger::{Ledger, ModelRef, ToolStatus, TurnOutcome};
@@ -43,6 +44,9 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("hi-dark", Language::Hindi, ThemeMode::Dark, (1080., 720.), ""),
         ("hi-light-small", Language::Hindi, ThemeMode::Light, (560., 420.), ""),
         ("en-dark-model", Language::English, ThemeMode::Dark, (1080., 720.), "tab enter"),
+        ("en-dark-update", Language::English, ThemeMode::Dark, (1080., 720.), "update"),
+        ("hi-light-update-small", Language::Hindi, ThemeMode::Light, (560., 420.), "update"),
+        ("en-light-settings", Language::English, ThemeMode::Light, (1080., 900.), "cmd-,"),
         ("hi-light-settings", Language::Hindi, ThemeMode::Light, (1080., 720.), "cmd-, tab"),
         ("en-dark-first", Language::English, ThemeMode::Dark, (1080., 720.), "first"),
         ("hi-light-none", Language::Hindi, ThemeMode::Light, (1080., 720.), "none"),
@@ -51,10 +55,15 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         cx.update(ks_code::app::bind_keys);
         let (ledger, thread) = if keys == "first" { (Ledger::in_memory().unwrap(), None) } else { let (l, t) = filled(); (l, Some(t)) };
         let providers = if keys == "none" { Providers::default() } else { Providers::new(vec![Arc::new(Fake::instant())]) };
-        let settings = Settings { language: LanguageChoice::Fixed(language), theme, thread, ..Default::default() };
-        let window = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| Shell::new(ledger, providers, settings, None, Language::English, window, cx))).unwrap();
+        let mut settings = Settings { language: LanguageChoice::Fixed(language), theme, thread, ..Default::default() };
+        let mut updater = Updater::of_this_build(&std::env::temp_dir().join("ks-code-pictures"));
+        if keys == "update" {
+            updater.version = "1.0.0";
+            settings.updates = toml::from_str("show_at_start = true\n[found]\nversion = \"1.1.0\"\ntag = \"v1.1.0\"\nasset = \"a.dmg\"\nsummary = [\"Gemini answers too\", \"The app starts faster\"]").unwrap();
+        }
+        let window = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| Shell::new(ledger, providers, updater, settings, None, Language::English, window, cx))).unwrap();
         cx.run_until_parked();
-        for key in keys.split(' ').filter(|k| !["", "first", "none"].contains(k)) {
+        for key in keys.split(' ').filter(|k| !["", "first", "none", "update"].contains(k)) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let keystroke = gpui::Keystroke::parse(key).unwrap();

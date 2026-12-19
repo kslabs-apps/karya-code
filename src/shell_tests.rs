@@ -3,15 +3,27 @@ use std::sync::Arc;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use ks_code_core::provider::Fake;
 
+use super::updates_view::Step;
 use super::*;
+use crate::updates::Trouble;
+use crate::updates::tests::{Answers, KEY, release_two};
 
 fn fake() -> Providers {
     Providers::new(vec![Arc::new(Fake::instant())])
 }
 
 fn open_with(cx: &mut TestAppContext, ledger: Ledger, providers: Providers, settings: Settings, path: Option<PathBuf>) -> (Entity<Shell>, &mut VisualTestContext) {
+    open_at(cx, "0.0.0", Default::default(), ledger, providers, settings, path)
+}
+
+/// The same for a given version of the app, with a network that gives these answers.
+fn open_at<'a>(cx: &'a mut TestAppContext, version: &'static str, net: Arc<Answers>, ledger: Ledger, providers: Providers, settings: Settings, path: Option<PathBuf>) -> (Entity<Shell>, &'a mut VisualTestContext) {
     cx.update(crate::app::bind_keys);
-    cx.add_window_view(|window, cx| Shell::new(ledger, providers, settings, path, Language::English, window, cx))
+    let mut trust = crate::updates::trust();
+    trust.public_keys = vec![KEY.into()];
+    let folder = std::env::temp_dir().join(format!("ks-code-window-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let updater = Updater { net, version, platform: Some(ks_utility::app_update::Platform::MacosArm64), trust, folder };
+    cx.add_window_view(|window, cx| Shell::new(ledger, providers, updater, settings, path, Language::English, window, cx))
 }
 
 /// A window with one project, `/work/demo`, and an empty thread in it, opened as a person would.
@@ -387,4 +399,96 @@ fn messages_are_cut_at_code_lines() {
     assert_eq!(cut("```\n    still written"), [(true, "    still written")]);
     assert_eq!(cut("a ``` b"), [(false, "a ``` b")]);
     assert_eq!(cut("```\n```\n\n"), []);
+}
+
+fn automatic(on: bool) -> Settings {
+    let mut s = Settings::default();
+    s.updates.automatic = on;
+    s
+}
+
+fn step(shell: &Entity<Shell>, cx: &VisualTestContext) -> (Step, bool) {
+    shell.read_with(cx, |s, _| (s.updating.step.clone(), s.updating.popup))
+}
+
+#[gpui::test]
+fn with_the_switch_off_nothing_is_asked_until_a_person_asks(cx: &mut TestAppContext) {
+    let net = Arc::new(release_two());
+    let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), automatic(false), None);
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (0, (Step::Idle, false)));
+    cx.simulate_keystrokes("secondary-,");
+    let said = spoken(cx);
+    assert!(said.contains("Check for updates automatically") && said.contains("Report a problem"), "{said}");
+    shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (1, (Step::Idle, true)));
+    let said = spoken(cx);
+    assert!(said.contains("Version 2.0.0 is available") && said.contains("Faster start"), "{said}");
+    // Escape is "Not now"; the version stays known.
+    cx.simulate_keystrokes("escape");
+    assert_eq!(step(&shell, cx), (Step::Idle, false));
+    assert!(spoken(cx).contains("Update available (v2.0.0)"));
+}
+
+#[gpui::test]
+fn a_dev_build_says_that_it_does_not_look(cx: &mut TestAppContext) {
+    let net = Arc::new(release_two());
+    let (shell, cx) = open_at(cx, "0.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), automatic(true), None);
+    shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (0, (Step::DevBuild, false)));
+}
+
+#[gpui::test]
+fn an_automatic_check_shows_the_update_and_enter_does_not_install_it(cx: &mut TestAppContext) {
+    let net = Arc::new(release_two());
+    let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), automatic(true), None);
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (1, (Step::Idle, true)));
+    // Tab goes round the three buttons, also backwards.
+    cx.simulate_keystrokes("tab tab tab shift-tab tab");
+    press_enter(cx);
+    assert_eq!((net.asked().len(), step(&shell, cx)), (0, (Step::Idle, false)));
+}
+
+#[gpui::test]
+fn a_file_that_is_not_ours_is_refused_and_said(cx: &mut TestAppContext) {
+    let net = Arc::new(release_two());
+    net.put("https://github.com/kslabs-apps/karya-code/releases/download/v2.0.0/SHA256SUMS", "other");
+    let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), automatic(true), None);
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| s.install_update(window, cx));
+    cx.run_until_parked();
+    assert_eq!(step(&shell, cx), (Step::Failed(Trouble::NotVerified), true));
+    assert!(spoken(cx).contains("could not be verified, so nothing was installed"));
+}
+
+#[gpui::test]
+fn an_update_found_while_an_answer_is_written_waits_for_the_next_start(cx: &mut TestAppContext) {
+    let net = Arc::new(release_two());
+    let (shell, cx) = open_at(cx, "1.0.0", net, Ledger::in_memory().unwrap(), fake(), automatic(false), None);
+    shell.update_in(cx, |s, window, cx| {
+        let project = s.ledger.add_project("demo", None).unwrap();
+        let thread = s.ledger.start_thread(&project, None).unwrap();
+        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "/long", &ModelRef::new("fake", "wide")).unwrap().unwrap();
+        s.running.insert(thread.0, Running { turn, stopper: None, _task: Task::ready(()) });
+        s.look_for_updates(false, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(step(&shell, cx), (Step::Idle, false));
+    let settings = shell.update(cx, |s, _| {
+        s.running.clear();
+        s.settings.clone()
+    });
+    assert!(settings.updates.show_at_start);
+    let nobody = Arc::new(Answers::default());
+    let (again, cx) = open_at(cx, "1.0.0", nobody.clone(), Ledger::in_memory().unwrap(), fake(), settings, None);
+    assert_eq!((nobody.asked().len(), step(&again, cx)), (0, (Step::Idle, true)));
+}
+
+#[test]
+fn the_problem_form_has_the_version_and_nothing_of_a_thread() {
+    let url = problem_url("1.0.0-dev+7");
+    assert!(url.starts_with("https://github.com/kslabs-apps/karya-code/issues/new?body=Karya%20Code%201.0.0-dev%2B7%2C%20"), "{url}");
 }
