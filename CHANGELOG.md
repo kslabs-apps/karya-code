@@ -4,9 +4,17 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
-- **The first window:** open a folder as a project, keep several threads in it, search them, and branch a thread from any message. Everything stays on this computer.
-- **Saved conversations are encrypted.** The key is kept in the Keychain on macOS and in the Credential Manager on Windows. Without it they cannot be read, so back it up with your user account. Conversations of an earlier development build are moved at the first start.
-- **No model provider yet:** this version cannot send messages to a model and says so.
-- **English and Hindi, light and dark,** following the system or chosen in Settings; everything can be used with the keyboard, and the window opens where it was.
-- **When no window can be opened,** the app says why instead of ending without a word.
-- **Its own icon,** and the licences of everything in the app come with it.
+## [1.0.0] - 2026-12-21
+
+The first version, for macOS (Apple silicon) and Windows.
+
+- **Projects and threads:** open a folder as a project, keep several threads in it, search them all, and branch a thread from any message. A thread can go on with another model at any time.
+- **Claude with your own plan:** through the Claude Code program that you install and sign in to yourself. It reads the project, and changes files and runs commands only as you allow: ask first (as it starts), allow file changes, or allow everything, for one thread and until the app closes.
+- **Models of your own:** on your computer (Ollama, LM Studio, llama.cpp) or with your own key (NVIDIA Cloud, OpenAI, Anthropic, Google, OpenRouter, DeepSeek, GLM, Qwen). They read the project's files and answer; they do not change files.
+- **Plan, build, review:** approve a plan, have it built, and let another model review the work with one click.
+- **Helpers:** a model can give parts of the work to up to three others, each in its own copy of the project. You decide what comes in.
+- **In the terminal too:** the `karya` command goes on with the same threads, and `karya://` links open them.
+- **Log helper:** an extension that puts debug logs on the right line, and lists, comments and removes them.
+- **Your conversations are encrypted** on your computer. The one key is in the Keychain or the Credential Manager; without it they cannot be read, so back it up with your user account.
+- **Nothing goes out by itself:** no account, no analytics, and looking for updates is off until you turn it on or press the button.
+- **English and Hindi, light and dark,** and everything can be used with the keyboard.
