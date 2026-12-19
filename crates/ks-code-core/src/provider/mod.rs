@@ -14,11 +14,14 @@ use std::sync::Arc;
 
 use crate::context::{Part, Request};
 use crate::ledger::{Body, Entry, ModelRef, Role};
+use crate::tools::Use;
+use crate::workers::Helpers;
 
 pub use claude::Claude;
-pub use description::{Model, Provider};
+pub use description::{Model, Provider, Tier};
 pub use gemini::Gemini;
 pub use program::{Stopper, share_terminal};
+pub(crate) use program::{find, no_window};
 #[cfg(any(test, feature = "fake-provider"))]
 pub use fake::Fake;
 
@@ -42,6 +45,10 @@ pub enum AskKind {
     Command,
     Change,
     Other,
+    /// The app's own question: one of the strongest models as a helper.
+    Helper,
+    /// The app's own question: a helper's changes go into the project.
+    TakeOver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,17 +60,29 @@ pub enum Reply {
 }
 
 /// Takes the person's replies to the waiting program. When it is dropped, nobody will reply any more.
-pub struct Replier(Box<ReplyTo>);
+#[derive(Clone)]
+pub struct Replier(Arc<SayTo>);
 
-type ReplyTo = dyn Fn(&Ask, Reply) + Send;
+type SayTo = dyn Fn(Said<'_>) + Send + Sync;
+
+pub(super) enum Said<'a> {
+    Reply(&'a Ask, Reply),
+    /// Of the [`Use`] with this id.
+    Result { id: &'a str, good: bool, text: &'a str },
+}
 
 impl Replier {
-    pub(super) fn new(send: impl Fn(&Ask, Reply) + Send + 'static) -> Replier {
-        Replier(Box::new(send))
+    pub(super) fn new(send: impl Fn(Said<'_>) + Send + Sync + 'static) -> Replier {
+        Replier(Arc::new(send))
     }
 
     pub fn reply(&self, ask: &Ask, reply: Reply) {
-        (self.0)(ask, reply);
+        (self.0)(Said::Reply(ask, reply));
+    }
+
+    /// What one of the app's own tools says.
+    pub fn result(&self, id: &str, good: bool, text: &str) {
+        (self.0)(Said::Result { id, good, text });
     }
 }
 
@@ -113,6 +132,8 @@ pub enum Delta {
     ToolEnded { id: String, good: bool, output: String },
     /// A tool waits for the person.
     Asks(Ask),
+    /// The program calls one of the app's own tools and waits for [`Replier::result`].
+    Uses(Use),
     /// The program does not wait for the reply to this question any more.
     AskGone(String),
 }
@@ -186,17 +207,33 @@ pub trait Answer: Send {
 /// How the app speaks to one provider. It gets the neutral request and nothing else of the ledger.
 pub trait Adapter: Send + Sync {
     fn provider(&self) -> &Provider;
+    /// Whether its program can call the app's own tools.
+    fn takes_tools(&self) -> bool {
+        false
+    }
     /// Sends the request. May wait, so it is called away from the window's thread.
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError>;
 }
 
 /// The providers this app can use.
 #[derive(Clone, Default)]
-pub struct Providers(Vec<Arc<dyn Adapter>>);
+pub struct Providers {
+    adapters: Vec<Arc<dyn Adapter>>,
+    helpers: Option<Helpers>,
+}
 
 impl Providers {
     pub fn new(adapters: Vec<Arc<dyn Adapter>>) -> Providers {
-        Providers(adapters)
+        Providers { adapters, helpers: None }
+    }
+
+    /// Lets models start helpers, or not.
+    pub fn with_helpers(self, helpers: Option<Helpers>) -> Providers {
+        Providers { helpers, ..self }
+    }
+
+    pub fn helpers(&self) -> Option<&Helpers> {
+        self.helpers.as_ref()
     }
 
     /// What this build has. The test provider comes first in the builds that have it. `folder` is the app's
@@ -214,12 +251,12 @@ impl Providers {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.adapters.is_empty()
     }
 
     /// Every model of every provider, in the order of the descriptions.
     pub fn models(&self) -> impl Iterator<Item = (ModelRef, &Model)> {
-        self.0.iter().flat_map(|a| a.provider().models.iter().map(|m| (ModelRef::new(&a.provider().id, &m.id), m)))
+        self.adapters.iter().flat_map(|a| a.provider().models.iter().map(|m| (ModelRef::new(&a.provider().id, &m.id), m)))
     }
 
     /// Who reviews the last answer: a model of another provider, else another one of the same.
@@ -231,7 +268,7 @@ impl Providers {
 
     /// The adapter and the description of a model; none when this build does not have it (any more).
     pub fn find(&self, model: &ModelRef) -> Option<(&Arc<dyn Adapter>, &Model)> {
-        let adapter = self.0.iter().find(|a| a.provider().id == model.provider)?;
+        let adapter = self.adapters.iter().find(|a| a.provider().id == model.provider)?;
         Some((adapter, adapter.provider().models.iter().find(|m| m.id == model.model)?))
     }
 }

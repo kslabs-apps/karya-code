@@ -12,6 +12,7 @@ okf_version: "0.2"
 * [Context compiler](context.md) - From a conversation to a request within a model's budget, also after a model switch.
 * [Providers](providers.md) - Descriptions as data, the adapter interface, and the security rules a real provider has to keep.
 * [Ways of working](modes.md) - Quick, Plan, Build and Review, the approved plan, and deciding about changes and commands.
+* [Helpers](workers.md) - How a model gives tasks to other models, their copies of the project, and what the person decides.
 * [The karya command](cli.md) - The same threads in a terminal, sharing them with the window, links, and installing it.
 * [Updates](updates.md) - Looking for a newer version, what is checked before it is installed, and "Report a problem".
 * [Window](shell.md) - The gpui window, its keys, text field, settings and how it is tested without taking the screen.

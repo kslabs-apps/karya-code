@@ -120,7 +120,7 @@ fn talk(ledger: Ledger, data: &Path, wish: Wish, l: Language) -> i32 {
     // Ctrl+C then ends the engine's program together with this one.
     share_terminal();
     let settings = Settings::load(&data.join("settings.toml"));
-    let mut talk = Talk { ledger, providers: Providers::of_this_build(data), l, data: data.into(), here, model: settings.model, person, input: io::stdin().lock(), out: io::stdout().lock() };
+    let mut talk = Talk { ledger, providers: Providers::of_this_build(data).with_helpers(settings.helpers(data)), l, data: data.into(), here, model: settings.model, person, input: io::stdin().lock(), out: io::stdout().lock() };
     match talk.run(wish) {
         Ok(code) => code,
         // The other end of a pipe was closed: nobody reads any more.
@@ -387,7 +387,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                     break;
                 }
             };
-            let replier = answer.replier();
+            turn.listen(answer.replier());
             let mut denied = false;
             next = loop {
                 match answer.next() {
@@ -400,10 +400,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                         while let Some(ask) = turn.asked().cloned() {
                             let reply = self.decide(ask.kind, &ask.what, &ask.detail, ask.files)?;
                             denied = reply == Reply::Deny;
-                            turn.decide(&ask.id, !denied);
-                            if let Some(replier) = &replier {
-                                replier.reply(&ask, reply);
-                            }
+                            turn.decide(&ask.id, reply);
                         }
                     }
                     Ok(None) => break turn.finish(&mut self.ledger)?,

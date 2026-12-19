@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::{Value, json};
 
 use super::program::{self, Running, Stopper};
-use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, as_text, plainly};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
 use crate::context::Request;
+use crate::tools::{self, Heard, Tool, Use};
 
 /// What it may use in a project's folder when it only reads.
 const READING: &str = "Read,Glob,Grep";
@@ -39,6 +40,10 @@ impl Adapter for Claude {
         &self.provider
     }
 
+    fn takes_tools(&self) -> bool {
+        true
+    }
+
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
         let program = self.program.clone().or_else(|| program::find("claude", &[".local/bin", ".claude/local"]));
         let program = program.ok_or_else(|| error(Problem::NoProgram, "claude"))?;
@@ -50,12 +55,20 @@ impl Adapter for Claude {
         command.args(if asks { &["--permission-prompts", "host", "--permission-prompt-tool", "stdio"][..] } else { &["--permission-prompts", "none"] });
         command.args(["--model", &request.model.model, "--system-prompt", &request.system]);
         command.args(["--tools", if asks { CHANGING } else if request.folder.is_some() { READING } else { "" }]);
+        let ours = request.tools.clone();
+        if !ours.is_empty() {
+            // Spoken over its input and output (`tools`). They are allowed as a whole: the app itself asks the
+            // person where that is needed. A helper may take longer than the program waits for a tool otherwise.
+            let server = json!({ "mcpServers": { tools::SERVER: { "type": "sdk", "name": tools::SERVER } } });
+            command.args(["--mcp-config", &server.to_string(), "--allowedTools", &format!("mcp__{}", tools::SERVER)]);
+            command.env("MCP_TOOL_TIMEOUT", "86400000");
+        }
         command.current_dir(request.folder.clone().unwrap_or_else(std::env::temp_dir));
         // Set when the app itself was started from Claude Code, which then refuses to start another one.
         command.env_remove("CLAUDECODE");
         let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": as_text(request) }] } }));
-        let running = Running::start(&mut command, input, asks).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
-        Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asked: Arc::default() }))
+        let running = Running::start(&mut command, input, asks || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
+        Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asked: Arc::default(), tools: ours }))
     }
 }
 
@@ -66,6 +79,7 @@ struct Reading {
     over: bool,
     /// The questions that wait for a reply, as the program put them.
     asked: Asked,
+    tools: Vec<&'static Tool>,
 }
 
 type Asked = Arc<Mutex<HashMap<String, Value>>>;
@@ -88,6 +102,17 @@ impl Answer for Reading {
             // Before the question goes out: the reply may come at once.
             if let Some(request) = self.script.asked.take() {
                 let id = request["request_id"].as_str().unwrap_or_default().to_owned();
+                if request["request"]["subtype"] == "mcp_message" {
+                    match tools::hear(&request["request"]["message"], &self.tools) {
+                        Heard::Call { name, input } => self.ready.push_back(Delta::Uses(Use { id: id.clone(), name, input })),
+                        Heard::Answer(answer) => {
+                            if let Some(program) = self.running.input() {
+                                let _ = program.send(format!("{}\n", mcp(&request, answer)));
+                            }
+                            continue;
+                        }
+                    }
+                }
                 self.asked.lock().unwrap_or_else(PoisonError::into_inner).insert(id, request);
             }
             if self.over {
@@ -102,11 +127,19 @@ impl Answer for Reading {
 
     fn replier(&self) -> Option<Replier> {
         let (input, asked) = (self.running.input()?, self.asked.clone());
-        Some(Replier::new(move |ask, reply| {
-            let request = asked.lock().unwrap_or_else(PoisonError::into_inner).remove(&ask.id);
+        Some(Replier::new(move |said| {
+            let id = match said {
+                Said::Reply(ask, _) => ask.id.as_str(),
+                Said::Result { id, .. } => id,
+            };
+            let request = asked.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
             if let Some(request) = request {
+                let line = match said {
+                    Said::Reply(_, reply) => said_to(&request, reply),
+                    Said::Result { good, text, .. } => mcp(&request, tools::result(&request["request"]["message"], good, text)),
+                };
                 // When the program has ended, the answer says so.
-                let _ = input.send(format!("{}\n", said_to(&request, reply)));
+                let _ = input.send(format!("{line}\n"));
             }
         }))
     }
@@ -168,6 +201,7 @@ impl Script {
                 out.push_back(Delta::Asks(ask(&said)));
                 self.asked = Some(said);
             }
+            Some("control_request") if said["request"]["subtype"] == "mcp_message" => self.asked = Some(said),
             Some("control_cancel_request") => out.push_back(Delta::AskGone(said["request_id"].as_str().unwrap_or_default().into())),
             Some("result") => {
                 if said["is_error"].as_bool() == Some(true) {
@@ -231,6 +265,14 @@ fn said_to(said: &Value, reply: Reply) -> Value {
     if let (Reply::AllowFiles, Some(all)) = (reply, all_files(request)) {
         response["updatedPermissions"] = json!([all]);
     }
+    answer_to(said, response)
+}
+
+fn mcp(said: &Value, answer: Value) -> Value {
+    answer_to(said, json!({ "mcp_response": answer }))
+}
+
+fn answer_to(said: &Value, response: Value) -> Value {
     json!({ "type": "control_response", "response": { "subtype": "success", "request_id": said["request_id"], "response": response } })
 }
 
@@ -338,7 +380,7 @@ mod tests {
     }
 
     fn request(messages: Vec<Message>) -> Request {
-        Request { model: ModelRef::new("claude", "haiku"), max_output: 100, system: "Help.".into(), messages, folder: None, may_change: false }
+        Request { model: ModelRef::new("claude", "haiku"), max_output: 100, system: "Help.".into(), messages, folder: None, may_change: false, tools: Vec::new() }
     }
 
     fn message(role: Role, text: &str) -> Message {
@@ -437,6 +479,29 @@ mod tests {
                 assert_eq!(folder.join("new.txt").exists(), made, "{seen:#?}");
                 let _ = std::fs::remove_file(folder.join("new.txt"));
                 assert!(!folder.join("b.txt").exists());
+            }
+        }
+
+        /// The same, with a server that calls `mcp__karya__spawn_worker`, then `mcp__karya__wait_workers`, then says
+        /// it is done. A helper gets the same server, so it also calls what it does not have.
+        #[test]
+        #[ignore = "needs the real program and a server that plays the model"]
+        fn the_real_program_calls_the_apps_tools() {
+            let folder = PathBuf::from(std::env::var_os("KS_CODE_CLAUDE_FOLDER").unwrap());
+            for may_change in [true, false] {
+                let tools = vec![&crate::workers::SPAWN, &crate::workers::WAIT];
+                let asking = Request { folder: Some(folder.clone()), may_change, tools, ..request(vec![message(Role::User, "go")]) };
+                let mut answer = Claude::installed().ask(&asking).unwrap();
+                let (replier, mut seen) = (answer.replier().unwrap(), Vec::new());
+                while let Some(piece) = answer.next().unwrap() {
+                    if let Delta::Uses(call) = &piece {
+                        replier.result(&call.id, true, &format!("ran {}", call.name));
+                    }
+                    seen.push(piece);
+                }
+                let ended: Vec<_> = seen.iter().filter_map(|p| if let Delta::ToolEnded { good: true, output, .. } = p { Some(output.as_str()) } else { None }).collect();
+                assert_eq!(ended, ["ran spawn_worker", "ran wait_workers"], "{seen:#?}");
+                assert!(!seen.iter().any(|p| matches!(p, Delta::Asks(_))), "the app asks for its own tools itself");
             }
         }
 

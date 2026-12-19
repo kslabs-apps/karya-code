@@ -48,6 +48,8 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("hi-light-update-small", Language::Hindi, ThemeMode::Light, (560., 420.), "update"),
         ("en-light-ask", Language::English, ThemeMode::Light, (1080., 720.), "ask"),
         ("hi-dark-ask-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "ask"),
+        ("en-light-helper", Language::English, ThemeMode::Light, (1080., 720.), "helper"),
+        ("hi-dark-helper-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "helper"),
         ("hi-light-plan", Language::Hindi, ThemeMode::Light, (1080., 720.), "plan"),
         ("en-dark-mode", Language::English, ThemeMode::Dark, (1080., 720.), "tab tab enter"),
         ("en-light-settings", Language::English, ThemeMode::Light, (1080., 900.), "cmd-,"),
@@ -59,6 +61,18 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         cx.update(ks_code::app::bind_keys);
         let (ledger, thread) = if keys == "first" { (Ledger::in_memory().unwrap(), None) } else { let (l, t) = filled(); (l, Some(t)) };
         let mut ledger = ledger;
+        let mut thread = thread;
+        let place = std::env::temp_dir().join(format!("ks-code-pictures-{}", std::process::id()));
+        let project = place.join("project");
+        if keys == "helper" {
+            std::fs::create_dir_all(&project).unwrap();
+            for words in [&["init", "-q"][..], &["commit", "-q", "--allow-empty", "-m", "first"]] {
+                let git = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"]).args(words).current_dir(&project).status();
+                assert!(git.unwrap().success());
+            }
+            let id = ledger.add_project("helper-demo", project.to_str()).unwrap();
+            thread = Some(ledger.start_thread(&id, None).unwrap().0);
+        }
         if keys == "plan" {
             let (t, model) = (ks_code_core::ledger::ThreadId(thread.clone().unwrap()), ModelRef::new("fake", "wide"));
             let turn = ledger.begin_turn(&t, "Make a plan", &model, Mode::Plan).unwrap();
@@ -71,21 +85,32 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
             updater.version = "1.0.0";
             settings.updates = toml::from_str("show_at_start = true\n[found]\nversion = \"1.1.0\"\ntag = \"v1.1.0\"\nasset = \"a.dmg\"\nsummary = [\"Gemini answers too\", \"The app starts faster\"]").unwrap();
         }
-        let window = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| Shell::new(ledger, providers, updater, settings, None, Language::English, window, cx))).unwrap();
+        let window = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| Shell::new(ledger, providers, updater, settings, (keys == "helper").then(|| place.join("settings.toml")), Language::English, window, cx))).unwrap();
         cx.run_until_parked();
-        if keys == "ask" {
+        if ["ask", "helper"].contains(&keys) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
-                for key in ["/", "a", "s", "k", "enter"] {
+                let typed: &[&str] = if keys == "ask" { &["/", "a", "s", "k", "enter"] } else { &["/", "h", "e", "l", "p", "e", "r", "-", "w", "r", "i", "t", "e", "s", "enter"] };
+                for key in typed {
                     let mut keystroke = gpui::Keystroke::parse(key).unwrap();
-                    keystroke.key_char = (key != "enter").then(|| key.into());
+                    keystroke.key_char = (*key != "enter").then(|| (*key).into());
                     window.dispatch_keystroke(keystroke, cx);
                 }
             })
             .unwrap();
             cx.run_until_parked();
+            // A helper works on a thread of its own; its copy goes when it is done.
+            let begun = std::time::Instant::now();
+            while keys == "helper" && std::fs::read_dir(project.join(".git/worktrees")).is_ok_and(|d| d.count() > 0) {
+                assert!(begun.elapsed().as_secs() < 20, "the helper never ends");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            for _ in 0..if keys == "helper" { 20 } else { 0 } {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                cx.run_until_parked();
+            }
         }
-        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan"].contains(k)) {
+        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "helper"].contains(k)) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let keystroke = gpui::Keystroke::parse(key).unwrap();

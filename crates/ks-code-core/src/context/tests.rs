@@ -31,7 +31,7 @@ fn talk(bodies: Vec<Body>) -> Vec<Entry> {
 }
 
 fn model(window: u32, tools: bool) -> Model {
-    Model { id: "b".into(), name: "B".into(), context_window: window, max_output: window / 5, tools }
+    Model { id: "b".into(), name: "B".into(), context_window: window, max_output: window / 5, tools, tier: Default::default() }
 }
 
 fn text_of(r: &Request) -> String {

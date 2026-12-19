@@ -473,7 +473,7 @@ fn an_update_found_while_an_answer_is_written_waits_for_the_next_start(cx: &mut 
         let project = s.ledger.add_project("demo", None).unwrap();
         let thread = s.ledger.start_thread(&project, None).unwrap();
         let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "/long", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
-        s.running.insert(thread.0, Running { turn, stopper: None, replier: None, decided: None, _task: Task::ready(()) });
+        s.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: Task::ready(()) });
         s.look_for_updates(false, window, cx);
     });
     cx.run_until_parked();
@@ -582,6 +582,39 @@ fn the_window_reads_along_with_the_command(cx: &mut TestAppContext) {
     look(cx);
     assert_eq!(shell.read_with(cx, |s, _| s.open.as_ref().unwrap().id.clone()), thread);
     drop(command);
+    close(shell, cx);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The window starts helpers, shows them, and takes their changes over only when the person says so.
+#[gpui::test]
+fn helpers_are_shown_and_their_changes_wait_for_the_person(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-window-helpers-{}", std::process::id()));
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let git = |words: &[&str]| assert!(std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"]).args(words).current_dir(&project).status().unwrap().success());
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    // Helpers run on threads of their own, which the test's clock does not know.
+    cx.executor().allow_parking();
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| s.add_folder(project.clone(), window, cx));
+    say(cx, "/helper-writes");
+    assert!(shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).is_some()));
+    let spoken = spoken(cx);
+    assert!(spoken.contains("A helper has changed these files") && spoken.contains("helper.txt") && spoken.contains("a file: done (Test Narrow)"), "{spoken}");
+    assert!(!project.join("helper.txt").exists());
+    shell.update(cx, |s, cx| {
+        let id = s.open_turn().unwrap().asked().unwrap().id.clone();
+        s.reply(&id, Reply::Allow, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(project.join("helper.txt")).unwrap(), "written by a helper\n");
+    assert!(shell.read_with(cx, |s, _| s.running.is_empty()));
+    // Switched off, there are none.
+    shell.update(cx, |s, _| s.settings.no_helpers = true);
+    say(cx, "/helpers");
+    assert!(!lines(&shell, cx).iter().rev().take(3).any(|l| l == "tool spawn_worker"));
     close(shell, cx);
     std::fs::remove_dir_all(&dir).unwrap();
 }

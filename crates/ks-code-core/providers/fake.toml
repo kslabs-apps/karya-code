@@ -9,6 +9,7 @@ name = "Test Wide"
 context_window = 64000
 max_output = 4000
 tools = true
+tier = "deep"
 
 # Small on purpose: switching to it in a long thread shows what the context compiler leaves out.
 [[models]]
@@ -17,3 +18,4 @@ name = "Test Narrow"
 context_window = 2000
 max_output = 400
 tools = false
+tier = "fast"

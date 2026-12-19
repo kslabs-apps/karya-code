@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ks_code_core::ledger::ModelRef;
+use ks_code_core::workers::Helpers;
 use ks_utility::atomic::write_atomic;
 use ks_utility::theme::ThemeMode;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ struct File {
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<Place>,
     updates: Memory,
+    no_helpers: bool,
+    helpers_unasked: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -39,6 +42,10 @@ pub struct Settings {
     pub model: Option<ModelRef>,
     pub window: Option<Place>,
     pub updates: Memory,
+    /// Models may not give tasks to other models.
+    pub no_helpers: bool,
+    /// The strongest models start as helpers without asking the person.
+    pub helpers_unasked: bool,
 }
 
 impl Settings {
@@ -54,6 +61,8 @@ impl Settings {
                 model: f.model,
                 window: f.window,
                 updates: f.updates,
+                no_helpers: f.no_helpers,
+                helpers_unasked: f.helpers_unasked,
             },
             Err(_) => {
                 let _ = std::fs::rename(path, path.with_file_name("settings-unreadable.toml"));
@@ -70,9 +79,18 @@ impl Settings {
             model: self.model.clone(),
             window: self.window.clone(),
             updates: self.updates.clone(),
+            no_helpers: self.no_helpers,
+            helpers_unasked: self.helpers_unasked,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         write_atomic(path, text.as_bytes())
+    }
+}
+
+impl Settings {
+    /// What models may do with helpers, for an app with this data folder.
+    pub fn helpers(&self, data: &Path) -> Option<Helpers> {
+        (!self.no_helpers).then(|| Helpers { folder: data.join("helpers"), ask_first: !self.helpers_unasked })
     }
 }
 
@@ -117,6 +135,8 @@ mod tests {
             model: Some(ModelRef::new("a", "b")),
             window: Some(Place { display: Some("d".into()), x: 1.5, y: -20.0, width: 900.0, height: 600.0, shape: Shape::Maximized }),
             updates: toml::from_str("automatic = true\nlast_success = 5").unwrap(),
+            no_helpers: true,
+            helpers_unasked: true,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);

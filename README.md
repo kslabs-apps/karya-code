@@ -11,6 +11,7 @@ Karya Code is a local-first app for working on your projects with AI models, mad
 - **Projects and threads:** open a folder as a project and keep several threads in it. Search them all, and branch a thread from any message.
 - **Claude with your own plan:** install [Claude Code](https://code.claude.com) and sign in to it yourself. Karya Code starts that program and shows its answer; it never sees your password or sign-in. In a project's folder it reads files, and asks you before each change and each command.
 - **Plan, build, review:** let a model write a plan, approve it, have it built, and let another model review the work with one click.
+- **Helpers:** a model can give parts of the work to up to three other models at once. A helper changes files only in its own copy, and you decide whether the changes come into your project (this needs a git repository).
 - **In the terminal too:** the `karya` command goes on with the same threads. Each thread has a button that opens it in a terminal, and Settings says how to set the command up.
 - **Your threads stay on your computer**, in one local database that survives a crash. When you send a message, the thread goes to the model you chose, through that provider's own program. Karya Code itself goes online only to look for a newer version, and only when you ask or turn that on in Settings (it is off at first).
 - **English and Hindi, light and dark:** as your system, or chosen in Settings. Hindi is moved through and deleted by whole letters (akshar).
@@ -21,7 +22,7 @@ Karya Code is a local-first app for working on your projects with AI models, mad
 ## Planned platforms
 
 - **macOS:** Apple silicon, macOS 13 or later.
-- **Windows:** x64, Windows 10 (1903) or later. The code is built for Windows, but the app has not been tried on a real Windows computer yet.
+- **Windows:** x64, Windows 10 (1903) or later.
 
 ## Keys
 

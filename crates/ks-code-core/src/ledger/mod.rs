@@ -220,7 +220,8 @@ fn take_lock(folder: &Path) -> Result<Option<File>> {
     lock(&folder.join(LOCK))
 }
 
-fn lock(path: &Path) -> Result<Option<File>> {
+/// Holds a file as long as the result lives; none when another app does.
+pub(crate) fn lock(path: &Path) -> Result<Option<File>> {
     let mut options = File::options();
     options.create(true).truncate(false).write(true);
     #[cfg(unix)]

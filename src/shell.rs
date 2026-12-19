@@ -9,11 +9,12 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime};
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FollowMode, Global, KeyBinding, ListAlignment, ListState, MouseButton, PathPromptOptions,
+    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FollowMode, Global, KeyBinding, ListAlignment, ListState, MouseButton, PathPromptOptions, Pixels,
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, Standing, Thread, ThreadId, TurnOutcome};
-use ks_code_core::provider::{Delta, ProviderError, Providers, Replier, Reply, Stopper};
+use ks_code_core::provider::{Delta, ProviderError, Providers, Reply, Stopper};
+use ks_code_core::workers::HelperState;
 use ks_code_core::turn::{Next, Turn};
 use ks_utility::theme::ThemeMode;
 
@@ -86,8 +87,6 @@ struct Running {
     turn: Turn,
     /// Ends a provider's own program at once, also while it is silent.
     stopper: Option<Stopper>,
-    /// Takes the person's replies to that program.
-    replier: Option<Replier>,
     /// What to wake when the person has decided.
     decided: Option<Waker>,
     _task: Task<()>,
@@ -289,6 +288,10 @@ impl Shell {
         let news = self.ledger.refresh();
         if self.ok(news) == Some(true) {
             self.read_along();
+            cx.notify();
+        }
+        // Helpers come to an end without a word to the window.
+        if self.open_turn().is_some_and(|t| !t.helpers().is_empty()) {
             cx.notify();
         }
         let asked = self.settings_path.as_deref().and_then(Path::parent).and_then(handoff::asked_to_show);
@@ -522,14 +525,16 @@ impl Shell {
             cx.notify();
             return false;
         }
-        let started = Turn::start(&mut self.ledger, &self.providers, &thread, question, model, mode);
+        let helpers = self.settings_path.as_deref().and_then(Path::parent).and_then(|data| self.settings.helpers(data));
+        let providers = self.providers.clone().with_helpers(helpers);
+        let started = Turn::start(&mut self.ledger, &providers, &thread, question, model, mode);
         let Some(Some((turn, next))) = self.ok(started) else {
             cx.notify();
             return false;
         };
         if let Next::Ask(..) = next {
             let task = self.ask(thread.clone(), next, cx);
-            self.running.insert(thread.0, Running { turn, stopper: None, replier: None, decided: None, _task: task });
+            self.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: task });
         }
         self.reload_sidebar();
         self.reload_thread();
@@ -583,13 +588,10 @@ impl Shell {
     fn reply(&mut self, id: &str, reply: Reply, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_ref().map(|t| t.id.clone()) else { return };
         if let Some(running) = self.running.get_mut(open.as_str())
-            && let Some(ask) = running.turn.decide(id, reply != Reply::Deny)
-            && let Some(replier) = &running.replier
+            && running.turn.decide(id, reply)
+            && let Some(waker) = running.decided.take()
         {
-            replier.reply(&ask, reply);
-            if let Some(waker) = running.decided.take() {
-                waker.wake();
-            }
+            waker.wake();
         }
         cx.notify();
     }
@@ -605,8 +607,13 @@ impl Shell {
                     Err(e) => return drop(this.update(cx, |this, cx| this.failed(&thread, &e, cx))),
                 };
                 let (stopper, replier) = (answer.stopper(), answer.replier());
-                let going_on = this.update(cx, |this, _| this.running.get_mut(thread.as_str()).map(|r| (r.stopper, r.replier) = (stopper, replier)).is_some());
-                if !matches!(going_on, Ok(true)) {
+                let going_on = this.update(cx, |this, _| {
+                    let running = this.running.get_mut(thread.as_str())?;
+                    running.stopper = stopper;
+                    running.turn.listen(replier);
+                    Some(())
+                });
+                if !matches!(going_on, Ok(Some(()))) {
                     return;
                 }
                 next = loop {
@@ -1001,11 +1008,53 @@ impl Shell {
                 .child(heading("settings-title", l.t("settings.title")))
                 .child(setting("settings.language", language))
                 .child(setting("settings.theme", theme))
+                .child(self.helpers_section(l, c, cx))
                 .child(self.updates_section(l, c, cx))
                 .child(self.command_section(l, c))
                 .child(self.problem_section(l, c))
                 .child(div().flex().pt_4().child(button("back", l.t("settings.back"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))))),
         )
+    }
+
+    /// Whether a model may give tasks to others, and when the person is asked.
+    fn helpers_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let (on, ask) = (!self.settings.no_helpers, !self.settings.helpers_unasked);
+        let line = |label: SharedString, switch: Stateful<Div>| div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(label)).child(switch);
+        let first = switch("helpers-on", l.t("helpers.on"), on, c).on_click(cx.listener(|this, _, _, cx| {
+            this.settings.no_helpers ^= true;
+            this.save_settings();
+            cx.notify();
+        }));
+        let second = switch("helpers-ask", l.t("helpers.ask"), ask, c).on_click(cx.listener(|this, _, _, cx| {
+            this.settings.helpers_unasked ^= true;
+            this.save_settings();
+            cx.notify();
+        }));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_6()
+            .child(heading("helpers-title", l.t("helpers.title")))
+            .child(line(l.t("helpers.on"), first))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("helpers.text"))))
+            .when(on, |d| d.child(line(l.t("helpers.ask"), second)))
+    }
+
+    /// The helpers of the open thread's answer, one line each.
+    fn helpers_line(&self, l: Language, c: Colors) -> Option<Stateful<Div>> {
+        let all = self.open_turn()?.helpers();
+        let said = all.iter().enumerate().map(|(n, h)| {
+            let state = l.t(&format!("helpers.{}", match h.state {
+                HelperState::Running => "running",
+                HelperState::Done => "done",
+                HelperState::Failed => "failed",
+            }));
+            let line = SharedString::from(format!("{}: {} ({})", h.title, state, self.model_name(&h.model)));
+            div().truncate().child(text!(id = ("helper", n), line))
+        });
+        let lines: Vec<_> = said.collect();
+        (!lines.is_empty()).then(|| div().id("helpers").role(Role::Status).aria_label(l.t("helpers.title")).flex().flex_col().text_size(px(13.)).text_color(c.subtle).children(lines))
     }
 
     /// How to have the command in a terminal.
@@ -1117,7 +1166,9 @@ impl Shell {
         div().flex().flex_col().size_full().child(header).child(middle)
     }
 
-    fn composer(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+    fn composer(&self, l: Language, c: Colors, height: Pixels, cx: &Context<Self>) -> Div {
+        // What is asked about scrolls in a fifth of the window, so the buttons and the title stay in view.
+        let tall = px(180.).min(height * 0.2);
         let name = self.model().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(&m));
         let act = if self.open_turn().is_some() {
             button("stop", l.t("composer.stop"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.stop(&Stop, window, cx)))
@@ -1138,7 +1189,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.decision(l, c, cx)).child(self.composer.clone()).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.decision(l, c, tall, cx)).child(self.composer.clone()).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -1154,7 +1205,7 @@ impl Shell {
 
     /// What waits for the person above the composer: a program that asks, or a plan. Nothing here takes
     /// the focus by itself, so a key that is being typed never allows something.
-    fn decision(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
+    fn decision(&self, l: Language, c: Colors, tall: Pixels, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let panel = |id: &'static str, label: SharedString| {
             div().id(id).role(Role::Alert).aria_label(label).flex().flex_col().gap_2().p_3().rounded(px(8.)).border_1().border_color(c.accent).bg(c.raised)
         };
@@ -1171,7 +1222,7 @@ impl Shell {
                     .child(
                         div()
                             .id("asks-what")
-                            .max_h(px(180.))
+                            .max_h(tall)
                             .overflow_y_scroll()
                             .child(code("asks-text", ask.what.clone(), c))
                             .when(!ask.detail.is_empty(), |d| d.child(code("asks-detail", ask.detail.clone(), c))),
@@ -1230,6 +1281,30 @@ fn theme_name(l: Language, theme: ThemeMode) -> SharedString {
 /// the accent could not be seen on itself.
 fn primary(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
     plain_button(id, label).bg(c.accent).text_color(c.on_accent).hover(|s| s.bg(c.accent.opacity(0.85))).focus_visible(|s| s.border_color(c.text))
+}
+
+/// On or off. The label is for screen readers; what is seen stands beside it.
+fn switch(id: &'static str, label: SharedString, on: bool, c: Colors) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Switch)
+        .aria_label(label)
+        .aria_toggled(gpui::Toggled::from(on))
+        .focusable()
+        .tab_stop(true)
+        .flex_none()
+        .w(px(44.))
+        .h(px(26.))
+        .p(px(2.))
+        .flex()
+        .when(on, |d| d.justify_end().bg(c.accent))
+        .when(!on, |d| d.bg(c.raised))
+        .rounded_full()
+        .border_2()
+        .border_color(c.border)
+        .focus_visible(|s| s.border_color(c.text))
+        .cursor_pointer()
+        .child(div().size(px(18.)).rounded_full().bg(if on { c.on_accent } else { c.subtle }))
 }
 
 fn button(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
@@ -1328,7 +1403,7 @@ impl Focusable for Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Look { language: l, colors: c } = *cx.global::<Look>();
         let main = if self.settings_shown {
             div().size_full().child(self.settings_page(l, c, cx))
@@ -1357,7 +1432,7 @@ impl Render for Shell {
                     ),
                 )
             } else {
-                self.open.is_some().then(|| self.composer(l, c, cx))
+                self.open.is_some().then(|| self.composer(l, c, window.viewport_size().height, cx))
             };
             div().flex().flex_col().size_full().child(div().flex_1().min_h_0().child(top)).children(bottom)
         };

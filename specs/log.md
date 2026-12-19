@@ -10,3 +10,4 @@
 * **Claude**: the first real provider, through the person's own program ([providers](providers.md)).
 * **Ways of working**: Quick, Plan, Build, Review, the approved plan and the person's decisions ([modes](modes.md)).
 * **The `karya` command**: the same threads in a terminal, window and command on one ledger, links to a thread ([command](cli.md)).
+* **Helpers**: a model gives tasks to others, through the app's own tools in the program's stream ([helpers](workers.md)).

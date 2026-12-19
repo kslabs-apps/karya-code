@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::{Value, json};
 
 use super::program::{self, Running, Stopper};
-use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, as_text, plainly};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
 use crate::context::Request;
 
 /// Older programs do not speak the protocol as it is used here.
@@ -116,7 +116,8 @@ impl Answer for Talk {
 
     fn replier(&self) -> Option<Replier> {
         let (input, questions) = (self.input.clone(), self.questions.clone());
-        Some(Replier::new(move |ask, reply| {
+        Some(Replier::new(move |said| {
+            let Said::Reply(ask, reply) = said else { return };
             let question = questions.lock().unwrap_or_else(PoisonError::into_inner).remove(&ask.id);
             if let Some((number, options)) = question {
                 // When the program has ended, the answer says so.
@@ -328,7 +329,7 @@ get; say '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s","configOptions":[{
             let mut gemini = Gemini::installed(self.0.join("profile"));
             gemini.program = Some(self.0.join("agy"));
             let question = Message { role: Role::User, parts: vec![Part::Text("do it".into())] };
-            let request = Request { model: ModelRef::new("gemini", "default"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(self.0.clone()), may_change };
+            let request = Request { model: ModelRef::new("gemini", "default"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(self.0.clone()), may_change, tools: Vec::new() };
             let mut answer = gemini.ask(&request).unwrap();
             let (replier, mut pieces) = (answer.replier().unwrap(), Vec::new());
             loop {

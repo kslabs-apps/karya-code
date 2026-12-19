@@ -17,7 +17,7 @@ const COMPLAINT: usize = 2000;
 
 /// The program's full path: in the folders of `PATH`, then where its installer puts it. An app that was not
 /// started from a terminal gets a short `PATH`.
-pub(super) fn find(name: &str, folders_at_home: &[&str]) -> Option<PathBuf> {
+pub(crate) fn find(name: &str, folders_at_home: &[&str]) -> Option<PathBuf> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let path = std::env::var_os("PATH").unwrap_or_default();
     let home = std::env::home_dir();
@@ -88,7 +88,7 @@ fn end(shared: &Shared) {
 }
 
 /// Windows opens a console window for a console program that a windowed app starts.
-fn no_window(command: &mut Command) {
+pub(crate) fn no_window(command: &mut Command) {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000);
     #[cfg(not(windows))]

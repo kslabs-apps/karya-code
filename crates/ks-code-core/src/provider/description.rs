@@ -30,6 +30,19 @@ pub struct Model {
     pub max_output: u32,
     /// Whether it can call tools. One that cannot gets earlier calls as text.
     pub tools: bool,
+    /// What it is taken for when another model looks for a helper.
+    #[serde(default)]
+    pub tier: Tier,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Tier {
+    Fast,
+    #[default]
+    Standard,
+    /// The strongest and dearest of its provider.
+    Deep,
 }
 
 impl Provider {

@@ -1,6 +1,5 @@
 //! The window's part of [updates](crate::updates): the section in Settings and the pop-up.
 
-use gpui::Toggled;
 
 use super::*;
 use crate::updates::{self, Answer, Net, Progress, Trouble};
@@ -246,32 +245,12 @@ impl Shell {
     pub(super) fn updates_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         let automatic = self.settings.updates.automatic;
         let label = l.t("common.appUpdate.auto");
-        let switch = div()
-            .id("updates-automatic")
-            .role(Role::Switch)
-            .aria_label(label.clone())
-            .aria_toggled(Toggled::from(automatic))
-            .focusable()
-            .tab_stop(true)
-            .flex_none()
-            .w(px(44.))
-            .h(px(26.))
-            .p(px(2.))
-            .flex()
-            .when(automatic, |d| d.justify_end().bg(c.accent))
-            .when(!automatic, |d| d.bg(c.raised))
-            .rounded_full()
-            .border_2()
-            .border_color(c.border)
-            .focus_visible(|s| s.border_color(c.text))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.settings.updates.automatic = !this.settings.updates.automatic;
-                this.settings.updates.show_at_start &= this.settings.updates.automatic;
-                this.save_settings();
-                cx.notify();
-            }))
-            .child(div().size(px(18.)).rounded_full().bg(if automatic { c.on_accent } else { c.subtle }));
+        let switch = switch("updates-automatic", label.clone(), automatic, c).on_click(cx.listener(|this, _, _, cx| {
+            this.settings.updates.automatic = !this.settings.updates.automatic;
+            this.settings.updates.show_at_start &= this.settings.updates.automatic;
+            this.save_settings();
+            cx.notify();
+        }));
         let check = button("updates-check", l.t("common.appUpdate.checkButton"), c)
             .border_color(c.border)
             .on_click(cx.listener(|this, _, window, cx| this.look_for_updates(true, window, cx)));

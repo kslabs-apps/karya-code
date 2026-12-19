@@ -29,8 +29,11 @@
 
 - **2026-12-19, the `karya` command** ([command](cli.md)): the window and the command share one ledger and go back and forth. Tried on a Mac with the real Keychain, in a real terminal: plan, approve, review, a yes and a no, Hindi, Ctrl+C. The list is there in 85 ms. The links, the buttons that open the app or the terminal, and the new parts of the Windows installer have not run on a real system.
 
-**Not verified yet:** a real answer from Claude (the program on the test Mac was signed out); the real Credential Manager; the encrypted ledger on Windows, beyond compiling. The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
+- **2026-12-19, helpers** ([helpers](workers.md)): up to three side by side, changes in copies, taken over by the person. The way to the tools was tried with the real Claude Code program and a server that plays the model.
+- **2026-12-19, on the Windows test laptop:** a release program cross-built on the Mac (shaders compiled on the laptop, `GPUI_SHADERS_DIR`) passed all 18 steps of the self-test in 3 of 3 runs, the check of the real Credential Manager, and the `karya` command with an encrypted ledger.
+
+**Not verified yet:** a real answer from Claude (the program on the test Mac was signed out); The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
 
 ## Next step
 
-Workers; the log helper; the read-only tools of `karya-context`; saying before the first message what leaves the computer.
+The log helper; the read-only tools of `karya-context`; saying before the first message what leaves the computer.

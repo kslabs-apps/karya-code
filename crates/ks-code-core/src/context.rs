@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use crate::ledger::{Body, Entry, ModelRef, Role, ToolStatus, TurnOutcome};
 use crate::provider::Model;
+use crate::tools::Tool;
 
 /// What a model is asked, in no provider's own format. Messages take turns, the person first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub struct Request {
     pub folder: Option<PathBuf>,
     /// Whether the model may ask to change files and run commands there. It asks each time.
     pub may_change: bool,
+    /// The app's own tools, for a provider whose program can call them.
+    pub tools: Vec<&'static Tool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,7 +307,7 @@ fn render(all: &[Exchange<'_>], savings: &[Saving], tools: bool) -> Compiled {
             }
         }
     }
-    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages, folder: None, may_change: false };
+    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages, folder: None, may_change: false, tools: Vec::new() };
     Compiled { request, left_out, shortened }
 }
 

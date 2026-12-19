@@ -3,15 +3,18 @@
 //!
 //! The question may start with `/tool` (call a tool first), `/ask` (ask the person first, as
 //! a provider's own program does), `/fail` (stop with an error in the
-//! middle) or `/long` (a long answer, to stop it by hand).
+//! middle), `/write` (change a file), `/helpers`, `/helper-writes` or `/helper-deep` (start helpers) or
+//! `/long` (a long answer, to stop it by hand).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::path::PathBuf;
 use std::time::Duration;
 
-use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said};
 use crate::context::{Part, Request};
 use crate::text::contains_devanagari;
+use crate::tools::Use;
 
 pub struct Fake {
     provider: Provider,
@@ -35,6 +38,10 @@ impl Adapter for Fake {
         &self.provider
     }
 
+    fn takes_tools(&self) -> bool {
+        true
+    }
+
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
         let last = request.messages.last().map(|m| m.parts.as_slice()).unwrap_or_default();
         let question = last.iter().rev().find_map(|p| if let Part::Text(t) = p { Some(t.trim()) } else { None }).unwrap_or("");
@@ -42,6 +49,21 @@ impl Adapter for Fake {
         let (count, hindi) = (request.messages.len(), contains_devanagari(question));
         let mut pieces = VecDeque::new();
         let mut fails = false;
+        let mut write = None;
+        let uses: &[(&str, &str)] = match question {
+            q if q.starts_with("/helpers") => &[
+                ("spawn_worker", r#"{"title":"first","task":"look at one","tier":"fast"}"#),
+                ("spawn_worker", r#"{"title":"second","task":"look at two","tier":"fast"}"#),
+                ("wait_workers", "{}"),
+            ],
+            q if q.starts_with("/helper-writes") => &[
+                ("spawn_worker", r#"{"title":"a file","task":"/write","tier":"fast","may_change":true}"#),
+                ("wait_workers", r#"{"ids":["w1"]}"#),
+                ("apply_worker", r#"{"id":"w1"}"#),
+            ],
+            q if q.starts_with("/helper-deep") => &[("spawn_worker", r#"{"title":"hard","task":"think hard","tier":"deep"}"#), ("wait_workers", "{}")],
+            _ => &[],
+        };
         if after_tool {
             words(&mut pieces, "The test tool has answered. This is the end of the test answer.");
         } else if question.starts_with("/tool") {
@@ -52,6 +74,23 @@ impl Adapter for Fake {
             if request.may_change {
                 pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "Bash".into(), input: "{\"command\": \"cargo test\"}".into() });
                 pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Command, what: "cargo test".into(), detail: String::new(), files: false }));
+            }
+        } else if !uses.is_empty() {
+            words(&mut pieces, "I will ask for help.");
+            for (n, (name, input)) in uses.iter().filter(|_| !request.tools.is_empty()).enumerate() {
+                let id = format!("t{n}");
+                pieces.push_back(Delta::ToolStarted { id: id.clone(), name: (*name).into(), input: (*input).into() });
+                pieces.push_back(Delta::Uses(Use { id, name: (*name).into(), input: serde_json::from_str(input).expect("written above") }));
+            }
+            words(&mut pieces, "The helpers have answered.");
+        } else if question.starts_with("/write") {
+            words(&mut pieces, "I will write a file.");
+            if let (true, Some(folder)) = (request.may_change, &request.folder) {
+                let file = folder.join("helper.txt");
+                let what = file.to_string_lossy().into_owned();
+                pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "Write".into(), input: "{}".into() });
+                pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Change, what, detail: "written by a helper\n".into(), files: false }));
+                write = Some(file);
             }
         } else if question.starts_with("/long") {
             for n in 1..=200 {
@@ -66,7 +105,7 @@ impl Adapter for Fake {
             words(&mut pieces, &format!("This is a test answer. I was given {count} messages of this thread. You asked:\n{question}"));
         }
         let (send, replies) = channel();
-        Ok(Box::new(FakeAnswer { pieces, fails, pace: self.pace, send: Some(send), replies, waits: false }))
+        Ok(Box::new(FakeAnswer { pieces, fails, pace: self.pace, send: Some(send), replies, waits: None, write }))
     }
 }
 
@@ -79,10 +118,12 @@ struct FakeAnswer {
     pieces: VecDeque<Delta>,
     fails: bool,
     pace: Duration,
-    send: Option<Sender<Reply>>,
-    replies: Receiver<Reply>,
-    /// The last piece was a question to the person.
-    waits: bool,
+    send: Option<Sender<(bool, String)>>,
+    replies: Receiver<(bool, String)>,
+    /// The call that the last piece was a question about.
+    waits: Option<(String, bool)>,
+    /// What is written when that is allowed.
+    write: Option<PathBuf>,
 }
 
 impl Answer for FakeAnswer {
@@ -90,17 +131,33 @@ impl Answer for FakeAnswer {
         if !self.pace.is_zero() {
             std::thread::sleep(self.pace);
         }
-        if std::mem::take(&mut self.waits) {
-            self.send = None;
+        if let Some((id, asked)) = self.waits.take() {
+            if !self.pieces.iter().any(|p| matches!(p, Delta::Asks(_) | Delta::Uses(_))) {
+                self.send = None;
+            }
             // Nobody replies any more when the turn was stopped.
-            let allowed = self.replies.recv().is_ok_and(|r| r != Reply::Deny);
-            self.pieces.push_back(Delta::ToolEnded { id: "t1".into(), good: allowed, output: if allowed { "ok" } else { "not allowed" }.into() });
-            words(&mut self.pieces, if allowed { "The test command ran." } else { "I went on without the test command." });
+            let (good, text) = self.replies.recv().unwrap_or_default();
+            let said = match good {
+                _ if !asked => text,
+                true => "ok".into(),
+                false => "not allowed".into(),
+            };
+            self.pieces.push_front(Delta::ToolEnded { id, good, output: said });
+            match self.write.take().filter(|_| asked) {
+                Some(file) if good => std::fs::write(file, "written by a helper\n").expect("the test folder can be written"),
+                Some(_) => {}
+                None if asked => words(&mut self.pieces, if good { "The test command ran." } else { "I went on without the test command." }),
+                None => {}
+            }
         }
         match self.pieces.pop_front() {
             None if self.fails => Err(ProviderError { problem: Problem::Unreachable, detail: "test failure".into() }),
             piece => {
-                self.waits = matches!(piece, Some(Delta::Asks(_)));
+                self.waits = match &piece {
+                    Some(Delta::Asks(ask)) => Some((ask.call.clone(), true)),
+                    Some(Delta::Uses(call)) => Some((call.id.clone(), false)),
+                    _ => None,
+                };
                 Ok(piece)
             }
         }
@@ -108,8 +165,11 @@ impl Answer for FakeAnswer {
 
     fn replier(&self) -> Option<Replier> {
         let send = self.send.clone()?;
-        Some(Replier::new(move |_, reply| {
-            let _ = send.send(reply);
+        Some(Replier::new(move |said| {
+            let _ = send.send(match said {
+                Said::Reply(_, reply) => (reply != Reply::Deny, String::new()),
+                Said::Result { good, text, .. } => (good, text.into()),
+            });
         }))
     }
 }
