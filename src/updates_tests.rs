@@ -16,6 +16,8 @@ const MAC: Option<Platform> = Some(Platform::MacosArm64);
 pub(crate) struct Answers {
     pub bodies: Mutex<HashMap<String, Vec<u8>>>,
     pub asked: Mutex<Vec<String>>,
+    /// The ETag of every page; a request that names it gets a `304`.
+    pub etag: Mutex<Option<String>>,
 }
 
 impl Answers {
@@ -29,11 +31,16 @@ impl Answers {
 }
 
 impl Net for Answers {
-    fn get(&self, url: &str, _: &[(&str, String)], max: usize) -> io::Result<Vec<u8>> {
+    fn page(&self, url: &str, headers: &[(&str, String)], max: usize) -> io::Result<Page> {
         self.asked.lock().unwrap().push(url.into());
         let body = self.bodies.lock().unwrap().get(url).cloned().ok_or_else(|| io::Error::other("no answer"))?;
         assert!(body.len() <= max);
-        Ok(body)
+        let etag = self.etag.lock().unwrap().clone();
+        let named = headers.iter().find(|(name, _)| *name == "If-None-Match").map(|(_, value)| value);
+        if named.is_some() && named == etag.as_ref() {
+            return Ok(Page { unchanged: true, etag, ..Page::default() });
+        }
+        Ok(Page { body, etag, unchanged: false })
     }
 
     fn download(&self, url: &str, to: &Path, progress: &Progress) -> io::Result<()> {
@@ -63,7 +70,7 @@ fn at(hours: u64) -> SystemTime {
 
 fn learned(net: &Answers, version: &str, asked: bool, hours: u64) -> (Memory, Answer) {
     let mut m = Memory { automatic: true, ..Memory::default() };
-    let l = check(net, version, MAC, asked, at(hours));
+    let l = check(net, &m, version, MAC, asked, at(hours));
     let answer = l.answer;
     m.learn(l);
     (m, answer)
@@ -92,12 +99,41 @@ fn an_answer_counts_for_three_days_and_a_failure_for_one() {
 fn an_update_is_known_until_it_runs_and_a_failed_check_forgets_nothing() {
     let (mut m, _) = learned(&release_two(), "1.0.0", false, 0);
     assert_eq!(m.known("1.0.0").unwrap().summary, ["Gemini", "Faster start"]);
-    m.learn(check(&Answers::default(), "1.0.0", MAC, false, at(80)));
+    m.learn(check(&Answers::default(), &m, "1.0.0", MAC, false, at(80)));
     assert!(m.known("1.0.0").is_some() && m.known("2.0.0").is_none() && m.known("0.0.0").is_none());
     assert_eq!(learned(&release_two(), "2.0.0", true, 0).1, Answer::UpToDate);
     // Changed by hand: never a part of an address.
     let m: Memory = toml::from_str("[found]\nversion = \"9.0.0\"\ntag = \"../x\"\nasset = \"a.dmg\"").unwrap();
     assert!(m.known("1.0.0").is_none());
+}
+
+#[test]
+fn an_unchanged_list_is_not_sent_again_and_keeps_its_answer() {
+    let net = release_two();
+    let set = |etag: &str| *net.etag.lock().unwrap() = Some(etag.to_owned());
+    set("W/\"one\"");
+    let (mut m, _) = learned(&net, "1.0.0", false, 0);
+    let first = m.known("1.0.0").cloned();
+    // Nothing can be read now: only a 304 gives an answer.
+    net.put(MANIFEST_URL, "gone");
+    let again = check(&net, &m, "1.0.0", MAC, false, at(80));
+    assert_eq!(again.answer, Answer::Available);
+    m.learn(again);
+    assert!(m.known("1.0.0").cloned() == first && first.is_some() && !m.is_due("1.0.0", at(150)));
+    // Another version of the app asks for the list itself, also one that got older.
+    assert_eq!(check(&net, &m, "1.1.0", MAC, false, at(81)).answer, Answer::CouldNotCheck);
+    // It is in the settings file, and a changed one goes into no request.
+    let kept: Memory = toml::from_str(&toml::to_string(&m).unwrap()).unwrap();
+    assert_eq!(kept, m);
+    for etag in ["one", "\"", "\"a\r\nb\"", "\"a b\""] {
+        assert!(!Seen { etag: etag.into(), by: "1.0.0".into() }.is_good(), "{etag}");
+    }
+    // A changed list is read.
+    let net = release_two();
+    *net.etag.lock().unwrap() = Some("\"two\"".into());
+    m.learn(check(&net, &m, "1.0.0", MAC, false, at(160)));
+    assert_eq!(m.seen.as_ref().unwrap().etag, "\"two\"");
+    assert_eq!(check(&net, &Memory::default(), "2.0.0", MAC, false, at(0)).answer, Answer::UpToDate);
 }
 
 #[test]
@@ -164,6 +200,13 @@ fn the_real_network_answers() {
     let signature = String::from_utf8(Curl.get(&format!("{base}SHA256SUMS.sig"), &[], MAX_SUMS_BYTES).unwrap()).unwrap();
     let keys = trust().public_keys;
     assert_eq!(signature::check(&sums, &signature, &keys.iter().map(String::as_str).collect::<Vec<_>>()), Check::Valid);
+    // The site's pages have an ETag, and a request that names it gets a 304 without the page.
+    let site = "https://kslabs-apps.github.io/apps.json";
+    let page = Curl.page(site, &[], 1 << 20).unwrap();
+    let seen = Seen { etag: page.etag.unwrap(), by: String::new() };
+    assert!(seen.is_good() && !page.unchanged && !page.body.is_empty(), "{seen:?}");
+    let again = Curl.page(site, &[("If-None-Match", seen.etag)], 1 << 20).unwrap();
+    assert!(again.unchanged && again.body.is_empty());
     // A small page of ours stands for the installer.
     let (file, progress) = (dir.join("page.html"), Progress::default());
     Curl.download("https://kslabs-apps.github.io/", &file, &progress).unwrap();

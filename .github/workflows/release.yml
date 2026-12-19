@@ -10,6 +10,8 @@
 # The tag check and the attest-and-publish step are ks-utility's shared Tauri workflows
 # (ks-utility specs/release-workflow.md, "Tauri apps"); the check also runs ks-suite-check, the
 # suite rules code can check. The macOS and Windows builds are ours.
+# Self-test (specs/self-test.md): run on real devices before the tag, not here; make-app.sh and
+# make-msi.sh refuse a production program that holds one.
 # Runner images are named versions; actions are GitHub's own, pinned to a full commit SHA.
 name: Release
 
@@ -81,10 +83,8 @@ jobs:
       KSC_TAG: ${{ needs.version.outputs.tag }}
       KSC_APP: target/app/Karya Code${{ needs.version.outputs.variant == 'dev' && ' DEV' || '' }}.app
       KSC_DMG: ${{ needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version) }}-macos-arm64.dmg
-      # A DEV build holds the self-test (specs/self-test.md); a production build never does.
+      # A DEV build holds the self-test, run on real devices before the tag (specs/self-test.md); a production build never does.
       KSC_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-selftest' || '' }}
-      # The DEV build of the same commit, whose self-test must pass before anything is drafted.
-      KSC_SELFTEST_DMG: ${{ needs.version.outputs.variant != 'dev' && format('release-dev/ks-code-dev-{0}-macos-arm64.dmg', needs.version.outputs.version) || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -159,21 +159,9 @@ jobs:
           compression-level: 0
           path: release/
           if-no-files-found: error
-      # Not uploaded, and never signed with the suite's certificate.
-      - name: Build the DEV app of the same commit, with the self-test
-        if: needs.version.outputs.variant != 'dev'
-        env:
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: |
-          cargo build --locked --release --features ks-selftest
-          sh desktop/mac/make-app.sh dev target/app
-          sh scripts/mac/sign-app.sh "target/app/Karya Code DEV.app"
-          mkdir -p release-dev
-          sh desktop/mac/make-dmg.sh "target/app/Karya Code DEV.app" "$KSC_SELFTEST_DMG"
-      # Version and identity, install, start and clean exit of the file to release, then the DEV
-      # build's self-test (ks-utility specs/release-workflow.md): publish needs no second Mac.
-      - name: Verify the disk image, and the self-test
+      # Version and identity, install, start and clean exit of the file to release
+      # (ks-utility specs/release-workflow.md): publish needs no second Mac.
+      - name: Verify the disk image
         id: verify
         uses: kslabs-apps/ks-utility/.github/actions/verify-installer@release
         with:
@@ -181,8 +169,6 @@ jobs:
           tag: ${{ needs.version.outputs.tag }}
           version: ${{ needs.version.outputs.version }}
           variant: ${{ needs.version.outputs.variant }}
-          self-test-app: ks-code
-          self-test-file: ${{ env.KSC_SELFTEST_DMG }}
 
   windows:
     needs: [version, approve]
@@ -198,13 +184,9 @@ jobs:
     env:
       KSC_TAG: ${{ needs.version.outputs.tag }}
       KSC_MSI: ${{ needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version) }}-windows-x64.msi
-      # A DEV build holds the self-test (specs/self-test.md); a production build never does.
+      # A DEV build holds the self-test, run on real devices before the tag (specs/self-test.md); a production build never does.
       KSC_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-selftest' || '' }}
-      # The DEV build of the same commit, whose self-test must pass before anything is drafted.
-      KSC_SELFTEST_MSI: ${{ needs.version.outputs.variant != 'dev' && format('release-dev/ks-code-dev-{0}-windows-x64.msi', needs.version.outputs.version) || '' }}
       KSC_NAME: ${{ needs.version.outputs.variant == 'dev' && 'Karya Code DEV' || 'Karya Code' }}
-      # The self-test shows its window here, without taking the focus (specs/self-test.md).
-      KS_CODE_SELFTEST_SHOW: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -250,16 +232,7 @@ jobs:
           compression-level: 0
           path: release/
           if-no-files-found: error
-      # Not uploaded.
-      - name: Build the DEV installer of the same commit, with the self-test
-        if: needs.version.outputs.variant != 'dev'
-        env:
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: |
-          cargo build --locked --release --features ks-selftest
-          sh desktop/windows/make-msi.sh dev "$KSC_SELFTEST_MSI"
-      - name: Verify the installer, and the self-test
+      - name: Verify the installer
         id: verify
         uses: kslabs-apps/ks-utility/.github/actions/verify-installer@release
         with:
@@ -267,8 +240,6 @@ jobs:
           tag: ${{ needs.version.outputs.tag }}
           version: ${{ needs.version.outputs.version }}
           variant: ${{ needs.version.outputs.variant }}
-          self-test-app: ks-code
-          self-test-file: ${{ env.KSC_SELFTEST_MSI }}
 
   # Attests every file (not in a rehearsal), checks they arrived unchanged and publishes:
   # a plain tag's release is marked latest, a platform tag's is not.
@@ -290,7 +261,6 @@ jobs:
       ks-utility: ${{ needs.version.outputs.ks-utility }}
       # Checked in the build jobs themselves, so publish starts no Mac and no Windows runner.
       verified: ${{ needs.mac.outputs.verified }}${{ needs.windows.outputs.verified }}
-      require-self-test: ${{ needs.version.outputs.variant == 'prod' }}
       # Windows is a beta until the owner has tested the app by hand on a real PC.
       beta-platforms: "windows"
       signing: "macOS: signed with the suite's own certificate, not by Apple. Windows: not signed."

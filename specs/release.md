@@ -11,9 +11,9 @@ tags: [release, ci, macos, windows, installer]
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` | pull requests, `main` | Windows only: suite rules, language files, licences, tests and clippy with and without the DEV parts, the self-test, then the DEV installer is installed, tests itself and is removed. By hand: macOS too |
+| `ci.yml` | pull requests, `main` | Windows only: suite rules, language files, licences, tests and clippy with and without the DEV parts. It makes no app. By hand: macOS too |
 | `ks-utility-bump.yml` | a new ks-utility, daily | moves the pin on the branch `feat/ks-utility`. Runs only what needs no window system, on Linux; the pull request's CI tests the app |
-| `release.yml` | a tag, or by hand as a rehearsal | ks-utility's shared checks, approval and publishing around our two build jobs |
+| `release.yml` | a tag, or by hand as a rehearsal | ks-utility's shared checks, approval and publishing around our two build jobs. A tag builds each production file once; the self-test ran on the real devices before |
 
 No pull request waits for a hosted Mac: `scripts/prepush.sh` runs the same checks on the developer's Mac.
 

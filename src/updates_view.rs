@@ -116,7 +116,8 @@ impl Shell {
             self.updating.step = Step::Checking;
         }
         let u = self.updating.updater.clone();
-        let check = cx.background_executor().spawn(async move { updates::check(&*u.net, u.version, u.platform, asked, SystemTime::now()) });
+        let memory = self.settings.updates.clone();
+        let check = cx.background_executor().spawn(async move { updates::check(&*u.net, &memory, u.version, u.platform, asked, SystemTime::now()) });
         self.updating.work = Some(cx.spawn_in(window, async move |this, cx| {
             let learned = check.await;
             let _ = this.update_in(cx, |this, window, cx| {

@@ -313,4 +313,5 @@ fn an_address_is_safe_or_refused() {
     assert!(!Source::new("own-1", Kind::OpenAi, "http://localhost:11434/v1", "big:120b-cloud", "32000", false).unwrap().is_here());
     assert!(PRESETS.iter().all(|p| Source::new("own-1", p.kind, p.address, "m", "32000", false).is_ok_and(|s| s.address == p.address)));
     assert!(Secret::new("two words").is_none() && Secret::new("a\r\nb").is_none() && Secret::new(" ").is_none());
+    assert!(Secret::new(&"k".repeat(2560)).is_some() && Secret::new(&"k".repeat(2561)).is_none(), "Windows keeps no more");
 }

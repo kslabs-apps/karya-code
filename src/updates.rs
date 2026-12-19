@@ -45,6 +45,25 @@ pub struct Memory {
     last_attempt: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     found: Option<Found>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seen: Option<Seen>,
+}
+
+/// The state of the site's list that `found` comes from. An unchanged list gives the same answer only to the
+/// same version of the app, so another one asks for the list anew.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Seen {
+    etag: String,
+    by: String,
+}
+
+impl Seen {
+    /// The settings file can be changed by hand, and this becomes part of a request.
+    fn is_good(&self) -> bool {
+        let quoted = self.etag.strip_prefix("W/").unwrap_or(&self.etag);
+        quoted.len() > 2 && self.etag.len() <= 200 && quoted.starts_with('"') && quoted.ends_with('"') && self.etag.bytes().all(|b| b.is_ascii_graphic())
+    }
 }
 
 /// The newer version the last check found.
@@ -106,6 +125,7 @@ impl Memory {
         if learned.answer != Answer::CouldNotCheck {
             self.last_success = Some(learned.at);
             self.found = learned.found;
+            self.seen = learned.seen;
         }
     }
 }
@@ -116,6 +136,7 @@ pub struct Learned {
     pub answer: Answer,
     at: u64,
     found: Option<Found>,
+    seen: Option<Seen>,
 }
 
 /// How far a download is, and whether it goes on. Shared with the window.
@@ -139,10 +160,23 @@ impl Progress {
     }
 }
 
+/// What a server answered: a `200`, or a `304` to a request that names an ETag.
+#[derive(Debug, Default)]
+pub struct Page {
+    pub body: Vec<u8>,
+    pub etag: Option<String>,
+    pub unchanged: bool,
+}
+
 /// The network, so that tests have none.
 pub trait Net: Send + Sync {
-    /// The body of a `200`, at most `max` bytes.
-    fn get(&self, url: &str, headers: &[(&str, String)], max: usize) -> io::Result<Vec<u8>>;
+    /// A body of at most `max` bytes.
+    fn page(&self, url: &str, headers: &[(&str, String)], max: usize) -> io::Result<Page>;
+    /// The body of a `200`.
+    fn get(&self, url: &str, headers: &[(&str, String)], max: usize) -> io::Result<Vec<u8>> {
+        let page = self.page(url, headers, max)?;
+        if page.unchanged { Err(io::Error::other("no content")) } else { Ok(page.body) }
+    }
     fn download(&self, url: &str, to: &Path, progress: &Progress) -> io::Result<()>;
 }
 
@@ -157,16 +191,29 @@ pub enum Trouble {
 }
 
 /// One check, which blocks. A person who asks gets GitHub's own list when the KS Labs site has no
-/// answer; the automatic check does not.
-pub fn check(net: &dyn Net, version: &str, platform: Option<Platform>, asked: bool, now: SystemTime) -> Learned {
+/// answer; the automatic check does not. A list that did not change since the last check (`304`) is not sent again.
+pub fn check(net: &dyn Net, memory: &Memory, version: &str, platform: Option<Platform>, asked: bool, now: SystemTime) -> Learned {
     let at = now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let learned = |answer, found| Learned { answer, at, found };
+    let learned = |answer, found| Learned { answer, at, found, seen: None };
     let Some(platform) = platform else { return learned(Answer::CouldNotCheck, None) };
-    let headers = [("Accept", "application/json".to_owned()), ("User-Agent", repo().name().to_owned())];
-    let body = net.get(MANIFEST_URL, &headers, MANIFEST_MAX_BYTES).ok().and_then(|b| String::from_utf8(b).ok());
+    let mut headers = vec![("Accept", "application/json".to_owned()), ("User-Agent", repo().name().to_owned())];
+    let before = memory.seen.as_ref().filter(|s| s.by == version && s.is_good());
+    if let Some(seen) = before {
+        headers.push(("If-None-Match", seen.etag.clone()));
+    }
+    let page = net.page(MANIFEST_URL, &headers, MANIFEST_MAX_BYTES).ok();
+    if let (Some(seen), true) = (before, page.as_ref().is_some_and(|p| p.unchanged)) {
+        // "Not now" is no "never": what was found is still there.
+        let found = memory.known(version).cloned();
+        let answer = if found.is_some() { Answer::Available } else { Answer::UpToDate };
+        return Learned { seen: Some(seen.clone()), ..learned(answer, found) };
+    }
+    let page = page.filter(|p| !p.unchanged);
+    let seen = page.as_ref().and_then(|p| p.etag.clone()).map(|etag| Seen { etag, by: version.to_owned() }).filter(Seen::is_good);
+    let body = page.and_then(|p| String::from_utf8(p.body).ok());
     match body.map(|b| read_manifest(&b, APP, "app", platform, version)) {
-        Some(ManifestOutcome::Available(offer)) => learned(Answer::Available, Some(offer.into())),
-        Some(ManifestOutcome::UpToDate) => learned(Answer::UpToDate, None),
+        Some(ManifestOutcome::Available(offer)) => Learned { seen, ..learned(Answer::Available, Some(offer.into())) },
+        Some(ManifestOutcome::UpToDate) => Learned { seen, ..learned(Answer::UpToDate, None) },
         Some(ManifestOutcome::CouldNotCheck) | None if asked => match ask_releases(net, version, platform) {
             Some(Some(found)) => learned(Answer::Available, Some(found)),
             Some(None) => learned(Answer::UpToDate, None),
@@ -298,11 +345,13 @@ impl Curl {
 }
 
 impl Net for Curl {
-    fn get(&self, url: &str, headers: &[(&str, String)], max: usize) -> io::Result<Vec<u8>> {
+    fn page(&self, url: &str, headers: &[(&str, String)], max: usize) -> io::Result<Page> {
         let mut c = Curl::command(max)?;
         for (name, value) in headers {
             c.arg("--header").arg(format!("{name}: {value}"));
         }
+        // The status and the ETag of the last answer, after anything curl itself says there.
+        c.args(["--write-out", "%{stderr}\\n%{http_code} %header{etag}"]);
         let mut child = c.args(["--max-time", "60", "--", url]).spawn()?;
         let mut body = Vec::new();
         // One byte more than allowed shows that there is more; what curl says is short.
@@ -313,7 +362,13 @@ impl Net for Curl {
             return Err(io::Error::other("the answer is too large"));
         }
         let end = child.wait_with_output()?;
-        if end.status.success() { Ok(body) } else { Err(Curl::reason(&end.stderr, end.status)) }
+        let said = String::from_utf8_lossy(&end.stderr);
+        let (said, last) = said.trim_end().rsplit_once('\n').unwrap_or((&said, ""));
+        if !end.status.success() {
+            return Err(Curl::reason(said.as_bytes(), end.status));
+        }
+        let (status, etag) = last.split_once(' ').unwrap_or((last, ""));
+        Ok(Page { body, etag: (!etag.is_empty()).then(|| etag.to_owned()), unchanged: status == "304" })
     }
 
     fn download(&self, url: &str, to: &Path, progress: &Progress) -> io::Result<()> {

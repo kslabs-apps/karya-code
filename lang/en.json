@@ -86,7 +86,7 @@
   "models.wrong.not_safe": "Without https, the address must be on this computer. Others could read your messages on the way.",
   "models.wrong.model": "Write the model's name exactly as the provider does.",
   "models.wrong.window": "Write the context size as a number of at least 2000.",
-  "models.wrong.key": "This is not a key: it has spaces or other signs that keys don't have.",
+  "models.wrong.key": "This is not a key: it is too long, or has spaces or other signs that keys don't have.",
   "models.no_store": "The model was not added, because its key could not be saved: {reason}",
   "models.key_left": "The model is removed, but its key is still in the system's key store: {reason}",
   "helpers.title": "Helpers",

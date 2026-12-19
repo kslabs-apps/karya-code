@@ -1,6 +1,7 @@
 # CI on every pull request and every push to main, on Windows only: no push waits for a hosted Mac
 # (the Mac tests run on the developer's Mac with scripts/prepush.sh, and the release workflow runs them
-# again). A run by hand does the same on macOS too.
+# again). A run by hand does the same on macOS too. No app and no installer is made here: the DEV build and its
+# self-test run on the real devices before a tag (specs/self-test.md), and the release makes the production files.
 # Runner images are named versions; actions are pinned to a full commit SHA.
 name: CI
 
@@ -30,12 +31,6 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      # The DEV app is built as a release, but quickly.
-      CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-      # On Windows the self-test shows its window, without taking the focus (specs/self-test.md).
-      KS_CODE_SELFTEST_SHOW: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,27 +58,3 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets --quiet -- -D warnings
           cargo clippy --locked --workspace --all-targets --quiet --features ks-selftest -- -D warnings
-      - name: Build the DEV program
-        run: cargo build --locked --release --features ks-selftest
-      - name: Self-test
-        run: node node_modules/ks-utility/typescript/tools/run-selftest.mjs "target/release/ks-code${{ runner.os == 'Windows' && '.exe' || '' }}" --app ks-code --required selftest-required.json --timeout 180
-      - name: The app and its disk image (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          sh desktop/mac/make-app.sh dev target/app
-          sh scripts/mac/sign-app.sh "target/app/Karya Code DEV.app"
-          sh desktop/mac/make-dmg.sh "target/app/Karya Code DEV.app" target/ks-code-dev-macos-arm64.dmg
-      - name: The installer (Windows)
-        if: runner.os == 'Windows'
-        run: sh desktop/windows/make-msi.sh dev out/ks-code-dev-windows-x64.msi
-      - name: Install, self-test, uninstall (Windows)
-        if: runner.os == 'Windows'
-        run: sh desktop/windows/test-installer.sh out/ks-code-dev-windows-x64.msi "Karya Code DEV" self-test
-      - name: Keep the unsigned installer (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-installer-unsigned
-          path: out/ks-code-dev-windows-x64.msi
-          if-no-files-found: error
-          retention-days: 14

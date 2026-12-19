@@ -113,10 +113,13 @@ impl Wrong {
 pub struct Secret(Zeroizing<String>);
 
 impl Secret {
-    /// None when it has signs that no key has: they could end the header it is written in.
+    /// The most that Windows keeps in its Credential Manager (`CRED_MAX_CREDENTIAL_BLOB_SIZE`).
+    const MAX: usize = 2560;
+
+    /// None when it is too long to be kept, or has signs that no key has: they could end the header it is written in.
     pub fn new(typed: &str) -> Option<Secret> {
         let typed = typed.trim();
-        (!typed.is_empty() && typed.len() <= 4096 && typed.bytes().all(|b| b.is_ascii_graphic())).then(|| Secret(Zeroizing::new(typed.to_owned())))
+        (!typed.is_empty() && typed.len() <= Secret::MAX && typed.bytes().all(|b| b.is_ascii_graphic())).then(|| Secret(Zeroizing::new(typed.to_owned())))
     }
 
     /// For the key store and for the header, nothing else.
