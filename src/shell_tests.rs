@@ -661,6 +661,32 @@ fn the_person_is_told_before_anything_leaves_the_computer(cx: &mut TestAppContex
     assert_eq!(questions(cx), 4);
 }
 
+// issue: CD-006
+/// The button that answers a question goes away with it; the keys must work after that.
+#[gpui::test]
+fn shortcuts_work_after_a_question_was_answered(cx: &mut TestAppContext) {
+    let providers = Providers::new(vec![std::sync::Arc::new(ks_code_core::provider::Fake::elsewhere())]);
+    let mut ledger = Ledger::in_memory().unwrap();
+    let project = ledger.add_project("demo", None).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    let settings = Settings { thread: Some(thread.0.clone()), ..Default::default() };
+    let (shell, cx) = open_with(cx, ledger, providers, settings, None);
+    let in_composer = |cx: &mut VisualTestContext| shell.update_in(cx, |s, window, cx| s.composer.focus_handle(cx).is_focused(window));
+    say(cx, "hello");
+    // Back from the composer: "Don't send", then "Send".
+    cx.simulate_keystrokes("shift-tab");
+    press_enter(cx);
+    assert!(in_composer(cx));
+    say(cx, "");
+    cx.simulate_keystrokes("shift-tab shift-tab");
+    press_enter(cx);
+    cx.run_until_parked();
+    assert!(lines(&shell, cx).len() > 1, "it was sent");
+    assert!(in_composer(cx));
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-n" } else { "ctrl-n" });
+    assert_ne!(shell.read_with(cx, |s, _| s.open.as_ref().unwrap().id.clone()), thread);
+}
+
 /// What a model notes is shown to the person, who can remove it; a private thread is marked as one.
 #[gpui::test]
 fn notes_can_be_removed_and_a_thread_made_private(cx: &mut TestAppContext) {
@@ -756,11 +782,26 @@ fn a_model_of_ones_own_is_added_chosen_and_removed(cx: &mut TestAppContext) {
     let (said, count) = add(cx);
     assert!(said.contains("could not be saved") && !said.contains("4711") && count == 0, "{said}");
     type_in(cx, |o| &o.key, "");
-    assert_eq!(add(cx), ("some-model:7b can now be chosen below a message.".into(), 1));
+    assert_eq!(add(cx), ("Ollama: Some Model 7B can now be chosen below a message.".into(), 1));
+    // Another model at an address with a key uses that key. Here the key store has none: it is not added, and it
+    // never goes in silently without one. At another address there is nothing to use.
+    shell.update(cx, |s, _| s.settings.own[0].key = true);
+    type_in(cx, |o| &o.model, "other-model");
+    let (said, count) = add(cx);
+    assert!(said.contains("given before for this address") && count == 1, "{said}");
+    type_in(cx, |o| &o.address, "http://localhost:1234/v1");
+    assert_eq!(add(cx).1, 2);
+    shell.update(cx, |s, cx| {
+        assert!(!s.settings.own[1].key);
+        let id = s.settings.own[1].id.clone();
+        s.remove_own(&id, cx);
+        s.settings.own[0].key = false;
+        s.save_settings();
+    });
     let kept = Settings::load(&path);
     assert!(kept.own.len() == 1 && kept.own[0].is_good() && kept.own[0].is_here() && !kept.own[0].key);
     shell.update_in(cx, |s, window, cx| {
-        let at = s.choices(Popup::Model).iter().position(|(name, _)| name.starts_with("some-model:7b")).expect("it is in the list of models");
+        let at = s.choices(Popup::Model).iter().position(|(name, _)| name.starts_with("Ollama: Some Model 7B")).expect("it is in the list of models");
         s.popup = Some((Popup::Model, at));
         s.choose(window, cx);
         assert_eq!(s.model().unwrap().provider, s.settings.own[0].id);

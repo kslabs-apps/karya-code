@@ -5,12 +5,15 @@ use ks_code_core::provider::{PRESETS, Secret, Source, Web};
 use super::*;
 use crate::keys;
 
+const WORDS: [&str; 5] = ["address", "model", "name", "window", "key"];
+
 /// What a person types to add one.
 pub(super) struct OwnForm {
     /// The place in [`PRESETS`].
     pub preset: usize,
     pub address: Entity<Field>,
     pub model: Entity<Field>,
+    pub name: Entity<Field>,
     pub window: Entity<Field>,
     pub key: Entity<Field>,
     pub said: Option<SharedString>,
@@ -25,6 +28,7 @@ impl OwnForm {
             preset: 0,
             address: field("own-address", cx),
             model: field("own-model", cx),
+            name: field("own-name", cx),
             window: field("own-window", cx),
             key: cx.new(|cx| Field::secret("own-key", cx)),
             said: None,
@@ -34,8 +38,8 @@ impl OwnForm {
         form
     }
 
-    pub fn fields(&self) -> [&Entity<Field>; 4] {
-        [&self.address, &self.model, &self.window, &self.key]
+    pub fn fields(&self) -> [&Entity<Field>; 5] {
+        [&self.address, &self.model, &self.name, &self.window, &self.key]
     }
 
     /// Fills in what the app knows of a place. The person may change it.
@@ -49,7 +53,7 @@ impl OwnForm {
     }
 
     pub fn set_words(&self, l: Language, cx: &mut Context<Shell>) {
-        for (field, word) in self.fields().into_iter().zip(["address", "model", "window", "key"]) {
+        for (field, word) in self.fields().into_iter().zip(WORDS) {
             let (label, example) = (l.t(&format!("models.field.{word}")), l.t(&format!("models.field.{word}.example")));
             field.update(cx, |f, cx| f.set_words(label, example, cx));
         }
@@ -66,7 +70,11 @@ impl Shell {
         let typed = zeroize::Zeroizing::new(text(&self.own.key));
         let key = Secret::new(&typed);
         let made = match keys::new_model_id() {
-            Ok(id) => Source::new(&id, PRESETS[self.own.preset].kind, &text(&self.own.address), &text(&self.own.model), &text(&self.own.window), key.is_some()),
+            Ok(id) => Source::new(&id, PRESETS[self.own.preset].kind, &text(&self.own.address), &text(&self.own.model), &text(&self.own.window), key.is_some()).map(|s| s.named(&text(&self.own.name))).map(|s| {
+                // One key often opens many models: without a new one, the key given for this same address is used.
+                let same = if typed.trim().is_empty() { self.settings.own.iter().find(|o| o.key && o.address == s.address).cloned() } else { None };
+                (Source { key: s.key || same.is_some(), ..s }, same)
+            }),
             Err(reason) => {
                 self.own.said = Some(l.with("models.no_store", "reason", &reason));
                 return cx.notify();
@@ -76,21 +84,31 @@ impl Shell {
             Ok(_) if key.is_none() && !typed.trim().is_empty() => Err(ks_code_core::provider::Wrong::Key),
             made => made,
         };
-        let source = match source {
-            Ok(source) => source,
+        let (source, same) = match source {
+            Ok(made) => made,
             Err(wrong) => {
                 self.own.said = Some(l.t(&format!("models.wrong.{}", wrong.word().replace('-', "_"))));
                 return cx.notify();
             }
         };
-        let Some(key) = key else { return self.own_added(source, None, cx) };
+        if key.is_none() && same.is_none() {
+            return self.own_added(source, None, cx);
+        }
+        let gone = l.t("models.key_gone").to_string();
         self.own.said = None;
         self.own.work = Some(cx.spawn(async move |this, cx| {
-            let kept = keys::keep_model_key(&source, &key, cx).await;
+            let key = match (key, same) {
+                (None, Some(same)) => keys::model_key(&same, cx).await,
+                (key, _) => key,
+            };
+            let kept = match &key {
+                Some(key) => keys::keep_model_key(&source, key, cx).await,
+                None => Err(gone),
+            };
             let _ = this.update(cx, |this, cx| {
                 this.own.work = None;
                 match kept {
-                    Ok(()) => this.own_added(source, Some(key), cx),
+                    Ok(()) => this.own_added(source, key, cx),
                     Err(reason) => {
                         this.own.said = Some(this.language().with("models.no_store", "reason", &reason));
                         cx.notify();
@@ -110,8 +128,8 @@ impl Shell {
             }
             return cx.notify();
         }
-        self.own.said = Some(self.language().with("models.added", "model", &source.model));
-        for field in [&self.own.model, &self.own.key] {
+        self.own.said = Some(self.language().with("models.added", "model", &source.title()));
+        for field in [&self.own.model, &self.own.name, &self.own.key] {
             field.update(cx, |f, cx| f.set("", cx));
         }
         self.providers.add(Web::new(source, key));
@@ -145,16 +163,17 @@ impl Shell {
         let small = |said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(said));
         let there = self.settings.own.iter().enumerate().map(|(n, source)| {
             let id = source.id.clone();
-            let remove = l.with("models.remove", "model", &source.model);
+            let remove = l.with("models.remove", "model", &source.title());
+            let place = if source.is_here() { l.t("models.here").to_string() } else { source.host() };
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_4()
-                .child(div().flex_1().min_w_0().child(div().truncate().child(source.model.clone())).child(small(if source.is_here() { l.t("models.here") } else { source.host().into() })))
+                .child(div().flex_1().min_w_0().child(div().truncate().child(source.title())).child(small(format!("{} · {place}", source.model).into())))
                 .child(button(("own-remove", n), l.t("models.remove.short"), c).aria_label(remove).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| this.remove_own(&id, cx))))
         });
-        let fields = self.own.fields().into_iter().zip(["address", "model", "window", "key"]).map(|(field, word)| {
+        let fields = self.own.fields().into_iter().zip(WORDS).map(|(field, word)| {
             div().flex().flex_col().gap_1().child(div().text_size(px(13.)).child(l.t(&format!("models.field.{word}")))).child(field.clone())
         });
         div()

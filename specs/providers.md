@@ -70,14 +70,16 @@ Code: `provider/gemini.rs`. The person installs Google's Antigravity program (`a
 
 ## Models of one's own
 
-Code: `provider/web.rs` and, in the window, `models_view.rs` (Settings, "Your own models"). The person gives an address, the model's name, its context size and perhaps a key. Ten starting points fill in the address, which can be changed: Ollama, LM Studio, llama.cpp, OpenAI, Anthropic, Google, OpenRouter, DeepSeek, GLM and Qwen.
+Code: `provider/web.rs` and, in the window, `models_view.rs` (Settings, "Your own models"). The person gives an address, the model's name, its context size and perhaps a key and a name to show. Eleven starting points fill in the address, which can be changed: Ollama, LM Studio, llama.cpp, OpenAI, Anthropic, Google, NVIDIA Cloud, OpenRouter, DeepSeek, GLM and Qwen.
 
+- **Two names:** the provider's own (`nvidia/nemotron-3.5-super-vl-120b-a12b`) is what is sent. Shown is where it is and a short name: "NVIDIA Cloud: Nemotron 3.5 Super VL 120B". The place comes from the address alone, so the same model at two places is never mixed up and a typed name cannot claim another place. Settings show both names.
+- **One key, many models:** a model added without a key, at exactly the address of one that has a key, gets a copy of that key. Removing one leaves the others theirs.
 - **Three ways of speaking:** OpenAI's chat completions (which all but two of those take), Anthropic's messages, Google's `streamGenerateContent`.
 - **Sent by the system's `curl`**, as the updates are. Address, key and conversation go through its input, so no other program can read them in its arguments; its settings file is not read and no redirect is followed. `https` only, and `http` only to this computer (`localhost`, `127.0.0.0/8`, `::1`), then without a proxy.
 - **The key** is in the Keychain or Credential Manager, with its address beside it. It is read only for exactly that address, so a changed settings file cannot send it elsewhere. The same holds for the yes to the notice: it is for one project, one model and one address. A model is never changed, only added and removed, and its key goes with it. Errors never hold the key; of a refused key only the number (401, 403) is shown, since some providers repeat part of it.
 - **Tools:** the app's own ([reading tools](lookup.md), [helpers](workers.md)), up to 25 rounds in one answer. **No change of files and no commands**, and the model is told so. A model whose program says that it knows no tools is asked again without them.
 - **Earlier tool calls** of the thread come as text. Within one answer the model's own blocks go back as they came, with the signs only their maker can read (Anthropic's thinking, Google's thought signatures, DeepSeek's reasoning).
-- **On this computer** is an address here, unless the model's name holds `cloud`: Ollama passes those on to its servers. All others are named with their host, also in the notice before the first question.
+- **On this computer** is an address here, unless the model's name holds `cloud`: Ollama passes those on to its servers. For all others the notice before the first question names the host.
 - An answer that ends early or at its longest length is an incomplete answer, not a whole one. Limits: 256 MB for everything one answer sends, 100 tools in one round, and 9 MB for what is sent (`curl` takes no longer line).
 
 Tested with a server on the same computer that speaks all three ways, with the real `curl`. **Not tested: a real model**, on this computer or elsewhere.

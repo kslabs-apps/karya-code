@@ -40,7 +40,7 @@ pub const CHATS: [Tool; 4] = [
     },
 ];
 
-pub const FILES: [Tool; 3] = [
+pub const FILES: [Tool; 4] = [
     Tool {
         name: "read_index",
         about: "The project's index of documents, or with path the headings of one Markdown file. Cheaper than reading files.",
@@ -50,6 +50,11 @@ pub const FILES: [Tool; 3] = [
         name: "read_section",
         about: "One section of a Markdown file, by its heading.",
         input: r#"{"type":"object","properties":{"path":{"type":"string"},"heading":{"type":"string"}},"required":["path","heading"]}"#,
+    },
+    Tool {
+        name: "read_lines",
+        about: "The text of any file of the project, such as code. from: the first line, 1 without it; a long file comes in parts.",
+        input: r#"{"type":"object","properties":{"path":{"type":"string"},"from":{"type":"integer"}},"required":["path"]}"#,
     },
     Tool { name: "repo_map", about: "The files and folders of a folder of the project, with counts.", input: r#"{"type":"object","properties":{"folder":{"type":"string"}}}"# },
 ];
@@ -107,6 +112,7 @@ pub(crate) fn of_files(folder: &Path, name: &str, input: &Value) -> Said {
     let done = match name {
         "read_index" => index(folder, &word("path")),
         "read_section" => section(folder, &word("path"), &word("heading")),
+        "read_lines" => lines(folder, &word("path"), input["from"].as_u64().unwrap_or(1)),
         _ => map(folder, &word("folder")),
     };
     match done {
@@ -174,10 +180,54 @@ fn index(folder: &Path, path: &str) -> io::Result<String> {
 fn section(folder: &Path, path: &str, heading: &str) -> io::Result<String> {
     let text = text_of(folder, path)?;
     let (all, wanted) = (headings(&text), heading.trim_start_matches('#').trim().to_lowercase());
-    let at = all.iter().position(|(_, _, words)| words.to_lowercase() == wanted).ok_or_else(|| io::Error::other("There is no such heading. read_index with this path lists them."))?;
+    let at = all.iter().position(|(_, _, words)| words.to_lowercase() == wanted).ok_or_else(|| io::Error::other("There is no such heading. read_index with this path lists them, and read_lines reads any file."))?;
     let (from, level, _) = all[at];
     let to = all[at + 1..].iter().find(|(_, l, _)| *l <= level).map_or(usize::MAX, |(n, _, _)| *n);
     Ok(text.lines().skip(from).take(to - from).collect::<Vec<_>>().join("\n"))
+}
+
+/// Files that hold passwords or keys, by their usual names. They are not read out, also when git knows them.
+fn may_be_secret(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+    name.starts_with(".env") || name.starts_with("id_rsa") || name.starts_with("id_ed25519") || [".netrc", ".npmrc", ".pypirc", "keystore.properties"].contains(&name.as_str()) || ["pem", "key", "p12", "pfx", "jks", "keystore"].contains(&end)
+}
+
+/// Whether the file is a part of the project, as `map` shows it: what git ignores often holds keys. The path is
+/// the one behind every link.
+fn is_of_the_project(folder: &Path, file: &Path) -> io::Result<bool> {
+    let folder = folder.canonicalize()?;
+    let Ok(path) = file.strip_prefix(&folder) else { return Ok(false) };
+    let parts: Vec<_> = path.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+    if parts.last().is_none_or(|name| may_be_secret(name)) {
+        return Ok(false);
+    }
+    Ok(match git(&folder, &["--literal-pathspecs", "ls-files", "--cached", "--others", "--exclude-standard", "--", &parts.join("/")]) {
+        Ok(known) => !known.is_empty(),
+        Err(_) => !parts.iter().any(|p| p.starts_with('.') || p == "node_modules"),
+    })
+}
+
+fn lines(folder: &Path, path: &str, from: u64) -> io::Result<String> {
+    if !is_of_the_project(folder, &inside(folder, path)?)? {
+        return Err(io::Error::other("This file is not read: git ignores it, or it may hold a password or key."));
+    }
+    let text = text_of(folder, path)?;
+    let (all, first) = (text.lines().count(), usize::try_from(from).unwrap_or(usize::MAX).max(1));
+    let (mut out, mut next) = (String::new(), first);
+    for line in text.lines().skip(first - 1) {
+        if !out.is_empty() && out.len() + line.len() > LONGEST - 200 {
+            break;
+        }
+        out.push_str(&line[..line.floor_char_boundary(LONGEST - 200)]);
+        out.push('\n');
+        next += 1;
+    }
+    if next == first {
+        return Err(io::Error::other(format!("{path} has {all} lines.")));
+    }
+    let more = if next <= all { format!("[It goes on: from {next}.]") } else { String::new() };
+    Ok(format!("{path}, lines {first} to {} of {all}\n\n{out}{more}", next - 1))
 }
 
 fn map(folder: &Path, within: &str) -> io::Result<String> {
@@ -296,6 +346,56 @@ mod tests {
         assert!(l.thread(&later).unwrap().unwrap().private);
         l.set_private(&secret, false).unwrap();
         assert!(seen(&mut l, &other, &[&secret]).contains("planted note"));
+    }
+
+    // issue: CD-005
+    #[test]
+    fn code_is_read_in_parts_and_never_what_git_ignores_or_a_key() {
+        let here = std::env::temp_dir().join(format!("ks-code-lines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&here);
+        std::fs::create_dir_all(here.join("src")).unwrap();
+        let long: String = (1..=3000).map(|n| format!("line {n} मदद\n")).collect();
+        for (file, text) in [("src/tea.py", "STEEP = 4\nprint(STEEP)\n"), ("long.txt", &long), ("empty.txt", ""), (".gitignore", "ignored.txt\n"), ("ignored.txt", "planted"), (".env", "planted"), ("src/my.KEY", "planted"), ("wide.txt", &"w".repeat(LONGEST * 2))] {
+            std::fs::write(here.join(file), text).unwrap();
+        }
+        let read = |path: &str, from: u64| of_files(&here, "read_lines", &json!({ "path": path, "from": from }));
+        let hidden = [".env", "src/my.KEY", "src/../.env"];
+        for in_git in [false, true] {
+            if in_git {
+                git(&here, &["init", "-q"]).unwrap();
+                git(&here, &["add", "-f", ".env", "src/my.KEY"]).unwrap();
+                assert!(!read("ignored.txt", 1).0 && !read(".git/config", 1).0);
+            }
+            assert_eq!(of_files(&here, "read_lines", &json!({ "path": "src/tea.py" })), (true, "src/tea.py, lines 1 to 2 of 2\n\nSTEEP = 4\nprint(STEEP)\n".into()));
+            assert_eq!(read("src/tea.py", 2).1, "src/tea.py, lines 2 to 2 of 2\n\nprint(STEEP)\n");
+            assert_eq!(read("src/tea.py", 3), (false, "src/tea.py has 2 lines.".into()));
+            assert!(!read("empty.txt", 1).0 && !read("src", 1).0 && !read("none.txt", 1).0);
+            assert!(read("wide.txt", 1).1.len() <= LONGEST);
+            for path in hidden {
+                let (good, said) = read(path, 1);
+                assert!(!good && !said.contains("planted"), "{path}: {said}");
+            }
+            // Every line of a long file comes once, in order.
+            let (mut from, mut whole) = (1, String::new());
+            loop {
+                let (good, said) = read("long.txt", from);
+                assert!(good && said.len() <= LONGEST, "{said}");
+                let body = said.split_once("\n\n").unwrap().1;
+                let Some((part, rest)) = body.split_once("[It goes on: from ") else {
+                    whole.push_str(body);
+                    break;
+                };
+                whole.push_str(part);
+                from = rest.trim_end_matches(".]").parse().unwrap();
+            }
+            assert_eq!(whole, long);
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(here.join(".env"), here.join("link.txt")).unwrap();
+            assert!(!read("link.txt", 1).0, "a link does not lead to it");
+        }
+        std::fs::remove_dir_all(here).unwrap();
     }
 
     #[test]

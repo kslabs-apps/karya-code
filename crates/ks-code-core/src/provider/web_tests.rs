@@ -311,6 +311,22 @@ fn an_address_is_safe_or_refused() {
     assert_eq!((model("a b", "9000"), model("../x", "9000"), model("a", "12"), model("a", "x")), (Err(Wrong::Model), Err(Wrong::Model), Err(Wrong::Window), Err(Wrong::Window)));
     // A name under which a program on this computer passes everything on.
     assert!(!Source::new("own-1", Kind::OpenAi, "http://localhost:11434/v1", "big:120b-cloud", "32000", false).unwrap().is_here());
+    let shown = |address: &str, m: &str, name: &str| Source::new("own-1", Kind::OpenAi, address, m, "32000", false).unwrap().named(name);
+    let nvidia = "https://integrate.api.nvidia.com/v1";
+    for (address, m, name, title) in [
+        (nvidia, "nvidia/nemotron-3.5-super-vl-120b-a12b", "", "NVIDIA Cloud: Nemotron 3.5 Super VL 120B"),
+        (nvidia, "minimaxai/minimax-m3.1-flash", "", "NVIDIA Cloud: MiniMax M3.1 Flash"),
+        (nvidia, "z-ai/glm-5.3-flash", " My \n\u{202e}GLM ", "NVIDIA Cloud: My GLM"),
+        ("https://api.deepseek.com", "deepseek-chat", "", "DeepSeek: DeepSeek Chat"),
+        ("http://localhost:11434/v1", "qwen4:7b", "", "Ollama: Qwen4 7B"),
+        ("http://localhost:9/v1", "a3b", "", "localhost: a3b"),
+        // A name cannot claim another place.
+        ("https://nvidia.example.org/v1", "m", "NVIDIA Cloud", "nvidia.example.org: NVIDIA Cloud"),
+    ] {
+        let source = shown(address, m, name);
+        assert!(source.title() == title && source.is_good() && source.model == m, "{}", source.title());
+    }
+    assert!(!Source { name: "a\nb".into(), ..shown(nvidia, "m", "") }.is_good());
     assert!(PRESETS.iter().all(|p| Source::new("own-1", p.kind, p.address, "m", "32000", false).is_ok_and(|s| s.address == p.address)));
     assert!(Secret::new("two words").is_none() && Secret::new("a\r\nb").is_none() && Secret::new(" ").is_none());
     assert!(Secret::new(&"k".repeat(2560)).is_some() && Secret::new(&"k".repeat(2561)).is_none(), "Windows keeps no more");

@@ -1340,7 +1340,8 @@ impl Shell {
     }
 
     /// What waits for the person above the composer: a program that asks, or a plan. Nothing here takes
-    /// the focus by itself, so a key that is being typed never allows something.
+    /// the focus by itself, so a key that is being typed never allows something. Its buttons go away when they
+    /// are pressed, so each gives the focus back: without one, no shortcut works.
     fn decision(&self, l: Language, c: Colors, tall: Pixels, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let panel = |id: &'static str, label: SharedString| {
             div().id(id).role(Role::Alert).aria_label(label).flex().flex_col().gap_2().p_3().rounded(px(8.)).border_1().border_color(c.accent).bg(c.raised)
@@ -1350,7 +1351,10 @@ impl Shell {
             let question = l.question(ask.kind);
             let act = |id: &'static str, text: SharedString, reply: Reply| {
                 let ask = ask.id.clone();
-                button(id, text, c).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| this.reply(&ask, reply, cx)))
+                button(id, text, c).border_color(c.border).on_click(cx.listener(move |this, _, window, cx| {
+                    this.reply(&ask, reply, cx);
+                    this.focus_main(window, cx);
+                }))
             };
             return Some(
                 panel("asks", question.clone())
@@ -1373,16 +1377,23 @@ impl Shell {
         }
         if let Some(t) = self.telling.as_ref().filter(|t| self.open.as_ref().is_some_and(|o| o.id == t.thread)) {
             let text = l.with("leaves.text", "provider", &t.provider.1);
-            let no = button("leaves-no", l.t("leaves.no"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
+            let no = button("leaves-no", l.t("leaves.no"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| {
                 this.telling = None;
+                this.focus_main(window, cx);
                 cx.notify();
             }));
-            let yes = primary("leaves-yes", l.t("composer.send"), c).on_click(cx.listener(|this, _, window, cx| this.told(window, cx)));
+            let yes = primary("leaves-yes", l.t("composer.send"), c).on_click(cx.listener(|this, _, window, cx| {
+                this.told(window, cx);
+                this.focus_main(window, cx);
+            }));
             return Some(panel("leaves", text.clone()).child(div().child(text!(text))).child(row().child(yes).child(no)));
         }
         if self.elsewhere {
             let text = l.t("elsewhere.text");
-            let act = button("continue-here", l.t("elsewhere.continue"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.continue_here(cx)));
+            let act = button("continue-here", l.t("elsewhere.continue"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| {
+                this.continue_here(cx);
+                this.focus_main(window, cx);
+            }));
             return Some(panel("elsewhere", text.clone()).child(div().child(text!(text))).child(row().child(act)));
         }
         if self.open_turn().is_some() || self.standing.plan.is_none() || self.model().is_none() {
@@ -1392,7 +1403,10 @@ impl Shell {
         Some(
             panel("plan", text.clone())
                 .child(div().child(text!(text)))
-                .child(row().child(primary("approve-plan", l.t("plan.approve"), c).on_click(cx.listener(|this, _, window, cx| this.approve_plan(window, cx))))),
+                .child(row().child(primary("approve-plan", l.t("plan.approve"), c).on_click(cx.listener(|this, _, window, cx| {
+                    this.approve_plan(window, cx);
+                    this.focus_main(window, cx);
+                })))),
         )
     }
 

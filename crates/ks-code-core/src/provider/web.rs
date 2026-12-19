@@ -54,7 +54,11 @@ pub struct Source {
     pub id: String,
     pub kind: Kind,
     pub address: String,
+    /// Exactly as the provider names it: this is what is sent.
     pub model: String,
+    /// What the person calls it, if they do. Only shown, never sent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// How much it can look at, in tokens.
     pub window: u32,
     /// Whether a key of it is in the system's key store.
@@ -72,13 +76,14 @@ const fn preset(name: &'static str, kind: Kind, address: &'static str) -> Preset
     Preset { name, kind, address }
 }
 
-pub const PRESETS: [Preset; 10] = [
+pub const PRESETS: [Preset; 11] = [
     preset("Ollama", Kind::OpenAi, "http://127.0.0.1:11434/v1"),
     preset("LM Studio", Kind::OpenAi, "http://127.0.0.1:1234/v1"),
     preset("llama.cpp", Kind::OpenAi, "http://127.0.0.1:8080/v1"),
     preset("OpenAI", Kind::OpenAi, "https://api.openai.com/v1"),
     preset("Anthropic", Kind::Anthropic, "https://api.anthropic.com/v1"),
     preset("Google", Kind::Google, "https://generativelanguage.googleapis.com/v1beta"),
+    preset("NVIDIA Cloud", Kind::OpenAi, "https://integrate.api.nvidia.com/v1"),
     preset("OpenRouter", Kind::OpenAi, "https://openrouter.ai/api/v1"),
     preset("DeepSeek", Kind::OpenAi, "https://api.deepseek.com"),
     preset("GLM", Kind::OpenAi, "https://api.z.ai/api/paas/v4"),
@@ -138,12 +143,26 @@ impl Source {
         }
         let digits: String = window.chars().filter(|c| !matches!(c, ' ' | ',' | '.' | '_')).collect();
         let window = digits.parse().ok().filter(|w| (2_000..=10_000_000).contains(w)).ok_or(Wrong::Window)?;
-        Ok(Source { id: id.into(), kind, address, model: model.into(), window, key })
+        Ok(Source { id: id.into(), kind, address, model: model.into(), name: String::new(), window, key })
+    }
+
+    /// The same with a name for the person to see.
+    pub fn named(self, name: &str) -> Source {
+        let plain: String = name.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(60).collect();
+        Source { name: plain.trim().into(), ..self }
+    }
+
+    /// Where it is and a short name, such as "NVIDIA Cloud: Nemotron 3.5 Super 120B". Where it is comes from the
+    /// address alone: the same model can be had at several places.
+    pub fn title(&self) -> String {
+        let at = |address: &str| address.split("://").nth(1).and_then(|a| a.split('/').next()).unwrap_or_default().to_ascii_lowercase().replace("localhost", "127.0.0.1");
+        let place = PRESETS.iter().find(|p| at(p.address) == at(&self.address)).map_or_else(|| self.host(), |p| p.name.into());
+        format!("{place}: {}", if self.name.is_empty() { short(&self.model) } else { self.name.clone() })
     }
 
     /// Whether it is still as [`new`](Source::new) leaves it: the settings are a file that can be changed.
     pub fn is_good(&self) -> bool {
-        Source::new(&self.id, self.kind, &self.address, &self.model, &self.window.to_string(), self.key).as_ref() == Ok(self)
+        Source::new(&self.id, self.kind, &self.address, &self.model, &self.window.to_string(), self.key).map(|s| s.named(&self.name)).as_ref() == Ok(self)
     }
 
     /// The computer it is on, for the person to read.
@@ -164,6 +183,23 @@ impl Source {
             Kind::Google => format!("{}/models/{}:streamGenerateContent?alt=sse", self.address, self.model),
         }
     }
+}
+
+/// A model's name without its maker, in words: `nvidia/nemotron-3.5-super-120b-a12b` is "Nemotron 3.5 Super 120B".
+fn short(model: &str) -> String {
+    let last = model.rsplit('/').find(|p| !p.is_empty()).unwrap_or(model);
+    let size = |w: &str| w.strip_suffix(['b', 'B']).is_some_and(|n| n.parse::<f32>().is_ok());
+    let words = last.split(['-', '_', ':']).filter(|w| !w.is_empty());
+    // How many parts of a model are at work at a time (`a12b`) tells a person little.
+    let words = words.filter(|w| !w.strip_prefix('a').is_some_and(size)).map(|w| match w {
+        "minimax" => "MiniMax".into(),
+        "deepseek" => "DeepSeek".into(),
+        "glm" | "gpt" | "vl" => w.to_uppercase(),
+        _ if size(w) => w.to_uppercase(),
+        _ => w[..1].to_uppercase() + &w[1..],
+    });
+    let words: Vec<String> = words.collect();
+    if words.is_empty() { model.into() } else { words.join(" ") }
 }
 
 /// The address without what is too much at its end, and its host.
@@ -211,7 +247,7 @@ impl Web {
         let host = source.host();
         let model = Model {
             id: "model".into(),
-            name: format!("{} ({host})", source.model),
+            name: source.title(),
             context_window: source.window,
             max_output: (source.window / 4).min(16_000),
             // Earlier calls come as text: those of other models would not fit this one's own signs for them.
