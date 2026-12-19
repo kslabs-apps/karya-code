@@ -789,6 +789,7 @@ fn logs_are_added_listed_and_removed_in_the_window(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+// issue: CD-008
 #[gpui::test]
 fn a_model_of_ones_own_is_added_chosen_and_removed(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!("ks-code-own-{}", std::process::id()));
@@ -810,14 +811,16 @@ fn a_model_of_ones_own_is_added_chosen_and_removed(cx: &mut TestAppContext) {
     type_in(cx, |o| &o.address, "http://localhost:11434/v1");
     type_in(cx, |o| &o.key, "two words");
     assert!(add(cx).0.contains("not a key"));
-    // The test's own system keeps no key: then the model is not there either.
+    // A key that cannot be saved: then the model is not there either.
+    std::fs::write(dir.join("model-keys.json"), "half a fi").unwrap();
     type_in(cx, |o| &o.key, "sk-4711");
     let (said, count) = add(cx);
     assert!(said.contains("could not be saved") && !said.contains("4711") && count == 0, "{said}");
     type_in(cx, |o| &o.key, "");
     assert_eq!(add(cx), ("Ollama: Some Model 7B can now be chosen below a message.".into(), 1));
-    // Another model at an address with a key uses that key. Here the key store has none: it is not added, and it
+    // Another model at an address with a key uses that key. Here it is gone: the model is not added, and it
     // never goes in silently without one. At another address there is nothing to use.
+    std::fs::remove_file(dir.join("model-keys.json")).unwrap();
     shell.update(cx, |s, _| s.settings.own[0].key = true);
     type_in(cx, |o| &o.model, "other-model");
     let (said, count) = add(cx);
@@ -831,6 +834,23 @@ fn a_model_of_ones_own_is_added_chosen_and_removed(cx: &mut TestAppContext) {
         s.settings.own[0].key = false;
         s.save_settings();
     });
+    // With its key there, the second model gets it without a word typed; both go again with their models.
+    let keys = |cx: &mut VisualTestContext| shell.read_with(cx, |s, _| s.settings.own.iter().map(|o| crate::keys::model_key(&s.ledger, &dir, o).map(|k| k.reveal().to_owned())).collect::<Vec<_>>());
+    type_in(cx, |o| &o.address, "https://one.example/v1");
+    for (model, key) in [("first", "sk-4711"), ("second", "")] {
+        type_in(cx, |o| &o.model, model);
+        type_in(cx, |o| &o.key, key);
+        add(cx);
+    }
+    assert_eq!(keys(cx), [None, Some("sk-4711".into()), Some("sk-4711".into())]);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("4711"));
+    shell.update(cx, |s, cx| {
+        for _ in 0..2 {
+            let id = s.settings.own[1].id.clone();
+            s.remove_own(&id, cx);
+        }
+    });
+    assert_eq!(std::fs::read_to_string(dir.join("model-keys.json")).unwrap(), "{}");
     let kept = Settings::load(&path);
     assert!(kept.own.len() == 1 && kept.own[0].is_good() && kept.own[0].is_here() && !kept.own[0].key);
     shell.update_in(cx, |s, window, cx| {

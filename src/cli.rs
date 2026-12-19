@@ -123,7 +123,7 @@ async fn open(cx: &AsyncApp) -> Result<Opened, (&'static str, String)> {
     let key = Keys::System.key_for(&locked, cx).await.map_err(NoKey::said)?;
     let ledger = locked.unlock(&key).map_err(crate::app::said)?;
     let settings = Settings::load(&folder.join("settings.toml"));
-    let own = own_models(&settings.own, cx).await;
+    let own = own_models(&ledger, &folder, &settings.own);
     Ok(Opened { ledger, folder, settings, own })
 }
 

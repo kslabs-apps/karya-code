@@ -17,8 +17,6 @@ pub(super) struct OwnForm {
     pub window: Entity<Field>,
     pub key: Entity<Field>,
     pub said: Option<SharedString>,
-    /// The key store is at work.
-    work: Option<Task<()>>,
 }
 
 impl OwnForm {
@@ -32,7 +30,6 @@ impl OwnForm {
             window: field("own-window", cx),
             key: cx.new(|cx| Field::secret("own-key", cx)),
             said: None,
-            work: None,
         };
         form.choose(0, cx);
         form
@@ -62,9 +59,6 @@ impl OwnForm {
 
 impl Shell {
     pub(super) fn add_own(&mut self, cx: &mut Context<Self>) {
-        if self.own.work.is_some() {
-            return;
-        }
         let l = self.language();
         let text = |f: &Entity<Field>| f.read(cx).text().to_owned();
         let typed = zeroize::Zeroizing::new(text(&self.own.key));
@@ -91,31 +85,19 @@ impl Shell {
                 return cx.notify();
             }
         };
-        if key.is_none() && same.is_none() {
-            return self.own_added(source, None, cx);
+        let key = key.or_else(|| same.as_ref().and_then(|same| keys::model_key(&self.ledger, &self.data_folder()?, same)));
+        let kept = match (&key, self.data_folder()) {
+            _ if !source.key => Ok(()),
+            (Some(key), Some(folder)) => keys::keep_model_key(&self.ledger, &folder, &source, key),
+            _ => Err(l.t("models.key_gone").to_string()),
+        };
+        match kept {
+            Ok(()) => self.own_added(source, key, cx),
+            Err(reason) => {
+                self.own.said = Some(l.with("models.no_store", "reason", &reason));
+                cx.notify();
+            }
         }
-        let gone = l.t("models.key_gone").to_string();
-        self.own.said = None;
-        self.own.work = Some(cx.spawn(async move |this, cx| {
-            let key = match (key, same) {
-                (None, Some(same)) => keys::model_key(&same, cx).await,
-                (key, _) => key,
-            };
-            let kept = match &key {
-                Some(key) => keys::keep_model_key(&source, key, cx).await,
-                None => Err(gone),
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.own.work = None;
-                match kept {
-                    Ok(()) => this.own_added(source, key, cx),
-                    Err(reason) => {
-                        this.own.said = Some(this.language().with("models.no_store", "reason", &reason));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
     }
 
     fn own_added(&mut self, source: Source, key: Option<Secret>, cx: &mut Context<Self>) {
@@ -123,8 +105,8 @@ impl Shell {
         if !self.save_settings() {
             // It would be gone after a restart, and its key would stay: it was not added.
             self.settings.own.pop();
-            if source.key {
-                cx.spawn(async move |_, cx| keys::forget_model_key(&source, cx).await).detach();
+            if let (true, Some(folder)) = (source.key, self.data_folder()) {
+                let _ = keys::forget_model_key(&folder, &source);
             }
             return cx.notify();
         }
@@ -145,16 +127,10 @@ impl Shell {
         }
         self.save_settings();
         self.own.said = None;
-        if source.key {
-            cx.spawn(async move |this, cx| {
-                if let Err(reason) = keys::forget_model_key(&source, cx).await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.own.said = Some(this.language().with("models.key_left", "reason", &reason));
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
+        if let (true, Some(folder)) = (source.key, self.data_folder())
+            && let Err(reason) = keys::forget_model_key(&folder, &source)
+        {
+            self.own.said = Some(self.language().with("models.key_left", "reason", &reason));
         }
         cx.notify();
     }

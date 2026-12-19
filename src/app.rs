@@ -120,7 +120,11 @@ fn open(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App)
     let at = settings.window.clone();
     cx.spawn(async move |cx| {
         let ledger = open_ledger(&folder, &keys, cx).await;
-        let own = own_models(&settings.own, cx).await;
+        #[cfg(feature = "dev")]
+        if let Ok(ledger) = &ledger {
+            crate::keys::bring_over_model_keys(ledger, &folder, &settings.own, cx).await;
+        }
+        let own = ledger.as_ref().map(|l| own_models(l, &folder, &settings.own)).unwrap_or_default();
         cx.update(|cx| match ledger {
             Ok(ledger) => open_window(at.as_ref(), Some(folder.clone()), showing, cx, move |window, cx| {
                 {

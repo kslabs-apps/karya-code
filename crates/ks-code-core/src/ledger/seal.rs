@@ -117,6 +117,19 @@ impl Seal {
         Ok((text, End { seq: place.seq, tag: *record.last_chunk().ok_or_else(|| bad("it is too short"))? }))
     }
 
+    /// Bound to this ledger, the model and its address. The length keeps the two apart.
+    fn secret_bound(&self, model: &str, address: &str) -> Vec<u8> {
+        [b"ks-code model key 1\0", &self.ledger[..], &(model.len() as u64).to_le_bytes(), model.as_bytes(), address.as_bytes()].concat()
+    }
+
+    pub fn close_secret(&self, model: &str, address: &str, secret: &str) -> Result<Vec<u8>> {
+        self.close(secret.as_bytes(), &self.secret_bound(model, address))
+    }
+
+    pub fn open_secret(&self, model: &str, address: &str, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.secret_bound(model, address))
+    }
+
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
         self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
     }
@@ -154,6 +167,26 @@ mod tests {
             changed[at] ^= 1;
             assert!(seal.open_event(&second, &end, &changed).is_err(), "byte {at}");
             assert!(seal.open_event(&second, &end, &two[..at]).is_err(), "cut to {at}");
+        }
+    }
+
+    #[test]
+    fn a_secret_opens_only_for_its_model_and_address() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let kept = seal.close_secret("own-1", "https://a.example", "sk-4711").unwrap();
+        assert_eq!(**seal.open_secret("own-1", "https://a.example", &kept).unwrap(), *b"sk-4711");
+        assert!(!kept.windows(4).any(|w| w == b"4711"));
+        for (model, address) in [("own-1", "https://b.example"), ("own-2", "https://a.example"), ("own-1h", "ttps://a.example"), ("", "own-1https://a.example")] {
+            assert!(seal.open_secret(model, address, &kept).is_none(), "{model} {address}");
+        }
+        assert!(Seal::new(&key, [2; 16]).open_secret("own-1", "https://a.example", &kept).is_none(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_secret("own-1", "https://a.example", &kept).is_none(), "with another key");
+        assert!(seal.open_head(&kept).is_none(), "it is no record of the ledger");
+        for at in 0..kept.len() {
+            let mut changed = kept.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_secret("own-1", "https://a.example", &changed).is_none() && seal.open_secret("own-1", "https://a.example", &kept[..at]).is_none(), "byte {at}");
         }
     }
 

@@ -10,7 +10,7 @@ Karya Code is a local-first app for working on your projects with AI models, mad
 
 - **Projects and threads:** open a folder as a project and keep several threads in it. Search them all, and branch a thread from any message.
 - **Claude with your own plan:** install [Claude Code](https://code.claude.com) and sign in to it yourself. Karya Code starts that program and shows its answer; it never sees your password or sign-in. In a project's folder it reads files, and asks you before each change and each command.
-- **Models of your own:** in Settings, add a model that runs on your computer (Ollama, LM Studio, llama.cpp), or one from OpenAI, Anthropic, Google, OpenRouter, DeepSeek, GLM or Qwen with your own key. The key stays in the Keychain or Credential Manager. These models read what you share and answer; they do not change files.
+- **Models of your own:** in Settings, add a model that runs on your computer (Ollama, LM Studio, llama.cpp), or one from OpenAI, Anthropic, Google, OpenRouter, DeepSeek, GLM or Qwen with your own key. The key is saved encrypted on your computer. These models read what you share and answer; they do not change files.
 - **Plan, build, review:** let a model write a plan, approve it, have it built, and let another model review the work with one click.
 - **Helpers:** a model can give parts of the work to up to three other models at once. A helper changes files only in its own copy, and you decide whether the changes come into your project (this needs a git repository).
 - **Notes and private threads:** models note decisions for the project, and threads can look things up in each other. A thread you mark as private is closed to the others.

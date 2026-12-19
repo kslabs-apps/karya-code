@@ -15,7 +15,7 @@ Code: `src/`. What is stored and what a model is asked is in `crates/ks-code-cor
 | `shell.rs` | sidebar, conversation, composer, settings page, running turns |
 | `field.rs` | the text field; what is typed is in `ks-code-core/src/edit.rs`, which knows no window |
 | `place.rs` | where the window was and where it opens |
-| `keys.rs` | the ledger's key in the Keychain or the Credential Manager |
+| `keys.rs` | the ledger's key in the Keychain or the Credential Manager, and the models' keys encrypted with it |
 | `settings.rs` | `settings.toml`, the data folder, name and identity |
 | `strings.rs`, `theme.rs` | texts (`lang/*.json`), colours, fonts |
 

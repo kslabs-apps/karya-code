@@ -349,6 +349,15 @@ impl Ledger {
         locked.unlock(&Key::generate()?)
     }
 
+    /// Encrypts a model's key with this ledger's own one. It opens again only for the same model and address.
+    pub fn close_secret(&self, model: &str, address: &str, secret: &str) -> Result<Vec<u8>> {
+        self.seal.close_secret(model, address, secret)
+    }
+
+    pub fn open_secret(&self, model: &str, address: &str, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_secret(model, address, record)
+    }
+
     /// Whether a plain ledger is still beside this one, because it has something in it that this one has
     /// not, or because it could not be read or removed.
     pub fn plain_left(&self) -> bool {

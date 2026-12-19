@@ -862,6 +862,11 @@ impl Shell {
         self.save_settings();
     }
 
+    /// Where the app keeps its files.
+    fn data_folder(&self) -> Option<PathBuf> {
+        self.settings_path.as_deref().and_then(Path::parent).map(Path::to_owned)
+    }
+
     /// Whether they are saved; what went wrong is shown.
     fn save_settings(&mut self) -> bool {
         let Some(path) = &self.settings_path else { return true };

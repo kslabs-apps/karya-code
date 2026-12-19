@@ -50,7 +50,7 @@ pub enum Kind {
 /// address can then never go to another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
-    /// Its name in the settings, the ledger and the key store: `own-` and a random number.
+    /// Its name in the settings, the ledger and the file of keys: `own-` and a random number.
     pub id: String,
     pub kind: Kind,
     pub address: String,
@@ -61,7 +61,7 @@ pub struct Source {
     pub name: String,
     /// How much it can look at, in tokens.
     pub window: u32,
-    /// Whether a key of it is in the system's key store.
+    /// Whether it has a key, kept encrypted apart from this.
     pub key: bool,
 }
 
@@ -118,7 +118,7 @@ impl Wrong {
 pub struct Secret(Zeroizing<String>);
 
 impl Secret {
-    /// The most that Windows keeps in its Credential Manager (`CRED_MAX_CREDENTIAL_BLOB_SIZE`).
+    /// Far more than any key has.
     const MAX: usize = 2560;
 
     /// None when it is too long to be kept, or has signs that no key has: they could end the header it is written in.
@@ -127,7 +127,7 @@ impl Secret {
         (!typed.is_empty() && typed.len() <= Secret::MAX && typed.bytes().all(|b| b.is_ascii_graphic())).then(|| Secret(Zeroizing::new(typed.to_owned())))
     }
 
-    /// For the key store and for the header, nothing else.
+    /// To be encrypted and for the header, nothing else.
     pub fn reveal(&self) -> &str {
         &self.0
     }
@@ -274,7 +274,7 @@ impl Adapter for Web {
 
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
         if self.source.key && self.key.is_none() {
-            return Err(error(Problem::NotAllowed, "the key is not in the key store"));
+            return Err(error(Problem::NotAllowed, "the key of this model is not there any more"));
         }
         let (send, replies) = channel();
         let mut talk = Talk {

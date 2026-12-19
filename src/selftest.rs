@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, AsyncApp, KeyUpEvent, Keystroke, PlatformInput, QuitMode, WindowHandle, WindowingRequest};
-use ks_code_core::ledger::{FILE, Key, Locked};
+use ks_code_core::ledger::{FILE, Key, Ledger, Locked};
 use ks_utility::selftest::{Config, Report, Sandbox};
 
 use super::*;
@@ -136,7 +136,7 @@ async fn key_store_steps(new: bool, folder: &Path, cx: &AsyncApp) -> Step {
     println!("the key took {} ms", start.elapsed().as_millis());
     let mut ledger = locked.unlock(&key).map_err(|e| e.to_string())?;
     if new {
-        model_key_steps(cx).await?;
+        model_key_steps(&ledger, folder)?;
         return ledger.add_project("key store", None).map(|_| ()).map_err(|e| e.to_string());
     }
     let projects = ledger.projects().map_err(|e| e.to_string());
@@ -149,18 +149,17 @@ async fn key_store_steps(new: bool, folder: &Path, cx: &AsyncApp) -> Step {
 }
 
 /// A model's key is kept, comes back for its own address only, and is gone when the model is removed.
-async fn model_key_steps(cx: &AsyncApp) -> Step {
+fn model_key_steps(ledger: &Ledger, folder: &Path) -> Step {
     use ks_code_core::provider::{Kind, Secret, Source};
     let source = |address: &str, id: &str| Source::new(id, Kind::OpenAi, address, "test", "32000", true).map_err(|e| format!("{e:?}"));
     let id = crate::keys::new_model_id()?;
     let (right, other) = (source("https://one.example/v1", &id)?, source("https://two.example/v1", &id)?);
-    crate::keys::keep_model_key(&right, &Secret::new("sk-test-4711").ok_or("a key")?, cx).await?;
-    let elsewhere = crate::keys::model_key(&other, cx).await.is_some();
-    let kept = crate::keys::model_key(&right, cx).await.is_some_and(|k| k.reveal() == "sk-test-4711");
-    // Whatever was found, the key does not stay behind.
-    crate::keys::forget_model_key(&right, cx).await?;
+    crate::keys::keep_model_key(ledger, folder, &right, &Secret::new("sk-test-4711").ok_or("a key")?)?;
+    let elsewhere = crate::keys::model_key(ledger, folder, &other).is_some();
+    let kept = crate::keys::model_key(ledger, folder, &right).is_some_and(|k| k.reveal() == "sk-test-4711");
+    crate::keys::forget_model_key(folder, &right)?;
     check(kept && !elsewhere, "the model's key for its own address only")?;
-    check(crate::keys::model_key(&right, cx).await.is_none(), "no key after it was removed")
+    check(crate::keys::model_key(ledger, folder, &right).is_none(), "no key after it was removed")
 }
 
 // ---- The process that watches ----

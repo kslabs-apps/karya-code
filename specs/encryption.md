@@ -24,7 +24,7 @@ One record per event, with its whole content: message text, titles, project name
 
 **Nothing else that could be read is written.** The views and the search index live in memory only and are worked out from the events at every start. So there is no plain index, and SQLite's WAL holds only encrypted records. SQLite's temporary data is kept in memory too.
 
-**Still readable in the file:** how many events there are, their order, the time each was written, the size of each, the format version, a random id of the ledger and the id of its key. From sizes and times one can guess when someone worked, and how long messages are. `settings.toml` is not encrypted: language, theme, window place, the last model, and the id of the last thread.
+**Still readable in the file:** how many events there are, their order, the time each was written, the size of each, the format version, a random id of the ledger and the id of its key. From sizes and times one can guess when someone worked, and how long messages are. `model-keys.json` shows how many models have a key, their random ids and the length of each key. `settings.toml` is not encrypted: the person's own models with their addresses, language, theme, window place, the last model, and the id of the last thread.
 
 ## Records
 
@@ -55,6 +55,22 @@ The associated data of a record are a format mark, the ledger's id, the event's 
 - **Version and rotation:** the key's id is its version. A ledger has one key. Changing it means writing the ledger anew under a new key, by the same steps as the move below. There is no button for it yet. A stolen key also opens every old copy of the file, whatever is rotated later.
 - **In memory:** wiped when the ledger is closed. The conversations themselves are in memory as plain text while the app runs.
 
+### Keys of models
+
+The ledger's key is the **only** entry of the app in the system's store. macOS asks about every entry by itself, and again when the program has another signature, so one entry for each added model meant one question for each (CD-008).
+
+The keys of [a person's own models](providers.md#models-of-ones-own) are in `model-keys.json` beside the ledger, readable for the user's account only (mode 600; on Windows the rights of the profile), each encrypted with the ledger's key in the same way as a record. The associated data are a mark of their own, the ledger's id, the model's id and its address.
+
+| Change | Result |
+|---|---|
+| Another address or id in `settings.toml`; a key swapped with that of another model, cut, changed, or from another ledger | does not open; the model says that its key is not there, and nothing is sent |
+| The whole file replaced by an older copy | not noticed: an old key comes back, still only for its own model and address |
+| The file cannot be read | nothing is written over it; a new model with a key is not added |
+
+**What it costs in safety:** who has the ledger's key and the files now has these keys too. Before, they needed a second entry of the same store, which the same login password opens. In memory a key is wiped when it is let go of; what is written is only the encrypted text.
+
+DEV builds of 2026-12-19 had an entry for each model. A DEV build takes them over at its start, asks the system once for each address, and then removes them. No released version had any.
+
 ### Lost or refused
 
 | What happened | The app |
@@ -63,7 +79,7 @@ The associated data of a record are a format mark, the ledger's id, the event's 
 | The system or the person refuses the key | says so; opening the app again asks again |
 | The key does not open the ledger | says so |
 
-It never makes a new key for a ledger that has one, and never deletes, renames or overwrites that ledger. **There is no second way in:** without the key the conversations are gone. A backup of the app's folder alone is not enough; the Keychain or the Windows user profile belongs to it, and a Windows credential cannot be moved to another computer.
+The keys of models are lost with it, and are typed in again. It never makes a new key for a ledger that has one, and never deletes, renames or overwrites that ledger. **There is no second way in:** without the key the conversations are gone. A backup of the app's folder alone is not enough; the Keychain or the Windows user profile belongs to it, and a Windows credential cannot be moved to another computer.
 
 ## What it costs
 
