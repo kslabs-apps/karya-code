@@ -43,3 +43,17 @@
 ## Next step
 
 The DEV round on the Mac and the Windows test laptop with everything above; a real answer from Claude, Codex and Gemini; a real model by address, here and elsewhere; then the model roles.
+- **2026-12-19, real models of NVIDIA Cloud**, with a real key and a made-up sample project: seven questions each (a word in a file, arithmetic from a document, a rule with an exception, a Python trap, Hindi, two about a code file), through `karya` in a release DEV program, one model at a time. Seconds for the whole answer, median (slowest):
+
+  | Model | Right | Seconds |
+  |---|---|---|
+  | `qwen/qwen4-35b-a3b` | 7 of 7 | 2.7 (5.4) |
+  | `nvidia/nemotron-3.5-super-vl-120b-a12b` | 7 of 7 | 4.3 (6.4) |
+  | `nvidia/nemotron-3-ultra-550b-a55b` | 7 of 7 | 5.0 (26.4) |
+  | `nvidia/nemotron-3.5-lightning-30b-a3b` | 7 of 7 | 5.2 (9.0) |
+  | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` | 7 of 7 | 8.4 (20.1) |
+  | `minimaxai/minimax-m3.1-flash`, `moonshotai/kimi-k3.1-pro`, `z-ai/glm-5.3-flash`, `nvidia/nemotron-3.5-bolt-e4b` | no answer | none within 180 to 240, in three questions each |
+
+  One run each, so small differences in time mean little. For the first three silent ones a look at the connection showed the question going out and nothing coming back but the start of the connection, while Qwen answered through the same code. DeepSeek is not in NVIDIA's list of models. NVIDIA's page for Qwen says that it has no free endpoint, so it may stop: the app then says that the model is not there.
+- **2026-12-19, in the window on the Mac:** Claude Haiku changed a file and ran a command, each after a yes in the window; Nemotron 3.5 Super then read the changed file in the same thread and answered in Hindi. Found on the way and fixed: CD-005, CD-006, CD-007.
+- **2026-12-19, less asking:** "Ask first", "Allow file changes" and "Bypass" for one thread ([deciding](modes.md#deciding)). Known and open: when `karya` itself is killed from outside, the program that sends its question goes on for up to 15 minutes; Ctrl+C ends both.

@@ -289,7 +289,12 @@ fn render(all: &[Exchange<'_>], savings: &[Saving], tools: bool) -> Compiled {
             match step {
                 Step::Text(text) => out.add(Role::Assistant, Part::Text((*text).to_owned())),
                 Step::Tool { name, input, result } => {
-                    let (status, output) = result.unwrap_or((ToolStatus::NotRun, "No result was written down."));
+                    let (status, output) = match *result {
+                        None => (ToolStatus::NotRun, "No result was written down."),
+                        // An answer that was stopped leaves its calls like this. "Failed" alone was taken for done.
+                        Some((ToolStatus::Failed, "")) => (ToolStatus::Failed, "It was stopped before it ended, or failed without a word. It is not done: look at how things are before you say anything about it."),
+                        Some(result) => result,
+                    };
                     let short = if short_output.contains(&(x, s)) { shorten(output) } else { None };
                     shortened += usize::from(short.is_some());
                     out.tool(name, input, status, short.unwrap_or_else(|| output.to_owned()));

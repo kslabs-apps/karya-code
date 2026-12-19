@@ -382,8 +382,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, new thread, one thread, open folder, logs, settings, private, copy and branch twice, composer, model, mode, review, send.
-    assert_eq!(stops, 16);
+    // Search, new thread, one thread, open folder, logs, settings, private, copy and branch twice, composer, model, mode, trust, review, send.
+    assert_eq!(stops, 17);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }
@@ -532,6 +532,39 @@ fn a_command_waits_for_the_person_and_typing_does_not_allow_it(cx: &mut TestAppC
     let said = lines(&shell, cx);
     assert_eq!(said.last().unwrap(), "I went on without the test command.", "{said:?}");
     assert!(spoken(cx).contains("Not allowed by you"));
+}
+
+#[gpui::test]
+fn what_is_allowed_beforehand_is_not_asked_and_only_in_that_thread(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    let trust = |cx: &mut VisualTestContext, at: usize| {
+        shell.update_in(cx, |s, window, cx| {
+            s.popup = Some((Popup::Trust, at));
+            s.choose(window, cx);
+        });
+        cx.run_until_parked();
+    };
+    let asks = |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).is_some());
+    // Changes of files only: a command still asks.
+    trust(cx, 1);
+    say(cx, "/ask");
+    cx.run_until_parked();
+    assert!(asks(cx));
+    // Also what waits already is allowed.
+    trust(cx, 2);
+    assert!(!asks(cx));
+    assert!(!spoken(cx).contains("Not allowed by you"));
+    say(cx, "/ask");
+    cx.run_until_parked();
+    assert!(!asks(cx) && spoken(cx).contains("Bypass: allow everything"));
+    // Another thread asks.
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-n" } else { "ctrl-n" });
+    say(cx, "/ask");
+    cx.run_until_parked();
+    assert!(asks(cx) && shell.read_with(cx, |s, _| s.trust()) == Trust::Ask);
+
+    let change = |files| Ask { id: String::new(), call: String::new(), kind: AskKind::Change, what: String::new(), also: Vec::new(), detail: String::new(), files };
+    assert!(Trust::Files.allows(&change(true)) && !Trust::Files.allows(&change(false)), "only in the project's folder");
 }
 
 #[gpui::test]

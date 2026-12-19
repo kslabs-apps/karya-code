@@ -13,7 +13,7 @@ use gpui::{
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, Standing, Thread, ThreadId, TurnOutcome};
-use ks_code_core::provider::{Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
+use ks_code_core::provider::{Ask, AskKind, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
 use ks_code_core::workers::HelperState;
 use ks_utility::theme::ThemeMode;
@@ -79,10 +79,43 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Popup {
     Mode,
+    Trust,
     Model,
     Language,
     Theme,
     Preset,
+}
+
+/// What the programs of a thread may do without a question. It is for one thread and never written down, so
+/// after a restart every thread asks again. Where nothing may change (Plan, Review), nothing is asked or allowed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Trust {
+    #[default]
+    Ask,
+    /// Changes of files in the project's folder. Commands still ask.
+    Files,
+    /// Everything.
+    All,
+}
+
+impl Trust {
+    const ALL: [Trust; 3] = [Trust::Ask, Trust::Files, Trust::All];
+
+    fn word(self) -> &'static str {
+        match self {
+            Trust::Ask => "ask",
+            Trust::Files => "files",
+            Trust::All => "all",
+        }
+    }
+
+    fn allows(self, ask: &Ask) -> bool {
+        match self {
+            Trust::Ask => false,
+            Trust::Files => ask.kind == AskKind::Change && ask.files,
+            Trust::All => true,
+        }
+    }
 }
 
 /// A turn that is being answered. Dropping the task stops asking.
@@ -120,6 +153,7 @@ pub struct Shell {
     standing: Standing,
     /// What the person chose for the next question of a thread, when it is not what the thread is at.
     modes: HashMap<String, Mode>,
+    trusts: HashMap<String, Trust>,
     /// The `karya` command is in the middle of an answer: this window only shows what it writes.
     elsewhere: bool,
     /// A question that waits until the person knows where it goes.
@@ -217,6 +251,7 @@ impl Shell {
             running: HashMap::new(),
             standing: Standing::default(),
             modes: HashMap::new(),
+            trusts: HashMap::new(),
             elsewhere: false,
             telling: None,
             composer,
@@ -683,6 +718,19 @@ impl Shell {
         cx.notify();
     }
 
+    fn trust(&self) -> Trust {
+        self.open.as_ref().and_then(|t| self.trusts.get(t.id.as_str())).copied().unwrap_or_default()
+    }
+
+    /// Allows what the person allowed beforehand for this thread.
+    fn allow_trusted(&mut self, thread: &ThreadId) {
+        let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
+        let Some(running) = self.running.get_mut(thread.as_str()) else { return };
+        while let Some(id) = running.turn.asked().filter(|a| trust.allows(a)).map(|a| a.id.clone()) {
+            running.turn.decide(&id, Reply::Allow);
+        }
+    }
+
     /// Asks and reads the answer, always away from the window's thread, until the turn is over.
     fn ask(&self, thread: ThreadId, mut next: Next, cx: &Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
@@ -707,6 +755,7 @@ impl Shell {
                     // The program says nothing new before the person has decided, so no thread waits for it.
                     std::future::poll_fn(|task| {
                         let waits = this.update(cx, |this, _| {
+                            this.allow_trusted(&thread);
                             let running = this.running.get_mut(thread.as_str()).filter(|r| r.turn.asked().is_some());
                             running.map(|r| r.decided = Some(task.waker().clone())).is_some()
                         });
@@ -745,7 +794,9 @@ impl Shell {
         let is_text = matches!(piece, Delta::Text(_));
         let added = running.turn.add(&mut self.ledger, piece);
         let good = self.ok(added).is_some();
-        if !good {
+        if good {
+            self.allow_trusted(thread);
+        } else {
             self.running.remove(thread.as_str());
         }
         if self.is_open(thread) {
@@ -891,6 +942,7 @@ impl Shell {
         let l = self.language();
         match popup {
             Popup::Mode => self.modes_here().iter().map(|m| (l.t(&format!("mode.{}", m.word())), *m == self.mode())).collect(),
+            Popup::Trust => Trust::ALL.map(|t| (l.t(&format!("trust.{}", t.word())), t == self.trust())).to_vec(),
             Popup::Model => {
                 let now = self.model();
                 self.providers.models().map(|(m, d)| (SharedString::from(d.name.clone()), Some(&m) == now.as_ref())).collect()
@@ -907,6 +959,15 @@ impl Shell {
             Popup::Mode => {
                 if let (Some(thread), Some(mode)) = (&self.open, self.modes_here().get(at)) {
                     self.modes.insert(thread.id.0.clone(), *mode);
+                }
+            }
+            Popup::Trust => {
+                if let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) {
+                    self.trusts.insert(thread.0.clone(), Trust::ALL[at]);
+                    // What waits now may be allowed by this.
+                    if let Some(waker) = self.running.get_mut(thread.as_str()).and_then(|r| r.decided.take()) {
+                        waker.wake();
+                    }
                 }
             }
             Popup::Model => {
@@ -940,6 +1001,7 @@ impl Shell {
         // The composer is at the bottom, so its list opens upwards.
         let (id, label, above) = match popup {
             Popup::Mode => ("mode", l.t("composer.mode"), true),
+            Popup::Trust => ("trust", l.t("composer.trust"), true),
             Popup::Model => ("model", l.t("composer.model"), true),
             Popup::Language => ("language", l.t("settings.language"), false),
             Popup::Theme => ("theme", l.t("settings.theme"), false),
@@ -950,7 +1012,7 @@ impl Shell {
             .aria_label(label.clone())
             .aria_value(shown)
             .aria_expanded(open.is_some())
-            .border_color(c.border)
+            .border_color(if popup == Popup::Trust && self.trust() == Trust::All { c.warning } else { c.border })
             .flex()
             .gap_2()
             .child(div().text_color(c.subtle).child("\u{25BE}"))
@@ -1315,6 +1377,9 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
         let mode = self.mode();
+        // A model of one's own changes nothing, so there is nothing to allow.
+        let asks = self.model().is_some_and(|m| !self.settings.own.iter().any(|o| o.id == m.provider));
+        let trust = asks.then(|| self.drop_down(Popup::Trust, l.t(&format!("trust.{}", self.trust().word())), cx));
         // Only when nothing runs: the command would have to cut it off. A thread without a question is still empty.
         let terminal = (self.open_turn().is_none() && !self.entries.is_empty() && self.settings_path.is_some())
             .then(|| button("terminal", l.t("terminal.button"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))));
@@ -1333,6 +1398,7 @@ impl Shell {
                     .gap_2()
                     .child(self.drop_down(Popup::Model, name, cx))
                     .child(self.drop_down(Popup::Mode, l.t(&format!("mode.{}", mode.word())), cx))
+                    .children(trust)
                     .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(c.muted).truncate().child(l.t("composer.hint")))
                     .child(div().ml_auto().flex().gap_2().children(terminal).children(review).child(act)),
             ),

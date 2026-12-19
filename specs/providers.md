@@ -83,7 +83,7 @@ Code: `provider/web.rs` and, in the window, `models_view.rs` (Settings, "Your ow
 - **On this computer** is an address here, unless the model's name holds `cloud`: Ollama passes those on to its servers. For all others the notice before the first question names the host.
 - An answer that ends early or at its longest length is an incomplete answer, not a whole one. Limits: 256 MB for everything one answer sends, 100 tools in one round, and 9 MB for what is sent (`curl` takes no longer line).
 
-Tested with a server on the same computer that speaks all three ways, with the real `curl`. **Not tested: a real model**, on this computer or elsewhere.
+Tested with a server on the same computer that speaks all three ways, with the real `curl`. Real models: nine of NVIDIA Cloud on 2026-12-19 ([progress](progress.md)). **Not tested:** a model on this computer, and real ones that speak Anthropic's or Google's way.
 
 ## Rules for every real provider
 
