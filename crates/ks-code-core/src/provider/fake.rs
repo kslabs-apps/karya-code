@@ -2,7 +2,7 @@
 //! given, so a test or a person can see what reached the model.
 //!
 //! The question may start with `/tool` (call a tool first), `/ask` (ask the person first, as
-//! a provider's own program does), `/fail` (stop with an error in the
+//! a provider's own program does), `/server` (ask for a tool of a person's own server), `/fail` (stop with an error in the
 //! middle), `/write` (change a file), `/helpers`, `/helper-writes` or `/helper-deep` (start helpers),
 //! `/lookup` (use the app's reading tools) or
 //! `/long` (a long answer, to stop it by hand).
@@ -89,6 +89,10 @@ impl Adapter for Fake {
                 pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "Bash".into(), input: "{\"command\": \"cargo test\"}".into() });
                 pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Command, what: "cargo test".into(), also: Vec::new(), detail: String::new(), files: false }));
             }
+        } else if question.starts_with("/server") {
+            words(&mut pieces, "I will look something up.");
+            pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "x: look".into(), input: "{}".into() });
+            pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Other, what: "x: look".into(), also: Vec::new(), detail: "{}".into(), files: false }));
         } else if !uses.is_empty() {
             words(&mut pieces, "I will ask for help.");
             for (n, (name, input)) in uses.iter().filter(|(name, _)| request.tools.iter().any(|t| t.name == *name)).enumerate() {

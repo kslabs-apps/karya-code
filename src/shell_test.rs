@@ -569,6 +569,32 @@ fn what_is_allowed_beforehand_is_not_asked_and_only_in_that_thread(cx: &mut Test
 }
 
 #[gpui::test]
+fn bypass_still_asks_before_each_call_of_a_connector(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    // Quick, then Build.
+    for mode in [0, 3] {
+        for (popup, at) in [(Popup::Mode, mode), (Popup::Trust, 2)] {
+            shell.update_in(cx, |s, window, cx| {
+                s.popup = Some((popup, at));
+                s.choose(window, cx);
+            });
+        }
+        let now = shell.read_with(cx, |s, _| (s.mode(), s.trust()));
+        assert!(now == (if mode == 0 { Mode::Quick } else { Mode::Build }, Trust::All));
+        say(cx, "/server");
+        cx.run_until_parked();
+        let asked = shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).map(|a| (a.kind, a.id.clone())));
+        let Some((AskKind::Other, id)) = asked else { panic!("{asked:?}") };
+        shell.update(cx, |s, cx| s.reply(&id, Reply::Allow, cx));
+        cx.run_until_parked();
+        // A command of the work is still allowed by itself.
+        say(cx, "/ask");
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).is_none()));
+    }
+}
+
+#[gpui::test]
 fn a_plan_is_approved_built_and_reviewed_by_another_model(cx: &mut TestAppContext) {
     let (shell, cx) = demo(cx);
     click(&shell, cx, |s, window, cx| {

@@ -97,7 +97,7 @@ enum Trust {
     Ask,
     /// Changes of files in the project's folder. Commands still ask.
     Files,
-    /// Everything.
+    /// Everything but the tools of a person's own servers: each call of one asks.
     All,
 }
 
@@ -116,7 +116,7 @@ impl Trust {
         match self {
             Trust::Ask => false,
             Trust::Files => ask.kind == AskKind::Change && ask.files,
-            Trust::All => true,
+            Trust::All => ask.kind != AskKind::Other,
         }
     }
 }
@@ -800,9 +800,7 @@ impl Shell {
     fn allow_trusted(&mut self, thread: &ThreadId) {
         let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
         let Some(running) = self.running.get_mut(thread.as_str()) else { return };
-        // What the person allowed was for the work. A plan, a spec and a review still ask for each tool of a server.
-        let looks = !running.turn.mode.may_change();
-        while let Some(id) = running.turn.asked().filter(|a| trust.allows(a) && !(looks && a.kind == AskKind::Other)).map(|a| a.id.clone()) {
+        while let Some(id) = running.turn.asked().filter(|a| trust.allows(a)).map(|a| a.id.clone()) {
             running.turn.decide(&id, Reply::Allow);
         }
     }
