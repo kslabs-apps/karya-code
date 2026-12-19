@@ -8,14 +8,14 @@ set -eu
 VARIANT=${1:?prod or dev}
 OUT=${2:?output msi}
 case "$VARIANT" in
-  prod) CHECK="" ;;
-  dev) CHECK=--dev ;;
+  prod) CHECK="" COMMAND="" ;;
+  dev) CHECK=--dev COMMAND=--dev-command ;;
   *) echo "prod or dev, not $VARIANT" >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")/../.."
 # The program must be the variant the installer says.
 node scripts/check-production.mjs $CHECK target/release/ks-code.exe
-node scripts/check-production.mjs $CHECK target/release/karya.exe
+node scripts/check-production.mjs $COMMAND target/release/karya.exe
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 TOOLS="$(cygpath -u "${WIX:?WiX 3 is not installed}")/bin"
 mkdir -p target/msi "$(dirname "$OUT")"
