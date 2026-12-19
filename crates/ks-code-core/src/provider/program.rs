@@ -1,0 +1,153 @@
+//! A provider's own program on this computer: found by its full path, started without a shell, spoken to
+//! through its standard input, and ended with everything it started.
+
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+
+/// The longest line that is read: more is no answer but a fault.
+const LONGEST_LINE: u64 = 32 << 20;
+/// How much of what the program says about a fault is kept.
+const COMPLAINT: usize = 2000;
+
+/// The program's full path: in the folders of `PATH`, then where its installer puts it. An app that was not
+/// started from a terminal gets a short `PATH`.
+pub(super) fn find(name: &str, folders_at_home: &[&str]) -> Option<PathBuf> {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::home_dir();
+    let at_home = folders_at_home.iter().filter_map(|f| Some(home.as_ref()?.join(f)));
+    let usual: &[&str] = if cfg!(windows) { &[] } else { &["/opt/homebrew/bin", "/usr/local/bin"] };
+    // A relative folder in PATH depends on where the app happens to stand: never used.
+    let all = std::env::split_paths(&path).chain(at_home).chain(usual.iter().map(PathBuf::from)).filter(|f| f.is_absolute());
+    all.map(|folder| folder.join(&file)).find(|p| is_program(p))
+}
+
+fn is_program(path: &Path) -> bool {
+    let Ok(about) = std::fs::metadata(path) else { return false };
+    #[cfg(unix)]
+    let may_run = std::os::unix::fs::PermissionsExt::mode(&about.permissions()) & 0o111 != 0;
+    #[cfg(not(unix))]
+    let may_run = true;
+    about.is_file() && may_run
+}
+
+type Shared = Arc<Mutex<Option<Child>>>;
+
+/// Ends the program and everything it started, at the latest when it is dropped. Nothing happens when the
+/// program has ended by itself.
+pub struct Stopper(Shared);
+
+impl Stopper {
+    pub fn stop(&self) {
+        end(&self.0);
+    }
+}
+
+impl Drop for Stopper {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn end(shared: &Shared) {
+    // Whoever takes the child out ends it, so this happens once, and before its number can belong to another.
+    let Some(mut child) = shared.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let id = child.id();
+    let mut whole = if cfg!(windows) {
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+        let mut kill = Command::new(Path::new(&system).join(r"System32\taskkill.exe"));
+        kill.args(["/T", "/F", "/PID", &id.to_string()]);
+        kill
+    } else {
+        // Its own group, see `start`.
+        let mut kill = Command::new("/bin/kill");
+        kill.args(["-KILL", "--", &format!("-{id}")]);
+        kill
+    };
+    no_window(&mut whole);
+    let _ = whole.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Windows opens a console window for a console program that a windowed app starts.
+fn no_window(command: &mut Command) {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000);
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+/// A program that is answering, line by line.
+pub(super) struct Running {
+    child: Shared,
+    lines: BufReader<ChildStdout>,
+    complaint: Option<JoinHandle<String>>,
+}
+
+impl Running {
+    /// Starts it and gives it `input`, which is all it gets.
+    pub fn start(command: &mut Command, input: String) -> io::Result<Running> {
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(command, 0);
+        no_window(command);
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let running = Arc::new(Mutex::new(Some(child)));
+        let missing = || io::Error::other("the program has no pipes");
+        let (mut stdin, stdout, stderr) = (stdin.ok_or_else(missing)?, stdout.ok_or_else(missing)?, stderr.ok_or_else(missing)?);
+        // Beside the reading: a program that writes before it has read everything would wait for us, and we for it.
+        std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let complaint = std::thread::spawn(move || last_of(stderr));
+        Ok(Running { child: running, lines: BufReader::new(stdout), complaint: Some(complaint) })
+    }
+
+    pub fn stopper(&self) -> Stopper {
+        Stopper(self.child.clone())
+    }
+
+    /// The next line without its end; none when the program says no more.
+    pub fn line(&mut self) -> io::Result<Option<String>> {
+        let mut line = Vec::new();
+        let length = (&mut self.lines).take(LONGEST_LINE).read_until(b'\n', &mut line)?;
+        if length as u64 == LONGEST_LINE {
+            return Err(io::Error::other("a line is too long"));
+        }
+        if length == 0 {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&line).trim_end().to_owned()))
+    }
+
+    /// The end of what it said about a fault. Ends the program.
+    pub fn complaint(&mut self) -> String {
+        end(&self.child);
+        self.complaint.take().and_then(|c| c.join().ok()).unwrap_or_default()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        end(&self.child);
+    }
+}
+
+/// Reads everything, so that the program never waits, and keeps the end.
+fn last_of(mut from: impl Read) -> String {
+    let (mut kept, mut piece) = (Vec::new(), [0; 4096]);
+    while let Ok(n @ 1..) = from.read(&mut piece) {
+        kept.extend_from_slice(&piece[..n]);
+        if kept.len() > 4 * COMPLAINT {
+            kept.drain(..kept.len() - COMPLAINT);
+        }
+    }
+    let start = kept.len().saturating_sub(COMPLAINT);
+    String::from_utf8_lossy(&kept[start..]).trim().to_owned()
+}

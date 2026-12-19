@@ -34,6 +34,8 @@
   "problem.limit_reached": "The provider's limit is reached. Try again later.",
   "problem.rejected": "The provider refused this request.",
   "problem.broken": "The provider's answer could not be understood.",
+  "problem.no_program": "The provider's own program is not installed on this computer. Install it, sign in there, then ask again.",
+  "problem.signed_out": "You are not signed in to the provider's own program. Sign in there, then ask again.",
   "problem.too_long": "This message is too long for the model. Make it shorter or choose a model with a larger context.",
   "problem.too_many_rounds": "The model called tools again and again, so the answer was stopped.",
   "composer.label": "Message",

@@ -1,9 +1,11 @@
 //! Providers of models: what they offer is data (TOML), how one is spoken to is an [`Adapter`].
 //! See `specs/providers.md`, also for the rules a real one has to keep (keys, network).
 
+mod claude;
 mod description;
 #[cfg(any(test, feature = "fake-provider"))]
 mod fake;
+mod program;
 
 use std::fmt;
 use std::sync::Arc;
@@ -11,7 +13,9 @@ use std::sync::Arc;
 use crate::context::Request;
 use crate::ledger::ModelRef;
 
+pub use claude::Claude;
 pub use description::{Model, Provider};
+pub use program::Stopper;
 #[cfg(any(test, feature = "fake-provider"))]
 pub use fake::Fake;
 
@@ -19,8 +23,11 @@ pub use fake::Fake;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delta {
     Text(String),
-    /// A whole call: an adapter puts the pieces of one together first. `input` is JSON text.
+    /// A whole call that waits for the app: an adapter puts the pieces of one together first. `input` is JSON text.
     ToolCall { name: String, input: String },
+    /// The provider's own program runs a tool itself. `id` is the program's own and names the call in `ToolEnded`.
+    ToolStarted { id: String, name: String, input: String },
+    ToolEnded { id: String, good: bool, output: String },
 }
 
 /// Why a provider gave no answer. The app has a sentence for each in both languages.
@@ -36,6 +43,10 @@ pub enum Problem {
     Rejected,
     /// The answer could not be understood.
     Broken,
+    /// The provider's own program is not on this computer.
+    NoProgram,
+    /// The person is not signed in to the provider's own program.
+    SignedOut,
 }
 
 /// `detail` is for a person who looks for the cause. It must never hold a key or a header.
@@ -54,6 +65,8 @@ impl Problem {
             Problem::LimitReached => "limit-reached",
             Problem::Rejected => "rejected",
             Problem::Broken => "broken",
+            Problem::NoProgram => "no-program",
+            Problem::SignedOut => "signed-out",
         }
     }
 }
@@ -70,6 +83,10 @@ impl std::error::Error for ProviderError {}
 /// from the window's thread; `None` is the end. Dropping it stops the answer.
 pub trait Answer: Send {
     fn next(&mut self) -> Result<Option<Delta>, ProviderError>;
+    /// What ends the answer from another thread while `next` waits. None: `next` never waits long.
+    fn stopper(&self) -> Option<Stopper> {
+        None
+    }
 }
 
 /// How the app speaks to one provider. It gets the neutral request and nothing else of the ledger.
@@ -88,12 +105,13 @@ impl Providers {
         Providers(adapters)
     }
 
-    /// What this build has. A production build has none yet.
+    /// What this build has. The test provider comes first in the builds that have it.
     pub fn of_this_build() -> Providers {
-        #[cfg(feature = "fake-provider")]
-        return Providers::new(vec![Arc::new(Fake::new(std::time::Duration::from_millis(25)))]);
-        #[cfg(not(feature = "fake-provider"))]
-        Providers::default()
+        Providers::new(vec![
+            #[cfg(feature = "fake-provider")]
+            Arc::new(Fake::new(std::time::Duration::from_millis(25))),
+            Arc::new(Claude::installed()),
+        ])
     }
 
     pub fn is_empty(&self) -> bool {
@@ -118,7 +136,9 @@ mod tests {
 
     #[test]
     fn a_build_has_the_test_provider_only_with_its_feature() {
-        assert_eq!(Providers::of_this_build().is_empty(), !cfg!(feature = "fake-provider"));
+        let all = Providers::of_this_build();
+        assert_eq!(all.models().any(|(m, _)| m.provider == "fake"), cfg!(feature = "fake-provider"));
+        assert!(all.models().any(|(m, _)| m.provider == "claude"));
     }
 
     #[test]

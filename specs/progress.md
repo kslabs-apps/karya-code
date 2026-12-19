@@ -20,8 +20,11 @@
 - **2026-12-17, merged to main:** all 16 steps pass on Windows, also from the installed MSI.
 - **2026-12-17, saved conversations are encrypted (CD-001):** [encryption](encryption.md). The self-test has 18 steps now and passes on macOS.
 
-**Not verified yet:** the real Keychain and Credential Manager, since every test uses a key store in memory; the encrypted ledger on Windows, beyond compiling. The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
+- **2026-12-19, several apps on one ledger:** one owner writes, the others read along and can take over; a number checked inside every write keeps an old owner out ([ledger](ledger.md#several-apps)). The window does not use it yet.
+- **2026-12-19, the first real provider:** Claude through the person's own Claude Code program, reading only ([providers](providers.md#claude)).
+
+**Not verified yet:** a real answer from Claude (the program on the test Mac was signed out); the real Keychain and Credential Manager, since every test uses a key store in memory; the encrypted ledger on Windows, beyond compiling. The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
 
 ## Next step
 
-Run CI on Windows for the encrypted ledger, then start a DEV build by hand once on each system, quit it and start it again, to see the real key store work. Then, before any release: a first real model provider, and the signed updater.
+Merge this work, then start a DEV build by hand once on each system, quit it and start it again, to see the real key store work. Then, before any release: the signed updater, Gemini, and building with approvals.

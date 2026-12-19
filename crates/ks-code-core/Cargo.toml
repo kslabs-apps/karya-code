@@ -11,6 +11,8 @@ description = "Thread ledger, context compiler and text boundaries of Karya Code
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
+# The lines that the engines' own programs speak.
+serde_json = "1"
 unicode-segmentation = "1.10"
 # The encryption of the ledger (specs/encryption.md), pure Rust.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "getrandom", "zeroize"] }

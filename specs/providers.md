@@ -7,7 +7,7 @@ tags: [providers, adapters, security, keys, network]
 
 # Providers
 
-**Today no build can reach a model.** There is no network code, no key handling and no real provider in the repository. A production build has an empty list of providers and says so.
+**One real provider so far: Claude, through the person's own Claude Code program.** There is no network code and no key handling in the repository: the program does both. The test provider is only in tests and DEV builds.
 
 ## Description
 
@@ -18,13 +18,28 @@ A TOML file compiled into the app (`crates/ks-code-core/providers/`): `format`, 
 - `Adapter::ask(&Request) -> Answer` and `Answer::next() -> Option<Delta>` (`provider/mod.rs`). Both may wait and are called away from the window's thread. Dropping the answer stops it.
 - An adapter gets the compiled request and nothing else of the ledger.
 - `Turn` (`turn.rs`) writes what arrives to the ledger and says what to ask next. Tool calls are written down as "not run": no tool is run in this version.
-- Errors have one of five words (`Problem`), for which the app has sentences in both languages, and a detail for a person.
+- A provider's own program runs its tools itself: `ToolStarted` and `ToolEnded` are written down with the result. A call that never ended is written down as failed when the turn ends.
+- `Answer::stopper` ends an answer from another thread. Stop and closing the window drop it, so a program that is silent ends at once too.
+- Errors have one of seven words (`Problem`), for which the app has sentences in both languages, and a detail for a person.
 
 ## The test provider
 
 `fake` answers by itself. It exists only in tests and with the Cargo feature `fake-provider`, which only the app's DEV feature turns on. `/tool`, `/fail` and `/long` at the start of a question try those cases.
 
-## Rules for the first real provider (nothing of this is built)
+## Claude
+
+Code: `provider/claude.rs`, and `provider/program.rs` for any provider's own program. The person installs Claude Code and signs in to it themselves; the app never offers the sign-in, sees a token, or changes the program.
+
+- **Found** by its full path: the absolute folders of `PATH`, `~/.local/bin`, `~/.claude/local`, and on macOS the two Homebrew folders. Only `claude.exe` on Windows, never a `.cmd`. Looked for at every question, so nothing starts with the app.
+- **Started** without a shell in the project's folder, in `--print` mode with JSON lines. The conversation goes through the input; the arguments hold only the app's own words, where other programs could read them.
+- **May only read.** `--restricted`, `--tools Read,Glob,Grep`, `--strict-mcp-config` and `--permission-prompts none`: no command, no change of a file, no MCP server, and no settings or hooks of a project. Without a project folder it has no tools. Building comes with its own approvals later.
+- **Keeps nothing** (`--no-session-persistence`): the ledger is the only place a conversation is saved, so a thread can go on with another model. Each question sends the compiled conversation again.
+- **Ends** with everything it started: its own process group on macOS, `taskkill /T` on Windows. If the app itself is killed, macOS leaves the program to finish its answer; a Windows job object is still to come.
+- **Says what is wrong:** not installed, signed out, limit reached and refused each have a sentence.
+
+Tested with programs of our own that stand for it, and with what version 2.1.332 really says when it is signed out. **Not tested: a real answer**, because the program on the test Mac was signed out on 2026-12-19.
+
+## Rules for every real provider
 
 1. **Keys** live only in the macOS login keychain or Windows' DPAPI. Never in the ledger, the settings, a description, an environment variable the app writes, a log, an error detail or a crash message. The type that holds one has no `Debug` or `Display` and is not given to the context compiler.
 2. **Entering a key** is done by the person in the app; the field is masked and is not part of undo, the drafts or the accessibility value.

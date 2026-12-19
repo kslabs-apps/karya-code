@@ -10,7 +10,7 @@ use gpui::{
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, ModelRef, Project, ProjectId, Role as Writer, Seq, Thread, ThreadId, TurnOutcome};
-use ks_code_core::provider::{Delta, ProviderError, Providers};
+use ks_code_core::provider::{Delta, ProviderError, Providers, Stopper};
 use ks_code_core::turn::{Next, Turn};
 use ks_utility::theme::ThemeMode;
 
@@ -75,6 +75,8 @@ enum Popup {
 /// A turn that is being answered. Dropping the task stops asking.
 struct Running {
     turn: Turn,
+    /// Ends a provider's own program at once, also while it is silent.
+    stopper: Option<Stopper>,
     _task: Task<()>,
 }
 
@@ -403,7 +405,7 @@ impl Shell {
             self.composer.update(cx, |f, cx| f.set("", cx));
             if let Next::Ask(..) = next {
                 let task = self.ask(thread.clone(), next, cx);
-                self.running.insert(thread.0, Running { turn, _task: task });
+                self.running.insert(thread.0, Running { turn, stopper: None, _task: task });
             }
         }
         self.reload_sidebar();
@@ -424,6 +426,11 @@ impl Shell {
                     Ok(answer) => answer,
                     Err(e) => return drop(this.update(cx, |this, cx| this.failed(&thread, &e, cx))),
                 };
+                let stopper = answer.stopper();
+                let going_on = this.update(cx, |this, _| this.running.get_mut(thread.as_str()).map(|r| r.stopper = stopper).is_some());
+                if !matches!(going_on, Ok(true)) {
+                    return;
+                }
                 next = loop {
                     let (same, piece) = background
                         .spawn(async move {

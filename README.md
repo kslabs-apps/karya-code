@@ -4,12 +4,13 @@
 
 Karya Code is a local-first app for working on your projects with AI models, made in Rust for macOS and Windows. It is part of [KS Labs](https://github.com/kslabs-apps). It is free, and it has no ads, no analytics, no crash reporting and no account.
 
-**Not released yet.** There is nothing to download, and this version cannot send a message to any AI model: no model provider is built in. What works today is the part around it, below.
+**Not released yet.** There is nothing to download.
 
 ## What works
 
 - **Projects and threads:** open a folder as a project and keep several threads in it. Search them all, and branch a thread from any message.
-- **Everything stays on your computer:** threads are kept in one local database that survives a crash. The app makes no network connection.
+- **Claude with your own plan:** install [Claude Code](https://code.claude.com) and sign in to it yourself. Karya Code starts that program and shows its answer; it never sees your password or sign-in. In a project's folder it may read files, and changes nothing.
+- **Your threads stay on your computer**, in one local database that survives a crash. When you send a message, the thread goes to the model you chose, through that provider's own program. Karya Code makes no network connection of its own.
 - **English and Hindi, light and dark:** as your system, or chosen in Settings. Hindi is moved through and deleted by whole letters (akshar).
 - **Keyboard:** everything can be used without a mouse, and every control has a name for screen readers.
 

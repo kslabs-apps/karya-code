@@ -1,0 +1,28 @@
+# The person's own Claude Code program (specs/providers.md, "Claude"). The ids are the program's short names
+# for the newest model of each line: `claude --help`, --model.
+# The models take 1,000,000 tokens (https://platform.claude.com/docs/en/models/overview, read 2026-12-19). What a
+# plan gives may be less, so the app keeps to 200,000.
+format = 1
+id = "claude"
+name = "Claude Code"
+
+[[models]]
+id = "opus"
+name = "Claude Opus"
+context_window = 200000
+max_output = 32000
+tools = true
+
+[[models]]
+id = "sonnet"
+name = "Claude Sonnet"
+context_window = 200000
+max_output = 32000
+tools = true
+
+[[models]]
+id = "haiku"
+name = "Claude Haiku"
+context_window = 200000
+max_output = 32000
+tools = true

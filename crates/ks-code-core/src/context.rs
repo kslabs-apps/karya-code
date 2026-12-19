@@ -4,6 +4,7 @@
 //! It is a plain function of its input: the same conversation and model give the same request.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use crate::ledger::{Body, Entry, ModelRef, Role, ToolStatus, TurnOutcome};
 use crate::provider::Model;
@@ -15,6 +16,8 @@ pub struct Request {
     pub max_output: u32,
     pub system: String,
     pub messages: Vec<Message>,
+    /// The project's folder, for a provider that works in it with its own program.
+    pub folder: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,7 +296,7 @@ fn render(all: &[Exchange<'_>], savings: &[Saving], tools: bool) -> Compiled {
             }
         }
     }
-    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages };
+    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages, folder: None };
     Compiled { request, left_out, shortened }
 }
 

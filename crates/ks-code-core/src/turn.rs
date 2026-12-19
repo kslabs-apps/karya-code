@@ -2,10 +2,12 @@
 //! what to ask next. It waits for nothing itself; the window (or a test) calls the provider between
 //! the steps, away from its own thread, so stopping is only not going on.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::context::{self, CompileError, Request};
-use crate::ledger::{Ledger, LedgerError, ModelRef, Result, ThreadId, ToolStatus, TurnId, TurnOutcome};
+use crate::ledger::{CallId, Ledger, LedgerError, ModelRef, Result, ThreadId, ToolStatus, TurnId, TurnOutcome};
 use crate::provider::{Adapter, Delta, Model, Problem, ProviderError, Providers};
 
 /// The app's own system text. It names no person, folder or machine.
@@ -31,6 +33,10 @@ pub struct Turn {
     pub text: String,
     rounds: usize,
     called: bool,
+    /// Where a provider's own program works.
+    folder: Option<PathBuf>,
+    /// Tools that a provider's own program runs now, by its names for the calls.
+    runs: HashMap<String, CallId>,
 }
 
 /// What comes after an answer, or after a question was written down.
@@ -49,6 +55,8 @@ impl Turn {
         if question.trim().is_empty() {
             return Err(LedgerError::Refused("an empty question"));
         }
+        let project = ledger.thread(thread)?.map(|t| t.project);
+        let folder = ledger.projects()?.into_iter().find(|p| Some(&p.id) == project.as_ref()).and_then(|p| p.folder);
         let id = ledger.begin_turn(thread, question, model)?;
         let mut turn = Turn {
             thread: thread.clone(),
@@ -59,6 +67,8 @@ impl Turn {
             text: String::new(),
             rounds: 0,
             called: false,
+            folder: folder.map(PathBuf::from),
+            runs: HashMap::new(),
         };
         let next = turn.ask(ledger)?;
         Ok(Some((turn, next)))
@@ -72,7 +82,7 @@ impl Turn {
             return Ok(Next::Ended);
         }
         match context::compile(&ledger.entries(&self.thread)?, &self.description, &self.model, INSTRUCTIONS) {
-            Ok(compiled) => Ok(Next::Ask(self.adapter.clone(), compiled.request)),
+            Ok(compiled) => Ok(Next::Ask(self.adapter.clone(), Request { folder: self.folder.clone(), ..compiled.request })),
             Err(e) => {
                 let word = match e {
                     CompileError::TooLong { .. } => TOO_LONG,
@@ -93,6 +103,17 @@ impl Turn {
                 self.text.clear();
                 self.called = true;
                 ledger.finish_tool(&self.thread, &call, ToolStatus::NotRun, NO_TOOLS)?;
+            }
+            Delta::ToolStarted { id, name, input } => {
+                let call = ledger.call_tool(&self.thread, &self.model, &self.text, &name, &input)?;
+                self.text.clear();
+                self.runs.insert(id, call);
+            }
+            Delta::ToolEnded { id, good, output } => {
+                if let Some(call) = self.runs.remove(&id) {
+                    let status = if good { ToolStatus::Done } else { ToolStatus::Failed };
+                    ledger.finish_tool(&self.thread, &call, status, &output)?;
+                }
             }
         }
         Ok(())
@@ -118,6 +139,10 @@ impl Turn {
     }
 
     fn end(&mut self, ledger: &mut Ledger, outcome: TurnOutcome, detail: &str) -> Result<()> {
+        for (_, call) in self.runs.drain() {
+            // Nobody knows how far it came.
+            ledger.finish_tool(&self.thread, &call, ToolStatus::Failed, "")?;
+        }
         ledger.end_turn(&self.thread, &self.id, &self.model, &self.text, outcome, detail)?;
         self.text.clear();
         Ok(())
@@ -175,6 +200,44 @@ mod tests {
     fn last_text(ledger: &Ledger, thread: &ThreadId) -> String {
         let text = |b: &Body| if let Body::Message { role: Role::Assistant, text, .. } = b { Some(text.clone()) } else { None };
         bodies(ledger, thread).iter().rev().find_map(text).unwrap()
+    }
+
+    /// A provider whose own program reads a file and is then silent.
+    struct Own(Provider);
+
+    impl Adapter for Own {
+        fn provider(&self) -> &Provider {
+            &self.0
+        }
+
+        fn ask(&self, request: &Request) -> std::result::Result<Box<dyn Answer>, ProviderError> {
+            let text = format!("in {:?}", request.folder.as_ref().unwrap());
+            let tool = |id: &str| Delta::ToolStarted { id: id.into(), name: "Read".into(), input: "{}".into() };
+            let ended = Delta::ToolEnded { id: "1".into(), good: true, output: "found".into() };
+            Ok(Box::new(Pieces(vec![Delta::Text(text), tool("1"), ended, Delta::Text("answer".into()), tool("2")].into_iter())))
+        }
+    }
+
+    struct Pieces(std::vec::IntoIter<Delta>);
+
+    impl Answer for Pieces {
+        fn next(&mut self) -> std::result::Result<Option<Delta>, ProviderError> {
+            Ok(self.0.next())
+        }
+    }
+
+    #[test]
+    fn tools_that_the_providers_program_runs_are_written_down_with_their_results() {
+        let (mut l, _, _) = setup(Arc::new(Fake::instant()));
+        let p = Providers::new(vec![Arc::new(Own(Fake::instant().provider().clone()))]);
+        let project = l.add_project("q", Some("/work")).unwrap();
+        let t = l.start_thread(&project, None).unwrap();
+        let asked = run(&mut l, &p, &t, "Look", &fake("wide"), usize::MAX);
+        assert_eq!(asked.len(), 1, "the program goes on by itself, so nothing is asked again");
+        let tools: Vec<_> = bodies(&l, &t).into_iter().filter_map(|b| if let Body::Tool { result, .. } = b { result } else { None }).collect();
+        assert_eq!(tools, [(ToolStatus::Done, "found".into()), (ToolStatus::Failed, String::new())], "one that never ended is not left running");
+        assert!(bodies(&l, &t).iter().any(|b| matches!(b, Body::Message { text, .. } if text.contains("/work"))));
+        assert_eq!(last_text(&l, &t), "answer");
     }
 
     #[test]
