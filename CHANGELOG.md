@@ -4,7 +4,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-21
+## [1.0.0] - 2026-12-19
 
 The first version, for macOS (Apple silicon) and Windows.
 
