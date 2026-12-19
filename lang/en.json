@@ -71,7 +71,7 @@
   "composer.trust": "What needs a question",
   "trust.ask": "Ask first",
   "trust.files": "Allow file changes",
-  "trust.all": "Bypass: allow everything",
+  "trust.all": "Bypass: allow all, connectors still ask",
   "mode.quick": "Quick",
   "mode.quick.about": "Direct answers and small edits",
   "mode.plan": "Plan",

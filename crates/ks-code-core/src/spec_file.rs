@@ -3,6 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const FOLDER: &str = "specs";
 /// Signs of a name, with its number and without `.md`.
@@ -42,7 +43,7 @@ pub(crate) fn write(project: &Path, text: &str, title: &str, date: &str) -> io::
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
-        let beside = folder.join(format!(".{name}.{}.tmp", std::process::id()));
+        let beside = beside(&folder, &name);
         let said = format!("---\ntype: Specification\nstatus: locked\ndate: {date}\n---\n\n{}\n", text.trim_end());
         if let Err(e) = fill(&beside, &said).and_then(|()| fs::rename(&beside, &file)) {
             let _ = fs::remove_file(&beside);
@@ -77,11 +78,21 @@ pub(crate) fn read(project: &Path, relative: &str) -> io::Result<String> {
 /// Puts a text in place of a file's, in one step.
 pub(crate) fn replace(file: &Path, text: &str) -> io::Result<()> {
     let name = file.file_name().and_then(|n| n.to_str()).ok_or(ErrorKind::InvalidInput)?;
-    let beside = file.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let folder = file.parent().ok_or(ErrorKind::InvalidInput)?;
+    replace_through(&beside(folder, name), file, text)
+}
+
+/// Where a file's new text is written first. No two have the same name, also not two of one file at one moment.
+fn beside(folder: &Path, name: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    folder.join(format!(".{name}.{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+fn replace_through(beside: &Path, file: &Path, text: &str) -> io::Result<()> {
     let kept = fs::metadata(file)?.permissions();
-    let done = fill(&beside, text).and_then(|()| fs::set_permissions(&beside, kept)).and_then(|()| fs::rename(&beside, file));
+    let done = fill(beside, text).and_then(|()| fs::set_permissions(beside, kept)).and_then(|()| fs::rename(beside, file));
     if done.is_err() {
-        let _ = fs::remove_file(&beside);
+        let _ = fs::remove_file(beside);
     }
     done
 }
@@ -197,6 +208,10 @@ fn numbered(name: &str, n: usize) -> String {
 }
 
 #[cfg(test)]
+#[path = "spec_file_test.rs"]
+mod same_moment;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -295,9 +310,9 @@ mod tests {
         let first = write(&p.app(), "# A\n\none", "", "2026-12-19").unwrap();
         let before = fs::read_to_string(&first.file).unwrap();
         // Something stands where the new text is written first.
-        let beside = p.app().join("specs").join(format!(".a.md.{}.tmp", std::process::id()));
+        let beside = beside(&p.app().join("specs"), "a.md");
         fs::create_dir(&beside).unwrap();
-        assert!(update(&p.app(), &first.relative, "two", "2026-12-20").is_err());
+        assert!(replace_through(&beside, &first.file, "two").is_err());
         assert_eq!(fs::read_to_string(&first.file).unwrap(), before);
     }
 
