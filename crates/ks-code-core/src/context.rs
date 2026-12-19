@@ -132,9 +132,9 @@ enum Saving {
 }
 
 /// Turns the conversation into a request to `model`. `instructions` is the app's own system text. The
-/// approved plan stands before the last question, whole, whatever is left out.
+/// locked spec stands before the last question, whole, whatever is left out.
 pub fn compile(entries: &[Entry], model: &Model, target: &ModelRef, instructions: &str, spec: Option<&str>) -> Result<Compiled, CompileError> {
-    let spec = spec.map(|text| format!("[The plan I approved, to keep to:]\n{text}\n[End of the plan.]"));
+    let spec = spec.map(|text| format!("[The spec I locked, to keep to:]\n{text}\n[End of the spec.]"));
     let mut exchanges = exchanges(entries);
     if let (Some(spec), Some(last)) = (&spec, exchanges.last_mut().filter(|x| !x.questions.is_empty())) {
         last.questions.insert(0, spec);
@@ -187,7 +187,7 @@ fn exchanges(entries: &[Entry]) -> Vec<Exchange<'_>> {
                 Step::Tool { name, input, result: result.as_ref().map(|(status, output)| (*status, output.as_str())) }
             }
             Body::TurnEnded { outcome, .. } => Step::Cut(*outcome),
-            // The system text says who wrote what; the approved plan is given by itself.
+            // The system text says who wrote what; the locked spec is given by itself.
             Body::ModelSwitched { .. } | Body::Spec { .. } => continue,
         };
         match out.last_mut() {

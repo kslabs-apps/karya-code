@@ -57,6 +57,11 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("hi-light-leaves-small", Language::Hindi, ThemeMode::Light, (560., 420.), "leaves"),
         ("hi-light-plan", Language::Hindi, ThemeMode::Light, (1080., 720.), "plan"),
         ("en-dark-mode", Language::English, ThemeMode::Dark, (1080., 720.), "tab tab enter"),
+        ("hi-light-mode-small", Language::Hindi, ThemeMode::Light, (560., 420.), "tab tab enter"),
+        ("hi-dark-plan-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "plan"),
+        ("en-light-spec", Language::English, ThemeMode::Light, (1080., 720.), "spec"),
+        ("hi-dark-spec-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "spec"),
+        ("en-light-locked", Language::English, ThemeMode::Light, (900., 640.), "locked"),
         ("en-light-settings", Language::English, ThemeMode::Light, (1080., 900.), "cmd-,"),
         ("hi-light-settings", Language::Hindi, ThemeMode::Light, (1080., 720.), "cmd-, tab"),
         ("en-dark-first", Language::English, ThemeMode::Dark, (1080., 720.), "first"),
@@ -89,6 +94,17 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
             let (t, model) = (ks_code_core::ledger::ThreadId(thread.clone().unwrap()), ModelRef::new("fake", "wide"));
             let turn = ledger.begin_turn(&t, "Make a plan", &model, Mode::Plan).unwrap();
             ledger.end_turn(&t, &turn, &model, "Goal: the build runs on both systems.\n\n1. build.sh: stop at the first fault.\n2. build.ps1: the same for Windows.\n\nCheck: both scripts end with code 0.", TurnOutcome::Done, "").unwrap();
+        }
+        if ["spec", "locked"].contains(&keys) {
+            std::fs::create_dir_all(&project).unwrap();
+            let (id, model) = (ledger.add_project("notes", project.to_str()).unwrap(), ModelRef::new("fake", "wide"));
+            let t = ledger.start_thread(&id, None).unwrap();
+            let turn = ledger.begin_turn(&t, "Turn this plan into a spec.", &model, Mode::Spec).unwrap();
+            ledger.end_turn(&t, &turn, &model, "# Stop the build at the first fault\n\nGoal: the build ends at the first fault on both systems.\n\n1. build.sh ends with code 1. Check: `sh build.sh; echo $?` shows 1.", TurnOutcome::Done, "").unwrap();
+            if keys == "locked" {
+                ledger.lock_spec(&t).unwrap();
+            }
+            thread = Some(t.0);
         }
         let providers = if keys == "none" { Providers::default() } else { Providers::new(vec![Arc::new(if keys == "leaves" { Fake::elsewhere() } else { Fake::instant() })]) };
         let mut settings = Settings { language: LanguageChoice::Fixed(language), theme, thread, ..Default::default() };
@@ -132,7 +148,7 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 cx.run_until_parked();
             }
         }
-        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "helper", "leaves", "logs"].contains(k)) {
+        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "spec", "locked", "helper", "leaves", "logs"].contains(k)) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let keystroke = gpui::Keystroke::parse(key).unwrap();

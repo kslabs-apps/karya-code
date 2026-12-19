@@ -1,0 +1,139 @@
+use super::*;
+use crate::strings::Language;
+use gpui::{Modifiers, TestAppContext, TestDispatcher, VisualTestContext, WindowHandle};
+use ks_code_core::text::snap_to_grapheme_boundary;
+use std::sync::Arc;
+
+const TEXT: &str = "क्षत्रिय हिन्दी में टिप्पणी लिखते हैं और कम्प्यूटर पर स्क्रिप्ट चलाते हैं।\nfn main() {}\n\nअंत";
+
+/// A field 200 wide in a window without a screen, with the system's real fonts.
+fn open(text: &str) -> (WindowHandle<Field>, VisualTestContext) {
+    let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(gpui_platform_apple::AppleTextSystem::new()));
+    cx.update(|cx| {
+        bind_keys(cx);
+        cx.set_global(Look::new(Language::English, false));
+    });
+    let window = cx.open_window(size(px(200.), px(600.)), |window, cx| {
+        let mut field = Field::new("test", 20, cx);
+        field.set(text, cx);
+        window.focus(&field.focus, cx);
+        field
+    });
+    let cx = VisualTestContext::from_window(window.into(), &cx);
+    cx.run_until_parked();
+    (window, cx)
+}
+
+fn shown(window: WindowHandle<Field>, cx: &mut VisualTestContext) -> (Rc<Shaped>, Bounds<Pixels>) {
+    window.update(cx, |f, _, _| f.shown.clone().unwrap()).unwrap()
+}
+
+#[test]
+fn rows_and_places_are_between_akshars() {
+    let (window, mut cx) = open(TEXT);
+    let (shaped, _) = shown(window, &mut cx);
+    assert!(shaped.rows.len() > 5, "{:?}", shaped.rows);
+    assert_eq!((shaped.rows[0].start, shaped.rows.last().unwrap().end), (0, TEXT.len()));
+    for (a, b) in shaped.rows.iter().zip(&shaped.rows[1..]) {
+        assert_eq!(b.start - a.end, usize::from(a.line != b.line), "nothing is lost between rows but line ends");
+    }
+    for row in 0..shaped.rows.len() {
+        assert_eq!(snap_to_grapheme_boundary(TEXT, shaped.rows[row].start), shaped.rows[row].start);
+        for b in shaped.bounds.iter().copied().filter(|b| (shaped.rows[row].start..=shaped.last_place(row)).contains(b)) {
+            let x = shaped.x_of(row, b);
+            assert!(x >= px(0.) && x <= px(200.), "{x:?}");
+            assert_eq!(shaped.x_of(row, shaped.nearest(row, x)), x);
+        }
+    }
+}
+
+#[test]
+fn clicks_and_keys_move_through_wrapped_hindi() {
+    let (window, mut cx) = open(TEXT);
+    let (shaped, bounds) = shown(window, &mut cx);
+    let cursor = |cx: &mut VisualTestContext| window.update(cx, |f, _, _| f.edit.cursor()).unwrap();
+    let third = shaped.rows[2].clone();
+    cx.simulate_click(bounds.origin + point(px(1.), shaped.line_height * 2.5), Modifiers::default());
+    assert_eq!(cursor(&mut cx), third.start);
+    cx.simulate_keystrokes("end");
+    assert_eq!(cursor(&mut cx), shaped.last_place(2));
+    cx.simulate_keystrokes("home up");
+    assert_eq!(cursor(&mut cx), shaped.rows[1].start);
+    // Down to the last row and over it, then back up to the beginning.
+    let mut seen = vec![cursor(&mut cx)];
+    for _ in 1..=shaped.rows.len() {
+        cx.simulate_keystrokes("down");
+        seen.push(cursor(&mut cx));
+    }
+    assert!(seen.is_sorted() && *seen.last().unwrap() == TEXT.len(), "{seen:?}");
+    for _ in 0..=shaped.rows.len() {
+        cx.simulate_keystrokes("shift-up");
+    }
+    window.update(&mut cx, |f, _, _| assert_eq!(f.edit.selected(), TEXT)).unwrap();
+    // The edge below the text is its end, the edge above it the beginning.
+    cx.simulate_click(point(bounds.left() + px(1.), bounds.bottom() + px(4.)), Modifiers::default());
+    assert_eq!(cursor(&mut cx), TEXT.len());
+    cx.simulate_click(bounds.origin + point(px(90.), px(-4.)), Modifiers::default());
+    assert_eq!(cursor(&mut cx), 0);
+}
+
+#[test]
+fn the_clipboard_takes_whole_akshars() {
+    let (window, mut cx) = open("एक दो");
+    cx.simulate_keystrokes("shift-left cmd-c");
+    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "दो");
+    cx.simulate_keystrokes("cmd-x cmd-v cmd-v");
+    window.update(&mut cx, |f, _, _| assert_eq!(f.text(), "एक दोदो")).unwrap();
+    cx.simulate_keystrokes("cmd-z cmd-z cmd-z");
+    window.update(&mut cx, |f, _, _| assert_eq!(f.text(), "एक दो")).unwrap();
+}
+
+// issue: CD-010
+#[test]
+fn the_first_word_in_an_empty_box_has_its_suggestions_at_the_cursor() {
+    let (window, mut cx) = open("");
+    let place = Bounds::new(point(px(30.), px(40.)), size(px(200.), px(21.)));
+    window
+        .update(&mut cx, |f, window, cx| {
+            let empty = f.bounds_for_range(0..0, place, window, cx).unwrap();
+            assert!(empty.origin == place.origin && empty.size.height > px(10.), "{empty:?}");
+            // Written, but not drawn yet.
+            f.replace_and_mark_text_in_range(None, "न", Some(1..1), window, cx);
+            assert_eq!(f.bounds_for_range(0..1, place, window, cx), Some(empty));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |f, window, cx| {
+            let drawn = f.bounds_for_range(0..1, place, window, cx).unwrap();
+            assert!(drawn.origin == place.origin && drawn.size.width > px(3.), "{drawn:?}");
+            // Emptied again.
+            f.set("", cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window.update(&mut cx, |f, window, cx| assert_eq!(f.bounds_for_range(0..0, place, window, cx).unwrap().origin, place.origin)).unwrap();
+}
+
+/// What an input method asks and writes, in UTF-16.
+#[test]
+fn an_input_method_composes_hindi() {
+    let (window, mut cx) = open("👍 ");
+    window
+        .update(&mut cx, |f, window, cx| {
+            f.replace_and_mark_text_in_range(None, "नम", Some(2..2), window, cx);
+            assert_eq!(f.marked_text_range(window, cx), Some(3..5));
+            f.replace_text_in_range(None, "नमस्ते", window, cx);
+            assert_eq!((f.text(), f.marked_text_range(window, cx)), ("👍 नमस्ते", None));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |f, window, cx| {
+            let bounds = f.shown.clone().unwrap().1;
+            let at = f.bounds_for_range(3..9, bounds, window, cx).unwrap();
+            assert!(at.size.width > px(10.) && bounds.intersects(&at));
+            assert_eq!(f.character_index_for_point(at.origin + point(px(0.5), px(5.)), window, cx), Some(3));
+        })
+        .unwrap();
+}

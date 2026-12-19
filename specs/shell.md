@@ -33,6 +33,7 @@ The folder is in `~/Library/Application Support` (macOS, readable only by the us
 
 - **Open folder** makes a project, or opens the one it already has, with a new thread. A thread nobody wrote in yet is used again instead of a second empty one.
 - **Turns run in the background**, also in several threads at once; a dot marks them in the sidebar. Stop keeps what had arrived. Closing the window ends every running turn the same way; after a crash the ledger marks it as interrupted.
+- **The hint** beside the buttons of the composer ("Shift+Enter: new line") is there whole or not at all, at every width.
 - **Model** is chosen under the composer and belongs to the thread; a new thread gets the last one chosen. When a thread's model is not in this build, nothing is sent until the person chooses another.
 - **A failed turn** says why in words (`problem.*`), not with the provider's raw text; only a reason a newer version wrote, which this one has no words for, is shown as it is stored.
 - **The ledger cannot be opened** (another copy is open, a newer version wrote it, it is broken, or its key is missing, refused or wrong): a window says which, and nothing is changed. The window opens only after the system has given the key.

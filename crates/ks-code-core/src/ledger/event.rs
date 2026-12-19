@@ -110,7 +110,9 @@ words!(/// What a person wants from a turn (`specs/modes.md`).
         Quick = "quick",
         /// A plan to approve; nothing is changed.
         Plan = "plan",
-        /// The work of the approved plan.
+        /// A spec to lock: what must be true, and how that is checked. Nothing is changed.
+        Spec = "spec",
+        /// The work of the locked spec, of the approved plan, or of the question.
         Build = "build",
         /// Another model looks at the work; nothing is changed.
         Review = "review",
@@ -220,10 +222,13 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Mode::is_quick")]
         mode: Mode,
     },
-    /// The person approved a plan. The text is kept as it was then.
+    /// The person approved a plan or locked a spec. The text is kept as it was then.
     SpecFrozen {
         thread: ThreadId,
         text: String,
+        /// The file it was written to as well, seen from the project's folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
     TurnEnded {
         thread: ThreadId,
@@ -275,7 +280,8 @@ mod tests {
             Event::ToolFinished { thread: thread.clone(), call: CallId("c".into()), status: ToolStatus::NotRun, output: text.into() },
             Event::TurnStarted { thread: thread.clone(), turn: TurnId("r".into()), model: model.clone(), mode: Mode::Quick },
             Event::TurnStarted { thread: thread.clone(), turn: TurnId("r".into()), model, mode: Mode::Plan },
-            Event::SpecFrozen { thread: thread.clone(), text: text.into() },
+            Event::SpecFrozen { thread: thread.clone(), text: text.into(), path: None },
+            Event::SpecFrozen { thread: thread.clone(), text: text.into(), path: Some("specs/a.md".into()) },
             Event::TurnEnded { thread, turn: TurnId("r".into()), outcome: TurnOutcome::Interrupted, detail: text.into() },
         ]
     }

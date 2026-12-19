@@ -8,6 +8,7 @@
 * **Shared ledger**: ownership with a fencing number, reading along, take-over ([ledger](ledger.md)).
 * **Updates** and "Report a problem" ([updates](updates.md)).
 * **Claude**: the first real provider, through the person's own program ([providers](providers.md)).
+* **Spec mode**: a contract to test between Plan and Build, locked into the ledger and `specs/<name>.md` by the app itself ([modes](modes.md#from-a-plan-to-a-build)).
 * **Ways of working**: Quick, Plan, Build, Review, the approved plan and the person's decisions ([modes](modes.md)).
 * **The `karya` command**: the same threads in a terminal, window and command on one ledger, links to a thread ([command](cli.md)).
 * **Helpers**: a model gives tasks to others, through the app's own tools in the program's stream ([helpers](workers.md)).

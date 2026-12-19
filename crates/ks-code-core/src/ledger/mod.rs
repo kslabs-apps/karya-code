@@ -28,6 +28,8 @@ pub use search::Hit;
 use plain::Plain;
 use seal::{End, Place, Seal};
 
+use crate::spec_file;
+
 /// The name of the encrypted ledger in the app's folder.
 pub const FILE: &str = "conversations.db";
 /// Locked by the owner as long as it runs; the system lets go of it also after a crash.
@@ -135,7 +137,9 @@ pub struct Standing {
     pub mode: Mode,
     /// A plan that waits for approval.
     pub plan: Option<String>,
-    /// The plan that was approved last.
+    /// A spec that waits to be locked.
+    pub draft: Option<String>,
+    /// What was approved or locked last.
     pub spec: Option<String>,
 }
 
@@ -145,8 +149,8 @@ pub enum Body {
     /// `result` is none while it runs, and in a branch that starts before it ended.
     Tool { id: CallId, name: String, input: String, result: Option<(ToolStatus, String)> },
     ModelSwitched { to: ModelRef },
-    /// The plan the person approved.
-    Spec { text: String },
+    /// The plan the person approved, or the spec they locked and the file it is in.
+    Spec { text: String, path: Option<String> },
     /// Only for a turn that did not end well.
     TurnEnded { outcome: TurnOutcome, detail: String },
 }
@@ -573,8 +577,48 @@ impl Ledger {
     /// The person approves the plan that [`Standing::plan`] shows: from now on it is the thread's spec.
     pub fn approve_plan(&mut self, thread: &ThreadId) -> Result<()> {
         let text = self.standing(thread)?.plan.ok_or(LedgerError::Refused("no plan to approve"))?;
-        self.append(&[Event::SpecFrozen { thread: thread.clone(), text }])?;
+        self.append(&[Event::SpecFrozen { thread: thread.clone(), text, path: None }])?;
         Ok(())
+    }
+
+    /// The person locks the spec that [`Standing::draft`] shows. It is also written to a file in the project's
+    /// folder, if there is one: the result says where.
+    pub fn lock_spec(&mut self, thread: &ThreadId) -> Result<Option<String>> {
+        let text = self.standing(thread)?.draft.ok_or(LedgerError::Refused("no spec to lock"))?;
+        if self.number.is_none() {
+            return Err(LedgerError::NotOwner);
+        }
+        let written = match self.place_of(thread)? {
+            Some((folder, title)) => {
+                let date: String = self.conn.query_row("SELECT date(?1 / 1000, 'unixepoch', 'localtime')", [(self.clock)()], |r| r.get(0))?;
+                Some(spec_file::write(&folder, &text, &title, &date).map_err(LedgerError::File)?)
+            }
+            None => None,
+        };
+        let path = written.as_ref().map(|w| w.relative.clone());
+        if let Err(e) = self.append(&[Event::SpecFrozen { thread: thread.clone(), text, path: path.clone() }]) {
+            // A file that the ledger knows nothing of would look locked.
+            if let Some(written) = written {
+                let _ = std::fs::remove_file(written.file);
+            }
+            return Err(e);
+        }
+        Ok(path)
+    }
+
+    /// The file that [`Self::lock_spec`] would write now; none without a spec or a folder.
+    pub fn spec_place(&self, thread: &ThreadId) -> Result<Option<String>> {
+        match (self.standing(thread)?.draft, self.place_of(thread)?) {
+            (Some(text), Some((folder, title))) => spec_file::next_name(&folder, &text, &title).map(Some).map_err(LedgerError::File),
+            _ => Ok(None),
+        }
+    }
+
+    /// The folder of a thread's project, and the thread's title.
+    fn place_of(&self, thread: &ThreadId) -> Result<Option<(PathBuf, String)>> {
+        let Some(thread) = self.thread(thread)? else { return Ok(None) };
+        let folder = self.projects()?.into_iter().find(|p| p.id == thread.project).and_then(|p| p.folder);
+        Ok(folder.map(|f| (f.into(), thread.title)))
     }
 
     /// Where the thread stands between its turns.
@@ -603,10 +647,11 @@ impl Ledger {
         }
         if let Some((seq, mode, done, text)) = last_turn {
             out.mode = mode;
-            if mode == Mode::Plan && spec_at > seq {
-                out.mode = Mode::Build;
-            } else if mode == Mode::Plan && done {
-                out.plan = text;
+            match mode {
+                Mode::Plan | Mode::Spec if spec_at > seq => out.mode = Mode::Build,
+                Mode::Plan if done => out.plan = text,
+                Mode::Spec if done => out.draft = text,
+                _ => {}
             }
         }
         Ok(out)
@@ -786,7 +831,7 @@ impl Ledger {
                 "SELECT s.*, e.at_ms FROM model_switches s JOIN disk.events e USING (seq) WHERE s.thread = ?1 AND s.seq <= ?2",
                 &|r| Ok(Body::ModelSwitched { to: ModelRef { provider: r.get("provider")?, model: r.get("model")? } }),
             )?;
-            push("SELECT s.*, e.at_ms FROM specs s JOIN disk.events e USING (seq) WHERE s.thread = ?1 AND s.seq <= ?2", &|r| Ok(Body::Spec { text: r.get("text")? }))?;
+            push("SELECT s.*, e.at_ms FROM specs s JOIN disk.events e USING (seq) WHERE s.thread = ?1 AND s.seq <= ?2", &|r| Ok(Body::Spec { text: r.get("text")?, path: r.get("path")? }))?;
             push(
                 "SELECT t.ended_seq AS seq, t.outcome, t.detail, e.at_ms
                  FROM turns t JOIN disk.events e ON e.seq = t.ended_seq

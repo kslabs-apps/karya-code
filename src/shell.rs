@@ -87,7 +87,7 @@ enum Popup {
 }
 
 /// What the programs of a thread may do without a question. It is for one thread and never written down, so
-/// after a restart every thread asks again. Where nothing may change (Plan, Review), nothing is asked or allowed.
+/// after a restart every thread asks again. Where nothing may change (Plan, Spec, Review), nothing is asked or allowed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Trust {
     #[default]
@@ -151,6 +151,8 @@ pub struct Shell {
     entries: Vec<Entry>,
     /// Where the open thread stands between its turns.
     standing: Standing,
+    /// The file that the spec which waits would be locked into.
+    spec_place: Option<SharedString>,
     /// What the person chose for the next question of a thread, when it is not what the thread is at.
     modes: HashMap<String, Mode>,
     trusts: HashMap<String, Trust>,
@@ -250,6 +252,7 @@ impl Shell {
             drafts: HashMap::new(),
             running: HashMap::new(),
             standing: Standing::default(),
+            spec_place: None,
             modes: HashMap::new(),
             trusts: HashMap::new(),
             elsewhere: false,
@@ -423,6 +426,8 @@ impl Shell {
         let same = self.entries.iter().zip(&entries).take_while(|(a, b)| a == b).count();
         self.entries = entries;
         self.open = Some(thread);
+        // Where the file cannot be written, locking says why.
+        self.spec_place = standing.draft.is_some().then(|| self.ledger.spec_place(&id).ok().flatten()).flatten().map(Into::into);
         self.standing = standing;
         let rows = self.rows();
         self.list.splice(same..self.list.item_count(), rows - same);
@@ -672,12 +677,7 @@ impl Shell {
     /// What the next question of the open thread is.
     fn mode(&self) -> Mode {
         let chosen = self.open.as_ref().and_then(|t| self.modes.get(t.id.as_str())).copied();
-        chosen.filter(|m| self.modes_here().contains(m)).unwrap_or(self.standing.mode)
-    }
-
-    /// Something can only be built when a plan is approved. A review is a button, not a way to ask.
-    fn modes_here(&self) -> &'static [Mode] {
-        if self.standing.spec.is_some() { &[Mode::Quick, Mode::Plan, Mode::Build] } else { &[Mode::Quick, Mode::Plan] }
+        chosen.unwrap_or(self.standing.mode)
     }
 
     /// The plan that is shown becomes the thread's spec, and the thread's model starts to build it.
@@ -692,6 +692,33 @@ impl Shell {
             let question = self.language().t("plan.build_question");
             self.begin(&question, &model, Mode::Build, window, cx);
         }
+        cx.notify();
+    }
+
+    /// The thread's model turns the plan that is shown into a spec. The plan stays as it is.
+    fn generate_spec(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(thread), Some(model), None) = (self.open.as_ref().map(|t| t.id.clone()), self.model(), self.open_turn()) else { return };
+        let question = self.language().t("spec.question");
+        if self.begin(&question, &model, Mode::Spec, window, cx) {
+            self.modes.remove(thread.as_str());
+        }
+    }
+
+    /// The spec that is shown is locked into the ledger and the project, and built if the person wants that now.
+    fn lock_spec(&mut self, build: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(thread), None) = (self.open.as_ref().map(|t| t.id.clone()), self.open_turn()) else { return };
+        if !self.may_write() {
+            return cx.notify();
+        }
+        let locked = self.ledger.lock_spec(&thread);
+        if self.ok(locked).is_some() {
+            self.modes.remove(thread.as_str());
+            if let (true, Some(model)) = (build, self.model()) {
+                let question = self.language().t("spec.build_question");
+                self.begin(&question, &model, Mode::Build, window, cx);
+            }
+        }
+        self.reload_thread();
         cx.notify();
     }
 
@@ -946,7 +973,7 @@ impl Shell {
     fn choices(&self, popup: Popup) -> Vec<(SharedString, bool)> {
         let l = self.language();
         match popup {
-            Popup::Mode => self.modes_here().iter().map(|m| (l.t(&format!("mode.{}", m.word())), *m == self.mode())).collect(),
+            Popup::Mode => MODES.map(|m| (l.t(&format!("mode.{}", m.word())), m == self.mode())).to_vec(),
             Popup::Trust => Trust::ALL.map(|t| (l.t(&format!("trust.{}", t.word())), t == self.trust())).to_vec(),
             Popup::Model => {
                 let now = self.model();
@@ -962,8 +989,8 @@ impl Shell {
         let Some((popup, at)) = self.popup else { return };
         match popup {
             Popup::Mode => {
-                if let (Some(thread), Some(mode)) = (&self.open, self.modes_here().get(at)) {
-                    self.modes.insert(thread.id.0.clone(), *mode);
+                if let Some(thread) = &self.open {
+                    self.modes.insert(thread.id.0.clone(), MODES[at]);
                 }
             }
             Popup::Trust => {
@@ -1025,10 +1052,12 @@ impl Shell {
         let el = div().relative().flex().child(trigger);
         let Some(at) = open else { return el };
         let options = self.choices(popup).into_iter().enumerate().map(|(n, (name, chosen))| {
+            let about = (popup == Popup::Mode).then(|| l.t(&format!("mode.{}.about", MODES[n].word())));
+            let spoken = about.as_ref().map_or_else(|| name.clone(), |a| format!("{name}. {a}").into());
             div()
                 .id(("option", n))
                 .role(Role::ListBoxOption)
-                .aria_label(name.clone())
+                .aria_label(spoken)
                 .aria_selected(chosen)
                 .when(n == at, |d| d.aria_active_descendant().bg(c.accent).text_color(c.on_accent))
                 .px_3()
@@ -1040,7 +1069,14 @@ impl Shell {
                     this.popup = Some((popup, n));
                     this.choose(window, cx);
                 }))
-                .child(div().flex().gap_2().child(div().w(px(12.)).child(if chosen { "\u{2022}" } else { "" })).child(name))
+                .child(
+                    div().flex().gap_2().child(div().flex_none().w(px(12.)).child(if chosen { "\u{2022}" } else { "" })).child(
+                        div()
+                            .min_w_0()
+                            .child(name)
+                            .children(about.map(|a| div().text_size(px(12.)).line_height(relative(COMPACT_LINE)).when(n != at, |d| d.text_color(c.subtle)).child(a))),
+                    ),
+                )
         });
         let panel = div()
             .id("popup")
@@ -1050,6 +1086,7 @@ impl Shell {
             .aria_label(label)
             .occlude()
             .min_w(px(180.))
+            .max_w(px(420.))
             .p_1()
             .rounded(px(8.))
             .border_1()
@@ -1321,7 +1358,8 @@ impl Shell {
                     };
                     div().child(note(format!("{} - {state}", l.with("tool.call", "name", name)).into())).child(code(("tool", n), shown, c))
                 }
-                Body::Spec { .. } => note(l.t("plan.approved")),
+                Body::Spec { path: Some(path), .. } => note(l.with("spec.locked", "file", path)),
+                Body::Spec { path: None, .. } => note(l.t("plan.approved")),
                 Body::ModelSwitched { to } => note(l.with("turn.switched", "model", &self.model_name(to))),
                 Body::TurnEnded { outcome, detail } => {
                     let mut said = l.t(&format!("turn.{}", outcome.word())).to_string();
@@ -1388,7 +1426,7 @@ impl Shell {
         // Only when nothing runs: the command would have to cut it off. A thread without a question is still empty.
         let terminal = (self.open_turn().is_none() && !self.entries.is_empty() && self.settings_path.is_some())
             .then(|| button("terminal", l.t("terminal.button"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))));
-        let review = (self.open_turn().is_none() && self.standing.plan.is_none()).then(|| self.reviewer()).flatten().map(|model| {
+        let review = (self.open_turn().is_none() && self.standing.plan.is_none() && self.standing.draft.is_none()).then(|| self.reviewer()).flatten().map(|model| {
             button("review", l.t("review.button"), c)
                 .aria_label(l.with("review.by", "model", &self.model_name(&model)))
                 .border_color(c.border)
@@ -1404,13 +1442,19 @@ impl Shell {
                     .child(self.drop_down(Popup::Model, name, cx))
                     .child(self.drop_down(Popup::Mode, l.t(&format!("mode.{}", mode.word())), cx))
                     .children(trust)
-                    .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(c.muted).truncate().child(l.t("composer.hint")))
+                    // The hint is whole or not there: where it does not fit beside the first, empty part it goes
+                    // to a second line, which is not seen.
+                    .child(
+                        div().flex_1().min_w_0().h(px(18.)).overflow_hidden().flex().flex_wrap().text_size(px(12.)).line_height(px(18.)).text_color(c.muted)
+                            .child(div().flex_none().w(px(1.)).h(px(18.)))
+                            .child(div().flex_none().whitespace_nowrap().child(l.t("composer.hint"))),
+                    )
                     .child(div().ml_auto().flex().gap_2().children(terminal).children(review).child(act)),
             ),
         )
     }
 
-    /// What waits for the person above the composer: a program that asks, or a plan. Nothing here takes
+    /// What waits for the person above the composer: a program that asks, a plan or a spec. Nothing here takes
     /// the focus by itself, so a key that is being typed never allows something. Its buttons go away when they
     /// are pressed, so each gives the focus back: without one, no shortcut works.
     fn decision(&self, l: Language, c: Colors, tall: Pixels, cx: &Context<Self>) -> Option<Stateful<Div>> {
@@ -1467,15 +1511,31 @@ impl Shell {
             }));
             return Some(panel("elsewhere", text.clone()).child(div().child(text!(text))).child(row().child(act)));
         }
-        if self.open_turn().is_some() || self.standing.plan.is_none() || self.model().is_none() {
+        if self.open_turn().is_some() || self.model().is_none() {
             return None;
         }
+        if self.standing.draft.is_some() {
+            let text = self.spec_place.as_ref().map_or_else(|| l.t("spec.ready"), |file| l.with("spec.ready_file", "file", file));
+            let act = |button: Stateful<Div>, build: bool| {
+                button.on_click(cx.listener(move |this, _, window, cx| {
+                    this.lock_spec(build, window, cx);
+                    this.focus_main(window, cx);
+                }))
+            };
+            return Some(panel("spec", text.clone()).child(div().child(text!(text))).child(
+                row().child(act(primary("lock-build", l.t("spec.lock_build"), c), true)).child(act(button("lock", l.t("spec.lock"), c).border_color(c.border), false)),
+            ));
+        }
+        self.standing.plan.as_ref()?;
         let text = l.t("plan.ready");
         Some(
             panel("plan", text.clone())
                 .child(div().child(text!(text)))
                 .child(row().child(primary("approve-plan", l.t("plan.approve"), c).on_click(cx.listener(|this, _, window, cx| {
                     this.approve_plan(window, cx);
+                    this.focus_main(window, cx);
+                }))).child(button("generate-spec", l.t("spec.generate"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| {
+                    this.generate_spec(window, cx);
                     this.focus_main(window, cx);
                 })))),
         )
@@ -1500,6 +1560,9 @@ fn problem_url(version: &str) -> String {
     let system = if cfg!(windows) { "Windows" } else { "macOS" };
     format!("https://github.com/kslabs-apps/karya-code/issues/new?body=Karya%20Code%20{}%2C%20{system}%0A%0A", version.replace('+', "%2B"))
 }
+
+/// What a person can choose. A review is a button, not a way to ask.
+const MODES: [Mode; 4] = [Mode::Quick, Mode::Plan, Mode::Spec, Mode::Build];
 
 const THEMES: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
 

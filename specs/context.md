@@ -17,7 +17,7 @@ Code: `crates/ks-code-core/src/context.rs`, a plain function: the same conversat
 4. A model without tools gets calls and results as text.
 5. An answer that was stopped, failed or cut off by a crash is marked as incomplete. The technical reason is not sent.
 6. After a switch the system text names the models that wrote the earlier answers and asks to keep to what was decided.
-7. The approved plan stands before the last question in a Build or Review turn, whole ([ways of working](modes.md)).
+7. The approved plan or locked spec stands before the last question in a Build or Review turn, whole ([ways of working](modes.md)).
 8. What is left out is counted and the model is told so at that place.
 
 ## When it is too much

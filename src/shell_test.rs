@@ -69,7 +69,8 @@ fn lines(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
             Body::Message { text, .. } => text.clone(),
             Body::Tool { name, .. } => format!("tool {name}"),
             Body::ModelSwitched { to } => format!("model {}", to.model),
-            Body::Spec { .. } => "approved".into(),
+            Body::Spec { path: None, .. } => "approved".into(),
+            Body::Spec { path: Some(path), .. } => format!("locked {path}"),
             Body::TurnEnded { outcome, .. } => format!("ended {}", outcome.word()),
         };
         s.entries.iter().map(line).collect()
@@ -576,7 +577,7 @@ fn a_plan_is_approved_built_and_reviewed_by_another_model(cx: &mut TestAppContex
     });
     say(cx, "make a plan");
     cx.run_until_parked();
-    assert!(spoken(cx).contains("Approve and build"));
+    assert!(spoken(cx).contains("Approve & build"));
     shell.read_with(cx, |s, _| assert_eq!((s.mode(), s.standing.spec.is_some()), (Mode::Plan, false)));
     click(&shell, cx, Shell::approve_plan);
     let said = lines(&shell, cx);
@@ -590,6 +591,85 @@ fn a_plan_is_approved_built_and_reviewed_by_another_model(cx: &mut TestAppContex
         assert_eq!(model.as_ref(), Some(&before.1), "another model answers");
         assert_eq!((s.model(), s.mode()), (Some(before.0.clone()), Mode::Build), "the thread stays as it was");
     });
+}
+
+/// Opens a folder that is there as a project, in a window with the test models.
+fn in_folder<'a>(cx: &'a mut TestAppContext, name: &str) -> (PathBuf, Entity<Shell>, &'a mut VisualTestContext) {
+    let place = std::env::temp_dir().join(format!("ks-code-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    std::fs::create_dir_all(&place).unwrap();
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), None);
+    let folder = place.clone();
+    cx.simulate_keystrokes("secondary-o");
+    cx.simulate_path_prompt_response(move |_| Some(vec![folder]));
+    cx.run_until_parked();
+    (place, shell, cx)
+}
+
+#[gpui::test]
+fn every_way_of_working_is_offered_from_the_first_question_on(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    click(&shell, cx, |s, window, cx| s.open_popup(Popup::Mode, window, cx));
+    let said = spoken(cx);
+    for option in ["Quick. Direct answers", "Plan. An approach first", "Spec. A contract to test", "Build. Works from"] {
+        assert!(said.contains(option), "{option}");
+    }
+    cx.simulate_keystrokes("down down down enter");
+    shell.read_with(cx, |s, _| assert_eq!((s.mode(), s.standing.spec.is_some()), (Mode::Build, false)));
+    say(cx, "/ask");
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.open_turn().unwrap().asked().is_some()), "it may ask to run commands");
+}
+
+#[gpui::test]
+fn a_plan_becomes_a_spec_that_is_locked_into_the_project_and_built(cx: &mut TestAppContext) {
+    let (place, shell, cx) = in_folder(cx, "lock-build");
+    click(&shell, cx, |s, window, cx| {
+        s.popup = Some((Popup::Mode, 1));
+        s.choose(window, cx);
+    });
+    say(cx, "make a plan");
+    cx.run_until_parked();
+    let said = spoken(cx);
+    assert!(said.contains("Approve & build") && said.contains("Generate spec"));
+    click(&shell, cx, Shell::generate_spec);
+    shell.read_with(cx, |s, _| {
+        assert_eq!((s.mode(), s.standing.plan.is_some(), s.standing.spec.is_some()), (Mode::Spec, false, false));
+        assert_eq!(s.spec_place.as_deref(), Some("specs/make-a-plan.md"));
+    });
+    let said = spoken(cx);
+    assert!(said.contains("specs/make-a-plan.md") && said.contains("Lock spec & build") && !said.contains("Approve & build") && !said.contains("Review by"));
+    assert!(!place.join("specs").exists(), "nothing is written before");
+    click(&shell, cx, |s, window, cx| s.lock_spec(true, window, cx));
+    let said = lines(&shell, cx);
+    assert!(said.contains(&"locked specs/make-a-plan.md".to_owned()) && said.contains(&"Build the locked spec.".to_owned()), "{said:?}");
+    shell.read_with(cx, |s, _| assert_eq!((s.mode(), s.standing.draft.is_some(), s.spec_place.is_some()), (Mode::Build, false, false)));
+    let file = std::fs::read_to_string(place.join("specs/make-a-plan.md")).unwrap();
+    assert!(file.starts_with("---\ntype: Specification\nstatus: locked\n") && file.contains("Turn this plan into a spec."), "{file}");
+    assert!(spoken(cx).contains("Review by"));
+    let _ = std::fs::remove_dir_all(place);
+}
+
+#[gpui::test]
+fn a_spec_is_locked_without_building_and_waits_when_its_file_cannot_be_written(cx: &mut TestAppContext) {
+    let (place, shell, cx) = in_folder(cx, "lock");
+    click(&shell, cx, |s, window, cx| {
+        s.popup = Some((Popup::Mode, 2));
+        s.choose(window, cx);
+    });
+    say(cx, "a dark mode");
+    cx.run_until_parked();
+    // Something else is in the way.
+    std::fs::write(place.join("specs"), "").unwrap();
+    click(&shell, cx, |s, window, cx| s.lock_spec(false, window, cx));
+    shell.read_with(cx, |s, _| assert!(s.error.is_some() && s.standing.draft.is_some() && s.standing.spec.is_none()));
+    std::fs::remove_file(place.join("specs")).unwrap();
+    let asked = lines(&shell, cx).len();
+    click(&shell, cx, |s, window, cx| s.lock_spec(false, window, cx));
+    assert_eq!(lines(&shell, cx).len(), asked + 1, "locked, and nothing was asked");
+    shell.read_with(cx, |s, _| assert_eq!((s.mode(), s.standing.draft.is_some()), (Mode::Build, false)));
+    assert!(place.join("specs/a-dark-mode.md").is_file());
+    let _ = std::fs::remove_dir_all(place);
 }
 
 /// The window and the `karya` command on one ledger: reading along, going on here, and the way back.

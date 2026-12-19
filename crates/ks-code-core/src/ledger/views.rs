@@ -45,7 +45,7 @@ CREATE TABLE turns (
 CREATE INDEX turns_by_thread ON turns(thread, seq);
 CREATE UNIQUE INDEX one_open_turn ON turns(thread) WHERE outcome IS NULL;
 CREATE TABLE specs (
-    seq INTEGER PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id), text TEXT NOT NULL
+    seq INTEGER PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id), text TEXT NOT NULL, path TEXT
 ) STRICT;
 CREATE INDEX specs_by_thread ON specs(thread, seq);
 CREATE TABLE agreed (project TEXT NOT NULL REFERENCES projects(id), provider TEXT NOT NULL, UNIQUE (project, provider)) STRICT;
@@ -238,9 +238,9 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
                 params![seq, turn.0, thread.0, model.provider, model.model, mode.word()],
             )
         }
-        Event::SpecFrozen { thread, text } => {
+        Event::SpecFrozen { thread, text, path } => {
             touch(tx, seq, thread)?;
-            insert(tx, "INSERT INTO specs VALUES (?1, ?2, ?3)", params![seq, thread.0, text])
+            insert(tx, "INSERT INTO specs VALUES (?1, ?2, ?3, ?4)", params![seq, thread.0, text, path])
         }
         Event::TurnEnded { thread, turn, outcome, detail } => {
             touch(tx, seq, thread)?;

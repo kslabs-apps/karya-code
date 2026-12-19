@@ -5,7 +5,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use gpui::{App, AsyncApp, WindowingRequest};
-use ks_code_core::ledger::{Body, Ledger, Locked, Mode, ModelRef, Project, Role, Thread, ThreadId, ToolStatus, TurnOutcome};
+use ks_code_core::ledger::{Body, Ledger, LedgerError, Locked, Mode, ModelRef, Project, Role, Standing, Thread, ThreadId, ToolStatus, TurnOutcome};
 use ks_code_core::provider::{AskKind, Delta, Providers, Reply, Web, plainly, share_terminal};
 use ks_code_core::turn::{Next, Turn};
 
@@ -266,6 +266,8 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                 "/help" => self.say(&self.l.t("cli.commands"))?,
                 "/quick" => mode = Some(Mode::Quick),
                 "/plan" => mode = Some(Mode::Plan),
+                "/spec" => self.spec(&mut thread, &mut mode)?,
+                "/build" => mode = Some(Mode::Build),
                 "/new" => (thread, mode) = (None, None),
                 "/threads" => self.list()?,
                 "/open" => self.open_window(thread.as_ref())?,
@@ -281,6 +283,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                 "/private" => self.private(&mut thread)?,
                 "/notes" => self.notes()?,
                 "/approve" => self.approve(&mut thread, &mut mode)?,
+                "/lock" => drop(self.lock(thread.as_ref(), &mut mode)?),
                 "/review" => self.review(&mut thread)?,
                 _ if word.starts_with('/') && !word[1..].contains('/') => self.say(&self.l.t("cli.commands"))?,
                 _ => {
@@ -333,17 +336,56 @@ impl<I: BufRead, O: Write> Talk<I, O> {
     }
 
     fn approve(&mut self, thread: &mut Option<Thread>, mode: &mut Option<Mode>) -> Done {
-        let plan = match &thread {
-            Some(t) => self.ledger.standing(&t.id)?.plan,
-            None => None,
-        };
-        let (Some(t), Some(_)) = (&thread, plan) else { return self.say(&self.l.t("cli.no_plan")) };
+        let now = self.standing(thread.as_ref())?;
+        if now.draft.is_some() {
+            if self.lock(thread.as_ref(), mode)? {
+                self.ask(thread, &self.l.t("spec.build_question"), None)?;
+            }
+            return Ok(());
+        }
+        let (Some(t), Some(_)) = (&thread, now.plan) else { return self.say(&self.l.t("cli.no_plan")) };
         if self.may_write()? {
             self.ledger.approve_plan(&t.id)?;
             *mode = None;
             self.ask(thread, &self.l.t("plan.build_question"), None)?;
         }
         Ok(())
+    }
+
+    fn standing(&self, thread: Option<&Thread>) -> Done<Standing> {
+        Ok(thread.map_or(Ok(Standing::default()), |t| self.ledger.standing(&t.id))?)
+    }
+
+    /// Turns a plan that waits into a spec, else the next question is for one.
+    fn spec(&mut self, thread: &mut Option<Thread>, mode: &mut Option<Mode>) -> Done {
+        *mode = Some(Mode::Spec);
+        if self.standing(thread.as_ref())?.plan.is_some() && self.ask(thread, &self.l.t("spec.question"), *mode)? {
+            *mode = None;
+        }
+        Ok(())
+    }
+
+    /// Whether the spec that waits is locked now.
+    fn lock(&mut self, thread: Option<&Thread>, mode: &mut Option<Mode>) -> Done<bool> {
+        let (Some(t), Some(_)) = (thread, self.standing(thread)?.draft) else {
+            self.say(&self.l.t("cli.no_spec"))?;
+            return Ok(false);
+        };
+        if !self.may_write()? {
+            return Ok(false);
+        }
+        match self.ledger.lock_spec(&t.id) {
+            Ok(Some(file)) => self.say(&self.l.with("spec.locked", "file", &file))?,
+            Ok(None) => self.say(&self.l.t("plan.approved"))?,
+            // The talk goes on: the spec still waits.
+            Err(e @ LedgerError::File(_)) => {
+                self.say(&self.l.with("error.save", "reason", &e.to_string()))?;
+                return Ok(false);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        *mode = None;
+        Ok(true)
     }
 
     fn private(&mut self, thread: &mut Option<Thread>) -> Done {
@@ -466,8 +508,17 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             self.say(&self.l.failure(detail))?;
             return Ok(false);
         }
-        if self.person && self.ledger.standing(thread)?.plan.is_some() {
-            self.say(&self.l.t("cli.plan_ready"))?;
+        if self.person {
+            let now = self.ledger.standing(thread)?;
+            if now.plan.is_some() {
+                self.say(&self.l.t("cli.plan_ready"))?;
+            } else if now.draft.is_some() {
+                let said = match self.ledger.spec_place(thread) {
+                    Ok(Some(file)) => self.l.with("spec.ready_file", "file", &file),
+                    _ => self.l.t("spec.ready"),
+                };
+                self.say(&format!("{said}\n{}", self.l.t("cli.spec_ready")))?;
+            }
         }
         Ok(true)
     }
@@ -540,8 +591,12 @@ mod tests {
     }
 
     fn talk_with(fake: Fake, ledger: Ledger, person: bool, typed: &str, wish: Wish) -> (i32, String, Ledger) {
+        talk_in("/work/demo".as_ref(), fake, ledger, person, typed, wish)
+    }
+
+    fn talk_in(here: &Path, fake: Fake, ledger: Ledger, person: bool, typed: &str, wish: Wish) -> (i32, String, Ledger) {
         let mut talk = Talk {
-            ledger, providers: Providers::new(vec![Arc::new(fake)]), l: Language::English, data: "/nowhere".into(), here: "/work/demo".into(),
+            ledger, providers: Providers::new(vec![Arc::new(fake)]), l: Language::English, data: "/nowhere".into(), here: here.into(),
             model: None, person, input: Cursor::new(typed.to_owned()), out: Vec::new(),
         };
         let Ok(code) = talk.run(wish) else { panic!() };
@@ -621,6 +676,28 @@ mod tests {
         assert_eq!(threads.len(), 1);
         let who: Vec<String> = l.entries(&threads[0].id).unwrap().into_iter().filter_map(|e| if let Body::Message { model: Some(m), .. } = e.body { Some(m.model) } else { None }).collect();
         assert_eq!(who, ["wide", "wide", "narrow"]);
+    }
+
+    #[test]
+    fn a_spec_is_made_locked_and_built_in_one_talk() {
+        let here = std::env::temp_dir().join(format!("ks-code-cli-spec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&here);
+        std::fs::create_dir_all(&here).unwrap();
+        let typed = "/lock\n/build\n/plan\nmake it\n/spec\n/lock\n/spec\nmore of it\n/approve\n/exit\n";
+        let (code, said, l) = talk_in(&here, Fake::instant(), Ledger::in_memory().unwrap(), true, typed, Wish::default());
+        assert!(code == 0 && said.contains("There is no spec to lock.") && said.contains("\nBuild > \nPlan > "), "{said}");
+        assert!(said.contains("Turn this plan into a spec.") && said.contains("Locking it writes specs/make-it.md"), "{said}");
+        assert!(said.contains("You locked this spec: specs/make-it.md") && said.contains("You locked this spec: specs/make-it-2.md"), "{said}");
+        assert!(said.contains("Build the locked spec."), "{said}");
+        let project = l.projects().unwrap().remove(0).id;
+        let thread = l.threads(&project, false).unwrap().remove(0);
+        assert!(l.standing(&thread.id).unwrap().spec.unwrap().ends_with("more of it"));
+        // A file in the way is said, and the talk goes on.
+        std::fs::remove_dir_all(here.join("specs")).unwrap();
+        std::fs::write(here.join("specs"), "").unwrap();
+        let (code, said, _) = talk_in(&here, Fake::instant(), l, true, "/spec\nagain\n/lock\n/exit\n", wish("-c"));
+        assert!(code == 0 && said.contains("could not be saved") | said.contains("is a link or no folder"), "{said}");
+        let _ = std::fs::remove_dir_all(here);
     }
 
     #[test]

@@ -11,7 +11,7 @@ okf_version: "0.2"
 * [Encryption](encryption.md) - What is encrypted and what is not, the key, a lost key, moving a plain ledger, and the threat model.
 * [Context compiler](context.md) - From a conversation to a request within a model's budget, also after a model switch.
 * [Providers](providers.md) - Descriptions as data, the adapter interface, and the security rules a real provider has to keep.
-* [Ways of working](modes.md) - Quick, Plan, Build and Review, the approved plan, and deciding about changes and commands.
+* [Ways of working](modes.md) - Quick, Plan, Spec, Build and Review, locking a spec, and deciding about changes and commands.
 * [Helpers](workers.md) - How a model gives tasks to other models, their copies of the project, and what the person decides.
 * [Looking things up, notes and private threads](lookup.md) - The reading tools, project notes, private threads, and the notice before anything leaves the computer.
 * [The log helper](logs.md) - The extension for debug logs, and how an extension stays out of the app.
