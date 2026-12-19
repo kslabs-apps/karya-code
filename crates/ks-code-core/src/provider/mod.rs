@@ -155,6 +155,8 @@ pub enum Problem {
     NotAllowed,
     /// Too many requests, or the paid amount is used up.
     LimitReached,
+    /// It does not have this model (any more).
+    NoModel,
     /// It refused this request.
     Rejected,
     /// The answer could not be understood.
@@ -183,6 +185,7 @@ impl Problem {
             Problem::Unreachable => "unreachable",
             Problem::NotAllowed => "not-allowed",
             Problem::LimitReached => "limit-reached",
+            Problem::NoModel => "no-model",
             Problem::Rejected => "rejected",
             Problem::Broken => "broken",
             Problem::NoProgram => "no-program",

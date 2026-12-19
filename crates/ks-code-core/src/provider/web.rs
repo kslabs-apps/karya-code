@@ -427,6 +427,7 @@ impl Talk {
             0 | 408 | 500.. => Problem::Unreachable,
             401 | 403 => Problem::NotAllowed,
             402 | 429 => Problem::LimitReached,
+            404 | 410 => Problem::NoModel,
             _ => Problem::Rejected,
         };
         // Some say part of the key when they do not take it.

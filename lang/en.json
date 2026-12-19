@@ -36,6 +36,7 @@
   "problem.unreachable": "The provider could not be reached.",
   "problem.not_allowed": "The provider did not accept the key.",
   "problem.limit_reached": "The provider's limit is reached. Try again later.",
+  "problem.no_model": "The provider does not have this model, or not any more. Choose another one below. You can remove this one in Settings, under \"Your own models\".",
   "problem.rejected": "The provider refused this request.",
   "problem.broken": "The provider's answer could not be understood.",
   "problem.no_program": "The provider's own program is not installed on this computer. Install it, sign in there, then ask again.",

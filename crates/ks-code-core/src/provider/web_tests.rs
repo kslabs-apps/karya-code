@@ -183,7 +183,8 @@ fn every_refusal_says_what_it_is_and_never_the_key() {
     assert_eq!(refused(429, said("slow down")).problem, Problem::LimitReached);
     assert_eq!(refused(503, "<html>busy</html>".into()), error(Problem::Unreachable, "HTTP 503"));
     let e = refused(404, said(&format!("no such model, {KEY}")));
-    assert_eq!((e.problem, e.detail.as_str()), (Problem::Rejected, "HTTP 404 no such model, …"));
+    assert_eq!((e.problem, e.detail.as_str()), (Problem::NoModel, "HTTP 404 no such model, …"));
+    assert_eq!(refused(410, String::new()).problem, Problem::NoModel);
     // Never followed: the key would go along.
     assert_eq!(refused(302, String::new()).problem, Problem::Rejected);
     // Google puts it in a list, over several lines.

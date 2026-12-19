@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn every_problem_has_its_own_word() {
-        let all = [Problem::Unreachable, Problem::NotAllowed, Problem::LimitReached, Problem::Rejected, Problem::Broken, Problem::NoProgram, Problem::OldProgram, Problem::SignedOut, Problem::SignedOutHere];
+        let all = [Problem::Unreachable, Problem::NotAllowed, Problem::LimitReached, Problem::NoModel, Problem::Rejected, Problem::Broken, Problem::NoProgram, Problem::OldProgram, Problem::SignedOut, Problem::SignedOutHere];
         let words: std::collections::HashSet<_> = all.iter().map(|p| p.word()).chain([TOO_LONG, TOO_MANY_ROUNDS]).collect();
         assert_eq!(words.len(), all.len() + 2);
     }
