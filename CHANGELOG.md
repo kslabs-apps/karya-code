@@ -4,7 +4,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-19
+## [1.0.1] - 2026-12-19
 
 The first version, for macOS (Apple silicon) and Windows.
 
@@ -21,3 +21,7 @@ The first version, for macOS (Apple silicon) and Windows.
 - **Your conversations are encrypted** on your computer. The one key is in the Keychain or the Credential Manager; without it they cannot be read, so back it up with your user account.
 - **Nothing goes out by itself:** no account, no analytics, and looking for updates is off until you turn it on or press the button.
 - **English and Hindi, light and dark,** and everything can be used with the keyboard.
+
+## [1.0.0] - 2026-12-19
+
+Not published: the last check of the Windows installer started the `karya` command in place of the app. 1.0.1 is the same app; only the product name inside `karya.exe` is another.

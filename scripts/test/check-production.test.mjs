@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { DEV_WORDS, look, SELFTEST_WORDS } from "../check-production.mjs";
+import { DEV_WORDS, look, nameProblem, product, SELFTEST_WORDS } from "../check-production.mjs";
 
 test("DEV words are found in a program's bytes", () => {
   const program = (text) => Buffer.concat([Buffer.from([0, 255, 254]), Buffer.from(text), Buffer.from([0, 128])]);
@@ -27,4 +27,16 @@ test("the command needs no self-test to be a DEV program, the app does", () => {
   assert.ok(passes(["--dev-command"], command) && !passes(["--dev-command"], command.slice(1)));
   assert.ok(passes([], ["com.ks.code"]) && !passes([], command));
   rmSync(dir, { recursive: true });
+});
+
+// issue: CD-011
+test("only the app has the product's name", () => {
+  const resource = (name) => Buffer.concat([Buffer.from("MZ"), Buffer.from(`ProductName\0\0${name}\0\0ProductVersion\0`, "utf16le")]);
+  assert.equal(product(resource("Karya Code command")), "Karya Code command");
+  assert.equal(product(Buffer.from("no resource")), "");
+  for (const name of ["Karya Code", "Karya Code DEV"]) {
+    assert.equal(nameProblem([name, `${name} command`, ""]), "");
+    assert.notEqual(nameProblem([name, name, ""]), "");
+  }
+  assert.notEqual(nameProblem(["", "Karya Code command"]), "");
 });

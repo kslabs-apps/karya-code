@@ -4,6 +4,7 @@
 // a clean Windows does not have.
 //
 //   node scripts/check-production.mjs [--dev | --dev-command] <program>
+//   node scripts/check-production.mjs --names <app.exe> <other.exe>...   only the app has the product's name
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -18,8 +19,26 @@ export function look(bytes) {
   return { dev: DEV_WORDS.filter((w) => bytes.includes(w)), ours: bytes.includes(ALWAYS), runtime: /vcruntime\d+\.dll/i.test(bytes.toString("latin1")) };
 }
 
+/** The product name in a Windows program's version resource, or "" without one. */
+export function product(bytes) {
+  const key = Buffer.from("ProductName\0", "utf16le");
+  const at = bytes.indexOf(key);
+  return at < 0 ? "" : bytes.subarray(at + key.length, at + key.length + 200).toString("utf16le").replace(/^\0+/, "").split("\0")[0];
+}
+
+/** What is wrong with the names: the release check starts the first program that has the product's name. */
+export function nameProblem([app, ...others]) {
+  if (!/^Karya Code( DEV)?$/.test(app)) return `the app's product name is "${app}"`;
+  return others.includes(app) ? `another program is called "${app}" too` : "";
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const args = process.argv.slice(2);
+  if (args[0] === "--names") {
+    const problem = nameProblem(args.slice(1).map((f) => product(readFileSync(f))));
+    console[problem ? "error" : "log"](problem ? `::error::${problem}` : "only the app has the product's name");
+    process.exit(problem ? 1 : 0);
+  }
   const command = args[0] === "--dev-command";
   const wantDev = command || args[0] === "--dev";
   const file = args[wantDev ? 1 : 0];

@@ -20,17 +20,20 @@ fn main() {
     let dev = env::var_os("CARGO_FEATURE_DEV").is_some();
     let icon = fs::read(if dev { "desktop/windows/icon-dev.ico" } else { "desktop/windows/icon.ico" }).expect("the icon file");
     let name = if dev { "Karya Code DEV" } else { "Karya Code" };
-    let mut res = Vec::new();
-    // An empty entry marks the file as 32-bit resources.
-    entry(&mut res, 0, 0, 0, &[]);
-    add_icon(&mut res, &icon);
     let number = |part: &str| env::var(format!("CARGO_PKG_VERSION_{part}")).unwrap().parse::<u16>().expect("a version number");
-    entry(&mut res, VERSION, 1, US_ENGLISH, &version(name, [number("MAJOR"), number("MINOR"), number("PATCH"), 0]));
-    let file = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("ks-code.res");
-    fs::write(&file, res).expect("the resource file");
-    // The GNU linker (only used to check the code from a Mac) does not read this format.
-    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        println!("cargo::rustc-link-arg-bins={}", file.display());
+    // Only the app has the product's name: the release check starts the program that carries it.
+    for (program, product) in [("ks-code", name.to_string()), ("karya", format!("{name} command"))] {
+        let mut res = Vec::new();
+        // An empty entry marks the file as 32-bit resources.
+        entry(&mut res, 0, 0, 0, &[]);
+        add_icon(&mut res, &icon);
+        entry(&mut res, VERSION, 1, US_ENGLISH, &version(program, &product, [number("MAJOR"), number("MINOR"), number("PATCH"), 0]));
+        let file = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{program}.res"));
+        fs::write(&file, res).expect("the resource file");
+        // The GNU linker (only used to check the code from a Mac) does not read this format.
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo::rustc-link-arg-bin={program}={}", file.display());
+        }
     }
 }
 
@@ -87,7 +90,7 @@ fn utf16(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-fn version(name: &str, [major, minor, patch, build]: [u16; 4]) -> Vec<u8> {
+fn version(program: &str, name: &str, [major, minor, patch, build]: [u16; 4]) -> Vec<u8> {
     let mut fixed = Vec::new();
     let mut long = |v: u32| fixed.extend(v.to_le_bytes());
     let (high, low) = (u32::from(major) << 16 | u32::from(minor), u32::from(patch) << 16 | u32::from(build));
@@ -103,9 +106,9 @@ fn version(name: &str, [major, minor, patch, build]: [u16; 4]) -> Vec<u8> {
         text("CompanyName", "KS Labs"),
         text("FileDescription", name),
         text("FileVersion", &number),
-        text("InternalName", "ks-code"),
+        text("InternalName", program),
         text("LegalCopyright", "Copyright (c) 2026 Kumar Sumit. MIT License."),
-        text("OriginalFilename", "ks-code.exe"),
+        text("OriginalFilename", &format!("{program}.exe")),
         text("ProductName", name),
         text("ProductVersion", &number),
     ];
