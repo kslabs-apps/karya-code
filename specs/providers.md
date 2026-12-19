@@ -39,7 +39,7 @@ Code: `provider/claude.rs`, and `provider/program.rs` for any provider's own pro
 - **Ends** with everything it started: its own process group on macOS, `taskkill /T` on Windows. If the app itself is killed, macOS leaves the program to finish its answer; a Windows job object is still to come.
 - **Says what is wrong:** not installed, signed out, limit reached and refused each have a sentence.
 
-Tested with programs of our own that stand for it, and with what version 2.1.332 really says when it is signed out. The questions and replies were tested with the real program and a server on the same computer that plays the model (`the_real_program_asks_before_it_changes_something`). **Not tested: a real answer**, because the program on the test Mac was signed out on 2026-12-19.
+Tested with programs of our own that stand for it, and with what version 2.1.332 really says when it is signed out. The questions and replies were tested with the real program and a server on the same computer that plays the model (`the_real_program_asks_before_it_changes_something`). **A real answer** (Claude Haiku, 2026-12-19, through the adapter, not in the window): plain text; a file after a yes; a command refused after a no; and nothing changed, nothing asked, when it may not change anything. To repeat: `the_real_claude_answers`, which uses the sign-in of the person who runs it.
 
 ## Codex
 

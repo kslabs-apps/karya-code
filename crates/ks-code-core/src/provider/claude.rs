@@ -482,6 +482,40 @@ mod tests {
             }
         }
 
+        /// Claude itself, with the sign-in of the person who runs this (a few words of their plan): a plain answer, a file
+        /// after a yes and a command after a no, and nothing at all when it may not change anything.
+        #[test]
+        #[ignore = "asks the real Claude"]
+        fn the_real_claude_answers() {
+            let folder = std::env::temp_dir().join(format!("ks-code-real-claude-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let ask = |text: &str, change: &dyn Fn(Request) -> Request, yes: AskKind| {
+                let asking = change(Request { model: ModelRef::new("claude", "haiku"), system: "You are a careful assistant in a test.".into(), ..request(vec![message(Role::User, text)]) });
+                let mut answer = Claude::installed().ask(&asking).unwrap();
+                let (replier, mut seen) = (answer.replier(), Vec::new());
+                while let Some(piece) = answer.next().unwrap() {
+                    if let Delta::Asks(ask) = &piece {
+                        replier.as_ref().unwrap().reply(ask, if ask.kind == yes { Reply::Allow } else { Reply::Deny });
+                    }
+                    seen.push(piece);
+                }
+                seen
+            };
+            let asks = |seen: &[Delta]| seen.iter().filter_map(|p| if let Delta::Asks(a) = p { Some(a.kind) } else { None }).collect::<Vec<_>>();
+            let seen = ask("Reply with the one word karya in capital letters.", &|r| Request { folder: None, ..r }, AskKind::Change);
+            let said: String = seen.iter().filter_map(|p| if let Delta::Text(t) = p { Some(t.as_str()) } else { None }).collect();
+            assert!(said.contains("KARYA"), "{seen:#?}");
+
+            let work = "Use the Write tool to make the file new.txt with the text hello. Then use the Bash tool once to run: touch b.txt. If something is refused, do not try another way. Then say done.";
+            let there = |name: &str| folder.join(name).exists();
+            let seen = ask(work, &|r| Request { folder: Some(folder.clone()), may_change: false, ..r }, AskKind::Change);
+            assert!(asks(&seen).is_empty() && !there("new.txt") && !there("b.txt"), "{seen:#?}");
+            let seen = ask(work, &|r| Request { folder: Some(folder.clone()), may_change: true, ..r }, AskKind::Change);
+            assert!(asks(&seen).contains(&AskKind::Change) && asks(&seen).contains(&AskKind::Command), "{seen:#?}");
+            assert!(there("new.txt") && !there("b.txt"), "{seen:#?}");
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+
         /// The same, with a server that calls `mcp__karya__spawn_worker`, then `mcp__karya__wait_workers`, then says
         /// it is done. A helper gets the same server, so it also calls what it does not have.
         #[test]
