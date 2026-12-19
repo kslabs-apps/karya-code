@@ -266,6 +266,11 @@ impl Providers {
         others.iter().find(|m| m.provider != wrote.provider).or(others.first()).cloned()
     }
 
+    /// The provider of a model when what it is given leaves this computer.
+    pub fn elsewhere(&self, model: &ModelRef) -> Option<&Provider> {
+        self.adapters.iter().map(|a| a.provider()).find(|p| p.id == model.provider && !p.on_this_computer)
+    }
+
     /// The adapter and the description of a model; none when this build does not have it (any more).
     pub fn find(&self, model: &ModelRef) -> Option<(&Arc<dyn Adapter>, &Model)> {
         let adapter = self.adapters.iter().find(|a| a.provider().id == model.provider)?;

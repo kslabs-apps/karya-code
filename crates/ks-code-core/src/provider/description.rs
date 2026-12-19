@@ -16,6 +16,9 @@ pub struct Provider {
     format: u32,
     pub id: String,
     pub name: String,
+    /// Nothing that it is given leaves this computer. Without a word about it, it does.
+    #[serde(default)]
+    pub on_this_computer: bool,
     pub models: Vec<Model>,
 }
 

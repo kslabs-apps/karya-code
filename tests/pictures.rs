@@ -33,6 +33,7 @@ fn filled() -> (Ledger, String) {
     l.end_turn(&t, &turn, &model, ANSWER, TurnOutcome::Done, "").unwrap();
     let turn = l.begin_turn(&t, "And on Windows?", &model, Mode::Quick).unwrap();
     l.end_turn(&t, &turn, &model, "On Windows the", TurnOutcome::Failed, "unreachable: no route").unwrap();
+    l.add_note(&t, "The build scripts stay in build.sh and build.ps1; both must end with code 0.").unwrap();
     (l, t.0)
 }
 
@@ -50,6 +51,8 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("hi-dark-ask-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "ask"),
         ("en-light-helper", Language::English, ThemeMode::Light, (1080., 720.), "helper"),
         ("hi-dark-helper-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "helper"),
+        ("en-dark-leaves", Language::English, ThemeMode::Dark, (1080., 720.), "leaves"),
+        ("hi-light-leaves-small", Language::Hindi, ThemeMode::Light, (560., 420.), "leaves"),
         ("hi-light-plan", Language::Hindi, ThemeMode::Light, (1080., 720.), "plan"),
         ("en-dark-mode", Language::English, ThemeMode::Dark, (1080., 720.), "tab tab enter"),
         ("en-light-settings", Language::English, ThemeMode::Light, (1080., 900.), "cmd-,"),
@@ -78,7 +81,7 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
             let turn = ledger.begin_turn(&t, "Make a plan", &model, Mode::Plan).unwrap();
             ledger.end_turn(&t, &turn, &model, "Goal: the build runs on both systems.\n\n1. build.sh: stop at the first fault.\n2. build.ps1: the same for Windows.\n\nCheck: both scripts end with code 0.", TurnOutcome::Done, "").unwrap();
         }
-        let providers = if keys == "none" { Providers::default() } else { Providers::new(vec![Arc::new(Fake::instant())]) };
+        let providers = if keys == "none" { Providers::default() } else { Providers::new(vec![Arc::new(if keys == "leaves" { Fake::elsewhere() } else { Fake::instant() })]) };
         let mut settings = Settings { language: LanguageChoice::Fixed(language), theme, thread, ..Default::default() };
         let mut updater = Updater::of_this_build(&std::env::temp_dir().join("ks-code-pictures"));
         if keys == "update" {
@@ -87,10 +90,10 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         }
         let window = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| Shell::new(ledger, providers, updater, settings, (keys == "helper").then(|| place.join("settings.toml")), Language::English, window, cx))).unwrap();
         cx.run_until_parked();
-        if ["ask", "helper"].contains(&keys) {
+        if ["ask", "helper", "leaves"].contains(&keys) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
-                let typed: &[&str] = if keys == "ask" { &["/", "a", "s", "k", "enter"] } else { &["/", "h", "e", "l", "p", "e", "r", "-", "w", "r", "i", "t", "e", "s", "enter"] };
+                let typed: &[&str] = if keys == "leaves" { &["h", "i", "enter"] } else if keys == "ask" { &["/", "a", "s", "k", "enter"] } else { &["/", "h", "e", "l", "p", "e", "r", "-", "w", "r", "i", "t", "e", "s", "enter"] };
                 for key in typed {
                     let mut keystroke = gpui::Keystroke::parse(key).unwrap();
                     keystroke.key_char = (*key != "enter").then(|| (*key).into());
@@ -110,7 +113,7 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 cx.run_until_parked();
             }
         }
-        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "helper"].contains(k)) {
+        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "helper", "leaves"].contains(k)) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let keystroke = gpui::Keystroke::parse(key).unwrap();
@@ -130,4 +133,5 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
             picture.save(folder.join(format!("{name}.png"))).unwrap();
         }
     }
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("ks-code-pictures-{}", std::process::id())));
 }

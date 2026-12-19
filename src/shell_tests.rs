@@ -369,8 +369,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, new thread, one thread, open folder, settings, copy and branch twice, composer, model, mode, review, send.
-    assert_eq!(stops, 14);
+    // Search, new thread, one thread, open folder, settings, private, copy and branch twice, composer, model, mode, review, send.
+    assert_eq!(stops, 15);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }
@@ -617,4 +617,55 @@ fn helpers_are_shown_and_their_changes_wait_for_the_person(cx: &mut TestAppConte
     assert!(!lines(&shell, cx).iter().rev().take(3).any(|l| l == "tool spawn_worker"));
     close(shell, cx);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The first question that leaves the computer waits for the person, once for a project and a provider.
+#[gpui::test]
+fn the_person_is_told_before_anything_leaves_the_computer(cx: &mut TestAppContext) {
+    let providers = Providers::new(vec![std::sync::Arc::new(ks_code_core::provider::Fake::elsewhere())]);
+    let mut ledger = Ledger::in_memory().unwrap();
+    let project = ledger.add_project("demo", None).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    let settings = Settings { thread: Some(thread.0.clone()), ..Default::default() };
+    let (shell, cx) = open_with(cx, ledger, providers, settings, None);
+    let questions = |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.ledger.entries(&thread).unwrap().iter().filter(|e| matches!(e.body, Body::Message { .. })).count());
+    say(cx, "hello");
+    assert!(spoken(cx).contains("runs on its maker's servers"));
+    assert_eq!(questions(cx), 0, "nothing is sent or written before the person agrees");
+    shell.update(cx, |s, cx| {
+        s.telling = None;
+        cx.notify();
+    });
+    assert_eq!(shell.read_with(cx, |s, cx| s.composer.read(cx).text().to_owned()), "hello", "what was typed stays");
+    cx.simulate_keystrokes("enter");
+    shell.update_in(cx, |s, window, cx| s.told(window, cx));
+    cx.run_until_parked();
+    assert_eq!(questions(cx), 2);
+    assert_eq!(shell.read_with(cx, |s, cx| s.composer.read(cx).text().to_owned()), "");
+    say(cx, "again");
+    assert!(!spoken(cx).contains("maker's servers"));
+    assert_eq!(questions(cx), 4);
+}
+
+/// What a model notes is shown to the person, who can remove it; a private thread is marked as one.
+#[gpui::test]
+fn notes_can_be_removed_and_a_thread_made_private(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    say(cx, "/lookup");
+    let ran = lines(&shell, cx);
+    for name in ["add_note", "read_notes", "search_chats"] {
+        assert!(ran.iter().any(|l| l.contains(name)), "{name}: {ran:?}");
+    }
+    shell.update(cx, |s, cx| s.switch_private(cx));
+    assert!(shell.read_with(cx, |s, _| s.open.as_ref().unwrap().private));
+    cx.simulate_keystrokes("secondary-,");
+    let shown = spoken(cx);
+    assert!(shown.contains("Notes of this project") && shown.contains("The test port is 4711."), "{shown}");
+    shell.update(cx, |s, cx| {
+        let project = s.open.as_ref().unwrap().project.clone();
+        let note = s.ledger.notes(&project).unwrap().remove(0);
+        s.ledger.remove_note(&note.id).unwrap();
+        cx.notify();
+    });
+    assert!(!spoken(cx).contains("Notes of this project"));
 }

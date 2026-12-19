@@ -8,7 +8,7 @@ use super::event::*;
 use super::seal::{End, Place, Seal};
 use super::{LedgerError, schema, search};
 
-const TABLES: &[&str] = &["search", "specs", "turns", "model_switches", "tool_calls", "messages", "threads", "projects"];
+const TABLES: &[&str] = &["search", "agreed", "notes", "specs", "turns", "model_switches", "tool_calls", "messages", "threads", "projects"];
 
 const CREATE: &str = "
 CREATE TABLE projects (
@@ -20,7 +20,7 @@ CREATE TABLE threads (
     parent TEXT REFERENCES threads(id), branch_seq INTEGER,
     provider TEXT, model TEXT, archived INTEGER NOT NULL DEFAULT 0,
     created_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL,
-    first_provider TEXT, first_model TEXT
+    first_provider TEXT, first_model TEXT, private INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX threads_by_project ON threads(project, last_seq);
 CREATE TABLE messages (
@@ -48,6 +48,10 @@ CREATE TABLE specs (
     seq INTEGER PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id), text TEXT NOT NULL
 ) STRICT;
 CREATE INDEX specs_by_thread ON specs(thread, seq);
+CREATE TABLE agreed (project TEXT NOT NULL REFERENCES projects(id), provider TEXT NOT NULL, UNIQUE (project, provider)) STRICT;
+CREATE TABLE notes (
+    seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, thread TEXT NOT NULL REFERENCES threads(id), text TEXT NOT NULL
+) STRICT;
 CREATE VIRTUAL TABLE search USING fts5(
     body, thread UNINDEXED, tokenize = \"unicode61 categories 'L* N* Co Mn Mc'\"
 );";
@@ -143,7 +147,7 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
             let (provider, model) = split(model);
             insert(
                 tx,
-                "INSERT INTO threads VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, 0, ?6, ?6, ?4, ?5)",
+                "INSERT INTO threads VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, 0, ?6, ?6, ?4, ?5, 0)",
                 params![thread.0, project.0, title, provider, model, seq],
             )?;
             index(tx, seq, thread, title)
@@ -156,7 +160,7 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
             let (provider, model) = split(&model);
             insert(
                 tx,
-                "INSERT INTO threads SELECT ?1, project, ?2, id, ?3, ?4, ?5, 0, ?6, ?6, NULL, NULL FROM threads WHERE id = ?7",
+                "INSERT INTO threads SELECT ?1, project, ?2, id, ?3, ?4, ?5, 0, ?6, ?6, NULL, NULL, private FROM threads WHERE id = ?7",
                 params![thread.0, title, at, provider, model, seq, from.0],
             )?;
             touch(tx, seq, thread)?;
@@ -174,6 +178,15 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
         Event::ThreadArchived { thread, archived } => {
             one(tx, "UPDATE threads SET archived = ?1 WHERE id = ?2", params![archived, thread.0], "no such thread")
         }
+        Event::ThreadPrivate { thread, private } => {
+            one(tx, "UPDATE threads SET private = ?1 WHERE id = ?2", params![private, thread.0], "no such thread")
+        }
+        Event::ProviderAgreed { project, provider } => {
+            tx.execute("INSERT OR IGNORE INTO agreed VALUES (?1, ?2)", params![project.0, provider])?;
+            Ok(())
+        }
+        Event::NoteAdded { note, thread, text } => insert(tx, "INSERT INTO notes VALUES (?1, ?2, ?3, ?4)", params![seq, note.0, thread.0, text]),
+        Event::NoteRemoved { note } => one(tx, "DELETE FROM notes WHERE id = ?1", params![note.0], "no such note"),
         Event::ModelSwitched { thread, model } => {
             one(
                 tx,

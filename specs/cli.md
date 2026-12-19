@@ -17,7 +17,7 @@ Code: `src/cli.rs` (the command), `src/handoff.rs` (links, showing a thread, ope
 | `karya "question"`, or the question through a pipe | one answer, then it ends: 0 when the answer is whole, 1 when not, 2 for wrong options |
 | `--continue`, `--resume <id or link>` | goes on with the last thread of the folder, or a given one |
 | `--plan`, `--model provider/model`, `--list`, `--help`, `--version` | |
-| `/plan /quick /approve /review /model /new /threads /open /exit` | inside a conversation |
+| `/plan /quick /approve /review /model /new /private /notes /threads /open /exit` | inside a conversation |
 
 - **The folder is the project.** Its real path is looked up; a folder that is new gets a project with the first question.
 - **Deciding.** Each change and command is shown whole and needs `y` (or `a` for all file changes of this answer). Anything else asks again, the end of the input is a no, and with no terminal to ask in nothing is allowed. There is no option that allows everything.

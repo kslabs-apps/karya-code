@@ -36,6 +36,8 @@ id!(/// One message of a person or a model.
     MessageId);
 id!(/// One call of a tool by a model.
     CallId);
+id!(/// One note about a project.
+    NoteId);
 id!(/// One turn: from a question until the model is done.
     TurnId);
 
@@ -166,6 +168,25 @@ pub enum Event {
         thread: ThreadId,
         archived: bool,
     },
+    /// The person knows that this project's work goes to this provider.
+    ProviderAgreed {
+        project: ProjectId,
+        provider: String,
+    },
+    /// Other chats of the project may know nothing of a private one.
+    ThreadPrivate {
+        thread: ThreadId,
+        private: bool,
+    },
+    /// Noted in `thread` for its project.
+    NoteAdded {
+        note: NoteId,
+        thread: ThreadId,
+        text: String,
+    },
+    NoteRemoved {
+        note: NoteId,
+    },
     ModelSwitched {
         thread: ThreadId,
         model: ModelRef,
@@ -244,6 +265,10 @@ mod tests {
             Event::ThreadBranched { thread: ThreadId("b".into()), from: thread.clone(), at: i64::MAX, title: text.into() },
             Event::ThreadRenamed { thread: thread.clone(), title: text.into() },
             Event::ThreadArchived { thread: thread.clone(), archived: true },
+            Event::ThreadPrivate { thread: thread.clone(), private: true },
+            Event::ProviderAgreed { project: ProjectId("p".into()), provider: text.into() },
+            Event::NoteAdded { note: NoteId("n".into()), thread: thread.clone(), text: text.into() },
+            Event::NoteRemoved { note: NoteId("n".into()) },
             Event::ModelSwitched { thread: thread.clone(), model: model.clone() },
             Event::MessageAdded { thread: thread.clone(), message: MessageId("x".into()), role: Role::Assistant, text: text.into(), model: Some(model.clone()) },
             Event::ToolCalled { thread: thread.clone(), call: CallId("c".into()), name: text.into(), input: text.into() },

@@ -264,6 +264,8 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                     }
                     None => self.models()?,
                 },
+                "/private" => self.private(&mut thread)?,
+                "/notes" => self.notes()?,
                 "/approve" => self.approve(&mut thread, &mut mode)?,
                 "/review" => self.review(&mut thread)?,
                 _ if word.starts_with('/') && !word[1..].contains('/') => self.say(&self.l.t("cli.commands"))?,
@@ -330,6 +332,27 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         Ok(())
     }
 
+    fn private(&mut self, thread: &mut Option<Thread>) -> Done {
+        let Some(t) = thread else { return self.say(&self.l.t("cli.no_thread")) };
+        if self.may_write()? {
+            self.ledger.set_private(&t.id, !t.private)?;
+            t.private = !t.private;
+            self.say(&self.l.t(if t.private { "cli.private" } else { "cli.not_private" }))?;
+        }
+        Ok(())
+    }
+
+    fn notes(&mut self) -> Done {
+        let notes = match self.project()? {
+            Some(project) => self.ledger.notes(&project.id)?,
+            None => Vec::new(),
+        };
+        if notes.is_empty() {
+            return self.say(&self.l.t("cli.no_notes"));
+        }
+        notes.iter().try_for_each(|n| self.say(&format!("- {}", n.text)))
+    }
+
     fn review(&mut self, thread: &mut Option<Thread>) -> Done {
         let reviewer = match &thread {
             Some(t) => self.providers.reviewer(&self.ledger.entries(&t.id)?),
@@ -377,6 +400,18 @@ impl<I: BufRead, O: Write> Talk<I, O> {
     fn turn(&mut self, thread: &ThreadId, question: &str, model: &ModelRef, mode: Mode) -> Done<bool> {
         if !self.may_write()? {
             return Ok(false);
+        }
+        let untold = Turn::untold(&self.ledger, &self.providers, thread, model)?.map(|(project, p)| (project, p.id.clone(), p.name.clone()));
+        if let Some((project, id, name)) = untold {
+            self.say(&format!("\n{}", self.l.with("leaves.text", "provider", &name)))?;
+            if !self.person {
+                self.say(&self.l.t("cli.leaves_nobody"))?;
+                return Ok(false);
+            }
+            if self.yes_or_no(false)? == Reply::Deny {
+                return Ok(false);
+            }
+            self.ledger.agree(&project, &id)?;
         }
         let Some((mut turn, mut next)) = Turn::start(&mut self.ledger, &self.providers, thread, question, model, mode)? else { return Ok(false) };
         while let Next::Ask(adapter, request) = next {
@@ -449,6 +484,10 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             self.say(&self.l.t("cli.nobody"))?;
             return Ok(Reply::Deny);
         }
+        self.yes_or_no(files)
+    }
+
+    fn yes_or_no(&mut self, files: bool) -> Done<Reply> {
         loop {
             write!(self.out, "\n{} ", self.l.t(if files { "cli.ask_files" } else { "cli.ask" }))?;
             self.out.flush()?;
@@ -483,12 +522,38 @@ mod tests {
     use std::sync::Arc;
 
     fn talk(ledger: Ledger, person: bool, typed: &str, wish: Wish) -> (i32, String, Ledger) {
+        talk_with(Fake::instant(), ledger, person, typed, wish)
+    }
+
+    fn talk_with(fake: Fake, ledger: Ledger, person: bool, typed: &str, wish: Wish) -> (i32, String, Ledger) {
         let mut talk = Talk {
-            ledger, providers: Providers::new(vec![Arc::new(Fake::instant())]), l: Language::English, data: "/nowhere".into(), here: "/work/demo".into(),
+            ledger, providers: Providers::new(vec![Arc::new(fake)]), l: Language::English, data: "/nowhere".into(), here: "/work/demo".into(),
             model: None, person, input: Cursor::new(typed.to_owned()), out: Vec::new(),
         };
         let Ok(code) = talk.run(wish) else { panic!() };
         (code, String::from_utf8(talk.out).unwrap(), talk.ledger)
+    }
+
+    #[test]
+    fn nothing_leaves_the_computer_before_the_person_agreed() {
+        let sent = |l: &Ledger| l.projects().unwrap().iter().flat_map(|p| l.threads(&p.id, false).unwrap()).map(|t| l.entries(&t.id).unwrap().len()).sum::<usize>();
+        let (code, said, l) = talk_with(Fake::elsewhere(), Ledger::in_memory().unwrap(), false, "", wish("hello"));
+        assert!(code == 1 && said.contains("maker's servers") && said.contains("Not sent") && sent(&l) == 0, "{said}");
+        let (code, _, l) = talk_with(Fake::elsewhere(), l, true, "n\n", wish("hello"));
+        assert!(code == 1 && sent(&l) == 0);
+        let (code, _, l) = talk_with(Fake::elsewhere(), l, true, "y\n", wish("hello"));
+        assert!(code == 0 && sent(&l) == 2);
+        let (code, said, _) = talk_with(Fake::elsewhere(), l, false, "", wish("again"));
+        assert!(code == 0 && !said.contains("maker's servers"), "{said}");
+    }
+
+    #[test]
+    fn a_thread_is_made_private_and_notes_are_listed() {
+        let (_, _, l) = talk(Ledger::in_memory().unwrap(), true, "", wish("/lookup"));
+        let (_, said, l) = talk(l, true, "/private\n/notes\n", wish("-c"));
+        assert!(said.contains("is private now") && said.contains("- The test port is 4711."), "{said}");
+        let project = l.projects().unwrap().remove(0);
+        assert!(l.threads(&project.id, false).unwrap()[0].private);
     }
 
     fn wish(words: &str) -> Wish {

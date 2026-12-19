@@ -489,7 +489,7 @@ mod tests {
         fn the_real_program_calls_the_apps_tools() {
             let folder = PathBuf::from(std::env::var_os("KS_CODE_CLAUDE_FOLDER").unwrap());
             for may_change in [true, false] {
-                let tools = vec![&crate::workers::SPAWN, &crate::workers::WAIT];
+                let tools = [&crate::workers::SPAWN, &crate::workers::WAIT].into_iter().chain(&crate::lookup::CHATS).chain(&crate::lookup::FILES).collect();
                 let asking = Request { folder: Some(folder.clone()), may_change, tools, ..request(vec![message(Role::User, "go")]) };
                 let mut answer = Claude::installed().ask(&asking).unwrap();
                 let (replier, mut seen) = (answer.replier().unwrap(), Vec::new());

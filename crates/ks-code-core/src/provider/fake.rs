@@ -3,7 +3,8 @@
 //!
 //! The question may start with `/tool` (call a tool first), `/ask` (ask the person first, as
 //! a provider's own program does), `/fail` (stop with an error in the
-//! middle), `/write` (change a file), `/helpers`, `/helper-writes` or `/helper-deep` (start helpers) or
+//! middle), `/write` (change a file), `/helpers`, `/helper-writes` or `/helper-deep` (start helpers),
+//! `/lookup` (use the app's reading tools) or
 //! `/long` (a long answer, to stop it by hand).
 
 use std::collections::VecDeque;
@@ -26,6 +27,13 @@ impl Fake {
     pub fn new(pace: Duration) -> Fake {
         let provider = Provider::parse(include_str!("../../providers/fake.toml")).expect("the test provider's description is valid");
         Fake { provider, pace }
+    }
+
+    /// Says of itself that it is not on this computer.
+    pub fn elsewhere() -> Fake {
+        let mut fake = Fake::instant();
+        fake.provider.on_this_computer = false;
+        fake
     }
 
     pub fn instant() -> Fake {
@@ -62,6 +70,12 @@ impl Adapter for Fake {
                 ("apply_worker", r#"{"id":"w1"}"#),
             ],
             q if q.starts_with("/helper-deep") => &[("spawn_worker", r#"{"title":"hard","task":"think hard","tier":"deep"}"#), ("wait_workers", "{}")],
+            q if q.starts_with("/lookup") => &[
+                ("add_note", r#"{"text":"The test port is 4711."}"#),
+                ("read_notes", "{}"),
+                ("search_chats", r#"{"words":"port"}"#),
+                ("repo_map", "{}"),
+            ],
             _ => &[],
         };
         if after_tool {
@@ -77,7 +91,7 @@ impl Adapter for Fake {
             }
         } else if !uses.is_empty() {
             words(&mut pieces, "I will ask for help.");
-            for (n, (name, input)) in uses.iter().filter(|_| !request.tools.is_empty()).enumerate() {
+            for (n, (name, input)) in uses.iter().filter(|(name, _)| request.tools.iter().any(|t| t.name == *name)).enumerate() {
                 let id = format!("t{n}");
                 pieces.push_back(Delta::ToolStarted { id: id.clone(), name: (*name).into(), input: (*input).into() });
                 pieces.push_back(Delta::Uses(Use { id, name: (*name).into(), input: serde_json::from_str(input).expect("written above") }));

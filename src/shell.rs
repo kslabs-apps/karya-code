@@ -92,6 +92,16 @@ struct Running {
     _task: Task<()>,
 }
 
+struct Telling {
+    thread: ThreadId,
+    project: ProjectId,
+    /// The provider's id and name.
+    provider: (String, String),
+    question: String,
+    model: ModelRef,
+    mode: Mode,
+}
+
 pub struct Shell {
     ledger: Ledger,
     providers: Providers,
@@ -109,6 +119,8 @@ pub struct Shell {
     modes: HashMap<String, Mode>,
     /// The `karya` command is in the middle of an answer: this window only shows what it writes.
     elsewhere: bool,
+    /// A question that waits until the person knows where it goes.
+    telling: Option<Telling>,
     list: ListState,
     /// What is written but not sent, for each thread but the open one. Not stored.
     drafts: HashMap<String, String>,
@@ -178,6 +190,7 @@ impl Shell {
             standing: Standing::default(),
             modes: HashMap::new(),
             elsewhere: false,
+            telling: None,
             composer,
             search,
             hits: None,
@@ -525,6 +538,16 @@ impl Shell {
             cx.notify();
             return false;
         }
+        let untold = Turn::untold(&self.ledger, &self.providers, &thread, model).map(|u| u.map(|(project, p)| (project, (p.id.clone(), p.name.clone()))));
+        match self.ok(untold) {
+            None => return false,
+            Some(Some((project, provider))) => {
+                self.telling = Some(Telling { thread, project, provider, question: question.into(), model: model.clone(), mode });
+                cx.notify();
+                return false;
+            }
+            Some(None) => {}
+        }
         let helpers = self.settings_path.as_deref().and_then(Path::parent).and_then(|data| self.settings.helpers(data));
         let providers = self.providers.clone().with_helpers(helpers);
         let started = Turn::start(&mut self.ledger, &providers, &thread, question, model, mode);
@@ -543,6 +566,34 @@ impl Shell {
         self.set_title(window);
         cx.notify();
         true
+    }
+
+    /// The person knows where the question goes: it is sent.
+    fn told(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.may_write() {
+            return cx.notify();
+        }
+        let Some(t) = self.telling.take() else { return };
+        let agreed = self.ledger.agree(&t.project, &t.provider.0);
+        if self.ok(agreed).is_some() && self.begin(&t.question, &t.model, t.mode, window, cx) {
+            self.composer.update(cx, |f, cx| {
+                if f.text() == t.question {
+                    f.set("", cx);
+                }
+            });
+        }
+    }
+
+    /// Whether other chats may know of the open thread.
+    fn switch_private(&mut self, cx: &mut Context<Self>) {
+        let Some((id, private)) = self.open.as_ref().map(|t| (t.id.clone(), t.private)) else { return };
+        if self.may_write() {
+            let done = self.ledger.set_private(&id, !private);
+            self.ok(done);
+            self.reload_sidebar();
+            self.reload_thread();
+        }
+        cx.notify();
     }
 
     // ---- Modes ----
@@ -1009,6 +1060,7 @@ impl Shell {
                 .child(setting("settings.language", language))
                 .child(setting("settings.theme", theme))
                 .child(self.helpers_section(l, c, cx))
+                .children(self.notes_section(l, c, cx))
                 .child(self.updates_section(l, c, cx))
                 .child(self.command_section(l, c))
                 .child(self.problem_section(l, c))
@@ -1039,6 +1091,32 @@ impl Shell {
             .child(line(l.t("helpers.on"), first))
             .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("helpers.text"))))
             .when(on, |d| d.child(line(l.t("helpers.ask"), second)))
+    }
+
+    /// What models noted for the open thread's project.
+    fn notes_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Div> {
+        let notes = self.ledger.notes(&self.open.as_ref()?.project).ok().filter(|n| !n.is_empty())?;
+        let lines = notes.into_iter().enumerate().map(|(n, note)| {
+            let label = l.with("notes.remove", "note", &note.text);
+            let remove = button(("note-remove", n), l.t("notes.remove_short"), c).aria_label(label).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| {
+                if this.may_write() {
+                    let done = this.ledger.remove_note(&note.id);
+                    this.ok(done);
+                }
+                cx.notify();
+            }));
+            div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = ("note-text", n), SharedString::from(note.text)))).child(remove)
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pt_6()
+                .child(heading("notes-title", l.t("notes.title")))
+                .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("notes.text"))))
+                .children(lines),
+        )
     }
 
     /// The helpers of the open thread's answer, one line each.
@@ -1155,7 +1233,15 @@ impl Shell {
             .py_2()
             .border_b_1()
             .border_color(c.hairline)
-            .child(div().id("thread-title").role(Role::Heading).aria_label(title.clone()).truncate().text_size(px(16.)).child(title))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().id("thread-title").role(Role::Heading).aria_label(title.clone()).flex_1().min_w_0().truncate().text_size(px(16.)).child(title))
+                    .child(div().flex_none().text_size(px(13.)).text_color(c.subtle).child(l.t("thread.private")))
+                    .child(switch("private", l.t("thread.private.label"), thread.private, c).on_click(cx.listener(|this, _, _, cx| this.switch_private(cx)))),
+            )
             .children(self.parent.as_ref().map(|p| div().truncate().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("thread.branch", "title", p)))));
         let middle = div().id("conversation").role(Role::Log).aria_label(l.t("thread.conversation")).flex_1().min_h_0();
         let middle = if self.rows() == 0 {
@@ -1234,6 +1320,15 @@ impl Shell {
                             .child(act("deny", l.t("ask.deny"), Reply::Deny)),
                     ),
             );
+        }
+        if let Some(t) = self.telling.as_ref().filter(|t| self.open.as_ref().is_some_and(|o| o.id == t.thread)) {
+            let text = l.with("leaves.text", "provider", &t.provider.1);
+            let no = button("leaves-no", l.t("leaves.no"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
+                this.telling = None;
+                cx.notify();
+            }));
+            let yes = primary("leaves-yes", l.t("composer.send"), c).on_click(cx.listener(|this, _, window, cx| this.told(window, cx)));
+            return Some(panel("leaves", text.clone()).child(div().child(text!(text))).child(row().child(yes).child(no)));
         }
         if self.elsewhere {
             let text = l.t("elsewhere.text");

@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::context::{self, CompileError, Request};
-use crate::ledger::{CallId, Ledger, LedgerError, Mode, ModelRef, Result, ThreadId, ToolStatus, TurnId, TurnOutcome};
-use crate::provider::{Adapter, Ask, Delta, Model, Problem, ProviderError, Providers, Replier, Reply};
+use crate::ledger::{CallId, Ledger, LedgerError, Mode, ModelRef, ProjectId, Result, ThreadId, ToolStatus, TurnId, TurnOutcome};
+use crate::lookup;
+use crate::provider::{Adapter, Ask, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply};
 use crate::tools::{Tool, Use};
 use crate::workers::{self, Helper, Wants, Workers};
 
@@ -82,6 +83,7 @@ impl Turn {
         }
         let project = ledger.thread(thread)?.map(|t| t.project);
         let folder = ledger.projects()?.into_iter().find(|p| Some(&p.id) == project.as_ref()).and_then(|p| p.folder);
+        let agreed = project.as_ref().map_or(Ok(Vec::new()), |p| ledger.agreed(p))?;
         let id = ledger.begin_turn(thread, question, model, mode)?;
         let mut turn = Turn {
             thread: thread.clone(),
@@ -103,10 +105,17 @@ impl Turn {
             uses: HashMap::new(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
-            turn.workers = Some(Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str()));
+            turn.workers = Some(Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str(), agreed));
         }
         let next = turn.ask(ledger)?;
         Ok(Some((turn, next)))
+    }
+
+    /// The provider that the person must know about before a question of this thread goes to the model: what is
+    /// asked leaves the computer, and they have not been told for this project.
+    pub fn untold<'a>(ledger: &Ledger, providers: &'a Providers, thread: &ThreadId, model: &ModelRef) -> Result<Option<(ProjectId, &'a Provider)>> {
+        let (Some(provider), Some(thread)) = (providers.elsewhere(model), ledger.thread(thread)?) else { return Ok(None) };
+        Ok((!ledger.agreed(&thread.project)?.contains(&provider.id)).then_some((thread.project, provider)))
     }
 
     fn ask(&mut self, ledger: &mut Ledger) -> Result<Next> {
@@ -132,7 +141,12 @@ impl Turn {
 
     /// What the model is offered besides its program's own tools.
     fn tools(&self) -> Vec<&'static Tool> {
-        if self.workers.is_some() { vec![&workers::SPAWN, &workers::WAIT, &workers::APPLY] } else { Vec::new() }
+        if !self.adapter.takes_tools() {
+            return Vec::new();
+        }
+        let files = if self.folder.is_some() { &lookup::FILES[..] } else { &[] };
+        let helpers: &[&Tool] = if self.workers.is_some() { &[&workers::SPAWN, &workers::WAIT, &workers::APPLY] } else { &[] };
+        lookup::CHATS.iter().chain(files).chain(helpers.iter().copied()).collect()
     }
 
     /// Who takes replies and results from now on: called after each question to the adapter.
@@ -145,12 +159,24 @@ impl Turn {
         self.workers.as_ref().map(Workers::all).unwrap_or_default()
     }
 
-    fn use_tool(&mut self, call: Use) {
+    fn use_tool(&mut self, ledger: &mut Ledger, call: Use) -> Result<()> {
+        if let Some((good, text)) = lookup::of_chats(ledger, &self.thread, &call)? {
+            self.after(call, Wants::Said(good, text));
+            return Ok(());
+        }
+        if let (true, Some(folder), Some(replier)) = (lookup::is_of_files(&call.name), self.folder.clone(), self.replier.clone()) {
+            std::thread::spawn(move || {
+                let (good, text) = lookup::of_files(&folder, &call.name, &call.input);
+                replier.result(&call.id, good, &text);
+            });
+            return Ok(());
+        }
         let wants = match &mut self.workers {
             Some(workers) if [workers::SPAWN.name, workers::WAIT.name, workers::APPLY.name].contains(&call.name.as_str()) => workers.call(&call, &self.providers, self.replier.as_ref()),
             _ => Wants::Said(false, "There is no such tool.".into()),
         };
         self.after(call, wants);
+        Ok(())
     }
 
     fn after(&mut self, call: Use, wants: Wants) {
@@ -195,7 +221,7 @@ impl Turn {
                 }
             }
             Delta::Asks(ask) => self.asks.push_back(ask),
-            Delta::Uses(call) => self.use_tool(call),
+            Delta::Uses(call) => self.use_tool(ledger, call)?,
             Delta::AskGone(id) => self.asks.retain(|a| a.id != id),
         }
         Ok(())

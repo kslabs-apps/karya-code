@@ -31,7 +31,7 @@ pub(crate) struct Change {
     pub diff: String,
 }
 
-fn git(folder: &Path, arguments: &[&str]) -> io::Result<String> {
+pub(crate) fn git(folder: &Path, arguments: &[&str]) -> io::Result<String> {
     let program = find("git", &[]).ok_or_else(|| io::Error::other("git is not on this computer"))?;
     let mut command = Command::new(program);
     no_window(&mut command);

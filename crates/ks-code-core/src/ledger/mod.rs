@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
-pub use event::{CallId, EVENT_VERSION, Event, MessageId, Mode, ModelRef, ProjectId, Role, Seq, ThreadId, ToolStatus, TurnId, TurnOutcome};
+pub use event::{CallId, EVENT_VERSION, Event, MessageId, Mode, ModelRef, NoteId, ProjectId, Role, Seq, ThreadId, ToolStatus, TurnId, TurnOutcome};
 pub use schema::APPLICATION_ID;
 pub use seal::Key;
 pub use search::Hit;
@@ -106,6 +106,15 @@ pub struct Thread {
     pub branch: Option<(ThreadId, Seq)>,
     pub model: Option<ModelRef>,
     pub archived: bool,
+    /// Other chats may know nothing of it.
+    pub private: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub id: NoteId,
+    pub thread: ThreadId,
+    pub text: String,
 }
 
 /// One thing in a conversation, in the order it happened.
@@ -627,6 +636,85 @@ impl Ledger {
         Ok(Event::MessageAdded { thread: thread.clone(), message, role: Role::Assistant, text: text.into(), model: Some(model.clone()) })
     }
 
+    // ---- What other chats may know ----
+
+    pub fn set_private(&mut self, thread: &ThreadId, private: bool) -> Result<()> {
+        self.append(&[Event::ThreadPrivate { thread: thread.clone(), private }]).map(|_| ())
+    }
+
+    /// Whether the chat that `asker` is in may know of `thread`: only in the same project, and never when that
+    /// one, or one it was branched from, is private. Every read for a model goes through this, so that nobody
+    /// can forget it, and it looks at how things are now.
+    fn may_know(&self, asker: &ThreadId, thread: &ThreadId) -> Result<bool> {
+        if asker == thread {
+            return Ok(true);
+        }
+        let (Some(a), Some(t)) = (self.thread(asker)?, self.thread(thread)?) else { return Ok(false) };
+        if a.project != t.project {
+            return Ok(false);
+        }
+        for part in views::lineage(&self.conn, thread)? {
+            if self.thread(&part.thread)?.is_none_or(|t| t.private) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// [`Ledger::search`] for a model in the chat `asker`, without that chat.
+    pub fn search_for(&self, asker: &ThreadId, typed: &str, limit: usize) -> Result<Vec<Hit>> {
+        let mut out = Vec::new();
+        for hit in self.search(typed, 1000)? {
+            if out.len() < limit && hit.thread != *asker && self.may_know(asker, &hit.thread)? {
+                out.push(hit);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Ledger::entries`] for a model in the chat `asker`; none when it may not know of the thread.
+    pub fn entries_for(&self, asker: &ThreadId, thread: &ThreadId) -> Result<Option<Vec<Entry>>> {
+        if self.may_know(asker, thread)? { self.entries(thread).map(Some) } else { Ok(None) }
+    }
+
+    /// The providers that the person knows this project's work goes to.
+    pub fn agreed(&self, project: &ProjectId) -> Result<Vec<String>> {
+        let mut q = self.conn.prepare_cached("SELECT provider FROM agreed WHERE project = ?1")?;
+        Ok(q.query_map([&project.0], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn agree(&mut self, project: &ProjectId, provider: &str) -> Result<()> {
+        self.append(&[Event::ProviderAgreed { project: project.clone(), provider: provider.into() }]).map(|_| ())
+    }
+
+    /// The notes of a project, the newest first. For the person; a model gets [`Ledger::notes_for`].
+    pub fn notes(&self, project: &ProjectId) -> Result<Vec<Note>> {
+        let mut q = self.conn.prepare_cached("SELECT n.id, n.thread, n.text FROM notes n JOIN threads t ON t.id = n.thread WHERE t.project = ?1 ORDER BY n.seq DESC")?;
+        let all = q.query_map([&project.0], |r| Ok(Note { id: NoteId(r.get(0)?), thread: ThreadId(r.get(1)?), text: r.get(2)? }))?;
+        Ok(all.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The notes that a model in the chat `asker` may read: none that a private chat made.
+    pub fn notes_for(&self, asker: &ThreadId) -> Result<Vec<Note>> {
+        let Some(thread) = self.thread(asker)? else { return Ok(Vec::new()) };
+        let mut out = Vec::new();
+        for note in self.notes(&thread.project)? {
+            if self.may_know(asker, &note.thread)? {
+                out.push(note);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn add_note(&mut self, thread: &ThreadId, text: &str) -> Result<()> {
+        let note = NoteId(self.new_id()?);
+        self.append(&[Event::NoteAdded { note, thread: thread.clone(), text: text.into() }]).map(|_| ())
+    }
+
+    pub fn remove_note(&mut self, note: &NoteId) -> Result<()> {
+        self.append(&[Event::NoteRemoved { note: note.clone() }]).map(|_| ())
+    }
+
     /// All projects, the one used last first.
     pub fn projects(&self) -> Result<Vec<Project>> {
         let mut q = self.conn.prepare_cached("SELECT id, name, folder FROM projects ORDER BY last_seq DESC, created_seq DESC")?;
@@ -730,7 +818,7 @@ impl Ledger {
     }
 }
 
-const THREAD: &str = "id, project, title, parent, branch_seq, provider, model, archived";
+const THREAD: &str = "id, project, title, parent, branch_seq, provider, model, archived, private";
 
 fn read_thread(r: &Row<'_>) -> rusqlite::Result<Thread> {
     let parent: Option<String> = r.get("parent")?;
@@ -741,6 +829,7 @@ fn read_thread(r: &Row<'_>) -> rusqlite::Result<Thread> {
         branch: parent.map(ThreadId).zip(r.get("branch_seq")?),
         model: read_model(r)?,
         archived: r.get("archived")?,
+        private: r.get("private")?,
     })
 }
 

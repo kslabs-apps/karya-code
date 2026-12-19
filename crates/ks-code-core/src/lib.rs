@@ -7,6 +7,7 @@ pub mod context;
 pub mod edit;
 mod git;
 pub mod ledger;
+pub mod lookup;
 pub mod provider;
 pub mod text;
 pub mod tools;

@@ -87,6 +87,9 @@ pub(crate) struct Workers {
     helpers: Helpers,
     folder: PathBuf,
     parent: ModelRef,
+    /// The providers that the person knows this project goes to. A helper is never of another one that is not
+    /// on this computer.
+    agreed: Vec<String>,
     /// What the parent may do, they may at most.
     may_change: bool,
     shared: Shared,
@@ -110,8 +113,8 @@ fn look(shared: &Shared) -> MutexGuard<'_, State> {
 }
 
 impl Workers {
-    pub fn new(helpers: Helpers, folder: PathBuf, parent: ModelRef, may_change: bool, name: &str) -> Workers {
-        Workers { helpers, folder, parent, may_change, shared: Arc::default(), room: None, name: name.into() }
+    pub fn new(helpers: Helpers, folder: PathBuf, parent: ModelRef, may_change: bool, name: &str, agreed: Vec<String>) -> Workers {
+        Workers { helpers, folder, parent, agreed, may_change, shared: Arc::default(), room: None, name: name.into() }
     }
 
     pub fn all(&self) -> Vec<Helper> {
@@ -167,7 +170,8 @@ impl Workers {
             return Err("A helper needs a title and a task.".into());
         }
         let word = text(&call.input, "tier");
-        let all: Vec<(ModelRef, &Model)> = providers.models().collect();
+        let known = |m: &ModelRef| m.provider == self.parent.provider || providers.elsewhere(m).is_none_or(|p| self.agreed.contains(&p.id));
+        let all: Vec<(ModelRef, &Model)> = providers.models().filter(|(m, _)| known(m)).collect();
         let found = if word == "review" {
             let other = all.iter().find(|(m, _)| m.provider != self.parent.provider).or(all.iter().find(|(m, _)| *m != self.parent));
             other.or(all.first())
@@ -594,7 +598,7 @@ mod tests {
 
     fn workers(place: &Place) -> (Workers, Providers) {
         let providers = Providers::new(vec![Arc::new(Fake::new(Duration::from_millis(5)))]);
-        (Workers::new(place.helpers(), place.project(), ModelRef::new("fake", "wide"), true, "t"), providers)
+        (Workers::new(place.helpers(), place.project(), ModelRef::new("fake", "wide"), true, "t", Vec::new()), providers)
     }
 
     fn call(name: &str, input: Value) -> Use {

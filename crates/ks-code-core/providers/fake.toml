@@ -2,6 +2,7 @@
 format = 1
 id = "fake"
 name = "Test provider"
+on_this_computer = true
 
 [[models]]
 id = "wide"
