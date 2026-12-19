@@ -445,17 +445,20 @@ impl Job {
 
 /// Whether it asks to change only files of its own copy, also when a link in the project leads elsewhere.
 fn is_change_in(copy: &Path, ask: &Ask) -> bool {
-    let Ok(copy) = copy.canonicalize() else { return false };
-    ask.kind == AskKind::Change && std::iter::once(&ask.what).chain(&ask.also).all(|f| is_in(&copy, Path::new(f)))
+    let Ok(real) = copy.canonicalize() else { return false };
+    ask.kind == AskKind::Change && std::iter::once(&ask.what).chain(&ask.also).all(|f| is_in(copy, &real, Path::new(f)))
 }
 
-fn is_in(copy: &Path, file: &Path) -> bool {
+/// `real` is the copy's folder as the system itself writes it.
+fn is_in(copy: &Path, real: &Path, file: &Path) -> bool {
     // A name with signs that cannot be seen comes written out (`plainly`), so this is not the real one.
     if file.to_string_lossy().contains(r"\u{") {
         return false;
     }
     let file = copy.join(file);
-    if file.components().any(|c| match c {
+    // The way to the copy is the app's own, and may have a short name in it (`C:\Users\RUNNER~1`): only what comes after it is judged.
+    let inside = file.strip_prefix(copy).or_else(|_| file.strip_prefix(real)).unwrap_or(&file);
+    if inside.components().any(|c| match c {
         std::path::Component::ParentDir => true,
         std::path::Component::Normal(name) => name.eq_ignore_ascii_case(".git") || (cfg!(windows) && has_other_spelling(&name.to_string_lossy())),
         _ => false,
@@ -466,7 +469,7 @@ fn is_in(copy: &Path, file: &Path) -> bool {
     if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
         return false;
     }
-    file.ancestors().skip(1).find(|f| f.exists()).and_then(|f| f.canonicalize().ok()).is_some_and(|f| f.starts_with(copy))
+    file.ancestors().skip(1).find(|f| f.exists()).and_then(|f| f.canonicalize().ok()).is_some_and(|f| f.starts_with(real))
 }
 
 /// Windows opens the same file under other names: `.git.`, `.git::$DATA`, `GIT~1`.
@@ -580,7 +583,8 @@ mod tests {
         assert_eq!(asked[0].kind, AskKind::TakeOver);
         assert!(asked[0].detail.contains("+written by a helper") && asked[0].what.contains("sub/helper.txt"), "{:?}", asked[0]);
         assert!(said.contains("The person took the changes over."), "{said}");
-        assert_eq!(std::fs::read_to_string(place.project().join("helper.txt")).unwrap(), "written by a helper\n");
+        // Git writes the line ends its settings ask for: on Windows mostly "\r\n".
+        assert_eq!(std::fs::read_to_string(place.project().join("helper.txt")).unwrap().replace("\r\n", "\n"), "written by a helper\n");
         assert_eq!(std::fs::read_to_string(place.project().join("mine.txt")).unwrap(), "not committed\n");
         assert_eq!((place.branches(), place.git(&["log", "--oneline"]).lines().count()), (0, 1), "nothing is committed for the person");
         place.clean();
@@ -674,9 +678,11 @@ mod tests {
         drop(held);
     }
 
+    // issue: CD-004
     #[test]
     fn only_files_of_the_copy_may_be_changed() {
-        let place = Place::new("inside");
+        // The folder's own name looks like a short one of Windows, as on an account whose name is long.
+        let place = Place::new("INSIDE~1");
         let copy = place.project();
         let ask = |kind, what: &Path| Ask { id: String::new(), call: String::new(), kind, what: what.to_string_lossy().into(), also: Vec::new(), detail: String::new(), files: true };
         let may = |what: &Path| is_change_in(&copy, &ask(AskKind::Change, what));
@@ -687,6 +693,10 @@ mod tests {
         assert!(!both(&plainly("b\u{200b}")) && !may(Path::new(&plainly("b\u{200b}.txt"))), "a hidden sign in a name");
         assert!([".git.", ".git ", ".git::$DATA", "GIT~1"].into_iter().all(has_other_spelling) && !has_other_spelling(".gitignore"));
         for bad in [place.0.join("x"), copy.join("../x"), copy.join(".git/config"), copy.join(".GIT/config"), PathBuf::from("/etc/hosts")] {
+            assert!(!may(&bad), "{bad:?}");
+        }
+        #[cfg(windows)]
+        for bad in [copy.join("GIT~1/config"), copy.join(".git./config"), copy.join("a.txt::$DATA"), PathBuf::from("GIT~1/config")] {
             assert!(!may(&bad), "{bad:?}");
         }
         #[cfg(unix)]

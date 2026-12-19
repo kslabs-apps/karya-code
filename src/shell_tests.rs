@@ -622,7 +622,8 @@ fn helpers_are_shown_and_their_changes_wait_for_the_person(cx: &mut TestAppConte
         s.reply(&id, Reply::Allow, cx);
     });
     until(&shell, cx, "the end of the answer", |s| s.running.is_empty());
-    assert_eq!(std::fs::read_to_string(project.join("helper.txt")).unwrap(), "written by a helper\n");
+    // Git writes the line ends its settings ask for: on Windows mostly "\r\n".
+    assert_eq!(std::fs::read_to_string(project.join("helper.txt")).unwrap().replace("\r\n", "\n"), "written by a helper\n");
     // Switched off, there are none.
     shell.update(cx, |s, _| s.settings.no_helpers = true);
     say(cx, "/helpers");
