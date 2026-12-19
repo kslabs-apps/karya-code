@@ -41,7 +41,7 @@ On GitHub's Windows computer (2026-12-17): the suite rules, all tests and clippy
 
 ## The window on Windows
 
-Nobody has looked at it yet. From the Mac, a DEV program was linked with the GNU tools and looked at, and gpui 0.3.0's source was read:
+Looked at on the Windows test laptop on 2026-12-19 ([progress](progress.md)). Before that, from the Mac, a DEV program was linked with the GNU tools and looked at, and gpui 0.3.0's source was read:
 
 - It holds gpui's manifest (sharp text on every display, common controls 6, without which it would not start because of `TaskDialogIndirect`).
 - gpui draws with Direct3D 11 on the first adapter that works, at least feature level 10.1. Without one gpui panics; the app then says why ([window](shell.md)) and ends as failed. A computer without a graphics card has Microsoft's software adapter, which should do; GitHub's computer has an adapter that works. gpui has no switch for software drawing.
@@ -50,4 +50,4 @@ Nobody has looked at it yet. From the Mac, a DEV program was linked with the GNU
 - Size and place are measured and set with the same frame, so the window should not grow with every start, as it would on macOS without the correction in `place.rs`.
 - A hidden window has no size or place there, so the self-test shows it, without the focus ([self-test](self-test.md)).
 
-Unproven: that it draws Hindi with Nirmala UI, comes back at its place on displays with different scaling, and works with Narrator and a Hindi input method.
+Unproven: that it comes back at its place on displays with different scaling, and works with Narrator and a Hindi input method.
