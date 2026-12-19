@@ -377,21 +377,39 @@ fn play_the_model() -> u16 {
 }
 
 /// What `specs/providers.md` promises, with the program itself (`KS_CODE_CODEX_PROGRAM`). No sign-in is needed and
-/// nothing leaves this computer. GPT-5.5 gets its tools directly; newer models write scripts that call them.
+/// nothing leaves this computer. GPT-5.5 gets its tools directly; newer models write scripts that call them, for which
+/// `codex-code-mode-host` has to be beside the program.
 #[test]
 #[ignore = "needs the real program"]
 fn the_real_program_keeps_the_limits() {
     let real = std::env::var("KS_CODE_CODEX_PROGRAM").unwrap();
+    for model in ["gpt-5.5", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"] {
+        println!("{model}");
+        keeps_the_limits(&real, model);
+    }
+}
+
+fn keeps_the_limits(real: &str, model: &str) {
     let port = play_the_model();
+    let scripts = model != "gpt-5.5";
+    let script = |tool: &str, input: &Value| json!({ "type": "custom_tool_call", "name": "exec", "input": format!("text(await tools.{tool}({input}));") });
     let run = |cmd: &str, asks: bool| {
         let mut arguments = json!({ "cmd": cmd, "yield_time_ms": 30000 });
         if asks {
             arguments["sandbox_permissions"] = json!("require_escalated");
             arguments["justification"] = json!("harmless");
         }
+        if scripts {
+            return script("exec_command", &arguments);
+        }
         json!({ "type": "function_call", "name": "exec_command", "arguments": arguments.to_string() })
     };
-    let patch = || json!({ "type": "custom_tool_call", "name": "apply_patch", "input": "*** Begin Patch\n*** Add File: new.txt\n+new\n*** Update File: a.txt\n@@\n-one\n+two\n*** End Patch\n" });
+    let patch = || {
+        let text = "*** Begin Patch\n*** Add File: new.txt\n+new\n*** Update File: a.txt\n@@\n-one\n+two\n*** End Patch\n";
+        if scripts { script("apply_patch", &json!(text)) } else { json!({ "type": "custom_tool_call", "name": "apply_patch", "input": text }) }
+    };
+    // In a script the program gives each call a number of its own.
+    let ended = |pieces: &[Delta], what: &str| pieces.iter().any(|p| matches!(p, Delta::ToolEnded { good: true, output, .. } if output == what));
     let ask = |name: &str, change: &dyn Fn(Request) -> Request, steps: Vec<Value>| {
         let stand = Stand::new(&format!("real-{name}"), "");
         let at = stand.0.join("project");
@@ -405,7 +423,7 @@ fn the_real_program_keeps_the_limits() {
         let script = format!("#!/bin/sh\nexec '{real}' -c model_provider=played -c 'model_providers.played={{name=\"played\",base_url=\"http://127.0.0.1:{port}/v1\",wire_api=\"responses\",requires_openai_auth=false}}' \"$@\"\n");
         std::fs::write(stand.0.join("codex"), script).unwrap();
         let question = Message { role: Role::User, parts: vec![Part::Text(format!("STEPS{}", Value::from(steps)))] };
-        let request = change(Request { model: ModelRef::new("codex", "gpt-5.5"), messages: vec![question], ..stand.request(true) });
+        let request = change(Request { model: ModelRef::new("codex", model), messages: vec![question], ..stand.request(true) });
         (stand, request)
     };
     let same = |r: Request| r;
@@ -416,7 +434,7 @@ fn the_real_program_keeps_the_limits() {
     let (pieces, end) = stand.run(&request, Reply::Deny);
     assert_eq!(end, Ok(()), "{pieces:#?}");
     assert_eq!(asks(&pieces).iter().map(|a| (a.kind, a.also.len())).collect::<Vec<_>>(), [(AskKind::Command, 0), (AskKind::Change, 1)], "{pieces:#?}");
-    assert!(pieces.contains(&Delta::ToolEnded { id: "c0".into(), good: true, output: "one\n".into() }), "{pieces:#?}");
+    assert!(ended(&pieces, "one\n"), "{pieces:#?}");
     assert_eq!(files(&stand), ("one\n".into(), false));
     assert!(!stand.0.join("profile/rules").exists());
 
@@ -437,9 +455,10 @@ fn the_real_program_keeps_the_limits() {
     let (pieces, _) = stand.run(&request, Reply::Allow);
     assert!(pieces.iter().any(|p| matches!(p, Delta::ToolEnded { good: false, .. })), "{pieces:#?}");
 
-    let (stand, request) = ask("tool", &same, vec![json!({ "type": "function_call", "name": "look", "arguments": "{}" })]);
+    let look = if scripts { script("look", &json!({})) } else { json!({ "type": "function_call", "name": "look", "arguments": "{}" }) };
+    let (stand, request) = ask("tool", &same, vec![look]);
     let (pieces, _) = stand.run(&request, Reply::Allow);
-    assert!(pieces.contains(&Delta::ToolEnded { id: "c0".into(), good: true, output: "seen".into() }), "{pieces:#?}");
+    assert!(ended(&pieces, "seen"), "{pieces:#?}");
 
     // The number is this test's own, so that only its command is looked for.
     let sleep = format!("sleep 3{:06}", std::process::id() % 1_000_000);
@@ -463,4 +482,30 @@ fn the_real_program_keeps_the_limits() {
     until(2);
     answer.stopper().unwrap().stop();
     until(0);
+
+    if !scripts {
+        return;
+    }
+    let script = |code: &str| json!({ "type": "custom_tool_call", "name": "exec", "input": code });
+    let both = r#"const go = (f) => tools.exec_command({ cmd: "touch " + f, sandbox_permissions: "require_escalated", justification: "x" }).catch(() => 0);
+await Promise.all([go("new.txt"), go("b.txt")]);"#;
+    for (name, reply) in [("both-no", Reply::Deny), ("both-yes", Reply::Allow)] {
+        let (stand, request) = ask(name, &same, vec![script(both)]);
+        let (pieces, end) = stand.run(&request, reply);
+        assert_eq!((asks(&pieces).len(), end), (2, Ok(())), "{pieces:#?}");
+        assert_eq!([files(&stand).1, stand.0.join("project/b.txt").exists()], [reply == Reply::Allow; 2], "{pieces:#?}");
+    }
+
+    // A script that never ends, after a command that shows that it runs.
+    let (stand, request) = ask("endless", &same, vec![script("await tools.exec_command({ cmd: \"cat a.txt\" }); while (true) {}")]);
+    let host = || Command::new("/usr/bin/pgrep").args(["-f", "codex-code-mode-host"]).output().unwrap().stdout;
+    let mut answer = stand.codex().ask(&request).unwrap();
+    while !matches!(answer.next().unwrap(), Some(Delta::ToolEnded { .. })) {}
+    assert!(!host().is_empty());
+    answer.stopper().unwrap().stop();
+    let began = Instant::now();
+    while !host().is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(10), "the script still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
