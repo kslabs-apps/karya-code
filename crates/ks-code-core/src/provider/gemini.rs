@@ -269,7 +269,7 @@ impl Talk {
             (AskKind::Other, title.to_owned(), whole())
         };
         let id = number.to_string();
-        let also = diffs.iter().skip(1).map(|d| d["path"].as_str().unwrap_or("?").to_owned()).collect();
+        let also = diffs.iter().skip(1).map(|d| plainly(d["path"].as_str().unwrap_or("?"))).collect();
         let ask = Ask { id: id.clone(), call: call.to_owned(), kind, what: plainly(&what), also, detail: plainly(&detail), files: false };
         self.questions.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (number.clone(), params["options"].clone()));
         self.ready.push_back(Delta::Asks(ask));

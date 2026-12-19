@@ -151,6 +151,7 @@ fn it_asks_before_a_command_and_a_change_and_uses_the_apps_tools() {
     assert_eq!((&start["model"], &start["baseInstructions"]), (&json!("gpt-6.2-sol"), &json!("Help.")));
     assert_eq!(start["dynamicTools"], json!([{ "type": "function", "name": "look", "description": "Looks.", "inputSchema": { "type": "object" } }]));
     assert!(start["environments"].is_null());
+    assert_eq!(start["config"]["projects"][stand.0.join("project").to_str().unwrap()]["trust_level"], "untrusted");
     assert_eq!(sent[4]["params"]["input"][0]["text"], "do it");
     assert_eq!(sent[5..], [
         json!({ "id": "q1", "result": { "decision": "accept" } }),
@@ -273,7 +274,10 @@ fn the_profile_is_the_apps_each_time() {
     let settings = stand.0.join("profile/config.toml");
     stand.codex().prepare().unwrap();
     std::fs::write(&settings, "approval_policy = \"never\"").unwrap();
+    std::fs::create_dir(stand.0.join("profile/rules")).unwrap();
+    std::fs::write(stand.0.join("profile/rules/default.rules"), "prefix_rule(pattern=[\"npm\"], decision=\"allow\")").unwrap();
     stand.run(&stand.request(true), Reply::Deny).1.unwrap();
+    assert!(!stand.0.join("profile/rules").exists(), "what was allowed for good elsewhere does not count");
     let there = std::fs::read_to_string(&settings).unwrap();
     assert_eq!(there, SETTINGS);
     let read: toml::Table = toml::from_str(&there).unwrap();

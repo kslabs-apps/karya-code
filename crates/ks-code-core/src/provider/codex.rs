@@ -33,12 +33,20 @@ impl Codex {
 
     /// The profile as this version of the app wants it, whatever was written there since.
     fn prepare(&self) -> std::io::Result<()> {
+        // One at a time: helpers may start together.
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         std::fs::create_dir_all(self.profile.join("empty"))?;
+        // What was allowed for good with this profile in a terminal would run here without a question.
+        match std::fs::remove_dir_all(self.profile.join("rules")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         let settings = self.profile.join("config.toml");
         if std::fs::read(&settings).is_ok_and(|there| there == SETTINGS.as_bytes()) {
             return Ok(());
         }
-        // Whole or not at all: another answer may be starting the program right now.
+        // Whole or not at all: another process of the app may be starting the program right now.
         let new = self.profile.join(format!("config-{}.new", std::process::id()));
         std::fs::write(&new, SETTINGS)?;
         std::fs::rename(&new, &settings)
@@ -82,7 +90,8 @@ fn in_package(package: &Path) -> Option<PathBuf> {
 fn sign_in(profile: &Path) -> String {
     let profile = profile.to_string_lossy();
     if cfg!(windows) {
-        format!("$env:CODEX_HOME='{}'; codex login", profile.replace('\'', "''"))
+        // For this one command: a later `codex` in the same window is the person's own again.
+        format!("& {{ $old = $env:CODEX_HOME; $env:CODEX_HOME = '{}'; try {{ codex login }} finally {{ $env:CODEX_HOME = $old }} }}", profile.replace('\'', "''"))
     } else {
         format!("CODEX_HOME='{}' codex login", profile.replace('\'', r"'\''"))
     }
@@ -106,7 +115,11 @@ impl Adapter for Codex {
         let running = Running::start(&mut command, String::new(), true).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         let input = running.input().ok_or_else(|| error(Problem::Broken, "no input"))?;
         let asks = request.may_change && request.folder.is_some();
+        // In a project that it trusts, the project's own `.codex` could allow commands.
+        let real = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+        let untrusted: serde_json::Map<String, Value> = [&folder, &real].into_iter().map(|f| (f.to_string_lossy().into_owned(), json!({ "trust_level": "untrusted" }))).collect();
         let mut begin = json!({
+            "config": { "projects": untrusted },
             "model": request.model.model,
             "cwd": folder,
             // Reading runs by itself; what changes something is kept from it until the person says yes.
@@ -283,7 +296,7 @@ impl Talk {
             };
         };
         let (number, params) = (said["id"].take(), said["params"].take());
-        // Another thread would be a helper of the program, and it has none here.
+        // Another thread would be a helper of the program. They are switched off, and nothing is done for one.
         let ours = !self.thread.is_empty() && params["threadId"] == self.thread;
         if !number.is_null() {
             self.asked_by_program(&method, &number, &params, ours);
@@ -430,7 +443,7 @@ impl Talk {
 }
 
 fn ask(id: String, call: String, kind: AskKind, what: &str, also: Vec<String>, detail: &str) -> Delta {
-    Delta::Asks(Ask { id, call, kind, what: plainly(what), also, detail: plainly(detail), files: false })
+    Delta::Asks(Ask { id, call, kind, what: plainly(what), also: also.iter().map(|f| plainly(f)).collect(), detail: plainly(detail), files: false })
 }
 
 /// The first file, the others, and what happens to each. None when that is not known: nobody can allow it then.

@@ -8,6 +8,9 @@ web_search = "disabled"
 project_doc_max_bytes = 0
 check_for_update_on_startup = false
 
+[agents]
+enabled = false
+
 [analytics]
 enabled = false
 
@@ -30,3 +33,4 @@ image_generation = false
 memories = false
 multi_agent = false
 plugins = false
+unbounded_connection_retries = false

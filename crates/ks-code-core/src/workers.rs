@@ -450,8 +450,16 @@ fn is_change_in(copy: &Path, ask: &Ask) -> bool {
 }
 
 fn is_in(copy: &Path, file: &Path) -> bool {
+    // A name with signs that cannot be seen comes written out (`plainly`), so this is not the real one.
+    if file.to_string_lossy().contains(r"\u{") {
+        return false;
+    }
     let file = copy.join(file);
-    if file.components().any(|c| matches!(c, std::path::Component::ParentDir) || c.as_os_str().eq_ignore_ascii_case(".git")) {
+    if file.components().any(|c| match c {
+        std::path::Component::ParentDir => true,
+        std::path::Component::Normal(name) => name.eq_ignore_ascii_case(".git") || (cfg!(windows) && has_other_spelling(&name.to_string_lossy())),
+        _ => false,
+    }) {
         return false;
     }
     // A file that is a link leads to where it points, also when nothing is there yet.
@@ -459,6 +467,11 @@ fn is_in(copy: &Path, file: &Path) -> bool {
         return false;
     }
     file.ancestors().skip(1).find(|f| f.exists()).and_then(|f| f.canonicalize().ok()).is_some_and(|f| f.starts_with(copy))
+}
+
+/// Windows opens the same file under other names: `.git.`, `.git::$DATA`, `GIT~1`.
+fn has_other_spelling(name: &str) -> bool {
+    name.contains([':', '~']) || name.ends_with(['.', ' '])
 }
 
 fn shortened(report: String) -> String {
@@ -671,6 +684,8 @@ mod tests {
         assert!(!is_change_in(&copy, &ask(AskKind::Command, Path::new("a.txt"))));
         let both = |other: &str| is_change_in(&copy, &Ask { also: vec![other.into()], ..ask(AskKind::Change, Path::new("a.txt")) });
         assert!(both("new.txt") && !both("../b.txt") && !both("/etc/b.txt"), "every file of a change counts");
+        assert!(!both(&plainly("b\u{200b}")) && !may(Path::new(&plainly("b\u{200b}.txt"))), "a hidden sign in a name");
+        assert!([".git.", ".git ", ".git::$DATA", "GIT~1"].into_iter().all(has_other_spelling) && !has_other_spelling(".gitignore"));
         for bad in [place.0.join("x"), copy.join("../x"), copy.join(".git/config"), copy.join(".GIT/config"), PathBuf::from("/etc/hosts")] {
             assert!(!may(&bad), "{bad:?}");
         }
