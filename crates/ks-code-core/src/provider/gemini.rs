@@ -2,6 +2,7 @@
 //! with the Agent Client Protocol: JSON-RPC, one message per line. The app sees no password or sign-in token.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +15,7 @@ use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
 use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
 use crate::context::Request;
+use crate::ledger::lock;
 use crate::lookup;
 
 /// The oldest one that was seen to keep the limits below.
@@ -58,28 +60,36 @@ fn servers_of(home: &Path) -> Map<String, Value> {
 }
 
 /// The profile of one answer. It holds the rules for it, and what the program writes down of the conversation:
-/// so it goes when the answer is over.
-struct Profile(PathBuf);
+/// so it goes when the answer is over. The lock says that it is in use, also to another window and to `karya`.
+struct Profile(PathBuf, Option<File>);
+
+/// In each profile; the system frees it when the app is gone, however it ended.
+const IN_USE: &str = "in-use.lock";
 
 impl Profile {
     fn new(all: &Path, project: Option<&Path>, may_change: bool, servers: Option<Map<String, Value>>) -> std::io::Result<Profile> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        // Left by an app that was killed.
-        for old in std::fs::read_dir(all).into_iter().flatten().flatten() {
-            let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-            if age.is_some_and(|a| a.as_secs() > 24 * 60 * 60) {
+        std::fs::create_dir_all(all)?;
+        // One at a time, in all apps: a profile that is made but not locked yet must not look like a left one.
+        let turn = File::options().create(true).truncate(false).write(true).open(all.with_extension("lock"))?;
+        turn.lock()?;
+        for old in std::fs::read_dir(all)?.flatten() {
+            if is_left(&old.path()) {
                 let _ = std::fs::remove_dir_all(old.path());
             }
         }
-        let profile = Profile(all.join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))));
+        let mut profile = Profile(all.join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))), None);
         let _ = std::fs::remove_dir_all(&profile.0);
         std::fs::create_dir_all(profile.empty())?;
+        profile.1 = Some(lock(&profile.0.join(IN_USE)).map_err(std::io::Error::other)?.ok_or_else(|| std::io::Error::other("it is in use"))?);
+        drop(turn);
         std::fs::create_dir_all(profile.0.join("antigravity-cli"))?;
         // A no of the rules holds in every mode of the program, and for the helpers it starts.
         let mut rules = json!({ "ask": [], "deny": [] });
         rules[if may_change { "ask" } else { "deny" }] = json!(LIMITED);
-        // Whether a tool of a server changes something, only the person can tell: each call is asked about.
-        let of_servers = if may_change || servers.is_some() { "ask" } else { "deny" };
+        // Whether a tool of a server changes something, only the person can tell: each call is asked about. With
+        // the switch off there is none to ask about.
+        let of_servers = if servers.is_some() { "ask" } else { "deny" };
         rules[of_servers].as_array_mut().expect("a list").push(OF_SERVERS.into());
         if let Some(project) = project {
             rules["allow"] = json!([format!("read_file({})", project.display())]);
@@ -105,8 +115,21 @@ impl Profile {
     }
 }
 
+/// Whether an app that was killed left this profile. One without the lock is of an app before 1.0.2, which may
+/// still run: it counts as left after a day.
+fn is_left(profile: &Path) -> bool {
+    let held = profile.join(IN_USE);
+    if held.exists() {
+        return matches!(lock(&held), Ok(Some(_)));
+    }
+    let age = profile.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    age.is_some_and(|a| a.as_secs() > 24 * 60 * 60)
+}
+
 impl Drop for Profile {
     fn drop(&mut self) {
+        // Windows removes no folder with an open file in it.
+        self.1 = None;
         // What the program started may still be writing for a moment.
         for _ in 0..10 {
             if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
@@ -432,6 +455,10 @@ fn problem(said: &Value) -> ProviderError {
     error(problem, detail)
 }
 
+#[cfg(test)]
+#[path = "gemini_test.rs"]
+mod profiles;
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -610,7 +637,7 @@ cat > /dev/null"#;
         assert!(lines[0].starts_with("acp --process-per-session --disable-telemetry --gemini-dir /"), "{sent}");
         assert!(lines[2].contains("/empty"), "not in the project, whose own hooks would run: {sent}");
         let (rules, stood) = (stand.read("rules.txt"), stand.read("stood.txt"));
-        assert!(rules.contains(r#""ask":["write_file(*)","command(*)""#) && rules.contains(&format!("read_file({})", stand.0.display())) && rules.contains(r#""deny":[]"#), "{rules}");
+        assert!(rules.contains(r#""ask":["write_file(*)","command(*)""#) && rules.contains(&format!("read_file({})", stand.0.display())) && rules.contains(r#""deny":["mcp(*)"]"#), "{rules}");
         assert!(stood.trim_end().ends_with("/empty"), "{stood}");
         assert_eq!(std::fs::read_dir(stand.0.join("profile")).unwrap().count(), 0, "nothing of the conversation stays");
         assert!(lines[3].contains(r#""configId":"mode""#) && lines[3].contains(r#""value":"default""#), "never the mode that goes on by itself: {sent}");

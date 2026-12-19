@@ -557,7 +557,7 @@ fn what_is_allowed_beforehand_is_not_asked_and_only_in_that_thread(cx: &mut Test
     assert!(!spoken(cx).contains("Not allowed by you"));
     say(cx, "/ask");
     cx.run_until_parked();
-    assert!(!asks(cx) && spoken(cx).contains("Bypass: allow everything"));
+    assert!(!asks(cx) && spoken(cx).contains("Bypass: allow all, connectors still ask"));
     // Another thread asks.
     cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-n" } else { "ctrl-n" });
     say(cx, "/ask");

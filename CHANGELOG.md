@@ -4,6 +4,14 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+### Changed
+- "Bypass" now says that connectors still ask. They always did.
+
+### Fixed
+- Gemini: what a killed app left of an answer is removed with the next question to Gemini, not after a day. Another open window and the `karya` command keep theirs.
+- Gemini: with the switch for Antigravity's servers off, their tools are refused in Quick and Build too.
+- Two updates of the same spec at the same moment never mix.
+
 ## [1.0.1] - 2026-12-19
 
 The first version, for macOS (Apple silicon) and Windows.
