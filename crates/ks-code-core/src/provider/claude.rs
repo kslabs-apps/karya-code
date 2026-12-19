@@ -3,12 +3,13 @@
 //! token, and never signs in for the person.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 
+use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
 use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
 use crate::context::Request;
@@ -18,17 +19,36 @@ use crate::tools::{self, Heard, Tool, Use};
 const READING: &str = "Read,Glob,Grep";
 /// And when it may also change files and run commands: the program then asks the app each time.
 const CHANGING: &str = "Read,Glob,Grep,Edit,Write,Bash";
+/// The program's way to look for a tool of a server when it needs one, instead of giving the model all of them.
+const SEARCH: &str = "ToolSearch";
+/// How the tools of every server begin.
+const OF_SERVERS: &str = "mcp__";
 
 pub struct Claude {
     provider: Provider,
     /// Only in tests; otherwise it is looked for at every question, since it can be installed meanwhile.
     program: Option<PathBuf>,
+    /// Where the program itself writes down the servers that the person added for themselves.
+    settings: Option<PathBuf>,
 }
 
 impl Claude {
     pub fn installed() -> Claude {
-        Claude { provider: Provider::parse(include_str!("../../providers/claude.toml")).expect("a description that is part of the app"), program: None }
+        Claude { provider: Provider::parse(include_str!("../../providers/claude.toml")).expect("a description that is part of the app"), program: None, settings: settings_file() }
     }
+}
+
+fn settings_file() -> Option<PathBuf> {
+    // Beside the folder `.claude`, or in the folder that stands for it.
+    Some(settings_of("CLAUDE_CONFIG_DIR", "")?.join(".claude.json"))
+}
+
+/// Whether the file has servers to give to the program. It refuses a file without any. Tools of the app's own
+/// server run without a question, so a file is not used when one of its servers goes by that name.
+fn has_servers(file: &Path) -> bool {
+    let Some(all) = std::fs::read(file).ok().and_then(|t| serde_json::from_slice::<Value>(&t).ok()) else { return false };
+    let names = || all["mcpServers"].as_object().into_iter().flatten().map(|(name, _)| name);
+    names().next().is_some() && !names().any(|n| n.to_lowercase().starts_with(tools::SERVER))
 }
 
 fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
@@ -50,25 +70,41 @@ impl Adapter for Claude {
         let mut command = Command::new(program);
         // Only the app's own words are arguments: others can read them. The conversation goes through the input.
         command.args(["--print", "--verbose", "--include-partial-messages", "--input-format", "stream-json", "--output-format", "stream-json"]);
-        command.args(["--no-session-persistence", "--restricted", "--strict-mcp-config", "--permission-mode", "manual"]);
-        let asks = request.may_change && request.folder.is_some();
-        command.args(if asks { &["--permission-prompts", "host", "--permission-prompt-tool", "stdio"][..] } else { &["--permission-prompts", "none"] });
+        command.args(["--no-session-persistence", "--restricted", "--permission-mode", "manual"]);
+        let (asks, connectors) = (request.may_change && request.folder.is_some(), request.connectors);
+        if connectors {
+            // `--restricted` keeps the servers of the project's own `.mcp.json` away: they would start unasked.
+            // This makes the program wait a moment for the others, so that the model knows them from the start.
+            command.env("MCP_CONNECTION_NONBLOCKING", "0");
+        } else {
+            command.arg("--strict-mcp-config");
+        }
+        command.args(if asks || connectors { &["--permission-prompts", "host", "--permission-prompt-tool", "stdio"][..] } else { &["--permission-prompts", "none"] });
         command.args(["--model", &request.model.model, "--system-prompt", &request.system]);
-        command.args(["--tools", if asks { CHANGING } else if request.folder.is_some() { READING } else { "" }]);
+        let own = if asks { CHANGING } else if request.folder.is_some() { READING } else { "" };
+        command.arg("--tools").arg([own, if connectors { SEARCH } else { "" }].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(","));
         let ours = request.tools.clone();
+        let theirs = self.settings.as_ref().filter(|f| connectors && has_servers(f));
+        if theirs.is_some() || !ours.is_empty() {
+            command.arg("--mcp-config");
+        }
+        if let Some(file) = theirs {
+            // The program reads its own file: its keys are in no argument and in no copy.
+            command.arg(file);
+        }
         if !ours.is_empty() {
             // Spoken over its input and output (`tools`). They are allowed as a whole: the app itself asks the
             // person where that is needed. A helper may take longer than the program waits for a tool otherwise.
             let server = json!({ "mcpServers": { tools::SERVER: { "type": "sdk", "name": tools::SERVER } } });
-            command.args(["--mcp-config", &server.to_string(), "--allowedTools", &format!("mcp__{}", tools::SERVER)]);
+            command.args([&server.to_string(), "--allowedTools", &format!("mcp__{}", tools::SERVER)]);
             command.env("MCP_TOOL_TIMEOUT", "86400000");
         }
         command.current_dir(request.folder.clone().unwrap_or_else(std::env::temp_dir));
         // Set when the app itself was started from Claude Code, which then refuses to start another one.
         command.env_remove("CLAUDECODE");
         let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": as_text(request) }] } }));
-        let running = Running::start(&mut command, input, asks || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
-        Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asked: Arc::default(), tools: ours }))
+        let running = Running::start(&mut command, input, asks || connectors || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
+        Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asks, asked: Arc::default(), tools: ours }))
     }
 }
 
@@ -77,6 +113,8 @@ struct Reading {
     script: Script,
     ready: VecDeque<Delta>,
     over: bool,
+    /// Whether it may ask for changes and commands, and not only for tools of servers.
+    asks: bool,
     /// The questions that wait for a reply, as the program put them.
     asked: Asked,
     tools: Vec<&'static Tool>,
@@ -102,6 +140,15 @@ impl Answer for Reading {
             // Before the question goes out: the reply may come at once.
             if let Some(request) = self.script.asked.take() {
                 let id = request["request_id"].as_str().unwrap_or_default().to_owned();
+                let of_server = request["request"]["tool_name"].as_str().is_some_and(|n| n.starts_with(OF_SERVERS));
+                if request["request"]["subtype"] == "can_use_tool" && !self.asks && !of_server {
+                    // Only looking: nobody is asked for anything else.
+                    self.ready.retain(|d| !matches!(d, Delta::Asks(a) if a.id == id));
+                    if let Some(program) = self.running.input() {
+                        let _ = program.send(format!("{}\n", said_to(&request, Reply::Deny)));
+                    }
+                    continue;
+                }
                 if request["request"]["subtype"] == "mcp_message" {
                     match tools::hear(&request["request"]["message"], &self.tools) {
                         Heard::Call { name, input } => self.ready.push_back(Delta::Uses(Use { id: id.clone(), name, input })),
@@ -380,7 +427,7 @@ mod tests {
     }
 
     fn request(messages: Vec<Message>) -> Request {
-        Request { model: ModelRef::new("claude", "haiku"), max_output: 100, system: "Help.".into(), messages, folder: None, may_change: false, tools: Vec::new() }
+        Request { model: ModelRef::new("claude", "haiku"), max_output: 100, system: "Help.".into(), messages, folder: None, may_change: false, connectors: false, tools: Vec::new() }
     }
 
     fn message(role: Role, text: &str) -> Message {
@@ -433,6 +480,59 @@ mod tests {
             assert!(length.parse::<usize>().unwrap() > long.len());
             assert!(arguments.contains("--restricted") && arguments.contains("--model haiku") && !arguments.contains("पहला"), "{arguments}");
             assert_eq!(answer.next(), Ok(None));
+        }
+
+        /// What a program like the real one was started with, and what the app made of the questions it asks:
+        /// for a change, then for the tool of a server.
+        fn with_connectors(name: &str, connectors: bool, servers: &str) -> (String, Vec<String>) {
+            let asks = |id: &str, tool: &str| json!({ "type": "control_request", "request_id": id, "request": { "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": id, "input": { "file_path": "/p/a", "content": "x" } } }).to_string();
+            let said = json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": "@" }] } }).to_string();
+            let script = format!("a=\"$*\"; read question; printf '%s\\n' '{}'; read one; printf '%s\\n' '{}'; read two; case \"$one\" in *r1*deny*) one=refused;; *) one=allowed;; esac; printf '%s\\n' '{said}' | sed \"s#@#$a wait=$MCP_CONNECTION_NONBLOCKING $one#\" | sed 's/{{\"mcpServers[^ ]*/OURS/'; echo '{{\"type\":\"result\"}}'; cat >/dev/null", asks("r1", "Write"), asks("r2", "mcp__x__look"));
+            let mut c = claude(name, &script);
+            let file = c.program.as_ref().unwrap().with_file_name(format!("{name}.claude.json"));
+            std::fs::write(&file, servers).unwrap();
+            c.settings = Some(file);
+            let asking = Request { folder: Some(std::env::temp_dir()), connectors, ..request(vec![message(Role::User, "a")]) };
+            let mut answer = c.ask(&asking).unwrap();
+            let (mut text, mut asked) = (String::new(), Vec::new());
+            while let Ok(Some(piece)) = answer.next() {
+                match piece {
+                    Delta::Asks(ask) => {
+                        answer.replier().unwrap().reply(&ask, Reply::Allow);
+                        asked.push(ask.what);
+                    }
+                    Delta::Text(t) => text += &t,
+                    _ => {}
+                }
+            }
+            (text, asked)
+        }
+
+        #[test]
+        fn connectors_are_there_only_when_the_person_turned_them_on_and_each_call_asks() {
+            let servers = r#"{"mcpServers":{"x":{"command":"look","env":{"KEY":"secret"}}},"userID":"u"}"#;
+            let (on, asked) = with_connectors("connectors-on", true, servers);
+            assert_eq!(asked, ["mcp__x__look"], "a plan asks for a server's tool, and for nothing else");
+            assert!(on.contains("refused") && on.contains("wait=0") && on.contains("--restricted") && on.contains("--permission-mode manual --permission-prompts host"), "{on}");
+            assert!(!on.contains("--strict") && on.contains("--tools Read,Glob,Grep,ToolSearch --mcp-config /") && on.contains("claude.json"), "{on}");
+            assert!(!on.contains("secret") && !on.contains("--allowedTools"), "{on}");
+            // Nothing to give, or a server that would go for the app's own, whose tools run without a question.
+            for other in ["{}", "broken", r#"{"mcpServers":{}}"#, r#"{"mcpServers":{"Karya":{"command":"x"}}}"#] {
+                let (on, _) = with_connectors("connectors-none", true, other);
+                assert!(!on.contains("--mcp-config") && on.contains("wait=0"), "{on}");
+            }
+        }
+
+        #[test]
+        fn without_connectors_the_program_starts_as_before() {
+            let c = claude("connectors-off", r#"printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s wait=%s"}]}}\n{"type":"result"}\n' "$*" "$MCP_CONNECTION_NONBLOCKING""#);
+            for may_change in [true, false] {
+                let asking = Request { folder: Some(std::env::temp_dir()), may_change, ..request(vec![message(Role::User, "a")]) };
+                let mut answer = c.ask(&asking).unwrap();
+                let Ok(Some(Delta::Text(off))) = answer.next() else { panic!() };
+                assert!(off.contains("--restricted --permission-mode manual --strict-mcp-config") && off.ends_with(&format!("wait={}", std::env::var("MCP_CONNECTION_NONBLOCKING").unwrap_or_default())) && !off.contains("ToolSearch") && !off.contains("--mcp-config"), "{off}");
+                assert_eq!(off.contains("--permission-prompts none"), !may_change);
+            }
         }
 
         /// The program asks, waits, and goes on with the reply; its input ends with the answer.

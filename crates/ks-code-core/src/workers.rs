@@ -14,17 +14,16 @@ use crate::ledger::{ModelRef, Role, lock};
 use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Providers, Replier, Reply, Stopper, Tier, plainly};
 use crate::tools::{Tool, Use};
 
-/// At the same time.
-pub const MOST_AT_ONCE: usize = 3;
-/// In one turn, so that a model that goes in circles does not use up a plan.
-const MOST_IN_ALL: usize = 12;
+/// How many may run at the same time: what the person chooses from, and what it is until then.
+pub const AT_ONCE: [usize; 4] = [3, 5, 8, 12];
+pub const USUAL: usize = 5;
 /// A change longer than this is not shown, and what is not shown whole is not taken over.
 const MOST_SHOWN: usize = 400_000;
 const LONGEST_REPORT: usize = 30_000;
 
 pub const SPAWN: Tool = Tool {
     name: "spawn_worker",
-    about: "Starts a helper model on one self-contained task in this project and returns its id at once. It knows nothing of this conversation and cannot run commands. With may_change it edits files in a copy of the last commit. At most 3 run at a time. Use it for work that can be done side by side.",
+    about: "Starts a helper model on one self-contained task in this project and returns its id at once. It knows nothing of this conversation and cannot run commands. With may_change it edits files in a copy of the last commit. Use it for work that can be done side by side.",
     input: r#"{"type":"object","properties":{"title":{"type":"string","description":"a few words"},"task":{"type":"string"},"tier":{"enum":["fast","standard","deep","review"],"description":"default standard; review: another model checks work"},"may_change":{"type":"boolean"}},"required":["title","task"]}"#,
 };
 pub const WAIT: Tool = Tool {
@@ -47,6 +46,20 @@ pub struct Helpers {
     pub folder: PathBuf,
     /// The person is asked before one of the strongest models starts.
     pub ask_first: bool,
+    /// How many run at the same time. [`AT_ONCE`] has the choices.
+    pub at_once: usize,
+}
+
+impl Helpers {
+    /// In one turn, so that a model that goes in circles does not use up a plan.
+    fn in_all(&self) -> usize {
+        (self.at_once * 2).max(12)
+    }
+
+    /// What the system text says about them.
+    pub(crate) fn limits(&self) -> String {
+        format!("Up to {} helpers (spawn_worker) can work at the same time, and {} in this answer. Start several at once for parts that do not depend on each other.", self.at_once, self.in_all())
+    }
 }
 
 /// A helper for the eyes of the person.
@@ -115,6 +128,10 @@ fn look(shared: &Shared) -> MutexGuard<'_, State> {
 impl Workers {
     pub fn new(helpers: Helpers, folder: PathBuf, parent: ModelRef, may_change: bool, name: &str, agreed: Vec<String>) -> Workers {
         Workers { helpers, folder, parent, agreed, may_change, shared: Arc::default(), room: None, name: name.into() }
+    }
+
+    pub fn limits(&self) -> String {
+        self.helpers.limits()
     }
 
     pub fn all(&self) -> Vec<Helper> {
@@ -198,11 +215,11 @@ impl Workers {
         }
         {
             let state = look(&self.shared);
-            if state.workers.iter().filter(|w| w.helper.state == HelperState::Running).count() >= MOST_AT_ONCE {
-                return Err(format!("{MOST_AT_ONCE} helpers are running. Wait for them first."));
+            if state.workers.iter().filter(|w| w.helper.state == HelperState::Running).count() >= self.helpers.at_once {
+                return Err(format!("{} helpers are running. Wait for them first.", self.helpers.at_once));
             }
-            if state.workers.len() >= MOST_IN_ALL {
-                return Err(format!("This answer has had {MOST_IN_ALL} helpers. Go on without more."));
+            if state.workers.len() >= self.helpers.in_all() {
+                return Err(format!("This answer has had {} helpers. Go on without more.", self.helpers.in_all()));
             }
         }
         let repository = if changes {
@@ -227,6 +244,8 @@ impl Workers {
                 messages: vec![Message { role: Role::User, parts: vec![Part::Text(text(&call.input, "task"))] }],
                 folder: Some(self.folder.clone()),
                 may_change: changes,
+                // Nobody watches a helper: it gets no more than it needs.
+                connectors: false,
                 tools: Vec::new(),
             },
             copy: repository.map(|(repository, room)| (repository, room.join(&id), format!("karya/{}-{id}", self.name))),

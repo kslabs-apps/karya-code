@@ -60,6 +60,7 @@ fn question(text: &str) -> Request {
         messages: vec![message(Role::User, "first"), message(Role::Assistant, "yes"), message(Role::User, text)],
         folder: None,
         may_change: false,
+        connectors: false,
         tools: vec![&LOOK],
     }
 }

@@ -5,6 +5,8 @@
 
 # 2026-12-19
 
+* **Connectors**: the person's own servers in each provider's program, off until they are turned on ([providers](providers.md#connectors)).
+* **A living spec**: a locked spec can be updated in its file after a look at the changes, and Build keeps it true ([modes](modes.md#from-a-plan-to-a-build)).
 * **Gemini**: through the person's own Antigravity program, with rules that the app sets and checks ([providers](providers.md#gemini-through-antigravity)).
 * **Files view**: the project's files, a preview and where git stands ([files](files.md)).
 * **Shared ledger**: ownership with a fencing number, reading along, take-over ([ledger](ledger.md)).

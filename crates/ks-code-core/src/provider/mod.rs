@@ -4,6 +4,7 @@
 mod claude;
 #[cfg_attr(not(feature = "codex"), allow(dead_code))]
 mod codex;
+mod connectors;
 mod description;
 #[cfg(any(test, feature = "fake-provider"))]
 mod fake;
@@ -22,6 +23,7 @@ use crate::workers::Helpers;
 
 pub use claude::Claude;
 pub use codex::Codex;
+pub use connectors::Connectors;
 pub use description::{Model, Provider, Tier};
 pub use gemini::Gemini;
 pub use web::{Kind, PRESETS, Secret, Source, Web, Wrong};
@@ -234,16 +236,31 @@ pub trait Adapter: Send + Sync {
 pub struct Providers {
     adapters: Vec<Arc<dyn Adapter>>,
     helpers: Option<Helpers>,
+    connectors: Connectors,
 }
 
 impl Providers {
     pub fn new(adapters: Vec<Arc<dyn Adapter>>) -> Providers {
-        Providers { adapters, helpers: None }
+        Providers { adapters, ..Providers::default() }
     }
 
     /// Lets models start helpers, or not.
     pub fn with_helpers(self, helpers: Option<Helpers>) -> Providers {
         Providers { helpers, ..self }
+    }
+
+    /// What the person allows of their own servers and connectors.
+    pub fn with_connectors(self, connectors: Connectors) -> Providers {
+        Providers { connectors, ..self }
+    }
+
+    pub fn connectors(&self) -> Connectors {
+        self.connectors
+    }
+
+    /// Whether this build has the provider.
+    pub fn has(&self, id: &str) -> bool {
+        self.adapters.iter().any(|a| a.provider().id == id)
     }
 
     /// And the models that the person added, after those of the build.

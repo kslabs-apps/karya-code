@@ -141,6 +141,25 @@ pub struct Standing {
     pub draft: Option<String>,
     /// What was approved or locked last.
     pub spec: Option<String>,
+    /// The file that the locked spec is in, seen from the project's folder.
+    pub file: Option<String>,
+}
+
+/// What an update of a locked spec does to its file: the person sees it before they agree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecChange {
+    pub file: String,
+    pub before: String,
+    pub after: String,
+}
+
+impl SpecChange {
+    /// The changed lines of the spec itself. The lines about the file come only when nothing else changes: the
+    /// day of the update is all that is new there.
+    pub fn shown(&self) -> String {
+        let spec = crate::diff::lines(spec_file::body(&self.before), spec_file::body(&self.after));
+        if spec.is_empty() { crate::diff::lines(&self.before, &self.after) } else { spec }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -590,8 +609,7 @@ impl Ledger {
         }
         let written = match self.place_of(thread)? {
             Some((folder, title)) => {
-                let date: String = self.conn.query_row("SELECT date(?1 / 1000, 'unixepoch', 'localtime')", [(self.clock)()], |r| r.get(0))?;
-                Some(spec_file::write(&folder, &text, &title, &date).map_err(LedgerError::File)?)
+                Some(spec_file::write(&folder, &text, &title, &self.today()?).map_err(LedgerError::File)?)
             }
             None => None,
         };
@@ -604,6 +622,39 @@ impl Ledger {
             return Err(e);
         }
         Ok(path)
+    }
+
+    /// The present day here, as `YYYY-MM-DD`.
+    fn today(&self) -> Result<String> {
+        Ok(self.conn.query_row("SELECT date(?1 / 1000, 'unixepoch', 'localtime')", [(self.clock)()], |r| r.get(0))?)
+    }
+
+    /// What [`Self::update_spec`] would change now; none when no spec waits or the thread has no file of one.
+    pub fn spec_change(&self, thread: &ThreadId) -> Result<Option<SpecChange>> {
+        let Standing { draft: Some(text), file: Some(file), .. } = self.standing(thread)? else { return Ok(None) };
+        let Some((folder, _)) = self.place_of(thread)? else { return Ok(None) };
+        let (before, after) = spec_file::revision(&folder, &file, &text, &self.today()?).map_err(LedgerError::File)?;
+        Ok(Some(SpecChange { file, before, after }))
+    }
+
+    /// The spec that [`Standing::draft`] shows takes the place of the locked one, also in its file. `seen` is what
+    /// the person agreed to: when the file is another one by now, nothing is written.
+    pub fn update_spec(&mut self, thread: &ThreadId, seen: &SpecChange) -> Result<()> {
+        if self.number.is_none() {
+            return Err(LedgerError::NotOwner);
+        }
+        let now = self.spec_change(thread)?;
+        let Some((folder, _)) = self.place_of(thread)?.filter(|_| now.as_ref() == Some(seen)) else {
+            return Err(LedgerError::File(std::io::Error::other(format!("{} has changed since it was shown", seen.file))));
+        };
+        let text = self.standing(thread)?.draft.ok_or(LedgerError::Refused("no spec to lock"))?;
+        let written = spec_file::update(&folder, &seen.file, &text, &self.today()?).map_err(LedgerError::File)?;
+        if let Err(e) = self.append(&[Event::SpecFrozen { thread: thread.clone(), text, path: Some(written.relative) }]) {
+            // The file and the ledger say the same, or nothing has happened.
+            let _ = spec_file::replace(&written.file, &seen.before);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// The file that [`Self::lock_spec`] would write now; none without a spec or a folder.
@@ -638,11 +689,11 @@ impl Ledger {
                 let mode = Mode::from_word(&mode).ok_or(LedgerError::Refused("an unknown mode"))?;
                 last_turn = Some((seq, mode, done, text));
             }
-            let spec = self.conn.prepare_cached("SELECT seq, text FROM specs WHERE thread = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT 1")?
-                .query_row(params![id.0, until], |r| Ok((r.get(0)?, r.get(1)?)))
+            let spec = self.conn.prepare_cached("SELECT seq, text, path FROM specs WHERE thread = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT 1")?
+                .query_row(params![id.0, until], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .optional()?;
-            if let Some((seq, text)) = spec {
-                (spec_at, out.spec) = (seq, Some(text));
+            if let Some((seq, text, file)) = spec {
+                (spec_at, out.spec, out.file) = (seq, Some(text), file);
             }
         }
         if let Some((seq, mode, done, text)) = last_turn {

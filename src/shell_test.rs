@@ -672,6 +672,66 @@ fn a_spec_is_locked_without_building_and_waits_when_its_file_cannot_be_written(c
     let _ = std::fs::remove_dir_all(place);
 }
 
+#[gpui::test]
+fn a_revised_spec_updates_the_locked_file_once_its_changes_were_shown(cx: &mut TestAppContext) {
+    let (place, shell, cx) = in_folder(cx, "update");
+    let spec = |cx: &mut VisualTestContext, what: &str| {
+        click(&shell, cx, |s, window, cx| {
+            s.popup = Some((Popup::Mode, 2));
+            s.choose(window, cx);
+        });
+        say(cx, what);
+        cx.run_until_parked();
+    };
+    spec(cx, "a dark mode");
+    let said = spoken(cx);
+    assert!(said.contains("Lock spec & build") && !said.contains("Update spec"));
+    click(&shell, cx, |s, window, cx| s.lock_spec(false, window, cx));
+    spec(cx, "a light mode too");
+    let said = spoken(cx);
+    assert!(said.contains("Update spec") && said.contains("Lock new spec") && !said.contains("Lock spec & build"), "{said}");
+    let file = place.join("specs/a-dark-mode.md");
+    let before = std::fs::read_to_string(&file).unwrap();
+    click(&shell, cx, |s, _, cx| s.compare_spec(cx));
+    let said = spoken(cx);
+    assert!(said.contains("This is what changes in specs/a-dark-mode.md:") && said.contains("Update spec & build") && said.contains("a light mode too"), "{said}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "looking changes nothing");
+    // Someone else was faster: nothing is written over, and the person looks again.
+    std::fs::write(&file, "other").unwrap();
+    click(&shell, cx, |s, window, cx| s.update_spec(true, window, cx));
+    shell.read_with(cx, |s, _| assert!(s.error.is_some() && s.spec_change.is_none() && s.standing.draft.is_some()));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "other");
+    click(&shell, cx, |s, _, cx| s.compare_spec(cx));
+    click(&shell, cx, |s, window, cx| s.update_spec(true, window, cx));
+    cx.run_until_parked();
+    assert!(std::fs::read_to_string(&file).unwrap().contains("a light mode too"));
+    assert_eq!(std::fs::read_dir(place.join("specs")).unwrap().count(), 1);
+    let said = lines(&shell, cx);
+    assert!(said.contains(&"Build the locked spec.".to_owned()), "{said:?}");
+    shell.read_with(cx, |s, _| {
+        let specs: Vec<usize> = s.entries.iter().enumerate().filter(|(_, e)| matches!(e.body, Body::Spec { .. })).map(|(n, _)| n).collect();
+        assert_eq!(specs.iter().map(|n| is_update(&s.entries, *n)).collect::<Vec<_>>(), [false, true]);
+    });
+    let _ = std::fs::remove_dir_all(place);
+}
+
+#[gpui::test]
+fn every_provider_with_a_program_has_its_own_connector_switch_and_all_are_off(cx: &mut TestAppContext) {
+    let (place, shell, cx) = in_folder(cx, "connectors");
+    let data = place.clone();
+    shell.update(cx, |s, cx| {
+        s.providers = Providers::of_this_build(&data);
+        s.settings_shown = true;
+        cx.notify();
+    });
+    let said = spoken(cx);
+    for name in ["Claude connectors & MCP servers", "Antigravity plugins & MCP servers"] {
+        assert!(said.contains(name), "{said}");
+    }
+    shell.read_with(cx, |s, _| assert_eq!(s.settings.connectors, Connectors::default()));
+    let _ = std::fs::remove_dir_all(place);
+}
+
 /// The window and the `karya` command on one ledger: reading along, going on here, and the way back.
 #[gpui::test]
 fn the_window_reads_along_with_the_command(cx: &mut TestAppContext) {

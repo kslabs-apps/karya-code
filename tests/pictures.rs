@@ -63,8 +63,12 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("hi-dark-plan-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "plan"),
         ("en-light-spec", Language::English, ThemeMode::Light, (1080., 720.), "spec"),
         ("hi-dark-spec-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "spec"),
+        ("en-light-changes", Language::English, ThemeMode::Light, (1080., 720.), "changes"),
+        ("hi-dark-changes-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "changes"),
+        ("hi-dark-revised-small", Language::Hindi, ThemeMode::Dark, (560., 420.), "revised"),
         ("en-light-locked", Language::English, ThemeMode::Light, (900., 640.), "locked"),
         ("en-light-settings", Language::English, ThemeMode::Light, (1080., 900.), "cmd-,"),
+        ("hi-dark-settings-tall", Language::Hindi, ThemeMode::Dark, (1080., 1500.), "cmd-,"),
         ("hi-light-settings", Language::Hindi, ThemeMode::Light, (1080., 720.), "cmd-, tab"),
         ("en-dark-first", Language::English, ThemeMode::Dark, (1080., 720.), "first"),
         ("hi-light-none", Language::Hindi, ThemeMode::Light, (1080., 720.), "none"),
@@ -108,18 +112,22 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
             let turn = ledger.begin_turn(&t, "Make a plan", &model, Mode::Plan).unwrap();
             ledger.end_turn(&t, &turn, &model, "Goal: the build runs on both systems.\n\n1. build.sh: stop at the first fault.\n2. build.ps1: the same for Windows.\n\nCheck: both scripts end with code 0.", TurnOutcome::Done, "").unwrap();
         }
-        if ["spec", "locked"].contains(&keys) {
+        if ["spec", "locked", "changes", "revised"].contains(&keys) {
             std::fs::create_dir_all(&project).unwrap();
             let (id, model) = (ledger.add_project("notes", project.to_str()).unwrap(), ModelRef::new("fake", "wide"));
             let t = ledger.start_thread(&id, None).unwrap();
             let turn = ledger.begin_turn(&t, "Turn this plan into a spec.", &model, Mode::Spec).unwrap();
             ledger.end_turn(&t, &turn, &model, "# Stop the build at the first fault\n\nGoal: the build ends at the first fault on both systems.\n\n1. build.sh ends with code 1. Check: `sh build.sh; echo $?` shows 1.", TurnOutcome::Done, "").unwrap();
-            if keys == "locked" {
+            if keys != "spec" {
                 ledger.lock_spec(&t).unwrap();
+            }
+            if ["changes", "revised"].contains(&keys) {
+                let turn = ledger.begin_turn(&t, "विंडोज़ के लिए भी", &model, Mode::Spec).unwrap();
+                ledger.end_turn(&t, &turn, &model, "# Stop the build at the first fault\n\nGoal: the build ends at the first fault on both systems.\n\n1. build.sh ends with code 2. Check: `sh build.sh; echo $?` shows 2.\n2. build.ps1 does the same. Check: `$LASTEXITCODE` is 2.", TurnOutcome::Done, "").unwrap();
             }
             thread = Some(t.0);
         }
-        let providers = if keys == "none" { Providers::default() } else { Providers::new(vec![Arc::new(if keys == "leaves" { Fake::elsewhere() } else { Fake::instant() })]) };
+        let providers = if keys == "cmd-," { Providers::of_this_build(&place) } else if keys == "none" { Providers::default() } else { Providers::new(vec![Arc::new(if keys == "leaves" { Fake::elsewhere() } else { Fake::instant() })]) };
         let mut settings = Settings { language: LanguageChoice::Fixed(language), theme, thread, ..Default::default() };
         let mut updater = Updater::of_this_build(&std::env::temp_dir().join("ks-code-pictures"));
         if keys == "update" {
@@ -151,6 +159,10 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 cx.run_until_parked();
             }
         }
+        if keys == "changes" {
+            window.update(&mut cx, |s, _, cx| s.compare_spec(cx)).unwrap();
+            cx.run_until_parked();
+        }
         if keys == "files" {
             window.update(&mut cx, |s, _, cx| s.look_at_file("src/cart/total.rs", cx)).unwrap();
             let begun = std::time::Instant::now();
@@ -170,7 +182,7 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 cx.run_until_parked();
             }
         }
-        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "spec", "locked", "helper", "leaves", "logs", "files"].contains(k)) {
+        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "spec", "locked", "changes", "revised", "helper", "leaves", "logs", "files"].contains(k)) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let keystroke = gpui::Keystroke::parse(key).unwrap();

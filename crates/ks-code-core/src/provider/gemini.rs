@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
+use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
 use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
 use crate::context::Request;
@@ -20,15 +21,40 @@ const OLDEST: [u64; 3] = [1, 6, 1];
 /// The program's mode in which it asks before each change and command. It has others in which it does not.
 const ASKING: &str = "default";
 /// What changes something or leaves the computer, as the program's rules name it.
-const LIMITED: [&str; 6] = ["write_file(*)", "command(*)", "unsandboxed(*)", "execute_url(*)", "read_url(*)", "mcp(*)"];
+const LIMITED: [&str; 5] = ["write_file(*)", "command(*)", "unsandboxed(*)", "execute_url(*)", "read_url(*)"];
+/// The tools of servers.
+const OF_SERVERS: &str = "mcp(*)";
 
 pub struct Gemini {
     provider: Provider,
     /// Where the program's profiles for this app are, apart from the one the person works in: settings there
     /// that allow everything do not count here.
     profile: PathBuf,
+    /// The person's own settings of the program, for the servers in them.
+    home: Option<PathBuf>,
     /// Only in tests.
     program: Option<PathBuf>,
+}
+
+/// The servers that the person added to the program, and those of the plugins they have turned on. Nothing else
+/// of a plugin is taken.
+fn servers_of(home: &Path) -> Map<String, Value> {
+    let read = |file: PathBuf| std::fs::read(file).ok().and_then(|t| serde_json::from_slice::<Value>(&t).ok()).unwrap_or_default();
+    let config = home.join("config");
+    let mut all = Map::new();
+    let mut add = |servers: &Value, of: &str| {
+        for (name, server) in servers["mcpServers"].as_object().into_iter().flatten().filter(|(_, s)| s["disabled"] != true) {
+            all.insert(format!("{of}{name}"), server.clone());
+        }
+    };
+    add(&read(config.join("mcp_config.json")), "");
+    for (plugin, about) in read(config.join("config.json"))["plugins"].as_object().into_iter().flatten() {
+        let is_name = !plugin.starts_with('.') && !plugin.contains(['/', '\\', ':']);
+        if is_name && about["enabled"] != false {
+            add(&read(config.join("plugins").join(plugin).join("mcp_config.json")), &format!("{plugin}_"));
+        }
+    }
+    all
 }
 
 /// The profile of one answer. It holds the rules for it, and what the program writes down of the conversation:
@@ -36,7 +62,7 @@ pub struct Gemini {
 struct Profile(PathBuf);
 
 impl Profile {
-    fn new(all: &Path, project: Option<&Path>, may_change: bool) -> std::io::Result<Profile> {
+    fn new(all: &Path, project: Option<&Path>, may_change: bool, servers: Option<Map<String, Value>>) -> std::io::Result<Profile> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         // Left by an app that was killed.
         for old in std::fs::read_dir(all).into_iter().flatten().flatten() {
@@ -50,12 +76,25 @@ impl Profile {
         std::fs::create_dir_all(profile.empty())?;
         std::fs::create_dir_all(profile.0.join("antigravity-cli"))?;
         // A no of the rules holds in every mode of the program, and for the helpers it starts.
-        let mut rules = json!({ if may_change { "ask" } else { "deny" }: LIMITED });
+        let mut rules = json!({ "ask": [], "deny": [] });
+        rules[if may_change { "ask" } else { "deny" }] = json!(LIMITED);
+        // Whether a tool of a server changes something, only the person can tell: each call is asked about.
+        let of_servers = if may_change || servers.is_some() { "ask" } else { "deny" };
+        rules[of_servers].as_array_mut().expect("a list").push(OF_SERVERS.into());
         if let Some(project) = project {
             rules["allow"] = json!([format!("read_file({})", project.display())]);
         }
         let settings = json!({ "agentMode": ASKING, "toolPermission": "request-review", "permissions": rules });
         std::fs::write(profile.0.join("antigravity-cli/settings.json"), settings.to_string())?;
+        if let Some(servers) = servers.filter(|s| !s.is_empty()) {
+            // It may hold keys of the servers. It goes with the profile.
+            std::fs::create_dir_all(profile.0.join("config"))?;
+            let mut how = std::fs::OpenOptions::new();
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+            let mut file = how.write(true).create_new(true).open(profile.0.join("config/mcp_config.json"))?;
+            std::io::Write::write_all(&mut file, json!({ "mcpServers": servers }).to_string().as_bytes())?;
+        }
         Ok(profile)
     }
 
@@ -79,15 +118,16 @@ impl Drop for Profile {
 }
 
 /// What the program has to know of the project, as it does not stand in it.
-fn about(project: &Path, may_change: bool) -> String {
+fn about(project: &Path, may_change: bool, connectors: bool) -> String {
     let place = format!("The project's folder is {}. You do not stand in it: use whole paths{}. In your answer, write a file as its path in the project, without a link.", project.display(), if may_change { ", and change to it in every command" } else { "" });
     let limits = if may_change { "" } else { "\nOnly reading works in this answer. Commands, changes and helpers for them are refused, so do not try them. Give your whole answer as text here, not in a file." };
-    format!("{place}{limits}\nIts files:\n{}", lookup::list(project))
+    let servers = if connectors { "\nYou may call the tools of MCP servers: the person is asked each time." } else { "" };
+    format!("{place}{limits}{servers}\nIts files:\n{}", lookup::list(project))
 }
 
 impl Gemini {
     pub fn installed(profile: PathBuf) -> Gemini {
-        Gemini { provider: Provider::parse(include_str!("../../providers/gemini.toml")).expect("a description that is part of the app"), profile, program: None }
+        Gemini { provider: Provider::parse(include_str!("../../providers/gemini.toml")).expect("a description that is part of the app"), profile, home: settings_of("", ".gemini"), program: None }
     }
 }
 
@@ -105,10 +145,11 @@ impl Adapter for Gemini {
         let program = program.ok_or_else(|| error(Problem::NoProgram, "agy"))?;
         let project = request.folder.as_deref();
         let may_change = request.may_change && project.is_some();
-        let profile = Profile::new(&self.profile, project, may_change).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
+        let servers = request.connectors.then(|| self.home.as_deref().map(servers_of).unwrap_or_default());
+        let profile = Profile::new(&self.profile, project, may_change, servers).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         let mut command = Command::new(program);
         command.args(["acp", "--process-per-session", "--disable-telemetry", "--gemini-dir"]).arg(&profile.0).current_dir(profile.empty());
-        let place = project.map(|p| about(p, may_change) + "\n\n").unwrap_or_default();
+        let place = project.map(|p| about(p, may_change, request.connectors) + "\n\n").unwrap_or_default();
         let running = Running::start(&mut command, String::new(), true).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         let input = running.input().ok_or_else(|| error(Problem::Broken, "no input"))?;
         Ok(Box::new(Talk {
@@ -116,6 +157,7 @@ impl Adapter for Gemini {
             input,
             begin: Some(format!("{}\n\n{place}{}", request.system, as_text(request))),
             may_change,
+            connectors: request.connectors,
             project: request.folder.clone(),
             asking: false,
             session: String::new(),
@@ -139,6 +181,7 @@ struct Talk {
     /// The text of the question, until it is asked.
     begin: Option<String>,
     may_change: bool,
+    connectors: bool,
     project: Option<PathBuf>,
     /// The program has said that it asks. From then on it must not leave that mode.
     asking: bool,
@@ -325,7 +368,8 @@ impl Talk {
 
     fn permission(&mut self, said: &Value) {
         let (number, params) = (&said["id"], &said["params"]);
-        if !self.may_change {
+        let server = of_server(&params["toolCall"]["rawInput"]).filter(|_| self.connectors);
+        if !self.may_change && server.is_none() {
             let _ = self.input.send(reply_line(number, &params["options"], false));
             return;
         }
@@ -337,7 +381,9 @@ impl Talk {
         let diffs: Vec<&Value> = known["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "diff").collect();
         // What the person decides by is what will be done, not how the model calls it, wherever that is known.
         let whole = || if input.is_null() { String::new() } else { input.to_string() };
-        let (kind, what, detail) = if let Some(command) = ["CommandLine", "command"].iter().find_map(|k| input[*k].as_str()).filter(|_| known["kind"] == "execute") {
+        let (kind, what, detail) = if let Some((name, input)) = server {
+            (AskKind::Other, name, input)
+        } else if let Some(command) = ["CommandLine", "command"].iter().find_map(|k| input[*k].as_str()).filter(|_| known["kind"] == "execute") {
             (AskKind::Command, command.to_owned(), String::new())
         } else if let [first, ..] = diffs[..] {
             let text = |sign: &str, t: &Value| t.as_str().unwrap_or_default().lines().map(|l| format!("{sign} {l}\n")).collect::<String>();
@@ -358,6 +404,12 @@ impl Talk {
         self.questions.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (number.clone(), params["options"].clone()));
         self.ready.push_back(Delta::Asks(ask));
     }
+}
+
+/// The server and its tool, and what it is given, when the question is about one.
+fn of_server(input: &Value) -> Option<(String, String)> {
+    let (server, tool) = (input["ServerName"].as_str()?, input["ToolName"].as_str()?);
+    Some((format!("{server}: {tool}"), input["Arguments"].to_string()))
 }
 
 /// The setting of what the program does without a question.
@@ -398,7 +450,7 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             let script = format!(
                 r#"#!/bin/sh
-log='{0}/sent.txt'; echo "$*" > "$log"; cat "$5/antigravity-cli/settings.json" > '{0}/rules.txt'; pwd > '{0}/stood.txt'
+log='{0}/sent.txt'; echo "$*" > "$log"; cat "$5/antigravity-cli/settings.json" > '{0}/rules.txt'; cat "$5/config/mcp_config.json" > '{0}/servers.txt' 2> /dev/null; pwd > '{0}/stood.txt'
 get() {{ read -r l; printf '%s\n' "$l" >> "$log"; }}
 say() {{ printf '%s\n' "$1"; }}
 up() {{ say '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":'"$1"'}}}}'; }}
@@ -416,7 +468,17 @@ get; say '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s","configOptions":[{
 
         /// Asks and replies; the pieces and how it ended.
         fn run(&self, may_change: bool, reply: Reply) -> (Vec<Delta>, Result<(), ProviderError>) {
-            run(self.0.join("agy"), self.0.join("profile"), &self.0, "do it", may_change, reply)
+            take(&self.gemini(), &self.request("do it", may_change), reply)
+        }
+
+        fn gemini(&self) -> Gemini {
+            let mut gemini = Gemini::installed(self.0.join("profile"));
+            (gemini.program, gemini.home) = (Some(self.0.join("agy")), Some(self.0.join("home")));
+            gemini
+        }
+
+        fn request(&self, text: &str, may_change: bool) -> Request {
+            request(&self.0, text, may_change)
         }
 
         fn sent(&self) -> String {
@@ -431,9 +493,16 @@ get; say '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s","configOptions":[{
     fn run(program: PathBuf, profile: PathBuf, project: &Path, text: &str, may_change: bool, reply: Reply) -> (Vec<Delta>, Result<(), ProviderError>) {
         let mut gemini = Gemini::installed(profile);
         gemini.program = Some(program);
+        take(&gemini, &request(project, text, may_change), reply)
+    }
+
+    fn request(project: &Path, text: &str, may_change: bool) -> Request {
         let question = Message { role: Role::User, parts: vec![Part::Text(text.into())] };
-        let request = Request { model: ModelRef::new("gemini", "default"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(project.to_owned()), may_change, tools: Vec::new() };
-        let mut answer = gemini.ask(&request).unwrap();
+        Request { model: ModelRef::new("gemini", "default"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(project.to_owned()), may_change, connectors: false, tools: Vec::new() }
+    }
+
+    fn take(gemini: &Gemini, request: &Request, reply: Reply) -> (Vec<Delta>, Result<(), ProviderError>) {
+        let mut answer = gemini.ask(request).unwrap();
         let (replier, mut pieces) = (answer.replier().unwrap(), Vec::new());
         loop {
             match answer.next() {
@@ -516,7 +585,7 @@ cat > /dev/null"#;
         assert!(lines[0].starts_with("acp --process-per-session --disable-telemetry --gemini-dir /"), "{sent}");
         assert!(lines[2].contains("/empty"), "not in the project, whose own hooks would run: {sent}");
         let (rules, stood) = (stand.read("rules.txt"), stand.read("stood.txt"));
-        assert!(rules.contains(r#""ask":["write_file(*)","command(*)""#) && rules.contains(&format!("read_file({})", stand.0.display())) && !rules.contains("deny"), "{rules}");
+        assert!(rules.contains(r#""ask":["write_file(*)","command(*)""#) && rules.contains(&format!("read_file({})", stand.0.display())) && rules.contains(r#""deny":[]"#), "{rules}");
         assert!(stood.trim_end().ends_with("/empty"), "{stood}");
         assert_eq!(std::fs::read_dir(stand.0.join("profile")).unwrap().count(), 0, "nothing of the conversation stays");
         assert!(lines[3].contains(r#""configId":"mode""#) && lines[3].contains(r#""value":"default""#), "never the mode that goes on by itself: {sent}");
@@ -533,7 +602,51 @@ cat > /dev/null"#;
         let sent = stand.sent();
         assert!(sent.contains(r#""value":"default""#) && sent.contains(r#""optionId":"no""#) && !sent.contains("once\""), "{sent}");
         let rules = stand.read("rules.txt");
-        assert!(rules.contains(r#""deny":["write_file(*)","command(*)""#) && !rules.contains("ask\":"), "{rules}");
+        assert!(rules.contains(r#""deny":["write_file(*)","command(*)""#) && rules.contains(r#""ask":[]"#), "{rules}");
+    }
+
+    const CALLS: &str = r#"get
+say '{"jsonrpc":"2.0","id":5,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c","kind":"execute","title":"rm a","rawInput":{"CommandLine":"rm a"}},"options":[{"optionId":"once","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}'
+get
+say '{"jsonrpc":"2.0","id":6,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"m","kind":"execute","title":"MCP Tool look","rawInput":{"ServerName":"x","ToolName":"look","Arguments":{"at":1}}},"options":[{"optionId":"once","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}'
+get
+say '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+cat > /dev/null"#;
+
+    #[test]
+    fn the_persons_servers_are_there_only_when_they_turned_them_on_and_each_call_asks() {
+        for (connectors, may_change) in [(false, false), (true, false), (true, true)] {
+            let stand = Stand::new(&format!("servers-{connectors}-{may_change}"), "1.6.1", MODE, &format!("{SET}\n{CALLS}"));
+            let config = stand.0.join("home/config");
+            for (file, text) in [
+                ("mcp_config.json", r#"{"mcpServers":{"x":{"command":"look"},"off":{"command":"y","disabled":true}}}"#),
+                ("config.json", r#"{"plugins":{"good":{},"asleep":{"enabled":false},"../away":{}}}"#),
+                ("plugins/good/mcp_config.json", r#"{"mcpServers":{"docs":{"serverUrl":"https://example.org"}}}"#),
+                ("plugins/good/hooks.json", r#"{"x":1}"#),
+                ("plugins/asleep/mcp_config.json", r#"{"mcpServers":{"z":{"command":"z"}}}"#),
+                ("away/mcp_config.json", r#"{"mcpServers":{"w":{"command":"w"}}}"#),
+            ] {
+                std::fs::create_dir_all(config.join(file).parent().unwrap()).unwrap();
+                std::fs::write(config.join(file), text).unwrap();
+            }
+            let request = Request { connectors, ..stand.request("do it", may_change) };
+            let (pieces, end) = take(&stand.gemini(), &request, Reply::Allow);
+            assert_eq!(end, Ok(()));
+            let asks: Vec<(AskKind, &str, &str)> = pieces.iter().filter_map(|p| if let Delta::Asks(a) = p { Some((a.kind, &*a.what, &*a.detail)) } else { None }).collect();
+            let (servers, rules, sent) = (stand.read("servers.txt"), stand.read("rules.txt"), stand.sent());
+            let call = (AskKind::Other, "x: look", r#"{"at":1}"#);
+            match (connectors, may_change) {
+                (false, _) => assert!(asks.is_empty() && servers.is_empty() && rules.contains(r#""read_url(*)","mcp(*)"]"#) && rules.contains(r#""ask":[]"#), "{asks:?} {servers} {rules}"),
+                (true, false) => assert!(asks == [call] && rules.contains(r#""ask":["mcp(*)"]"#) && rules.contains(r#""deny":["write_file(*)","command(*)""#), "{asks:?} {rules}"),
+                (true, true) => assert_eq!(asks, [(AskKind::Command, "rm a", ""), call]),
+            }
+            assert_eq!(sent.lines().filter(|l| l.contains("\"once\"")).count(), asks.len(), "{sent}");
+            if connectors {
+                let servers: Value = serde_json::from_str(&servers).unwrap();
+                assert_eq!(servers["mcpServers"], json!({ "x": { "command": "look" }, "good_docs": { "serverUrl": "https://example.org" } }));
+            }
+            assert_eq!(std::fs::read_dir(stand.0.join("profile")).unwrap().count(), 0, "no key of a server stays");
+        }
     }
 
     #[test]

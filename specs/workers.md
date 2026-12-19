@@ -24,7 +24,7 @@ The program calls them with MCP messages inside the stream it already speaks wit
 - **Never more than the turn that starts it.** In Plan, Spec and Review a helper only reads.
 - It reads the project, or changes files in **its own copy**: a git worktree of the last commit, in the app's folder, on a branch `karya/…`. What the person has not committed is not in it. It is asked nothing: a change of a file inside the copy is allowed, everything else is refused, also through a link, with `..`, or in `.git`.
 - It runs no commands, has no tools of the app and so starts no helpers.
-- At most 3 run at a time and 12 in one turn.
+- At most 5 run at a time; Settings offers 3, 5, 8 and 12 (`max_helpers` in `settings.toml`; any other number counts as 5). In one turn there are twice as many, at least 12. The model is told both numbers in the system text, and `Workers::start` keeps them.
 - It gets the task and nothing of the conversation. Its last message is the report.
 
 ## The model

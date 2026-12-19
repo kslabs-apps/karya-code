@@ -38,7 +38,7 @@ impl Place {
     }
 
     fn helpers(&self) -> Helpers {
-        Helpers { folder: self.0.join("helpers"), ask_first: true }
+        Helpers { folder: self.0.join("helpers"), ask_first: true, at_once: AT_ONCE[0] }
     }
 
     /// Nothing of the copies is left.
@@ -159,11 +159,38 @@ fn a_helper_that_asks_for_a_tool_it_has_not_goes_on() {
 }
 
 #[test]
-fn at_most_three_run_and_all_end_with_the_turn() {
+fn as_many_run_as_the_person_chose_and_twice_as_many_in_all() {
+    for at_once in AT_ONCE {
+        let place = Place::new(&format!("many-{at_once}"));
+        let (mut w, p) = workers(&place);
+        w.helpers.at_once = at_once;
+        let in_all = [12, 12, 16, 24][AT_ONCE.iter().position(|n| *n == at_once).unwrap()];
+        assert!(w.limits().contains(&format!("Up to {at_once} helpers")) && w.limits().contains(&format!("and {in_all} in this answer")), "{}", w.limits());
+        let long = call("spawn_worker", json!({ "title": "t", "task": "/long", "tier": "fast" }));
+        for _ in 0..at_once {
+            assert!(matches!(w.call(&long, &p, None), Wants::Said(true, _)));
+        }
+        assert!(matches!(w.call(&long, &p, None), Wants::Said(false, s) if s.starts_with(&format!("{at_once} helpers are running"))));
+        // As if all were done, until the turn has had its share.
+        let done = |w: &Workers| look(&w.shared).workers.iter_mut().for_each(|w| w.helper.state = HelperState::Done);
+        for _ in at_once..in_all {
+            done(&w);
+            assert!(matches!(w.call(&long, &p, None), Wants::Said(true, _)));
+        }
+        done(&w);
+        assert!(matches!(w.call(&long, &p, None), Wants::Said(false, s) if s.contains(&format!("has had {in_all} helpers"))));
+        drop(w);
+        place.clean();
+    }
+    assert!(!SPAWN.about.contains("At most"), "the number is in the system text");
+}
+
+#[test]
+fn no_more_than_allowed_run_and_all_end_with_the_turn() {
     let place = Place::new("stop");
     let (mut w, p) = workers(&place);
     let spawn = call("spawn_worker", json!({ "title": "t", "task": "/long", "tier": "fast", "may_change": true }));
-    for _ in 0..MOST_AT_ONCE {
+    for _ in 0..AT_ONCE[0] {
         assert!(matches!(w.call(&spawn, &p, None), Wants::Said(true, _)));
     }
     assert!(matches!(w.call(&spawn, &p, None), Wants::Said(false, s) if s.contains("Wait for them")));

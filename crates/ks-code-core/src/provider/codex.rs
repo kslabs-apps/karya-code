@@ -7,8 +7,9 @@ use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
+use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
 use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
 use crate::context::Request;
@@ -22,13 +23,15 @@ pub struct Codex {
     /// The program's own profile for this app. In the person's profile, commands that they once allowed for
     /// good would run here without a question, and their tools and hooks would start.
     profile: PathBuf,
+    /// The person's own settings of the program, for the servers in them.
+    settings: Option<PathBuf>,
     /// Only in tests.
     program: Option<PathBuf>,
 }
 
 impl Codex {
     pub fn installed(profile: PathBuf) -> Codex {
-        Codex { provider: Provider::parse(include_str!("../../providers/codex.toml")).expect("a description that is part of the app"), profile, program: None }
+        Codex { provider: Provider::parse(include_str!("../../providers/codex.toml")).expect("a description that is part of the app"), profile, settings: settings_of("CODEX_HOME", ".codex").map(|f| f.join("config.toml")), program: None }
     }
 
     /// The profile as this version of the app wants it, whatever was written there since.
@@ -55,6 +58,28 @@ impl Codex {
 
 fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
     ProviderError { problem, detail: detail.into() }
+}
+
+/// The servers in the person's own settings, and nothing else of them. What they allowed there for good does not
+/// count here: by itself the program asks for no tool that calls itself harmless.
+fn servers_in(settings: &Path) -> Map<String, Value> {
+    let all = std::fs::read_to_string(settings).ok().and_then(|t| toml::from_str::<Value>(&t).ok()).unwrap_or_default();
+    let Value::Object(mut servers) = all["mcp_servers"].clone() else { return Map::new() };
+    servers.retain(|_, s| s.is_object());
+    for server in servers.values_mut() {
+        server["default_tools_approval_mode"] = "prompt".into();
+        // One that does not start would otherwise stop the whole answer.
+        server["required"] = false.into();
+        for tool in server["tools"].as_object_mut().into_iter().flat_map(|t| t.values_mut()) {
+            if let Some(tool) = tool.as_object_mut() {
+                tool.remove("approval_mode");
+            }
+        }
+        if server["tools"].is_null() {
+            server.as_object_mut().expect("seen above").remove("tools");
+        }
+    }
+    servers
 }
 
 /// The program itself. npm puts a script in front of it, which needs Node.js and, on Windows, a shell.
@@ -123,13 +148,17 @@ impl Adapter for Codex {
             "model": request.model.model,
             "cwd": folder,
             // Reading runs by itself; what changes something is kept from it until the person says yes.
-            "approvalPolicy": if asks { "on-request" } else { "never" },
+            "approvalPolicy": if asks || request.connectors { "on-request" } else { "never" },
             "approvalsReviewer": "user",
             "sandbox": "read-only",
             "ephemeral": true,
             "baseInstructions": request.system,
             "dynamicTools": request.tools.iter().map(|t| described(t)).collect::<Vec<_>>(),
         });
+        if let Some(settings) = self.settings.as_ref().filter(|_| request.connectors) {
+            // Said, and not written into the profile: they may hold keys.
+            begin["config"]["mcp_servers"] = Value::Object(servers_in(settings));
+        }
         if request.folder.is_none() {
             // Nowhere to read, and no commands.
             begin["environments"] = json!([]);
@@ -139,6 +168,8 @@ impl Adapter for Codex {
             input,
             begin: Some((begin, as_text(request))),
             asks,
+            connectors: request.connectors,
+            calls: HashMap::new(),
             folder,
             sign_in: sign_in(&self.profile),
             thread: String::new(),
@@ -159,7 +190,8 @@ fn described(tool: &Tool) -> Value {
 }
 
 /// The numbers of the program's requests that wait for the person or for one of the app's tools.
-type Waiting = Arc<Mutex<HashMap<String, Value>>>;
+/// The second is whether it waits for the reply about a server's tool.
+type Waiting = Arc<Mutex<HashMap<String, (Value, bool)>>>;
 
 struct Talk {
     running: Running,
@@ -168,6 +200,9 @@ struct Talk {
     begin: Option<(Value, String)>,
     /// Whether the person is asked. Otherwise nothing is allowed.
     asks: bool,
+    connectors: bool,
+    /// The open calls of servers' tools.
+    calls: HashMap<String, Value>,
     folder: PathBuf,
     sign_in: String,
     thread: String,
@@ -208,13 +243,18 @@ impl Answer for Talk {
     fn replier(&self) -> Option<Replier> {
         let (input, waiting) = (self.input.clone(), self.waiting.clone());
         Some(Replier::new(move |said| {
-            let (id, result) = match said {
-                // Only ever this one time: the program would remember the others.
-                Said::Reply(ask, reply) => (ask.id.as_str(), decision(reply != Reply::Deny)),
-                Said::Result { id, good, text } => (id, json!({ "contentItems": [{ "type": "inputText", "text": text }], "success": good })),
+            let id = match &said {
+                Said::Reply(ask, _) => ask.id.as_str(),
+                Said::Result { id, .. } => id,
             };
-            let number = waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
-            if let Some(number) = number {
+            let waits = waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+            if let Some((number, of_server)) = waits {
+                let result = match said {
+                    // Only ever this one time: the program would remember the others.
+                    Said::Reply(_, reply) if of_server => action(reply != Reply::Deny),
+                    Said::Reply(_, reply) => decision(reply != Reply::Deny),
+                    Said::Result { good, text, .. } => json!({ "contentItems": [{ "type": "inputText", "text": text }], "success": good }),
+                };
                 // When the program has ended, the answer says so.
                 let _ = input.send(answer(&number, result));
             }
@@ -224,6 +264,11 @@ impl Answer for Talk {
 
 fn decision(allow: bool) -> Value {
     json!({ "decision": if allow { "accept" } else { "decline" } })
+}
+
+/// The same for a server's tool.
+fn action(allow: bool) -> Value {
+    if allow { json!({ "action": "accept", "content": {}, "_meta": null }) } else { json!({ "action": "decline", "content": null, "_meta": null }) }
 }
 
 fn answer(number: &Value, result: Value) -> String {
@@ -361,7 +406,10 @@ impl Talk {
                 ("edit".to_owned(), json!({ "changes": item["changes"] }))
             }
             Some("dynamicToolCall") => (item["tool"].as_str().unwrap_or("tool").to_owned(), item["arguments"].clone()),
-            Some("mcpToolCall") => (format!("{} {}", item["server"].as_str().unwrap_or("?"), item["tool"].as_str().unwrap_or("?")), item["arguments"].clone()),
+            Some("mcpToolCall") => {
+                self.calls.insert(id.clone(), json!([item["server"], item["tool"], item["arguments"]]));
+                (format!("{} {}", item["server"].as_str().unwrap_or("?"), item["tool"].as_str().unwrap_or("?")), item["arguments"].clone())
+            }
             Some("webSearch") => ("web_search".to_owned(), json!({ "query": item["query"] })),
             _ => return,
         };
@@ -376,6 +424,7 @@ impl Talk {
             return;
         }
         self.changes.remove(&id);
+        self.calls.remove(&id);
         let output = match item["type"].as_str() {
             Some("commandExecution") => item["aggregatedOutput"].as_str().unwrap_or_default().to_owned(),
             Some("dynamicToolCall") => item["contentItems"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"),
@@ -399,20 +448,30 @@ impl Talk {
             "item/fileChange/requestApproval" if ours && self.asks && params["grantRoot"].is_null() => {
                 self.changes.get(&call).and_then(change).map(|(what, also, detail)| ask(id.clone(), call, AskKind::Change, &what, also, &detail))
             }
+            "mcpServer/elicitation/request" if ours && self.connectors && params["_meta"]["codex_approval_kind"] == "mcp_tool_call" => self.of_server(id.clone(), params),
             _ => None,
         };
         if let Some(piece) = piece {
-            self.waiting.lock().unwrap_or_else(PoisonError::into_inner).insert(id, number.clone());
+            self.waiting.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (number.clone(), method == "mcpServer/elicitation/request"));
             self.ready.push_back(piece);
             return;
         }
         let refused = match method {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => answer(number, decision(false)),
             "item/permissions/requestApproval" => answer(number, json!({ "permissions": {}, "scope": "turn" })),
-            "mcpServer/elicitation/request" => answer(number, json!({ "action": "decline", "content": null, "_meta": null })),
+            "mcpServer/elicitation/request" => answer(number, action(false)),
             _ => format!("{}\n", json!({ "id": number, "error": { "code": -32601, "message": "Method not found" } })),
         };
         let _ = self.input.send(refused);
+    }
+
+    /// The question about a server's tool. It names no call, so the open one that is the same is taken.
+    fn of_server(&self, id: String, params: &Value) -> Option<Delta> {
+        let (server, tool, input) = (&params["serverName"], &params["_meta"]["tool_name"], &params["_meta"]["tool_params"]);
+        let what = format!("{}: {}", server.as_str()?, tool.as_str()?);
+        let same = json!([server, tool, input]);
+        let call = self.calls.iter().find(|(_, c)| **c == same).map(|(id, _)| id.clone()).unwrap_or_default();
+        Some(ask(id, call, AskKind::Other, &what, Vec::new(), &input.to_string()))
     }
 
     /// A command as it will run, and where, unless that is the project's folder. None when it is something
