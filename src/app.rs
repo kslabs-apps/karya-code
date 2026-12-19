@@ -11,7 +11,7 @@ use ks_utility::app_update::confirm;
 
 use crate::field;
 use crate::handoff;
-use crate::keys::{Keys, NoKey};
+use crate::keys::{Keys, NoKey, own_models};
 use crate::place;
 use crate::settings::{APP_ID, APP_NAME, Settings, data_folder};
 use crate::shell::updates_view::Updater;
@@ -120,11 +120,12 @@ fn open(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App)
     let at = settings.window.clone();
     cx.spawn(async move |cx| {
         let ledger = open_ledger(&folder, &keys, cx).await;
+        let own = own_models(&settings.own, cx).await;
         cx.update(|cx| match ledger {
             Ok(ledger) => open_window(at.as_ref(), Some(folder.clone()), showing, cx, move |window, cx| {
                 {
                     let updater = Updater::of_this_build(&folder);
-                    Shell::new(ledger, Providers::of_this_build(&folder), updater, settings, Some(folder.join("settings.toml")), system, window, cx)
+                    Shell::new(ledger, Providers::of_this_build(&folder).with_own(own), updater, settings, Some(folder.join("settings.toml")), system, window, cx)
                 }
             }),
             Err((key, reason)) => open_window(at.as_ref(), Some(folder), showing, cx, move |window, cx| Trouble::new(language, key, &reason, window, cx)),

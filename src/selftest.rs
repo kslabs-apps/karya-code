@@ -136,6 +136,7 @@ async fn key_store_steps(new: bool, folder: &Path, cx: &AsyncApp) -> Step {
     println!("the key took {} ms", start.elapsed().as_millis());
     let mut ledger = locked.unlock(&key).map_err(|e| e.to_string())?;
     if new {
+        model_key_steps(cx).await?;
         return ledger.add_project("key store", None).map(|_| ()).map_err(|e| e.to_string());
     }
     let projects = ledger.projects().map_err(|e| e.to_string());
@@ -145,6 +146,21 @@ async fn key_store_steps(new: bool, folder: &Path, cx: &AsyncApp) -> Step {
     check(projects?.len() == 1, "the project of the first process")?;
     let gone = Keys::System.key_for(&open()?, cx).await.err();
     check(gone == Some(crate::keys::NoKey::Missing), gone)
+}
+
+/// A model's key is kept, comes back for its own address only, and is gone when the model is removed.
+async fn model_key_steps(cx: &AsyncApp) -> Step {
+    use ks_code_core::provider::{Kind, Secret, Source};
+    let source = |address: &str, id: &str| Source::new(id, Kind::OpenAi, address, "test", "32000", true).map_err(|e| format!("{e:?}"));
+    let id = crate::keys::new_model_id()?;
+    let (right, other) = (source("https://one.example/v1", &id)?, source("https://two.example/v1", &id)?);
+    crate::keys::keep_model_key(&right, &Secret::new("sk-test-4711").ok_or("a key")?, cx).await?;
+    let elsewhere = crate::keys::model_key(&other, cx).await.is_some();
+    let kept = crate::keys::model_key(&right, cx).await.is_some_and(|k| k.reveal() == "sk-test-4711");
+    // Whatever was found, the key does not stay behind.
+    crate::keys::forget_model_key(&right, cx).await?;
+    check(kept && !elsewhere, "the model's key for its own address only")?;
+    check(crate::keys::model_key(&right, cx).await.is_none(), "no key after it was removed")
 }
 
 // ---- The process that watches ----

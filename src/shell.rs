@@ -13,13 +13,14 @@ use gpui::{
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, Standing, Thread, ThreadId, TurnOutcome};
-use ks_code_core::provider::{Delta, ProviderError, Providers, Reply, Stopper};
+use ks_code_core::provider::{Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
 use ks_code_core::workers::HelperState;
 use ks_utility::theme::ThemeMode;
 
 use self::updates_view::{Updater, Updating};
 use logs_view::LogsPage;
+use models_view::OwnForm;
 use crate::app::set_menus;
 use crate::field::{Field, FieldEvent};
 use crate::handoff;
@@ -81,6 +82,7 @@ enum Popup {
     Model,
     Language,
     Theme,
+    Preset,
 }
 
 /// A turn that is being answered. Dropping the task stops asking.
@@ -134,6 +136,7 @@ pub struct Shell {
     logs_filter: Entity<Field>,
     /// Where a log goes: file, line and name.
     logs_place: Entity<Field>,
+    own: OwnForm,
     updating: Updating,
     popup: Option<(Popup, usize)>,
     popup_focus: FocusHandle,
@@ -154,7 +157,8 @@ impl Shell {
         let search = cx.new(|cx| Field::new("search", 1, cx));
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
-        let subscriptions = vec![
+        let own = OwnForm::new(cx);
+        let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
                 FieldEvent::Submit => this.send(window, cx),
                 FieldEvent::Cancel => this.dismiss(window, cx),
@@ -191,6 +195,13 @@ impl Shell {
             }),
             cx.on_release(|this, _| this.end()),
         ];
+        subscriptions.extend(own.fields().map(|field| {
+            cx.subscribe_in(field, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => {}
+                FieldEvent::Submit => this.add_own(cx),
+                FieldEvent::Cancel => this.dismiss(window, cx),
+            })
+        }));
         let mut shell = Shell {
             ledger,
             providers,
@@ -215,6 +226,7 @@ impl Shell {
             logs_page: LogsPage::default(),
             logs_filter,
             logs_place,
+            own,
             updating: Updating::new(updater, cx),
             popup: None,
             popup_focus: cx.focus_handle(),
@@ -254,6 +266,7 @@ impl Shell {
         let l = self.language();
         let dark = self.settings.theme.is_dark(system_is_dark(window));
         cx.set_global(Look::new(l, dark));
+        self.own.set_words(l, cx);
         self.composer.update(cx, |f, cx| f.set_words(l.t("composer.label"), l.t("composer.placeholder"), cx));
         self.search.update(cx, |f, cx| f.set_words(l.t("sidebar.search"), l.t("sidebar.search"), cx));
         self.logs_filter.update(cx, |f, cx| f.set_words(l.t("logs.filter"), l.t("logs.filter"), cx));
@@ -881,6 +894,7 @@ impl Shell {
             }
             Popup::Language => LanguageChoice::ALL.map(|c| (l.t(&format!("settings.language.{}", c.word())), c == self.settings.language)).to_vec(),
             Popup::Theme => THEMES.map(|t| (theme_name(l, t), t == self.settings.theme)).to_vec(),
+            Popup::Preset => PRESETS.iter().enumerate().map(|(n, p)| (p.name.into(), n == self.own.preset)).collect(),
         }
     }
 
@@ -908,6 +922,7 @@ impl Shell {
             }
             Popup::Language => self.settings.language = LanguageChoice::ALL[at],
             Popup::Theme => self.settings.theme = THEMES[at],
+            Popup::Preset => self.own.choose(at, cx),
         }
         self.save_settings();
         self.close_popup(window, cx);
@@ -925,6 +940,7 @@ impl Shell {
             Popup::Model => ("model", l.t("composer.model"), true),
             Popup::Language => ("language", l.t("settings.language"), false),
             Popup::Theme => ("theme", l.t("settings.theme"), false),
+            Popup::Preset => ("preset", l.t("models.from"), false),
         };
         let open = self.popup.filter(|(p, _)| *p == popup).map(|(_, at)| at);
         let trigger = button(id, shown.clone(), c)
@@ -1088,6 +1104,7 @@ impl Shell {
                 .child(heading("settings-title", l.t("settings.title")))
                 .child(setting("settings.language", language))
                 .child(setting("settings.theme", theme))
+                .child(self.own_section(l, c, cx))
                 .child(self.helpers_section(l, c, cx))
                 .children(self.notes_section(l, c, cx))
                 .child(self.extensions_section(l, c, cx))
@@ -1617,6 +1634,8 @@ impl Render for Shell {
 
 #[path = "logs_view.rs"]
 mod logs_view;
+#[path = "models_view.rs"]
+mod models_view;
 #[path = "updates_view.rs"]
 pub mod updates_view;
 

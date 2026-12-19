@@ -14,7 +14,7 @@ A dependency needs the owner's approval. Standard library and our own code come 
 | `gpui`, `gpui_platform` (Apache-2.0) | the window, text and GPU drawing; the crates on crates.io, none of the GPL editor crates of Zed |
 | `rusqlite` with SQLite compiled in | the ledger and its full-text search, the same version on both systems |
 | `chacha20poly1305` (MIT or Apache-2.0) | XChaCha20-Poly1305 for the [saved conversations](encryption.md); pure Rust, no OpenSSL. Without its default features: `alloc`, `getrandom`, `zeroize` |
-| `zeroize` (MIT or Apache-2.0) | wipes the key from memory |
+| `zeroize` (MIT or Apache-2.0) | wipes the ledger's key and the keys of models from memory |
 | `serde_json` | the language files, and what a provider's own program says |
 | `serde`, `toml` | settings and provider descriptions |
 | `unicode-segmentation` | akshar boundaries |

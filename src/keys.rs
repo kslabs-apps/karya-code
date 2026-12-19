@@ -3,6 +3,7 @@
 
 use gpui::AsyncApp;
 use ks_code_core::ledger::{Key, Locked};
+use ks_code_core::provider::{Secret, Source, Web};
 
 use crate::settings::{APP_ID, APP_NAME};
 
@@ -97,6 +98,51 @@ impl Keys {
             }
         }
     }
+}
+
+// ---- Keys of models that the person added ----
+
+fn model_name(id: &str) -> String {
+    format!("{APP_ID}/model-key/{id}")
+}
+
+pub(crate) fn new_model_id() -> Result<String, String> {
+    // The id of a key is a random number, which is all that is needed here.
+    Key::generate().map(|k| format!("own-{}", k.id())).map_err(|e| e.to_string())
+}
+
+/// The address stands beside the key, so that a key never goes to another one, also when somebody changed the
+/// settings file.
+pub(crate) async fn keep_model_key(source: &Source, key: &Secret, cx: &AsyncApp) -> Result<(), String> {
+    let write = cx.update(|cx| cx.write_credentials(&model_name(&source.id), &source.address, key.reveal().as_bytes()));
+    write.await.map_err(|e| e.to_string())?;
+    match model_key(source, cx).await {
+        Some(kept) if kept.reveal() == key.reveal() => Ok(()),
+        _ => Err("the key store did not keep the key".into()),
+    }
+}
+
+pub(crate) async fn model_key(source: &Source, cx: &AsyncApp) -> Option<Secret> {
+    let (address, key) = cx.update(|cx| cx.read_credentials(&model_name(&source.id))).await.ok()??;
+    let key = zeroize::Zeroizing::new(key);
+    if address != source.address {
+        return None;
+    }
+    Secret::new(std::str::from_utf8(&key).ok()?)
+}
+
+pub(crate) async fn forget_model_key(source: &Source, cx: &AsyncApp) -> Result<(), String> {
+    cx.update(|cx| cx.delete_credentials(&model_name(&source.id))).await.map_err(|e| e.to_string())
+}
+
+/// What the person added, ready to be asked. One whose key is gone says so when it is.
+pub(crate) async fn own_models(sources: &[Source], cx: &AsyncApp) -> Vec<Web> {
+    let mut all = Vec::new();
+    for source in sources.iter().filter(|s| s.is_good()) {
+        let key = if source.key { model_key(source, cx).await } else { None };
+        all.push(Web::new(source.clone(), key));
+    }
+    all
 }
 
 #[cfg(test)]

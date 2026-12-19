@@ -1,0 +1,265 @@
+//! A server on this computer says what each kind of provider says, and the system's `curl` asks it.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::mpsc;
+
+use super::*;
+use crate::context::Message;
+use crate::ledger::ModelRef;
+use crate::tools::Tool;
+
+const LOOK: Tool = Tool { name: "look", about: "Looks.", input: r#"{"type":"object","properties":{"at":{"type":"string"}}}"# };
+const KEY: &str = "sk-test-\\\"4711";
+
+/// Gives one answer after the other; what it was asked comes back as (head, body).
+fn server(answers: Vec<(u32, String)>) -> (String, mpsc::Receiver<(String, Value)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (send, asked) = mpsc::channel();
+    std::thread::spawn(move || {
+        for (status, answer) in answers {
+            let Ok((stream, _)) = listener.accept() else { return };
+            let mut read = BufReader::new(stream);
+            let (mut head, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                read.read_line(&mut line).unwrap();
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0; length];
+            read.read_exact(&mut body).unwrap();
+            assert!(body.is_ascii(), "every other sign is written out");
+            let _ = send.send((head, serde_json::from_slice(&body).unwrap()));
+            let _ = write!(read.get_mut(), "HTTP/1.1 {status} x\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{answer}");
+        }
+    });
+    (address, asked)
+}
+
+fn events(all: &[Value]) -> String {
+    all.iter().map(|e| format!("event: x\ndata: {e}\n\n")).collect()
+}
+
+fn web(kind: Kind, address: &str, key: bool) -> Web {
+    Web::new(Source::new("own-1", kind, address, "some-model", "32000", key).unwrap(), key.then(|| Secret::new(KEY).unwrap()))
+}
+
+fn question(text: &str) -> Request {
+    let message = |role, text: &str| Message { role, parts: vec![Part::Text(text.into())] };
+    Request {
+        model: ModelRef::new("own-1", "model"),
+        max_output: 100,
+        system: "Be short.".into(),
+        messages: vec![message(Role::User, "first"), message(Role::Assistant, "yes"), message(Role::User, text)],
+        folder: None,
+        may_change: false,
+        tools: vec![&LOOK],
+    }
+}
+
+use crate::context::Part;
+
+/// The whole answer; a tool says "seen" and what it was given.
+fn run(web: &Web, text: &str) -> (Vec<Delta>, Option<ProviderError>) {
+    let mut answer = match web.ask(&question(text)) {
+        Ok(answer) => answer,
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    let replier = answer.replier().unwrap();
+    let mut all = Vec::new();
+    loop {
+        match answer.next() {
+            Ok(Some(piece)) => {
+                if let Delta::Uses(call) = &piece {
+                    replier.result(&call.id, true, &format!("seen {}", call.input["at"].as_str().unwrap_or("nothing")));
+                }
+                all.push(piece);
+            }
+            Ok(None) => return (all, None),
+            Err(e) => return (all, Some(e)),
+        }
+    }
+}
+
+fn texts(all: &[Delta]) -> String {
+    all.iter().filter_map(|d| if let Delta::Text(t) = d { Some(t.as_str()) } else { None }).collect()
+}
+
+fn ended(all: &[Delta]) -> Vec<&str> {
+    all.iter().filter_map(|d| if let Delta::ToolEnded { output, .. } = d { Some(output.as_str()) } else { None }).collect()
+}
+
+#[test]
+fn openais_way_with_two_tools_and_a_second_round() {
+    let delta = |d: Value, end: Value| json!({ "choices": [{ "delta": d, "finish_reason": end }] });
+    let call = |n: u32, d: Value| delta(json!({ "tool_calls": [{ "index": n, "id": d["id"], "function": { "name": d["name"], "arguments": d["arguments"] } }] }), Value::Null);
+    let first = events(&[
+        delta(json!({ "reasoning_content": "hm" }), Value::Null),
+        delta(json!({ "content": "I look. " }), Value::Null),
+        call(0, json!({ "id": "a", "name": "look", "arguments": "{\"at\":" })),
+        call(0, json!({ "arguments": "\"हिन्दी\"}" })),
+        call(1, json!({ "id": "b", "name": "look", "arguments": "" })),
+        delta(json!({}), json!("tool_calls")),
+    ]) + "data: [DONE]\n\n";
+    let second = events(&[delta(json!({ "content": "Done: ठीक 🙂" }), Value::Null), delta(json!({}), json!("stop"))]) + "data: [DONE]\n\n";
+    let (address, asked) = server(vec![(200, first), (200, second)]);
+    let (all, problem) = run(&web(Kind::OpenAi, &address, true), "look \"there\"\n\\ हाँ");
+    assert_eq!((texts(&all).as_str(), problem), ("I look. Done: ठीक 🙂", None));
+    assert_eq!(ended(&all), ["seen हिन्दी", "seen nothing"]);
+    let (head, body) = asked.recv().unwrap();
+    assert!(head.starts_with("POST /v1/chat/completions ") && head.contains(&format!("Authorization: Bearer {KEY}\r\n")), "{head}");
+    assert_eq!(body["messages"][3]["content"], "look \"there\"\n\\ हाँ");
+    assert!(body["messages"][0]["content"].as_str().unwrap().starts_with("Be short."));
+    assert_eq!((&body["max_tokens"], &body["tools"][0]["function"]["name"]), (&json!(100), &json!("look")));
+    let (_, body) = asked.recv().unwrap();
+    assert_eq!((&body["messages"][4]["reasoning_content"], &body["messages"][4]["tool_calls"][1]["id"]), (&json!("hm"), &json!("b")));
+    assert_eq!(body["messages"][5], json!({ "role": "tool", "tool_call_id": "a", "content": "seen हिन्दी" }));
+}
+
+#[test]
+fn anthropics_way_keeps_the_models_own_signs() {
+    let first = events(&[
+        json!({ "type": "message_start" }),
+        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "", "signature": "" } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "hm" } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "xyz" } }),
+        json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "t1", "name": "look", "input": {} } }),
+        json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": "{\"at\":\"x\"}" } }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" } }),
+        json!({ "type": "message_stop" }),
+    ]);
+    let second = events(&[
+        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Yes." } }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" } }),
+        json!({ "type": "message_stop" }),
+    ]);
+    let (address, asked) = server(vec![(200, first), (200, second)]);
+    let (all, problem) = run(&web(Kind::Anthropic, &address, true), "q");
+    assert_eq!((texts(&all).as_str(), problem, ended(&all)), ("Yes.", None, vec!["seen x"]));
+    let (head, body) = asked.recv().unwrap();
+    assert!(head.starts_with("POST /v1/messages ") && head.contains(&format!("x-api-key: {KEY}")) && head.contains("anthropic-version: 2023-06-01"));
+    assert_eq!(body["messages"][2]["content"][0]["cache_control"]["type"], "ephemeral");
+    let (_, body) = asked.recv().unwrap();
+    assert_eq!(body["messages"][3]["content"][0], json!({ "type": "thinking", "thinking": "hm", "signature": "xyz" }));
+    assert_eq!(body["messages"][3]["content"][1]["input"], json!({ "at": "x" }));
+    assert_eq!(body["messages"][4]["content"][0], json!({ "type": "tool_result", "tool_use_id": "t1", "content": "seen x", "is_error": false }));
+}
+
+#[test]
+fn googles_way_keeps_the_models_own_signs() {
+    let part = |p: Value, end: Value| json!({ "candidates": [{ "content": { "parts": [p] }, "finishReason": end }] });
+    let first = events(&[
+        part(json!({ "text": "secret thought", "thought": true }), Value::Null),
+        part(json!({ "functionCall": { "name": "look", "args": { "at": "y" } }, "thoughtSignature": "abc" }), json!("STOP")),
+    ]);
+    let second = events(&[part(json!({ "text": "Yes." }), json!("STOP"))]);
+    let (address, asked) = server(vec![(200, first), (200, second)]);
+    let (all, problem) = run(&web(Kind::Google, &address, true), "q");
+    assert_eq!((texts(&all).as_str(), problem, ended(&all)), ("Yes.", None, vec!["seen y"]));
+    let (head, _) = asked.recv().unwrap();
+    assert!(head.starts_with("POST /v1/models/some-model:streamGenerateContent?alt=sse ") && head.contains(&format!("x-goog-api-key: {KEY}")), "{head}");
+    let (_, body) = asked.recv().unwrap();
+    assert_eq!(body["contents"][3]["parts"][1]["thoughtSignature"], "abc");
+    assert_eq!(body["contents"][4]["parts"][0]["functionResponse"], json!({ "name": "look", "response": { "result": "seen y" } }));
+}
+
+#[test]
+fn every_refusal_says_what_it_is_and_never_the_key() {
+    let refused = |status: u32, body: String| {
+        let (address, _asked) = server(vec![(status, body)]);
+        run(&web(Kind::OpenAi, &address, true), "q").1.unwrap()
+    };
+    let said = |text: &str| json!({ "error": { "message": text } }).to_string();
+    let e = refused(401, said(&format!("wrong key {KEY}")));
+    assert_eq!((e.problem, e.detail.as_str()), (Problem::NotAllowed, "HTTP 401"));
+    assert_eq!(refused(429, said("slow down")).problem, Problem::LimitReached);
+    assert_eq!(refused(503, "<html>busy</html>".into()), error(Problem::Unreachable, "HTTP 503"));
+    let e = refused(404, said(&format!("no such model, {KEY}")));
+    assert_eq!((e.problem, e.detail.as_str()), (Problem::Rejected, "HTTP 404 no such model, …"));
+    // Never followed: the key would go along.
+    assert_eq!(refused(302, String::new()).problem, Problem::Rejected);
+    // Google puts it in a list, over several lines.
+    assert_eq!(refused(400, "[{\n \"error\": {\n  \"message\": \"bad\"\n }\n}]\n".into()).detail, "HTTP 400 bad");
+    let late = events(&[json!({ "choices": [{ "delta": { "content": "a" } }] }), json!({ "error": { "message": "broke" } })]);
+    assert_eq!(refused(200, late).detail, "HTTP 400 broke");
+}
+
+#[test]
+fn an_answer_that_is_cut_off_is_no_whole_answer() {
+    let text = |end: Value| events(&[json!({ "choices": [{ "delta": { "content": "half" }, "finish_reason": end }] })]);
+    let (address, _asked) = server(vec![(200, text(Value::Null)), (200, text(json!("length")))]);
+    let web = web(Kind::OpenAi, &address, false);
+    let (all, problem) = run(&web, "q");
+    assert_eq!((texts(&all).as_str(), problem.unwrap().problem), ("half", Problem::Unreachable));
+    assert!(run(&web, "q").1.unwrap().detail.contains("cut off"));
+}
+
+#[test]
+fn a_model_without_tools_is_asked_again_without_them() {
+    let good = events(&[json!({ "choices": [{ "delta": { "content": "ok" }, "finish_reason": "stop" }] })]);
+    let (address, asked) = server(vec![(400, json!({ "error": { "message": "some-model does not support tools" } }).to_string()), (200, good)]);
+    let (all, problem) = run(&web(Kind::OpenAi, &address, false), "q");
+    assert_eq!((texts(&all).as_str(), problem), ("ok", None));
+    let (head, body) = asked.recv().unwrap();
+    assert!(body["tools"].is_array() && !head.contains("Authorization"));
+    assert!(asked.recv().unwrap().1["tools"].is_null());
+}
+
+#[test]
+fn nobody_there_and_a_lost_key_are_said() {
+    // A port that was free a moment ago.
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    assert_eq!(run(&web(Kind::OpenAi, &format!("http://{free}"), false), "q").1.unwrap().problem, Problem::Unreachable);
+    let lost = Web { key: None, ..web(Kind::OpenAi, "https://example.org", true) };
+    assert_eq!(run(&lost, "q").1.unwrap().problem, Problem::NotAllowed);
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_the_server_and_for_a_tool() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut answer = web(Kind::OpenAi, &format!("http://{}", listener.local_addr().unwrap()), false).ask(&question("q")).unwrap();
+    let stopper = answer.stopper().unwrap();
+    let waiting = std::thread::spawn(move || answer.next().is_err());
+    // It is connected and waits for an answer that never comes.
+    let _connection = listener.accept().unwrap();
+    stopper.stop();
+    assert!(waiting.join().unwrap());
+
+    let call = events(&[json!({ "choices": [{ "delta": { "tool_calls": [{ "id": "a", "function": { "name": "look", "arguments": {} } }] }, "finish_reason": "tool_calls" }] })]);
+    let (address, _asked) = server(vec![(200, call)]);
+    let mut answer = web(Kind::OpenAi, &address, false).ask(&question("q")).unwrap();
+    let replier = answer.replier();
+    while !matches!(answer.next().unwrap(), Some(Delta::Uses(_))) {}
+    drop(replier);
+    assert!(answer.next().is_err());
+}
+
+#[test]
+fn an_address_is_safe_or_refused() {
+    let good = |typed: &str| Source::new("own-1", Kind::OpenAi, typed, "m", "32 000", false).map(|s| (s.address.clone(), s.is_here()));
+    assert_eq!(good(" HTTPS://api.example.org/v1/chat/completions/ "), Ok(("https://api.example.org/v1".into(), false)));
+    for here in ["http://localhost:11434/v1", "http://127.0.0.1:8080", "http://[::1]:1234/v1"] {
+        assert_eq!(good(here), Ok((here.into(), true)), "{here}");
+    }
+    for open in ["http://example.org", "http://192.168.1.5:11434/v1", "http://localhost.example.org/v1", "http://127.0.0.1.example.org"] {
+        assert_eq!(good(open), Err(Wrong::NotSafe), "{open}");
+    }
+    for bad in ["", "example.org", "ftp://example.org", "file:///etc/passwd", "https://", "https://a@b.org", "https://a.org/?k=1", "https://a.org/#x", "https://a.org:99999", "https://a.org/\"\nurl=x", "https://a.org/../x", "https://[::1", "https://{a,b}.org"] {
+        assert_eq!(good(bad), Err(Wrong::Address), "{bad}");
+    }
+    let model = |m: &str, w: &str| Source::new("own-1", Kind::Google, "https://a.org", m, w, false).map(|s| (s.model, s.window));
+    assert_eq!(model("models/some-model:latest", "1,000,000"), Ok(("some-model:latest".into(), 1_000_000)));
+    assert_eq!((model("a b", "9000"), model("../x", "9000"), model("a", "12"), model("a", "x")), (Err(Wrong::Model), Err(Wrong::Model), Err(Wrong::Window), Err(Wrong::Window)));
+    // A name under which a program on this computer passes everything on.
+    assert!(!Source::new("own-1", Kind::OpenAi, "http://localhost:11434/v1", "big:120b-cloud", "32000", false).unwrap().is_here());
+    assert!(PRESETS.iter().all(|p| Source::new("own-1", p.kind, p.address, "m", "32000", false).is_ok_and(|s| s.address == p.address)));
+    assert!(Secret::new("two words").is_none() && Secret::new("a\r\nb").is_none() && Secret::new(" ").is_none());
+}

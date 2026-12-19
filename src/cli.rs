@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 
 use gpui::{App, AsyncApp, WindowingRequest};
 use ks_code_core::ledger::{Body, Ledger, Locked, Mode, ModelRef, Project, Role, Thread, ThreadId, ToolStatus, TurnOutcome};
-use ks_code_core::provider::{AskKind, Delta, Providers, Reply, plainly, share_terminal};
+use ks_code_core::provider::{AskKind, Delta, Providers, Reply, Web, plainly, share_terminal};
 use ks_code_core::turn::{Next, Turn};
 
 use crate::handoff;
-use crate::keys::{Keys, NoKey};
+use crate::keys::{Keys, NoKey, own_models};
 use crate::settings::{APP_NAME, Settings, data_folder};
 use crate::strings::Language;
 
@@ -98,7 +98,7 @@ pub fn run() -> ! {
             let l = language();
             match open(cx).await {
                 // Away from this thread: the system may want something from it meanwhile.
-                Ok((ledger, folder)) => drop(std::thread::spawn(move || std::process::exit(talk(ledger, &folder, wish, l)))),
+                Ok(opened) => drop(std::thread::spawn(move || std::process::exit(talk(opened, wish, l)))),
                 Err((key, reason)) => {
                     eprintln!("{}\n{}", l.t(&format!("{key}.title")), l.with(&format!("{key}.text"), "reason", &reason));
                     std::process::exit(1);
@@ -110,20 +110,31 @@ pub fn run() -> ! {
     std::process::exit(0)
 }
 
-async fn open(cx: &AsyncApp) -> Result<(Ledger, PathBuf), (&'static str, String)> {
+struct Opened {
+    ledger: Ledger,
+    folder: PathBuf,
+    settings: Settings,
+    own: Vec<Web>,
+}
+
+async fn open(cx: &AsyncApp) -> Result<Opened, (&'static str, String)> {
     let folder = data_folder().map_err(|e| ("error.open", e.to_string()))?;
     let locked = Locked::open(&folder).map_err(crate::app::said)?;
     let key = Keys::System.key_for(&locked, cx).await.map_err(NoKey::said)?;
-    Ok((locked.unlock(&key).map_err(crate::app::said)?, folder))
+    let ledger = locked.unlock(&key).map_err(crate::app::said)?;
+    let settings = Settings::load(&folder.join("settings.toml"));
+    let own = own_models(&settings.own, cx).await;
+    Ok(Opened { ledger, folder, settings, own })
 }
 
-fn talk(ledger: Ledger, data: &Path, wish: Wish, l: Language) -> i32 {
+fn talk(opened: Opened, wish: Wish, l: Language) -> i32 {
+    let Opened { ledger, folder, settings, own } = opened;
+    let data = folder.as_path();
     let here = std::env::current_dir().and_then(std::fs::canonicalize).unwrap_or_default();
     let person = io::stdin().is_terminal();
     // Ctrl+C then ends the engine's program together with this one.
     share_terminal();
-    let settings = Settings::load(&data.join("settings.toml"));
-    let mut talk = Talk { ledger, providers: Providers::of_this_build(data).with_helpers(settings.helpers(data)), l, data: data.into(), here, model: settings.model, person, input: io::stdin().lock(), out: io::stdout().lock() };
+    let mut talk = Talk { ledger, providers: Providers::of_this_build(data).with_own(own).with_helpers(settings.helpers(data)), l, data: data.into(), here, model: settings.model, person, input: io::stdin().lock(), out: io::stdout().lock() };
     match talk.run(wish) {
         Ok(code) => code,
         // The other end of a pipe was closed: nobody reads any more.

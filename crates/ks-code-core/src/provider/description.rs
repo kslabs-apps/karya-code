@@ -55,6 +55,11 @@ impl Provider {
         Ok(provider)
     }
 
+    /// The one model of an address that the person added.
+    pub(super) fn added(id: &str, name: &str, on_this_computer: bool, model: Model) -> Provider {
+        Provider { format: FORMAT, id: id.into(), name: name.into(), on_this_computer, models: vec![model] }
+    }
+
     fn check(&self) -> Result<(), String> {
         if self.format != FORMAT {
             return Err(format!("format {} is not known", self.format));

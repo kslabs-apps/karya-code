@@ -10,13 +10,14 @@ Karya Code is a local-first app for working on your projects with AI models, mad
 
 - **Projects and threads:** open a folder as a project and keep several threads in it. Search them all, and branch a thread from any message.
 - **Claude with your own plan:** install [Claude Code](https://code.claude.com) and sign in to it yourself. Karya Code starts that program and shows its answer; it never sees your password or sign-in. In a project's folder it reads files, and asks you before each change and each command.
+- **Models of your own:** in Settings, add a model that runs on your computer (Ollama, LM Studio, llama.cpp), or one from OpenAI, Anthropic, Google, OpenRouter, DeepSeek, GLM or Qwen with your own key. The key stays in the Keychain or Credential Manager. These models read what you share and answer; they do not change files.
 - **Plan, build, review:** let a model write a plan, approve it, have it built, and let another model review the work with one click.
 - **Helpers:** a model can give parts of the work to up to three other models at once. A helper changes files only in its own copy, and you decide whether the changes come into your project (this needs a git repository).
 - **Notes and private threads:** models note decisions for the project, and threads can look things up in each other. A thread you mark as private is closed to the others.
 - **You are told first:** before the first question of a project goes to a provider's servers, the app says what is sent and waits for your yes.
 - **Log helper:** an extension that puts debug logs on the right line, and lists, comments and removes them, for JavaScript, TypeScript, Python and PHP. You can switch it off or uninstall it.
 - **In the terminal too:** the `karya` command goes on with the same threads. Each thread has a button that opens it in a terminal, and Settings says how to set the command up.
-- **Your threads stay on your computer**, in one local database that survives a crash. When you send a message, the thread goes to the model you chose, through that provider's own program. Karya Code itself goes online only to look for a newer version, and only when you ask or turn that on in Settings (it is off at first).
+- **Your threads stay on your computer**, in one local database that survives a crash. When you send a message, the thread goes to the model you chose, through that provider's own program or to the address you added. Besides that, Karya Code goes online only to look for a newer version, and only when you ask or turn that on in Settings (it is off at first).
 - **English and Hindi, light and dark:** as your system, or chosen in Settings. Hindi is moved through and deleted by whole letters (akshar).
 - **Keyboard:** everything can be used without a mouse, and every control has a name for screen readers.
 

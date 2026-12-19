@@ -8,6 +8,7 @@ mod fake;
 #[cfg_attr(not(feature = "gemini"), allow(dead_code))]
 mod gemini;
 mod program;
+mod web;
 
 use std::fmt;
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use crate::workers::Helpers;
 pub use claude::Claude;
 pub use description::{Model, Provider, Tier};
 pub use gemini::Gemini;
+pub use web::{Kind, PRESETS, Secret, Source, Web, Wrong};
 pub use program::{Stopper, share_terminal};
 pub(crate) use program::{find, no_window};
 #[cfg(any(test, feature = "fake-provider"))]
@@ -86,16 +88,17 @@ impl Replier {
     }
 }
 
+fn text(parts: &[Part]) -> String {
+    let part = |p: &Part| match p {
+        Part::Text(t) => t.clone(),
+        Part::ToolCall { name, input, .. } => format!("[Tool call: {name} {input}]"),
+        Part::ToolResult { output, .. } => format!("[Tool result: {output}]"),
+    };
+    parts.iter().map(part).collect::<Vec<_>>().join("\n\n")
+}
+
 /// The conversation as one text. The program takes only what a person says, so who said what is written down.
 fn as_text(request: &Request) -> String {
-    let text = |parts: &[Part]| {
-        let part = |p: &Part| match p {
-            Part::Text(t) => t.clone(),
-            Part::ToolCall { name, input, .. } => format!("[Tool call: {name} {input}]"),
-            Part::ToolResult { output, .. } => format!("[Tool result: {output}]"),
-        };
-        parts.iter().map(part).collect::<Vec<_>>().join("\n\n")
-    };
     let Some((last, before)) = request.messages.split_last() else { return String::new() };
     if before.is_empty() {
         return text(&last.parts);
@@ -230,6 +233,21 @@ impl Providers {
     /// Lets models start helpers, or not.
     pub fn with_helpers(self, helpers: Option<Helpers>) -> Providers {
         Providers { helpers, ..self }
+    }
+
+    /// And the models that the person added, after those of the build.
+    pub fn with_own(mut self, own: impl IntoIterator<Item = Web>) -> Providers {
+        own.into_iter().for_each(|w| self.add(w));
+        self
+    }
+
+    pub fn add(&mut self, own: Web) {
+        self.adapters.push(Arc::new(own));
+    }
+
+    /// An answer that is arriving goes on.
+    pub fn remove(&mut self, id: &str) {
+        self.adapters.retain(|a| a.provider().id != id);
     }
 
     pub fn helpers(&self) -> Option<&Helpers> {

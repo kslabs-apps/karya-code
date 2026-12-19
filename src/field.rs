@@ -116,6 +116,8 @@ pub struct Field {
     /// The column that up and down keep to.
     column: Option<Pixels>,
     selecting: bool,
+    /// Shown as stars, and not given away: neither copied nor read out.
+    secret: bool,
 }
 
 impl EventEmitter<FieldEvent> for Field {}
@@ -133,7 +135,13 @@ impl Field {
             scroll: Point::default(),
             column: None,
             selecting: false,
+            secret: false,
         }
+    }
+
+    /// For a key. It takes only the signs that keys have, each of which is one star.
+    pub fn secret(id: &'static str, cx: &mut Context<Self>) -> Field {
+        Field { secret: true, ..Field::new(id, 1, cx) }
     }
 
     pub fn set_words(&mut self, label: SharedString, placeholder: SharedString, cx: &mut Context<Self>) {
@@ -158,6 +166,10 @@ impl Field {
 
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.column = None;
+        if self.secret && !self.edit.text().bytes().all(|b| b.is_ascii_graphic()) {
+            let kept: String = self.edit.text().chars().filter(char::is_ascii_graphic).collect();
+            self.edit.set(&kept);
+        }
         window.notify_text_input_changed(&self.focus);
         cx.emit(FieldEvent::Changed);
         cx.notify();
@@ -205,6 +217,9 @@ impl Field {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.secret {
+            return false;
+        }
         let text = self.edit.selected().to_owned();
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -269,7 +284,7 @@ impl Render for Field {
             .role(if one_line { Role::SearchInput } else { Role::MultilineTextInput })
             .aria_label(self.label.clone())
             .aria_placeholder(self.placeholder.clone())
-            .aria_value(self.edit.text().to_owned())
+            .aria_value(if self.secret { "*".repeat(self.edit.text().len()) } else { self.edit.text().to_owned() })
             .cursor(CursorStyle::IBeam)
             .w_full()
             .px_3()
@@ -331,7 +346,7 @@ impl EntityInputHandler for Field {
     fn text_for_range(&mut self, range: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
         let found = self.edit.from_utf16(&range);
         *actual = Some(self.edit.to_utf16(&found));
-        Some(self.edit.text()[found].to_owned())
+        Some(if self.secret { "*".repeat(found.len()) } else { self.edit.text()[found].to_owned() })
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
@@ -485,7 +500,12 @@ impl Text {
         let f = field.read(cx);
         let c = cx.global::<Look>().colors;
         let empty = f.edit.text().is_empty();
-        let text = if empty { f.placeholder.as_ref() } else { f.edit.text() };
+        let stars = if f.secret { "*".repeat(f.edit.text().len()) } else { String::new() };
+        let text = match (empty, f.secret) {
+            (true, _) => f.placeholder.as_ref(),
+            (_, true) => &stars,
+            _ => f.edit.text(),
+        };
         let run = |len: usize, underline: bool| TextRun {
             len,
             font: style.font(),

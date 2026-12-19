@@ -45,7 +45,15 @@ pub fn share_terminal() {
     SHARED.store(true, Ordering::Relaxed);
 }
 
-type Shared = Arc<Mutex<Option<Child>>>;
+/// The place of the running program. An answer that needs several programs, one after the other, uses one place.
+pub(super) type Shared = Arc<Mutex<Slot>>;
+
+#[derive(Default)]
+pub(super) struct Slot {
+    child: Option<Child>,
+    /// The answer was stopped: nothing starts here any more.
+    stopped: bool,
+}
 
 /// Ends the program and everything it started, at the latest when it is dropped. Nothing happens when the
 /// program has ended by itself.
@@ -53,6 +61,7 @@ pub struct Stopper(Shared);
 
 impl Stopper {
     pub fn stop(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).stopped = true;
         end(&self.0);
     }
 }
@@ -63,9 +72,13 @@ impl Drop for Stopper {
     }
 }
 
+pub(super) fn stopper_of(place: &Shared) -> Stopper {
+    Stopper(place.clone())
+}
+
 fn end(shared: &Shared) {
     // Whoever takes the child out ends it, so this happens once, and before its number can belong to another.
-    let Some(mut child) = shared.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
+    let Some(mut child) = shared.lock().unwrap_or_else(PoisonError::into_inner).child.take() else { return };
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
@@ -107,14 +120,28 @@ pub(super) struct Running {
 impl Running {
     /// Starts it and gives it `input`. That is all it gets, unless it is `open` for more.
     pub fn start(command: &mut Command, input: String, open: bool) -> io::Result<Running> {
+        Running::start_in(&Shared::default(), command, input, open)
+    }
+
+    /// As [`start`](Running::start), in a place whose last program has ended.
+    pub fn start_in(place: &Shared, command: &mut Command, input: String, open: bool) -> io::Result<Running> {
         if !SHARED.load(Ordering::Relaxed) {
             #[cfg(unix)]
             std::os::unix::process::CommandExt::process_group(command, 0);
             no_window(command);
         }
-        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        let running = Arc::new(Mutex::new(Some(child)));
+        let running = place.clone();
+        let (stdin, stdout, stderr) = {
+            // Held while it starts: a stop comes before that, and nothing starts, or after, and ends it.
+            let mut slot = place.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.stopped {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+            let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+            slot.child = Some(child);
+            pipes
+        };
         let missing = || io::Error::other("the program has no pipes");
         let (mut stdin, stdout, stderr) = (stdin.ok_or_else(missing)?, stdout.ok_or_else(missing)?, stderr.ok_or_else(missing)?);
         // Beside the reading: a program that writes before it has read everything would wait for us, and we for it.
@@ -141,7 +168,7 @@ impl Running {
     }
 
     pub fn stopper(&self) -> Stopper {
-        Stopper(self.child.clone())
+        stopper_of(&self.child)
     }
 
     /// The next line without its end; none when the program says no more.

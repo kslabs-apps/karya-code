@@ -171,7 +171,7 @@ mod tests {
             source.push_str(text.split("#[cfg(test)]").next().unwrap());
         }
         let quoted: BTreeSet<&str> = source.split('"').collect();
-        let begins = ["mode.", "helpers.", "logs.problem.", "problem.", "tool.", "turn.", "settings.language.", "settings.theme."];
+        let begins = ["mode.", "helpers.", "logs.problem.", "models.field.", "models.wrong.", "problem.", "tool.", "turn.", "settings.language.", "settings.theme."];
         for key in parse(own(Language::English)).unwrap().keys() {
             let part = key.strip_suffix(".title").or_else(|| key.strip_suffix(".text")).unwrap_or(key);
             assert!(quoted.contains(key.as_str()) || (part.starts_with("error.") && quoted.contains(part)) || begins.iter().any(|b| key.starts_with(b) && source.contains(&format!("\"{b}{{"))), "{key} is not used");

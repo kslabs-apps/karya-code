@@ -7,7 +7,7 @@ tags: [providers, adapters, security, keys, network]
 
 # Providers
 
-**One real provider so far: Claude, through the person's own Claude Code program.** There is no network code and no key handling in the repository: the program does both. The test provider is only in tests and DEV builds.
+**Two ways to a real model:** a company's own program that the person installed and signed in to (Claude; Gemini in DEV builds), and models that the person adds with an address and, where needed, a key. The first kind keeps its sign-in to itself; for the second the app sends the requests. The test provider is only in tests and DEV builds.
 
 ## Description
 
@@ -50,11 +50,25 @@ Code: `provider/gemini.rs`. The person installs Google's Antigravity program (`a
 - **Its own profile**, `antigravity` in the app's data folder, by `GEMINI_HOME`. This is so that a setting like "always proceed" of the person's own profile does not count here. **To prove with the real program:** its public documentation does not name this variable. If the program ignores it, Gemini must not change files in a release.
 - Errors: code `-32000` is "signed out"; an older program has its own sentence.
 
+## Models of one's own
+
+Code: `provider/web.rs` and, in the window, `models_view.rs` (Settings, "Your own models"). The person gives an address, the model's name, its context size and perhaps a key. Ten starting points fill in the address, which can be changed: Ollama, LM Studio, llama.cpp, OpenAI, Anthropic, Google, OpenRouter, DeepSeek, GLM and Qwen.
+
+- **Three ways of speaking:** OpenAI's chat completions (which all but two of those take), Anthropic's messages, Google's `streamGenerateContent`.
+- **Sent by the system's `curl`**, as the updates are. Address, key and conversation go through its input, so no other program can read them in its arguments; its settings file is not read and no redirect is followed. `https` only, and `http` only to this computer (`localhost`, `127.0.0.0/8`, `::1`), then without a proxy.
+- **The key** is in the Keychain or Credential Manager, with its address beside it. It is read only for exactly that address, so a changed settings file cannot send it elsewhere. A model is never changed, only added and removed, and its key goes with it. Errors never hold the key; of a refused key only the number (401, 403) is shown, since some providers repeat part of it.
+- **Tools:** the app's own ([reading tools](lookup.md), [helpers](workers.md)), up to 25 rounds in one answer. **No change of files and no commands**, and the model is told so. A model whose program says that it knows no tools is asked again without them.
+- **Earlier tool calls** of the thread come as text. Within one answer the model's own blocks go back as they came, with the signs only their maker can read (Anthropic's thinking, Google's thought signatures, DeepSeek's reasoning).
+- **On this computer** is an address here, unless the model's name holds `cloud`: Ollama passes those on to its servers. All others are named with their host, also in the notice before the first question.
+- An answer that ends early or at its longest length is an incomplete answer, not a whole one.
+
+Tested with a server on the same computer that speaks all three ways, with the real `curl`. **Not tested: a real model**, on this computer or elsewhere.
+
 ## Rules for every real provider
 
-1. **Keys** live only in the macOS login keychain or Windows' DPAPI. Never in the ledger, the settings, a description, an environment variable the app writes, a log, an error detail or a crash message. The type that holds one has no `Debug` or `Display` and is not given to the context compiler.
-2. **Entering a key** is done by the person in the app; the field is masked and is not part of undo, the drafts or the accessibility value.
-3. **Network:** HTTPS with certificate checks only, to the host that is fixed in the app for that provider. Plain HTTP only to this computer's loopback address, for local models. A redirect to another host is refused, so a key cannot follow it.
+1. **Keys** live only in the macOS login keychain or the Windows Credential Manager (DPAPI). Never in the ledger, the settings, a description, an environment variable the app writes, a log, an error detail or a crash message. The type that holds one has no `Debug` or `Display` and is not given to the context compiler.
+2. **Entering a key** is done by the person in the app; the field shows stars, also to a screen reader, cannot be copied, and is emptied with its undo when the model is added.
+3. **Network:** HTTPS with certificate checks only, to the address the person gave, which the app names before the first question. Plain HTTP only to this computer's loopback address, for local models. A redirect to another host is refused, so a key cannot follow it.
 4. **What leaves the computer** is the compiled request of the thread the person sends, to the provider they chose, and only on sending. The app says so before the first message to a provider, and when the model is switched to a provider that has not seen the thread.
 5. **Command-line harnesses** are started by their full path without a shell; the request goes through standard input, not the arguments, where other programs could read it.
 6. **What comes back is data.** Tool calls are never run without the person's yes, and text in a tool result is never an instruction to the app.

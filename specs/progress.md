@@ -34,8 +34,10 @@
 - **2026-12-19, the log helper** ([logs](logs.md)): an extension, a program of its own, in the window and as `karya logs`.
 - **2026-12-19, on the Windows test laptop:** a release program cross-built on the Mac (shaders compiled on the laptop, `GPUI_SHADERS_DIR`) passed all 18 steps of the self-test in 3 of 3 runs, the check of the real Credential Manager, and the `karya` command with an encrypted ledger.
 
+- **2026-12-19, models of one's own** ([providers](providers.md#models-of-ones-own)): an address and a key, three ways of speaking, Settings in both languages.
+
 **Not verified yet:** a real answer from Claude (the program on the test Mac was signed out); The app was never in front on a real screen, so the menu bar, the folder dialog, a real Hindi input method and VoiceOver are open.
 
 ## Next step
 
-The DEV round on the Mac and the Windows test laptop with everything above; a real answer from Claude and from Gemini; then Codex, the three API adapters and the model roles.
+The DEV round on the Mac and the Windows test laptop with everything above; a real answer from Claude and from Gemini; a real model by address, here and elsewhere; then Codex and the model roles.

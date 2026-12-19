@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ks_code_core::ledger::ModelRef;
+use ks_code_core::provider::Source;
 use ks_code_core::workers::Helpers;
 use ks_utility::atomic::write_atomic;
 use ks_utility::theme::ThemeMode;
@@ -34,6 +35,8 @@ struct File {
     no_helpers: bool,
     helpers_unasked: bool,
     logs: Extension,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    own: Vec<Source>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -50,6 +53,8 @@ pub struct Settings {
     pub helpers_unasked: bool,
     /// The log helper.
     pub logs: Extension,
+    /// Models that the person added.
+    pub own: Vec<Source>,
 }
 
 impl Settings {
@@ -68,6 +73,7 @@ impl Settings {
                 no_helpers: f.no_helpers,
                 helpers_unasked: f.helpers_unasked,
                 logs: f.logs,
+                own: f.own,
             },
             Err(_) => {
                 let _ = std::fs::rename(path, path.with_file_name("settings-unreadable.toml"));
@@ -87,6 +93,7 @@ impl Settings {
             no_helpers: self.no_helpers,
             helpers_unasked: self.helpers_unasked,
             logs: self.logs,
+            own: self.own.clone(),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         write_atomic(path, text.as_bytes())
@@ -144,6 +151,7 @@ mod tests {
             no_helpers: true,
             helpers_unasked: true,
             logs: Extension::Off,
+            own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);

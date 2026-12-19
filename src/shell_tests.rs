@@ -715,3 +715,65 @@ fn logs_are_added_listed_and_removed_in_the_window(cx: &mut TestAppContext) {
     close(shell, cx);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[gpui::test]
+fn a_model_of_ones_own_is_added_chosen_and_removed(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-own-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), Some(path.clone()));
+    let type_in = |cx: &mut VisualTestContext, field: fn(&OwnForm) -> &Entity<Field>, text: &str| {
+        shell.update(cx, |s, cx| field(&s.own).clone().update(cx, |f, cx| f.set(text, cx)));
+    };
+    let add = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| s.add_own(cx));
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| (s.own.said.clone().unwrap().to_string(), s.settings.own.len()))
+    };
+    assert!(add(cx).0.contains("model's name"));
+    type_in(cx, |o| &o.model, "some-model:7b");
+    type_in(cx, |o| &o.address, "http://192.168.1.5:11434/v1");
+    assert!(add(cx).0.contains("Without https"));
+    type_in(cx, |o| &o.address, "http://localhost:11434/v1");
+    type_in(cx, |o| &o.key, "two words");
+    assert!(add(cx).0.contains("not a key"));
+    // The test's own system keeps no key: then the model is not there either.
+    type_in(cx, |o| &o.key, "sk-4711");
+    let (said, count) = add(cx);
+    assert!(said.contains("could not be saved") && !said.contains("4711") && count == 0, "{said}");
+    type_in(cx, |o| &o.key, "");
+    assert_eq!(add(cx), ("some-model:7b can now be chosen below a message.".into(), 1));
+    let kept = Settings::load(&path);
+    assert!(kept.own.len() == 1 && kept.own[0].is_good() && kept.own[0].is_here() && !kept.own[0].key);
+    shell.update_in(cx, |s, window, cx| {
+        let at = s.choices(Popup::Model).iter().position(|(name, _)| name.starts_with("some-model:7b")).expect("it is in the list of models");
+        s.popup = Some((Popup::Model, at));
+        s.choose(window, cx);
+        assert_eq!(s.model().unwrap().provider, s.settings.own[0].id);
+        let id = s.settings.own[0].id.clone();
+        s.remove_own(&id, cx);
+        assert!(s.settings.own.is_empty() && s.model().unwrap().provider == "fake");
+    });
+    assert!(Settings::load(&path).own.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[gpui::test]
+fn a_key_is_shown_as_stars_and_not_copied(cx: &mut TestAppContext) {
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), None);
+    cx.simulate_keystrokes("secondary-,");
+    let field = shell.update_in(cx, |s, window, cx| {
+        let field = s.own.key.clone();
+        window.focus(&field.focus_handle(cx), cx);
+        field
+    });
+    cx.run_until_parked();
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    cx.simulate_input("sk-की 47");
+    assert_eq!(field.read_with(cx, |f, _| f.text().to_owned()), "sk-47", "only signs that keys have");
+    cx.simulate_keystrokes("secondary-a secondary-c secondary-x");
+    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "before");
+    use gpui::EntityInputHandler;
+    let told = cx.update(|window, cx| field.update(cx, |f, cx| f.text_for_range(0..3, &mut None, window, cx)));
+    assert!(told.is_none_or(|t| !t.contains('s')));
+}

@@ -13,3 +13,4 @@
 * **Helpers**: a model gives tasks to others, through the app's own tools in the program's stream ([helpers](workers.md)).
 * **Reading tools, notes, private threads** and the notice before anything leaves the computer ([lookup](lookup.md)).
 * **The log helper**, the first extension ([logs](logs.md)).
+* **Models of one's own**: OpenAI's, Anthropic's and Google's ways of speaking, to an address the person gives ([providers](providers.md#models-of-ones-own)).
