@@ -8,7 +8,7 @@ Karya Code, AI मॉडल के साथ अपने प्रोजेक�
 
 अपने सिस्टम की फ़ाइल [सबसे नई रिलीज़](https://github.com/kslabs-apps/karya-code/releases/latest) से लें।
 
-- **macOS:** `ks-code-v…-macos-arm64.dmg` खोलें और Karya Code को Applications में खींचें। ऐप Apple से साइन नहीं है: इसे एक बार खोलें, फिर **System Settings › Privacy & Security › Open Anyway** में अनुमति दें। इसके बाद macOS पूछता है कि ऐप Keychain में रखी अपनी एक चाबी (key) इस्तेमाल कर सकता है या नहीं।
+- **macOS:** `ks-code-v…-macos-arm64.dmg` खोलें और Karya Code को Applications में खींचें। ऐप Apple से साइन नहीं है: इसे एक बार खोलें, फिर **System Settings › Privacy & Security › Open Anyway** में इजाज़त दें। इसके बाद macOS पूछता है कि ऐप Keychain में रखी अपनी एक चाबी (key) इस्तेमाल कर सकता है या नहीं।
 - **Windows:** `ks-code-v…-windows-x64.msi` खोलें। यह सिर्फ़ आपके यूज़र के लिए इंस्टॉल होता है, एडमिन अधिकार की ज़रूरत नहीं है। इंस्टॉलर साइन नहीं है: SmartScreen पूछे तो **More info › Run anyway** चुनें।
 
 ## क्या काम करता है
