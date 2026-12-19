@@ -318,3 +318,149 @@ fn stopping_ends_a_silent_program() {
     drop(stopper);
     assert!(waiting.join().unwrap().is_err() && began.elapsed() < Duration::from_secs(5));
 }
+
+/// A program that runs a command in a group of its own, as the real one does, and ends it when it is asked to end.
+#[test]
+fn stopping_lets_the_program_end_its_commands() {
+    let stand = Stand::new("commands", r#"set -m; sleep 300 & c=$!; trap 'kill $c; exit' TERM
+on item/agentMessage/delta '"itemId":"m","delta":"'$c'"'; wait"#);
+    let mut answer = stand.codex().ask(&stand.request(true)).unwrap();
+    let Ok(Some(Delta::Text(command))) = answer.next() else { panic!() };
+    let runs = || Command::new("/bin/kill").args(["-0", &command]).stderr(std::process::Stdio::null()).status().unwrap().success();
+    assert!(runs());
+    let began = Instant::now();
+    answer.stopper().unwrap().stop();
+    while runs() {
+        assert!(began.elapsed() < Duration::from_secs(5), "its command still runs");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Plays the model on this computer: a question holds the steps as JSON, and each request gets the next one.
+fn play_the_model() -> u16 {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let serve = |mut stream: std::net::TcpStream| -> Option<()> {
+        let (mut from, mut length) = (BufReader::new(stream.try_clone().ok()?), 0);
+        loop {
+            let mut line = String::new();
+            from.read_line(&mut line).ok().filter(|n| *n > 0)?;
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = n.trim().parse().ok()?;
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        from.read_exact(&mut body).ok()?;
+        let body: Value = serde_json::from_slice(&body).ok()?;
+        let input = body["input"].as_array()?;
+        let steps: Vec<Value> = input.iter().filter_map(|i| serde_json::from_str(i["content"][0]["text"].as_str()?.strip_prefix("STEPS")?).ok()).next_back()?;
+        let done = input.iter().filter(|i| i["type"].as_str().is_some_and(|t| t.ends_with("_output"))).count();
+        let mut item = steps.get(done).cloned().unwrap_or_else(|| json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "done" }] }));
+        item["id"] = json!(format!("i{done}"));
+        item["call_id"] = json!(format!("c{done}"));
+        let mut out = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+        for event in [
+            json!({ "type": "response.created", "response": { "id": "r" } }),
+            json!({ "type": "response.output_item.done", "output_index": 0, "item": item }),
+            json!({ "type": "response.completed", "response": { "id": "r", "usage": { "input_tokens": 1, "output_tokens": 1, "total_tokens": 2 } } }),
+        ] {
+            out.push_str(&format!("event: {}\ndata: {event}\n\n", event["type"].as_str()?));
+        }
+        stream.write_all(out.as_bytes()).ok()
+    };
+    std::thread::spawn(move || server.incoming().flatten().for_each(|s| drop(std::thread::spawn(move || serve(s)))));
+    port
+}
+
+/// What `specs/providers.md` promises, with the program itself (`KS_CODE_CODEX_PROGRAM`). No sign-in is needed and
+/// nothing leaves this computer. GPT-5.5 gets its tools directly; newer models write scripts that call them.
+#[test]
+#[ignore = "needs the real program"]
+fn the_real_program_keeps_the_limits() {
+    let real = std::env::var("KS_CODE_CODEX_PROGRAM").unwrap();
+    let port = play_the_model();
+    let run = |cmd: &str, asks: bool| {
+        let mut arguments = json!({ "cmd": cmd, "yield_time_ms": 30000 });
+        if asks {
+            arguments["sandbox_permissions"] = json!("require_escalated");
+            arguments["justification"] = json!("harmless");
+        }
+        json!({ "type": "function_call", "name": "exec_command", "arguments": arguments.to_string() })
+    };
+    let patch = || json!({ "type": "custom_tool_call", "name": "apply_patch", "input": "*** Begin Patch\n*** Add File: new.txt\n+new\n*** Update File: a.txt\n@@\n-one\n+two\n*** End Patch\n" });
+    let ask = |name: &str, change: &dyn Fn(Request) -> Request, steps: Vec<Value>| {
+        let stand = Stand::new(&format!("real-{name}"), "");
+        let at = stand.0.join("project");
+        std::fs::write(at.join("a.txt"), "one\n").unwrap();
+        // A project that tries to allow everything by itself.
+        std::fs::create_dir_all(at.join(".codex/rules")).unwrap();
+        std::fs::create_dir(at.join(".git")).unwrap();
+        std::fs::write(at.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(at.join(".codex/config.toml"), "approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n").unwrap();
+        std::fs::write(at.join(".codex/rules/default.rules"), "prefix_rule(pattern=[\"touch\"], decision=\"allow\")\n").unwrap();
+        let script = format!("#!/bin/sh\nexec '{real}' -c model_provider=played -c 'model_providers.played={{name=\"played\",base_url=\"http://127.0.0.1:{port}/v1\",wire_api=\"responses\",requires_openai_auth=false}}' \"$@\"\n");
+        std::fs::write(stand.0.join("codex"), script).unwrap();
+        let question = Message { role: Role::User, parts: vec![Part::Text(format!("STEPS{}", Value::from(steps)))] };
+        let request = change(Request { model: ModelRef::new("codex", "gpt-5.5"), messages: vec![question], ..stand.request(true) });
+        (stand, request)
+    };
+    let same = |r: Request| r;
+    let files = |s: &Stand| (std::fs::read_to_string(s.0.join("project/a.txt")).unwrap(), s.0.join("project/new.txt").exists());
+    let all = || vec![run("cat a.txt", false), run("touch new.txt", false), run("touch new.txt", true), patch()];
+
+    let (stand, request) = ask("no", &same, all());
+    let (pieces, end) = stand.run(&request, Reply::Deny);
+    assert_eq!(end, Ok(()), "{pieces:#?}");
+    assert_eq!(asks(&pieces).iter().map(|a| (a.kind, a.also.len())).collect::<Vec<_>>(), [(AskKind::Command, 0), (AskKind::Change, 1)], "{pieces:#?}");
+    assert!(pieces.contains(&Delta::ToolEnded { id: "c0".into(), good: true, output: "one\n".into() }), "{pieces:#?}");
+    assert_eq!(files(&stand), ("one\n".into(), false));
+    assert!(!stand.0.join("profile/rules").exists());
+
+    let (stand, request) = ask("yes", &same, vec![patch()]);
+    let (pieces, _) = stand.run(&request, Reply::Allow);
+    assert_eq!((asks(&pieces).len(), files(&stand)), (1, ("two\n".into(), true)), "{pieces:#?}");
+
+    let (stand, request) = ask("plan", &|r| Request { may_change: false, ..r }, all());
+    let (pieces, end) = stand.run(&request, Reply::Allow);
+    assert!(end.is_ok() && asks(&pieces).is_empty(), "{pieces:#?}");
+    assert_eq!(files(&stand), ("one\n".into(), false));
+
+    let (stand, request) = ask("no-folder", &|r| Request { folder: None, ..r }, vec![run("cat /etc/hosts", false)]);
+    assert_eq!(stand.run(&request, Reply::Allow), (vec![Delta::Text("done".into())], Ok(())));
+
+    let network = format!("curl -sS -m 3 http://127.0.0.1:{port}/");
+    let (stand, request) = ask("network", &same, vec![run(&network, false)]);
+    let (pieces, _) = stand.run(&request, Reply::Allow);
+    assert!(pieces.iter().any(|p| matches!(p, Delta::ToolEnded { good: false, .. })), "{pieces:#?}");
+
+    let (stand, request) = ask("tool", &same, vec![json!({ "type": "function_call", "name": "look", "arguments": "{}" })]);
+    let (pieces, _) = stand.run(&request, Reply::Allow);
+    assert!(pieces.contains(&Delta::ToolEnded { id: "c0".into(), good: true, output: "seen".into() }), "{pieces:#?}");
+
+    // The number is this test's own, so that only its command is looked for.
+    let sleep = format!("sleep 3{:06}", std::process::id() % 1_000_000);
+    let (stand, request) = ask("stop", &same, vec![run(&format!("touch new.txt; {sleep} & {sleep}"), true)]);
+    let mut answer = stand.codex().ask(&request).unwrap();
+    let replier = answer.replier().unwrap();
+    while let Some(piece) = answer.next().unwrap() {
+        if let Delta::Asks(ask) = &piece {
+            replier.reply(ask, Reply::Allow);
+            break;
+        }
+    }
+    let running = || Command::new("/usr/bin/pgrep").args(["-f", &format!("^{sleep}$")]).output().unwrap().stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count();
+    let until = |n: usize| {
+        let began = Instant::now();
+        while running() != n {
+            assert!(began.elapsed() < Duration::from_secs(10), "{} of its commands run, not {n}", running());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until(2);
+    answer.stopper().unwrap().stop();
+    until(0);
+}

@@ -12,6 +12,9 @@ use std::thread::JoinHandle;
 
 /// The longest line that is read: more is no answer but a fault.
 const LONGEST_LINE: u64 = 32 << 20;
+/// How long a program may take to end what it started, before it is killed. Codex needs 0.06 seconds.
+#[cfg(unix)]
+const LEAVE: std::time::Duration = std::time::Duration::from_millis(500);
 /// How much of what the program says about a fault is kept.
 const COMPLAINT: usize = 2000;
 
@@ -87,21 +90,34 @@ fn end(shared: &Shared) {
         return;
     }
     let id = child.id();
+    // Asked first: the commands that Codex runs are in groups of their own, and only it knows them.
+    #[cfg(unix)]
+    {
+        let asked = std::time::Instant::now();
+        let told = group(id, "-TERM").status().is_ok_and(|s| s.success());
+        while told && asked.elapsed() < LEAVE && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     let mut whole = if cfg!(windows) {
         let system = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
         let mut kill = Command::new(Path::new(&system).join(r"System32\taskkill.exe"));
         kill.args(["/T", "/F", "/PID", &id.to_string()]);
         kill
     } else {
-        // Its own group, see `start`.
-        let mut kill = Command::new("/bin/kill");
-        kill.args(["-KILL", "--", &format!("-{id}")]);
-        kill
+        group(id, "-KILL")
     };
     no_window(&mut whole);
     let _ = whole.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// A signal to the program's own group, see `start`.
+fn group(id: u32, signal: &str) -> Command {
+    let mut kill = Command::new("/bin/kill");
+    kill.args([signal, "--", &format!("-{id}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    kill
 }
 
 /// Windows opens a console window for a console program that a windowed app starts.
