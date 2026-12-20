@@ -2810,6 +2810,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ks-code-computer"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ks-code-core"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,15 @@
+[package]
+name = "ks-code-computer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "karya-computer: an optional MCP server that sees and operates the apps a person granted"
+
+[[bin]]
+name = "karya-computer"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

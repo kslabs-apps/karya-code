@@ -1,0 +1,160 @@
+//! A made-up desktop. It does what it is told and writes down what that was.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::desktop::{App, Desktop, Element, Fault, Hit, Key, Need, Role, Tree, Value, Window};
+use crate::picture::{Picture, Rect};
+use crate::server::Stop;
+
+#[derive(Default)]
+pub struct Screen {
+    pub windows: Vec<Window>,
+    /// The elements of each window.
+    pub elements: Vec<(u64, Vec<Element>)>,
+    /// What lies over everything, if anything does.
+    pub over: Option<Hit>,
+    pub focus: Option<Hit>,
+    /// The keyboard goes there after so many pieces of typing.
+    pub focus_taken: Option<(usize, Hit)>,
+    pub stop_after: Option<(usize, Stop)>,
+    pub missing: Option<Need>,
+    pub no_panel: bool,
+    pub done: Vec<String>,
+    pub typed: usize,
+    pub png: Option<Picture>,
+}
+
+#[derive(Clone, Default)]
+pub struct Fake(pub Rc<RefCell<Screen>>);
+
+pub fn app(id: &str, name: &str) -> App {
+    App { id: id.into(), name: name.into(), elevated: false }
+}
+
+pub fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect { x, y, width, height }
+}
+
+pub fn element(handle: u64, role: Role, label: &str, place: Rect) -> Element {
+    Element { handle, depth: 1, role, label: label.into(), value: Value::None, enabled: true, pressable: false, place }
+}
+
+impl Fake {
+    /// A notes app with a title, a text, a password, two buttons; a terminal; an app that nobody granted.
+    pub fn desk() -> Fake {
+        let notes = Window { id: 3, title: "Shopping".into(), app: app("com.example.notes", "Notes"), place: rect(100.0, 50.0, 400.0, 300.0) };
+        let other = |id, name: &str, bundle: &str| Window { id, title: "private title".into(), app: app(bundle, name), place: rect(0.0, 0.0, 50.0, 50.0) };
+        let elements = vec![
+            Element { value: Value::Text("Milk".into()), ..element(11, Role::Field, "Title", rect(110.0, 60.0, 100.0, 20.0)) },
+            element(12, Role::Area, "Text", rect(110.0, 90.0, 300.0, 100.0)),
+            Element { value: Value::Secret, ..element(13, Role::Field, "Lock", rect(110.0, 200.0, 100.0, 20.0)) },
+            Element { pressable: true, ..element(14, Role::Button, "Save", rect(110.0, 230.0, 60.0, 20.0)) },
+            element(15, Role::Button, "Share", rect(200.0, 230.0, 60.0, 20.0)),
+        ];
+        let windows = vec![notes, other(4, "Terminal", "com.apple.Terminal"), other(5, "Mail", "com.example.mail")];
+        Fake(Rc::new(RefCell::new(Screen { windows, elements: vec![(3, elements)], ..Screen::default() })))
+    }
+
+    pub fn change(&self, handle: u64, how: impl FnOnce(&mut Element)) {
+        let mut screen = self.0.borrow_mut();
+        how(screen.elements.iter_mut().flat_map(|(_, all)| all).find(|e| e.handle == handle).unwrap());
+    }
+
+    pub fn done(&self) -> Vec<String> {
+        self.0.borrow().done.clone()
+    }
+
+    fn did(&self, what: String) -> Result<(), Fault> {
+        self.0.borrow_mut().done.push(what);
+        Ok(())
+    }
+}
+
+impl Desktop for Fake {
+    fn ready(&mut self, need: Need) -> Result<(), Fault> {
+        if self.0.borrow().missing == Some(need) { Err(Fault::NotPermitted(need)) } else { Ok(()) }
+    }
+
+    fn windows(&mut self) -> Result<Vec<Window>, Fault> {
+        Ok(self.0.borrow().windows.clone())
+    }
+
+    fn tree(&mut self, window: u64, most: usize) -> Result<Tree, Fault> {
+        let screen = self.0.borrow();
+        let (_, all) = screen.elements.iter().find(|(id, _)| *id == window).ok_or(Fault::Gone)?;
+        Ok(Tree { elements: all.iter().take(most).cloned().collect(), whole: all.len() <= most })
+    }
+
+    fn again(&mut self, handle: u64) -> Result<Element, Fault> {
+        self.0.borrow().elements.iter().flat_map(|(_, all)| all).find(|e| e.handle == handle).cloned().ok_or(Fault::Gone)
+    }
+
+    fn at(&mut self, x: f64, y: f64) -> Result<Hit, Fault> {
+        let screen = self.0.borrow();
+        if let Some(over) = &screen.over {
+            return Ok(over.clone());
+        }
+        let window = screen.windows.iter().find(|w| w.place.holds(x, y)).ok_or(Fault::Gone)?;
+        let mut all = screen.elements.iter().filter(|(id, _)| *id == window.id).flat_map(|(_, all)| all);
+        Ok(Hit { window: window.id, app: window.app.clone(), element: all.rfind(|e| e.place.holds(x, y)).cloned() })
+    }
+
+    fn focused(&mut self) -> Result<Hit, Fault> {
+        self.0.borrow().focus.clone().ok_or(Fault::Gone)
+    }
+
+    fn picture(&mut self, window: u64) -> Result<Picture, Fault> {
+        let place = self.0.borrow().windows.iter().find(|w| w.id == window).ok_or(Fault::Gone)?.place;
+        let (width, height) = (place.width as usize * 2, place.height as usize * 2);
+        Ok(Picture { place, width, height, rgba: vec![255; width * height * 4] })
+    }
+
+    fn png(&mut self, picture: &Picture) -> Result<Vec<u8>, Fault> {
+        self.0.borrow_mut().png = Some(picture.clone());
+        Ok(b"png".into())
+    }
+
+    fn show_stop(&mut self, _: &App) -> Result<(), Fault> {
+        if self.0.borrow().no_panel { Err(Fault::Absent) } else { Ok(()) }
+    }
+
+    fn press(&mut self, handle: u64) -> Result<(), Fault> {
+        self.did(format!("press {handle}"))
+    }
+
+    fn click(&mut self, x: f64, y: f64) -> Result<(), Fault> {
+        self.did(format!("click {x} {y}"))
+    }
+
+    fn focus(&mut self, handle: u64) -> Result<(), Fault> {
+        let element = self.again(handle)?;
+        let mut screen = self.0.borrow_mut();
+        let id = screen.elements.iter().find(|(_, all)| all.iter().any(|e| e.handle == handle)).ok_or(Fault::Gone)?.0;
+        let app = screen.windows.iter().find(|w| w.id == id).ok_or(Fault::Gone)?.app.clone();
+        screen.focus = Some(Hit { window: id, app, element: Some(element) });
+        Ok(())
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), Fault> {
+        let mut screen = self.0.borrow_mut();
+        screen.done.push(format!("type {text}"));
+        screen.typed += 1;
+        let typed = screen.typed;
+        if let Some((_, stop)) = screen.stop_after.as_ref().filter(|(n, _)| *n == typed) {
+            stop.now();
+        }
+        if let Some((_, hit)) = screen.focus_taken.clone().filter(|(n, _)| *n == typed) {
+            screen.focus = Some(hit);
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, key: Key) -> Result<(), Fault> {
+        self.did(format!("key {key:?}"))
+    }
+
+    fn scroll(&mut self, x: f64, y: f64, lines: i32) -> Result<(), Fault> {
+        self.did(format!("scroll {x} {y} {lines}"))
+    }
+}

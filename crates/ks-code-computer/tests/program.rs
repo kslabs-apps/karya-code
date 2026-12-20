@@ -1,0 +1,38 @@
+//! The program as Karya Code starts it. No system stands behind it yet, so it answers and touches nothing.
+
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+fn ask(args: &[&str], said: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_karya-computer")).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // It may have ended already, over its arguments.
+    let _ = child.stdin.take().unwrap().write_all(said.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn it_answers_line_by_line_and_ends_with_its_input() {
+    let said = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#, "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_windows","arguments":{}}}"#, "\n",
+    );
+    let out = ask(&["--target-app", "com.example.notes"], said);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(out.status.success() && out.stderr.is_empty() && lines.len() == 3, "{text}");
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(lines[2]["result"]["isError"], true);
+    assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("on this system yet"));
+}
+
+#[test]
+fn arguments_that_are_wrong_start_nothing_and_are_not_repeated() {
+    for args in [&["--target-app", "*"][..], &["--target-app"], &["--allow-actions"], &["--password=hunter2"]] {
+        let out = ask(args, "");
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.code() == Some(2) && out.stdout.is_empty() && !said.contains("hunter2"), "{args:?}: {said}");
+    }
+}
