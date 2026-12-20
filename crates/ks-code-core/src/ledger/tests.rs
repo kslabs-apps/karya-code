@@ -487,6 +487,18 @@ fn an_owner_that_was_taken_over_from_can_write_nothing_more() {
 }
 
 /// The window and the command take turns without a word, but never into the middle of an answer.
+/// A program that another test starts at this moment holds a copy of a lock that was just given back, until it runs:
+/// 0.15 ms were seen. So what was in use is tried again for a second.
+fn soon<T>(mut what: impl FnMut() -> Result<T>) -> T {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        match what() {
+            Err(LedgerError::InUse) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(1)),
+            done => return done.unwrap(),
+        }
+    }
+}
+
 #[test]
 fn whoever_writes_takes_over_unless_an_answer_is_running() {
     let dir = Folder::new("idle");
@@ -510,12 +522,7 @@ fn whoever_writes_takes_over_unless_an_answer_is_running() {
     // An answer that a crash cut off holds nobody up.
     window.begin_turn(&thread, "last", &a(), Mode::Quick).unwrap();
     drop(window);
-    // A program that another test starts at this moment holds a copy of the lock until it runs: 0.15 ms were seen.
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while !command.take_over_if_idle().unwrap() {
-        assert!(std::time::Instant::now() < end, "the lock stays held");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    soon(|| if command.take_over_if_idle()? { Ok(()) } else { Err(LedgerError::InUse) });
     assert_eq!(command.recovered(), 1);
     assert!(!command.busy_elsewhere().unwrap());
 }
@@ -934,8 +941,8 @@ fn a_killed_move_loses_nothing() {
             let count: i64 = there.count();
             assert_eq!(count, 400 + version_1_events(), "round {round}");
             drop(there);
-            if Locked::open(&dir.0).unwrap().key_id().is_none() {
-                assert_eq!(dir.open().unwrap().projects().unwrap().len(), 401, "round {round}");
+            if soon(|| Locked::open(&dir.0)).key_id().is_none() {
+                assert_eq!(soon(|| dir.open()).projects().unwrap().len(), 401, "round {round}");
                 assert!(!dir.plain().exists());
             }
         } else {

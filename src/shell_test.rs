@@ -1414,18 +1414,25 @@ fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
     tell(json!({ "type": "state", "sites": [site], "tabs": [{ "id": 7, "site": site, "title": "A page" }], "stopped": false }));
     let reached = Arc::new(Mutex::new(Vec::<String>::new()));
     let heard = reached.clone();
+    let (welcome, welcomed) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut length = [0; 4];
         while from.read_exact(&mut length).is_ok() {
             let mut body = vec![0; u32::from_ne_bytes(length) as usize];
             from.read_exact(&mut body).unwrap();
             let said: Value = serde_json::from_slice(&body).unwrap();
+            if said["type"] == "welcome" {
+                let _ = welcome.send(());
+            }
             if said["type"] == "call" {
                 heard.lock().unwrap().push(said["call"]["tool"].as_str().unwrap().into());
                 tell(json!({ "type": "done", "id": said["id"], "result": { "text": "PAGE-WORDS", "cut": false, "away": false } }));
             }
         }
     });
+
+    // The system looks at a new program before it runs it, which can take longer than the first questions here.
+    welcomed.recv_timeout(Duration::from_secs(30)).unwrap();
 
     // The model: all tools in one answer, then an end. Twice.
     let tools = [
