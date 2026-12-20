@@ -2,3 +2,5 @@
 //! listens or connects, pairs, knows the other computer by its key, and carries messages between the two
 //! apps. It never has the ledger's key.
 #![forbid(unsafe_code)]
+
+pub mod jpake;
