@@ -29,7 +29,7 @@ Code: `src/cli.rs` (the command), `src/handoff.rs` (links, showing a thread, ope
 
 Whoever writes becomes the owner, without a word, when no answer is running (`take_over_if_idle`, [ledger](ledger.md#several-apps)). So one can go back and forth between the two.
 
-- While the command answers, the window shows what it writes, looks once a second, and has **Stop it and continue here**. A question typed there stays in the composer.
+- While the command answers, the window shows what it writes, looks once a second while it is in front (every fifth second when it is behind another window and no answer arrives, and at once when it comes forward), reads nothing while the ledger, its `-wal` and `show.txt` are as they were, and has **Stop it and continue here**. A question typed there stays in the composer.
 - While the window answers, the command says so and writes nothing.
 - **Open in terminal** on a thread opens the system's terminal with `karya --resume <id>` in the project's folder. On macOS this is a file `open.command` in the app's folder, so the app needs no permission to control Terminal. On Windows the system opens the terminal chosen there. Agni Forge can be offered first once it can be asked to run a command.
 - `/open` shows the thread in the window.
@@ -38,7 +38,7 @@ Whoever writes becomes the owner, without a word, when no answer is running (`ta
 
 `karya://thread/<id>` (DEV: `karya-dev://`) opens the app with that thread. Only 32 hexadecimal digits are taken as an id, and a link can do nothing but show a thread that is there.
 
-There is one window at a time (`window.lock`). A second start, which is how Windows opens a link, writes the wish into `show.txt` and ends; the open window reads it within a second and comes to the front.
+There is one window at a time (`window.lock`). A second start, which is how Windows opens a link, writes the wish into `show.txt` and ends; the open window reads it within a second (within five when it is behind another window) and comes to the front.
 
 ## How it gets on the PATH
 

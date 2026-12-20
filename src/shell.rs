@@ -76,6 +76,8 @@ pub fn system_is_dark(window: &Window) -> bool {
 
 /// How often the window looks whether the `karya` command wrote something or asks for it.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// A window that is not in front, with no answer arriving, looks only every this many times.
+const LOOK_RARELY: u32 = 5;
 
 /// A list that opens under a button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +191,10 @@ pub struct Shell {
     focus: FocusHandle,
     error: Option<SharedString>,
     ended: bool,
+    /// What the files of the ledger and of the hand-over looked like at the last look.
+    watch: Option<handoff::Watch>,
+    /// The looks left out since the last one.
+    skipped: u32,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -283,8 +289,18 @@ impl Shell {
             focus: cx.focus_handle(),
             error: None,
             ended: false,
+            watch: None,
+            skipped: 0,
             _subscriptions: subscriptions,
         };
+        shell.watch = shell.settings_path.as_deref().and_then(Path::parent).map(|data| handoff::Watch::new(data, ks_code_core::ledger::FILE));
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.skipped = 0;
+                this.look_around(window, cx);
+            }
+        });
+        shell._subscriptions.push(activation);
         shell.apply_look(window, cx);
         shell.reload_sidebar();
         if let Some(thread) = shell.settings.thread.clone() {
@@ -298,7 +314,7 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(LOOK_EVERY).await;
-                if this.update_in(cx, |this, window, cx| this.look_around(window, cx)).is_err() {
+                if this.update_in(cx, |this, window, cx| this.look_now_or_later(window, cx)).is_err() {
                     return;
                 }
             }
@@ -380,17 +396,29 @@ impl Shell {
         self.reload_thread();
     }
 
-    /// The look that the window takes every second: cheap when nothing happened.
+    /// Every second while the window is in front or an answer arrives, else every fifth.
+    fn look_now_or_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
+            self.skipped = 0;
+            self.look_around(window, cx);
+        } else {
+            self.skipped += 1;
+        }
+    }
+
+    /// The look of the window: nothing is read while the files of the ledger and the hand-over are as they were.
+    /// Another app that has the ledger is looked at in any case.
     fn look_around(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = self.watch.as_mut().is_none_or(handoff::Watch::changed);
+        if !changed && self.ledger.is_owner() {
+            return self.look_at_helpers(cx);
+        }
         let news = self.ledger.refresh();
         if self.ok(news) == Some(true) {
             self.read_along();
             cx.notify();
         }
-        // Helpers come to an end without a word to the window.
-        if self.open_turn().is_some_and(|t| !t.helpers().is_empty()) {
-            cx.notify();
-        }
+        self.look_at_helpers(cx);
         let asked = self.settings_path.as_deref().and_then(Path::parent).and_then(handoff::asked_to_show);
         if let Some(thread) = asked {
             if let Some(id) = thread.filter(|id| self.ledger.thread(id).is_ok_and(|t| t.is_some())) {
@@ -399,6 +427,13 @@ impl Shell {
             }
             window.activate_window();
             cx.activate(true);
+        }
+    }
+
+    /// Helpers come to an end without a word to the window.
+    fn look_at_helpers(&self, cx: &mut Context<Self>) {
+        if self.open_turn().is_some_and(|t| !t.helpers().is_empty()) {
+            cx.notify();
         }
     }
 

@@ -790,7 +790,7 @@ fn the_window_reads_along_with_the_command(cx: &mut TestAppContext) {
     say(cx, "Hello");
     let thread = shell.read_with(cx, |s, _| s.open.as_ref().unwrap().id.clone());
     let look = |cx: &mut VisualTestContext| {
-        cx.executor().advance_clock(LOOK_EVERY);
+        cx.executor().advance_clock(LOOK_EVERY * LOOK_RARELY);
         cx.run_until_parked();
     };
     let wide = ModelRef::new("fake", "wide");
@@ -815,6 +815,37 @@ fn the_window_reads_along_with_the_command(cx: &mut TestAppContext) {
     look(cx);
     assert_eq!(shell.read_with(cx, |s, _| s.open.as_ref().unwrap().id.clone()), thread);
     drop(command);
+    close(shell, cx);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A window that is not in front looks rarely, and every second when it is in front.
+#[gpui::test]
+fn a_window_not_in_front_looks_rarely_and_every_second_in_front(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-rarely-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let (shell, cx) = open_with(cx, Ledger::open(&dir, &key).unwrap(), fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| s.add_folder("/work/demo".into(), window, cx));
+    say(cx, "Hello");
+    let thread = shell.read_with(cx, |s, _| s.open.as_ref().unwrap().id.clone());
+    cx.update(|window, _| assert!(!window.is_window_active()));
+    handoff::ask_to_show(&dir, Some(&thread)).unwrap();
+    let waiting = || dir.join("show.txt").exists();
+    for _ in 0..LOOK_RARELY - 1 {
+        cx.executor().advance_clock(LOOK_EVERY);
+        cx.run_until_parked();
+        assert!(waiting(), "not yet");
+    }
+    cx.executor().advance_clock(LOOK_EVERY);
+    cx.run_until_parked();
+    assert!(!waiting());
+    // In front: the next second is enough.
+    handoff::ask_to_show(&dir, Some(&thread)).unwrap();
+    cx.update(|window, _| window.activate_window());
+    cx.executor().advance_clock(LOOK_EVERY);
+    cx.run_until_parked();
+    assert!(!waiting());
     close(shell, cx);
     std::fs::remove_dir_all(&dir).unwrap();
 }

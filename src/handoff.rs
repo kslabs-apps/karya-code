@@ -2,7 +2,8 @@
 //! file by which a second start asks the window that is open to show one.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use ks_code_core::ledger::ThreadId;
 
@@ -35,6 +36,35 @@ pub fn asked_to_show(folder: &Path) -> Option<Option<ThreadId>> {
     let text = std::fs::read_to_string(&file).ok()?;
     std::fs::remove_file(&file).ok()?;
     Some(thread_of(text.trim()))
+}
+
+/// Time and length of what the window looks at before it reads anything: the ledger, its log of writes, and
+/// the file of the hand-over. A file that is not there is `None`.
+pub struct Watch {
+    files: [PathBuf; 3],
+    last: [Option<(SystemTime, u64)>; 3],
+}
+
+impl Watch {
+    pub fn new(folder: &Path, ledger: &str) -> Watch {
+        let files = [folder.join(ledger), folder.join(format!("{ledger}-wal")), folder.join(FILE)];
+        Watch { files, last: [None; 3] }.started()
+    }
+
+    fn started(mut self) -> Watch {
+        self.last = self.stamps();
+        self
+    }
+
+    fn stamps(&self) -> [Option<(SystemTime, u64)>; 3] {
+        self.files.each_ref().map(|f| std::fs::metadata(f).ok().map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len())))
+    }
+
+    /// Whether any of them is not as at the last call.
+    pub fn changed(&mut self) -> bool {
+        let now = self.stamps();
+        std::mem::replace(&mut self.last, now) != now
+    }
 }
 
 /// Opens the system's own terminal with the command in this thread.
@@ -103,6 +133,23 @@ mod tests {
         let out = std::process::Command::new("/bin/zsh").args(["-c", &text]).output().unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "--resume 0123456789abcdef0123456789abcdef\n");
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_watch_sees_only_what_changed() {
+        let folder = std::env::temp_dir().join(format!("ks-code-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut watch = Watch::new(&folder, "db");
+        assert!(!watch.changed() && !watch.changed());
+        std::fs::write(folder.join("db-wal"), "a").unwrap();
+        assert!(watch.changed() && !watch.changed());
+        std::fs::write(folder.join("db-wal"), "ab").unwrap();
+        assert!(watch.changed() && !watch.changed());
+        ask_to_show(&folder, None).unwrap();
+        assert!(watch.changed());
+        assert_eq!(asked_to_show(&folder), Some(None));
+        assert!(watch.changed() && !watch.changed());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
