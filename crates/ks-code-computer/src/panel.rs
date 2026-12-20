@@ -36,10 +36,19 @@ impl Language {
         }
     }
 
-    pub fn using(self, app: &str) -> String {
+    pub fn using(self, app: &str, hears_esc: bool) -> String {
         match self {
+            _ if !hears_esc => self.using_only(app),
             Language::English => format!("Karya is using {app}. Esc twice stops it."),
             Language::Hindi => format!("Karya {app} चला रहा है। रोकने के लिए Esc दो बार दबाएँ।"),
+        }
+    }
+
+    /// Where the system does not tell this program of keys, nothing is promised.
+    fn using_only(self, app: &str) -> String {
+        match self {
+            Language::English => format!("Karya is using {app}. Press Stop to stop it."),
+            Language::Hindi => format!("Karya {app} चला रहा है। रोकने के लिए \"रोकें\" दबाएँ।"),
         }
     }
 

@@ -96,7 +96,7 @@ impl Panel {
         let (window, label) = (HWND(self.window as *mut _), HWND(self.label as *mut _));
         // SAFETY: windows of this program, whose thread answers.
         unsafe {
-            let _ = SetWindowTextW(label, &HSTRING::from(self.language.using(app)));
+            let _ = SetWindowTextW(label, &HSTRING::from(self.language.using(app, true)));
             let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             let _ = UpdateWindow(window);
         }

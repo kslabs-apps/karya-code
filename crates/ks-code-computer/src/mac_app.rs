@@ -18,13 +18,14 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::journal::Journal;
-use crate::mac::{Mac, elevated, trusted};
+use crate::mac::{Mac, elevated, trusted, trusted_with};
+use crate::mac_peer::same_program;
 use crate::mac_panel;
 use crate::policy::Policy;
 use crate::server::{Server, Stop};
 
 const SESSION: &str = "--session";
-/// Asks only whether the system permits it. For the page in Settings.
+/// Asks only whether the system permits it, and for which of the apps that follow. For the page in Settings.
 const PERMISSION: &str = "--permission";
 /// Passed on when the input ended as it should. Without it the one who started this is gone, and everything stops.
 const END: &[u8] = b"{\"end\":true}\n";
@@ -38,23 +39,27 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         let place = args.get(1).ok_or("--session needs a place")?;
         return session(UnixStream::connect(place).map_err(|e| e.to_string())?, &args[2..]);
     }
-    let only_asks = args == [PERMISSION];
+    let only_asks = args.first().is_some_and(|a| a == PERMISSION);
     // What is wrong with the arguments is said here, where somebody reads it.
-    let policy = if only_asks { Policy::default() } else { Policy::of(args.iter().cloned())? };
+    let policy = Policy::of(args.iter().skip(usize::from(only_asks)).cloned())?;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     if let Some(app) = app_around(&me) {
         return pass_on(&app, &args).map_err(|e| format!("Karya Computer did not start: {e}"));
     }
     if only_asks {
-        return writeln!(io::stdout(), "{}", permission()).map_err(|e| e.to_string());
+        return writeln!(io::stdout(), "{}", permission(&args)).map_err(|e| e.to_string());
     }
     let desktop = Mac::new(None).ok_or("the system gave no accessibility")?;
     let journal = Journal::of(&policy)?;
     Server::new(desktop, policy, journal, Stop::default()).serve(io::stdin().lock(), io::stdout().lock()).map_err(|e| e.to_string())
 }
 
-fn permission() -> String {
-    json!({ "permission": trusted() }).to_string()
+/// An app with `null` is of a system where the permission is for all. `false` may also mean that the system asks first.
+fn permission(args: &[String]) -> String {
+    // As it was given: to the system a capital letter is another letter.
+    let ids = args.windows(2).filter(|w| w[0] == "--target-app").map(|w| &w[1]);
+    let apps: serde_json::Map<_, _> = ids.map(|id| (id.clone(), json!(trusted_with(id)))).collect();
+    json!({ "permission": trusted(), "apps": apps }).to_string()
 }
 
 fn app_around(program: &Path) -> Option<PathBuf> {
@@ -98,6 +103,9 @@ fn pass_on(app: &Path, args: &[String]) -> io::Result<()> {
     }
     let other = accept(&listener, START)?;
     drop(meeting);
+    if !same_program(&other) {
+        return Err(io::Error::other("another program answered"));
+    }
     between(other, io::stdin(), io::stdout())
 }
 
@@ -139,8 +147,11 @@ fn between(app: UnixStream, mut input: impl Read + Send + 'static, mut output: i
 // ---- As the app ----
 
 fn session(mut other: UnixStream, args: &[String]) -> Result<(), String> {
-    if args == [PERMISSION] {
-        return writeln!(other, "{}", permission()).map_err(|e| e.to_string());
+    if !same_program(&other) {
+        return Err("it was not started by its own program".into());
+    }
+    if args.first().is_some_and(|a| a == PERMISSION) {
+        return writeln!(other, "{}", permission(args)).map_err(|e| e.to_string());
     }
     let policy = Policy::of(args.iter().cloned())?;
     let (journal, stop) = (policy.log.clone(), Stop::default());

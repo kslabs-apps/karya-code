@@ -23,6 +23,8 @@ pub struct Screen {
     /// The panel is covered after so many pieces of typing.
     pub panel_gone: Option<usize>,
     pub not_agreed: bool,
+    /// The system does not permit the app of this name, but others.
+    pub not_permitted: Option<&'static str>,
     /// No app answers.
     pub silent: bool,
     /// The apps that were asked for their windows.
@@ -92,6 +94,9 @@ impl Desktop for Fake {
     fn windows(&mut self, app: &App) -> Result<Vec<Window>, Fault> {
         let mut screen = self.0.borrow_mut();
         screen.asked.push(app.name.clone());
+        if screen.not_permitted.is_some_and(|name| name == app.name) {
+            return Err(Fault::NotPermitted(Need::Look));
+        }
         if screen.silent { Err(Fault::System("the app does not answer".into())) } else { Ok(screen.windows.iter().filter(|w| w.app == *app).cloned().collect()) }
     }
 

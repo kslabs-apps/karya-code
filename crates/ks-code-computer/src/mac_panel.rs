@@ -49,7 +49,8 @@ struct Window {
     no: Retained<NSButton>,
     /// Buttons do not hold it themselves, and the system lets go of a watch that nobody holds.
     _buttons: Retained<Buttons>,
-    _watch: Retained<AnyObject>,
+    /// Only where keys may be heard already: the system could ask the person otherwise.
+    watch: Option<Retained<AnyObject>>,
     stopping: Stop,
     twice: Twice,
     language: Language,
@@ -94,7 +95,7 @@ fn ours(event: &NSEvent) -> bool {
 }
 
 impl Window {
-    /// Not shown yet. None when the system gives no watch for Esc.
+    /// Not shown yet.
     fn new(stopping: Stop, language: Language, first: MainThreadMarker) -> Option<Window> {
         let at = |x, y, width, height| NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::NonactivatingPanel | NSWindowStyleMask::UtilityWindow;
@@ -127,7 +128,7 @@ impl Window {
         for button in [&stop, &yes, &no] {
             inside.addSubview(button);
         }
-        let watch = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+        let watch = crate::mac::hears_keys().then(|| NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
             NSEventMask::KeyDown,
             &RcBlock::new(|event: NonNull<NSEvent>| {
                 // SAFETY: the system gives an event that lives as long as this call.
@@ -136,8 +137,8 @@ impl Window {
                     WINDOW.with_borrow_mut(|w| w.iter_mut().for_each(|w| w.key(event.keyCode() == ESCAPE)));
                 }
             }),
-        )?;
-        Some(Window { panel, words, stop, yes, no, _buttons: buttons, _watch: watch, stopping, twice: Twice::default(), language, answer: None })
+        )).flatten();
+        Some(Window { panel, words, stop, yes, no, _buttons: buttons, watch, stopping, twice: Twice::default(), language, answer: None })
     }
 
     fn key(&mut self, escape: bool) {
@@ -192,7 +193,7 @@ impl Panel {
     /// In the front, without taking the keyboard.
     pub fn show(&self, app: String) {
         Panel::there(move |w| {
-            w.say(&w.language.using(&app), false);
+            w.say(&w.language.using(&app, w.watch.is_some()), false);
             w.panel.orderFrontRegardless();
         });
     }
