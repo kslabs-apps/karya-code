@@ -179,6 +179,7 @@
   "extensions.title": "Extensions",
   "extensions.remove": "Uninstall",
   "extensions.install": "Install",
+  "extensions.left": "It is not installed, but something of it is still here. Uninstall removes it.",
   "extensions.text": "The first three are programs of their own. Nothing is fetched until you press Install; it then comes from the same release as this app and is checked. You are asked before every call that a model makes with them, also with Bypass.",
   "extensions.use": "Use: {name}",
   "extensions.size": "Download: about {size} MB",

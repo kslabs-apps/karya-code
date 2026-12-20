@@ -20,9 +20,11 @@ const ALL = ["browser", "computer", "voice"];
 /**
  * What a release offers. The others are not ready for a person: nobody has used them, and the owner decides
  * (specs/extensions.md). Who adds karya-voice also adds its feature `engine` in release.yml for production. The app
- * says of them that this version has none.
+ * says of them that this version has none. On Windows Chrome finds the browser helper only by a key in the registry:
+ * REGISTRY in src/extensions.rs is the owner's yes to that, for the app and for this script.
  */
-export const IN_A_RELEASE = { macos: ["browser"], windows: ["browser"] };
+const REGISTRY = /^pub const REGISTRY: bool = (true|false);$/m.exec(readFileSync(join(root, "src/extensions.rs"), "utf8"))[1] === "true";
+export const IN_A_RELEASE = { macos: ["browser"], windows: REGISTRY ? ["browser"] : [] };
 const SYSTEMS = { macos: "macos-arm64", windows: "windows-x64" };
 /** On the Mac this one is an app of its own, as it needs a permission of the system. So is karya-computer, which
  *  scripts/mac/make-computer-app.sh makes and signs. */
@@ -75,6 +77,9 @@ const plist = (name, id, program, version, more = "") => `<?xml version="1.0" en
 
 /** Which names the DEV variant of the browser helper has (specs/karya-browser.md). */
 const DEV = JSON.parse(readFileSync(join(root, "extensions/chrome/dev.json"), "utf8"));
+const RELEASED = JSON.parse(readFileSync(join(root, "extensions/chrome/test/cases.json"), "utf8")).extension_id;
+/** It has to hold the ID of its own variant and not the other: a program in which neither is found is refused too. */
+export const isVariant = (built, dev) => built.includes(dev ? DEV.id : RELEASED) && !built.includes(dev ? RELEASED : DEV.id);
 
 const run = (...command) => execFileSync(command[0], command.slice(1), { cwd: root, stdio: ["ignore", "ignore", "inherit"] });
 
@@ -82,7 +87,7 @@ const run = (...command) => execFileSync(command[0], command.slice(1), { cwd: ro
 function layOut(name, { dev, system, version, sign, programs, folder }) {
   const program = `karya-${name}`;
   const built = readFileSync(join(programs, program + (system === "windows" ? ".exe" : "")));
-  if (name === "browser" && built.includes(DEV.id) !== dev) throw new Error(`${program} is not the ${dev ? "DEV" : "production"} variant`);
+  if (name === "browser" && !isVariant(built, dev)) throw new Error(`${program} is not the ${dev ? "DEV" : "production"} variant`);
   if (name === "voice" && !dev && !built.includes("ggml")) throw new Error(`${program} has no engine (feature ks-code-voice/engine)`);
   if (/vcruntime\d+\.dll/i.test(built.toString("latin1"))) throw new Error(`${program} needs the Visual C++ runtime`);
   const put = (path, bytes, runs = false) => {
@@ -93,7 +98,7 @@ function layOut(name, { dev, system, version, sign, programs, folder }) {
   const id = name === "browser" && dev ? DEV.host : `com.ks.code.${name}${dev ? ".dev" : ""}`;
   const title = BUNDLES[name] && `${BUNDLES[name]}${dev ? " DEV" : ""}`;
   if (system === "windows") put(`${program}.exe`, built, true);
-  else if (name === "computer") run("sh", "scripts/mac/make-computer-app.sh", folder, dev ? "dev" : "release", sign);
+  else if (name === "computer") run("sh", "scripts/mac/make-computer-app.sh", folder, dev ? "dev" : "release", sign, join(programs, program));
   else if (title) {
     put(`${title}.app/Contents/MacOS/${program}`, built, true);
     const ours = "crates/ks-code-voice/mac";

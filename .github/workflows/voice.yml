@@ -1,0 +1,39 @@
+# karya-voice (specs/karya-voice.md) with its engine for Windows, by hand: built, tested, and kept for a week to try it
+# on the test laptop. Not in ci.yml, whose green run says that everything was tested.
+# Runner images are named versions; actions are pinned to a full commit SHA.
+name: Voice
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voice-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  voice:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The C library in the program: the laptop needs nothing of Visual Studio.
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cmake --version
+      - run: cargo build --locked --release -p ks-code-voice --features engine
+      - run: cargo test --locked --release -p ks-code-voice --features engine
+      - run: cargo clippy --locked --release -p ks-code-voice --features engine --all-targets -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: karya-voice-windows
+          path: target/release/karya-voice.exe
+          if-no-files-found: error
+          retention-days: 7

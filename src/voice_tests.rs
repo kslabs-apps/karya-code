@@ -27,6 +27,7 @@ impl Trial {
         let program = program(&folder);
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
         std::fs::write(&program, "").unwrap();
+        std::fs::write(folder.join("extensions/karya-voice/about.json"), r#"{"name":"karya-voice","version":"0.0.0"}"#).unwrap();
         cx.update(crate::app::bind_keys);
         let mut settings = Settings::default();
         settings.voice.installed = true;
@@ -233,6 +234,55 @@ fn it_ends_before_it_is_turned_off_or_its_files_change(cx: &mut TestAppContext) 
         shell.update(cx, |s, _| s.settings.voice.off = false);
     }
     assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed) && !voice::folder(&trial.folder).exists());
+}
+
+/// The person goes elsewhere while it gets ready: the names of another thread, perhaps a private one, are no hints.
+#[gpui::test]
+fn the_hints_are_of_the_thread_where_the_person_began(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "hints");
+    cx.simulate_input("what does loadThreads do");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    assert!(matches!(trial.told.try_recv().unwrap(), Command::Load { .. }));
+    cx.simulate_keystrokes("secondary-n");
+    cx.run_until_parked();
+    shell.update_in(cx, |s, _, cx| s.switch_private(cx));
+    cx.simulate_input("why is secretName_x here");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    trial.say(cx, Some(Report::Ready));
+    let Command::Start { words, .. } = trial.told.try_recv().unwrap() else { panic!() };
+    assert!(words.contains("loadThreads") && !words.contains("secretName_x"), "{words}");
+}
+
+/// A step after its program went fails: there is no button for a program that is not there, and the rest can go later.
+#[cfg(unix)]
+#[gpui::test]
+fn a_half_uninstalled_one_is_not_offered_at_the_prompt(cx: &mut TestAppContext) {
+    use crate::extensions::{Chrome, Kind, Place};
+    let (trial, shell, cx) = Trial::new(cx, "half");
+    cx.executor().allow_parking();
+    shell.update(cx, |s, _| s.extensions.place = Some(Place { data: trial.folder.clone(), chrome: Chrome::Folder(trial.folder.join("chrome")), look: |_, _| Ok(()), free: |_| None }));
+    let (own, away) = (voice::folder(&trial.folder), trial.folder.join("moved"));
+    std::fs::rename(&own, &away).unwrap();
+    std::os::unix::fs::symlink(&away, &own).unwrap();
+    let uninstall = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| s.uninstall_extension(Kind::Voice, cx));
+        let began = std::time::Instant::now();
+        while shell.read_with(cx, |s, _| s.extensions.doing.is_some()) {
+            assert!(began.elapsed() < Duration::from_secs(10));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    uninstall(cx);
+    assert!(shell.read_with(cx, |s, _| !s.settings.voice.is_on() && s.extensions.said.is_some()));
+    assert!(shell.update(cx, |s, cx| s.dictate_button(Language::English, Colors::new(false), cx).is_none()));
+    std::fs::remove_file(&own).unwrap();
+    uninstall(cx);
+    assert!(shell.read_with(cx, |s, _| s.settings.voice == Default::default() && s.extensions.said.is_none()));
 }
 
 #[test]

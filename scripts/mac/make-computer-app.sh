@@ -1,12 +1,14 @@
 #!/bin/sh
 # Makes "Karya Computer.app" (specs/karya-computer.md): karya-computer as an app of its own, with its own permission.
 #
-#   scripts/mac/make-computer-app.sh <folder> [dev|release] [identity]
+#   scripts/mac/make-computer-app.sh <folder> [dev|release] [identity] [program]
 #
 # identity: as for sign-app.sh. Signed ad hoc it is a new program to macOS after each build.
+# program: the one that is built already. Then nothing is compiled here, as the signing key may be in reach.
 set -eu
 OUT=${1:?folder}
 KIND=${2:-dev}
+BUILT=${4:-}
 case "$KIND" in
   dev) NAME="Karya Computer (DEV)" ID=com.ks.code.computer.dev ;;
   release) NAME="Karya Computer" ID=com.ks.code.computer ;;
@@ -17,9 +19,9 @@ APP="$OUT/$NAME.app"
 [ ! -e "$APP" ] || { echo "$APP is already there" >&2; exit 1; }
 cd "$(dirname "$0")/../.."
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-cargo build --locked --release -p ks-code-computer --bin karya-computer
+[ -n "$BUILT" ] || cargo build --locked --release -p ks-code-computer --bin karya-computer
 mkdir -p "$APP/Contents/MacOS"
-cp "${CARGO_TARGET_DIR:-target}/release/karya-computer" "$APP/Contents/MacOS/"
+cp "${BUILT:-${CARGO_TARGET_DIR:-target}/release/karya-computer}" "$APP/Contents/MacOS/karya-computer"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

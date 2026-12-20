@@ -2,8 +2,8 @@
 # (the Mac tests run on the developer's Mac with scripts/prepush.sh, and the release workflow runs them
 # again). A run by hand does the same on macOS too. No app and no installer is made here: the DEV build and its
 # self-test run on the real devices before a tag (specs/self-test.md), and the release makes the production files.
-# karya-voice (specs/karya-voice.md) is built with its engine only in a run by hand, and its Windows program kept
-# for a week, to try it on the test laptop.
+# It always tests everything: the release workflow takes a green run of this file for that. What tests less has a
+# file of its own, as voice.yml.
 # Runner images are named versions; actions are pinned to a full commit SHA.
 name: CI
 
@@ -13,11 +13,6 @@ on:
     paths-ignore: ["specs/**", "**/*.md"]
   pull_request:
   workflow_dispatch:
-    inputs:
-      only-voice:
-        description: "Only build karya-voice with its engine for Windows"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -29,7 +24,6 @@ concurrency:
 
 jobs:
   test:
-    if: ${{ !inputs.only-voice }}
     strategy:
       fail-fast: false
       matrix:
@@ -66,28 +60,3 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets --quiet -- -D warnings
           cargo clippy --locked --workspace --all-targets --quiet --features ks-selftest -- -D warnings
-
-  voice:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
-    runs-on: windows-2025
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-    env:
-      # The C library in the program: the laptop needs nothing of Visual Studio.
-      RUSTFLAGS: "-C target-feature=+crt-static"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: cmake --version
-      - run: cargo build --locked --release -p ks-code-voice --features engine
-      - run: cargo test --locked --release -p ks-code-voice --features engine
-      - run: cargo clippy --locked --release -p ks-code-voice --features engine --all-targets -- -D warnings
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: karya-voice-windows
-          path: target/release/karya-voice.exe
-          if-no-files-found: error
-          retention-days: 7

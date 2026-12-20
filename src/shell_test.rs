@@ -1325,9 +1325,10 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
         spoken(cx)
     };
     let said = again(cx);
-    for name in ["Browser helper", "Computer helper", "Dictation", "Download: about 1 MB"] {
+    for name in ["Browser helper", "Computer helper", "Dictation"] {
         assert!(said.contains(name), "{name}: {said}");
     }
+    assert_eq!(said.contains("Download: about 1 MB"), Kind::Browser.is_offered(), "{said}");
     assert!(!said.contains("Use: ") && net.asked().is_empty() && !data.join("extensions").exists());
     // No release answers: a sentence, and nothing is there after it.
     shell.update(cx, |s, cx| s.install_extension(Kind::Browser, cx));
@@ -1370,6 +1371,63 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
     assert!(!spoken(cx).contains("Use: ") && ks_code_core::mcp::load(&data).unwrap().is_empty());
     assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed));
     let _ = std::fs::remove_dir_all(data.parent().unwrap());
+}
+
+/// Its entry is gone from the file, or an uninstalling did not end: each has a way on. And where Chrome cannot be told
+/// of the browser helper, that is said before it is installed, and nothing is asked of the person in Chrome.
+#[gpui::test]
+fn what_is_half_there_is_shown_and_can_be_put_right(cx: &mut TestAppContext) {
+    use crate::extensions::{Chrome, Kind, Origin, tests as made};
+    cx.executor().allow_parking();
+    let (shell, cx) = demo(cx);
+    let place = made::place("window-half");
+    let archives = place.data.join("archives");
+    for kind in [Kind::Browser, Kind::Computer, Kind::Voice] {
+        made::dev_archive(&archives, kind, "1.0.0", b"runs");
+        place.install(kind, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives.clone()) }, &Default::default()).unwrap();
+    }
+    std::fs::write(place.data.join("mcp.toml"), "").unwrap();
+    let idle = |s: &Shell| s.extensions.doing.is_none() && s.extensions.states.is_some();
+    let look = |cx: &mut VisualTestContext, place: &crate::extensions::Place| {
+        shell.update(cx, |s, cx| {
+            s.extensions.place = Some(place.clone());
+            s.extensions.states = None;
+            s.settings_shown = true;
+            s.look_at_extensions(cx);
+        });
+        until(&shell, cx, "what is there was read", idle);
+        cx.run_until_parked();
+        spoken(cx)
+    };
+    look(cx, &place);
+    // The program of dictation is there, so it is installed, whatever the settings said; and off.
+    assert!(shell.read_with(cx, |s, _| s.settings.voice.installed && s.settings.voice.off));
+    for kind in [Kind::Browser, Kind::Computer] {
+        shell.update(cx, |s, cx| s.switch_extension(kind, cx));
+        until(&shell, cx, "it was switched", idle);
+    }
+    let on = [Kind::Browser, Kind::Computer].map(|k| place.state(k).server.map(|s| s.enabled));
+    assert_eq!(on, [Some(true), Some(false)], "the second needs an app first");
+
+    shell.update(cx, |s, cx| s.switch_extension(Kind::Browser, cx));
+    until(&shell, cx, "it was switched", idle);
+    std::fs::remove_file(place.program(Kind::Browser)).unwrap();
+    std::fs::remove_dir_all(place.of(Kind::Voice)).unwrap();
+    let said = look(cx, &place);
+    assert!(said.contains("something of it is still here") && said.contains("Uninstall: Browser helper"), "{said}");
+    assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed));
+    shell.update(cx, |s, cx| s.uninstall_extension(Kind::Browser, cx));
+    until(&shell, cx, "it was uninstalled", idle);
+    assert!(!spoken(cx).contains("Uninstall: Browser helper"));
+
+    let chrome = place.data.parent().unwrap().join("Chrome");
+    let silent = crate::extensions::Place { chrome: Chrome::Registry { chrome, key: "key".into(), reg: None }, ..place.clone() };
+    let warning = "On Windows this does not work with Chrome yet";
+    assert_eq!(look(cx, &silent).contains(warning), Kind::Browser.is_offered());
+    silent.install(Kind::Browser, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives) }, &Default::default()).unwrap();
+    let said = look(cx, &silent);
+    assert!(said.contains("Use: Browser helper") && !said.contains("Load unpacked"), "{said}");
+    let _ = std::fs::remove_dir_all(place.data.parent().unwrap());
 }
 
 /// While an answer runs, what it may be using is not taken away.

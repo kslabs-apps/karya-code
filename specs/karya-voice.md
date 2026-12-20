@@ -222,7 +222,7 @@ Always the task "transcribe", never "translate". Published tests of the larger l
 
 CMake 4.5.2 (BSD-3-Clause), `cmake-4.5.2-macos-universal.tar.gz` from Kitware's releases on GitHub, with Kitware's own list of checksums. Unpacked into a folder, no installer and no administrator. It is a tool for building and never shipped.
 
-The finished program has 7.4 MB on the Mac and 2.7 MB on Windows (CI). CI builds and tests the Windows program in a job of its own: `gh workflow run ci.yml --ref <branch> -f only-voice=true`. Its own download with the suite's signed check; how it is released is open.
+The finished program has 7.4 MB on the Mac and 2.7 MB on Windows (CI). GitHub builds and tests the Windows program in a workflow of its own: `gh workflow run voice.yml --ref <branch>`. Its own download with the suite's signed check; how it is released is open.
 
 ## Tests
 

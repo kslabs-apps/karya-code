@@ -56,6 +56,7 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 if this.extensions.doing.is_none() {
                     this.extensions.states = Some(states);
+                    this.follow_voice();
                     cx.notify();
                 }
             });
@@ -79,6 +80,8 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 this.extensions.doing = None;
                 this.extensions.states = Some(states);
+                // Also when it failed: some steps may be done.
+                this.follow_voice();
                 match result {
                     Ok(()) => done(this),
                     Err(Trouble::Fetch(updates::Trouble::Stopped)) => {}
@@ -104,6 +107,17 @@ impl Shell {
             .detach();
         }
         cx.notify();
+    }
+
+    /// Its choices are in the app's settings and its program on the disk: the disk says whether it is installed.
+    fn follow_voice(&mut self) {
+        let there = self.extension(Kind::Voice).is_some_and(|s| s.version.is_some());
+        if self.settings.voice.installed != there {
+            self.settings.voice.installed = there;
+            // One that comes is off until the person turns it on.
+            self.settings.voice.off |= there;
+            self.save_settings();
+        }
     }
 
     /// An answer may be using it. Its program cannot be taken away then.
@@ -133,14 +147,7 @@ impl Shell {
             return;
         }
         self.let_go_of_voice(kind);
-        let done = move |this: &mut Shell| {
-            if kind == Kind::Voice && !this.settings.voice.installed {
-                this.settings.voice.installed = true;
-                this.settings.voice.off = true;
-                this.save_settings();
-            }
-        };
-        self.with_extension(kind, Doing::Fetching, move |place, origin, progress| place.install(kind, origin, progress), done, cx);
+        self.with_extension(kind, Doing::Fetching, move |place, origin, progress| place.install(kind, origin, progress), |_| {}, cx);
     }
 
     pub(super) fn uninstall_extension(&mut self, kind: Kind, cx: &mut Context<Self>) {
@@ -175,10 +182,11 @@ impl Shell {
             }
             return cx.notify();
         }
-        let Some(seen) = self.extension(kind).and_then(|s| s.server.clone()) else { return };
+        let Some(seen) = self.extension(kind).filter(|s| s.version.is_some() && s.trouble.is_none()).map(|s| s.server.clone()) else { return };
         let language = if self.language() == Language::Hindi { "hi" } else { "en" };
         // The answer that is being written keeps it to its end; the next one counts.
-        let later = seen.enabled && !self.running.is_empty();
+        let was_on = seen.as_ref().is_some_and(|s| s.enabled);
+        let later = was_on && !self.running.is_empty();
         let (tell, told) = std::sync::mpsc::channel();
         let done = move |this: &mut Shell| {
             if later {
@@ -188,9 +196,11 @@ impl Shell {
             }
         };
         let job = move |place: &Place, _: &Origin, _: &Progress| {
+            // The person took its entry out of the file: it is written again, and this turns it on.
+            let seen = seen.map_or_else(|| place.enter(kind), Ok)?;
             place.switch(kind, &seen, language)?;
             // It is on either way; what macOS still needs from the person is said at once.
-            if cfg!(target_os = "macos") && kind == Kind::Computer && !seen.enabled && let Ok(permission) = place.permission(&seen.args) {
+            if cfg!(target_os = "macos") && kind == Kind::Computer && !was_on && let Ok(permission) = place.permission(&seen.args) {
                 let _ = tell.send(permission);
             }
             Ok(())
@@ -261,6 +271,7 @@ impl Shell {
             Kind::Voice => self.settings.voice.is_on(),
             _ => state.is_some_and(State::is_on),
         };
+        let left = state.is_some_and(|s| s.left);
         let free = self.extensions.doing.is_none();
         let doing = self.extensions.doing.filter(|(k, _)| *k == kind).map(|(_, doing)| doing);
         let switch_id = match kind {
@@ -268,7 +279,7 @@ impl Shell {
             Kind::Computer => "extension-computer",
             Kind::Voice => "extension-voice",
         };
-        let title = div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = id("name"), name.clone()))).when(there.is_some(), |d| {
+        let title = div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = id("name"), name.clone()))).when(there.is_some_and(|s| s.trouble.is_none()), |d| {
             d.child(switch(switch_id, l.with("extensions.use", "name", &name), on, c).when(free, |d| d.on_click(cx.listener(move |this, _, _, cx| this.switch_extension(kind, cx)))))
         });
         let size = match there {
@@ -279,6 +290,9 @@ impl Shell {
         // Of another version than the app: the person decides when.
         let version = there.and_then(|s| s.version.clone()).filter(|v| v != self.updating.updater.version);
         let body = div().flex().flex_col().gap_2().pt_4().child(title).child(small("about", about)).child(small("size", size));
+        // Before the person installs it.
+        let body = body.when(kind == Kind::Browser && kind.is_offered() && !place.chrome.may_be_told(), |d| d.child(small("windows", l.t("extensions.browser.windows")).text_color(c.warning)));
+        let body = body.when(left, |d| d.child(small("left", l.t("extensions.left"))));
         let body = body.children(state.and_then(|s| s.trouble.as_ref()).map(|why| small("trouble", trouble(l, why)).text_color(c.warning)));
         let body = match there {
             None => body,
@@ -292,19 +306,21 @@ impl Shell {
         let buttons = row()
             .when(free && state.is_some() && there.is_none() && kind.is_offered(), |d| d.child(act("install", "extensions.install").on_click(cx.listener(move |this, _, _, cx| this.install_extension(kind, cx)))))
             .when(free && version.is_some(), |d| d.child(act("update", "extensions.update").on_click(cx.listener(move |this, _, _, cx| this.install_extension(kind, cx)))))
-            .when(free && there.is_some(), |d| d.child(act("uninstall", "extensions.remove").on_click(cx.listener(move |this, _, _, cx| this.uninstall_extension(kind, cx)))))
+            .when(free && (there.is_some() || left), |d| d.child(act("uninstall", "extensions.remove").on_click(cx.listener(move |this, _, _, cx| this.uninstall_extension(kind, cx)))))
             .when(doing == Some(Doing::Fetching), |d| d.child(act("stop", "extensions.stop").on_click(cx.listener(|this, _, _, _| this.extensions.progress.stop()))));
         body.child(buttons).children(said.or(progress).map(|said| div().id(id("said")).role(Role::Status).aria_label(said.clone()).child(text!(id = id("said-text"), said))))
     }
 
     fn browser_choices(&self, body: Div, place: &Place, state: Option<&State>, l: Language, c: Colors, _: &Context<Self>) -> Div {
+        if !place.chrome.may_be_told() {
+            return body; // Nothing that the person does in Chrome would help.
+        }
         let small = |n: usize, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = ("browser-step", n), said));
         let folder = place.for_chrome();
         let path = folder.display().to_string();
         let steps = ["extensions.browser.step1", "extensions.browser.step2", "extensions.browser.step3", "extensions.browser.step4"];
         let steps = steps.into_iter().enumerate().map(|(n, key)| small(n + 1, l.t(key)));
-        body.when(!place.chrome.may_be_told(), |d| d.child(small(8, l.t("extensions.browser.windows")).text_color(c.warning)))
-            .when(state.is_some_and(|s| !s.chrome), |d| d.child(small(0, l.t("extensions.browser.no_chrome")).text_color(c.warning)))
+        body.when(state.is_some_and(|s| !s.chrome), |d| d.child(small(0, l.t("extensions.browser.no_chrome")).text_color(c.warning)))
             .children(steps)
             .when(cfg!(feature = "dev") && cfg!(not(windows)), |d| d.child(small(9, l.with("extensions.browser.dev", "folder", &place.data.join("chrome-for-tests").display().to_string()))))
             .child(
