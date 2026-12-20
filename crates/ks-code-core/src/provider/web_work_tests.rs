@@ -1,6 +1,7 @@
 //! Real files in a folder of their own, and real commands.
 
 use super::*;
+#[cfg(unix)]
 use crate::provider::program::stopper_of;
 use serde_json::json;
 
