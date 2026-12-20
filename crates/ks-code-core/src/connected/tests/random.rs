@@ -238,6 +238,7 @@ impl World {
             0..22 => self.write(s, dice, n),
             22..48 => {
                 let room = if dice.roll(3) == 0 { 1 } else { ROOM };
+                self.side(s).now += Duration::from_secs(dice.roll(8) as u64);
                 let result = self.side(s).poll(room);
                 if let Some(messages) = self.after(s, result) {
                     self.wires[1 - s].extend(messages);

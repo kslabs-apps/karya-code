@@ -49,12 +49,13 @@ struct Side {
     shared: BTreeSet<ProjectId>,
     on: Option<(Ledger, Connected)>,
     notices: Vec<Notice>,
+    now: Instant,
 }
 
 impl Side {
     fn new(folder: PathBuf, me: Bytes32, peer: Bytes32) -> Side {
         std::fs::create_dir_all(&folder).unwrap();
-        let mut side = Side { folder, key: Key::generate().unwrap(), me, peer, shared: BTreeSet::new(), on: None, notices: Vec::new() };
+        let mut side = Side { folder, key: Key::generate().unwrap(), me, peer, shared: BTreeSet::new(), on: None, notices: Vec::new(), now: Instant::now() };
         side.start();
         side
     }
@@ -84,7 +85,7 @@ impl Side {
 
     fn poll(&mut self, room: usize) -> Result<Vec<Message>> {
         let (own, con) = self.on.as_mut().unwrap();
-        let (messages, notices) = con.poll(own, self.peer, room)?;
+        let (messages, notices) = con.poll(own, self.peer, room, self.now)?;
         self.notices.extend(notices);
         // What is sent can be read there.
         for m in &messages {

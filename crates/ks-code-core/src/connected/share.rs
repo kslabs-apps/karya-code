@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use ks_code_connected_wire::{Bytes32, Id, LARGEST_MESSAGE, LONGEST_NAME, Lease, Mark, Offered, Origin, Project, ThreadEvent};
+use ks_code_connected_wire::{Bytes32, EVENT_COSTS, Id, LARGEST_MESSAGE, LONGEST_NAME, Lease, Mark, Offered, Origin, Project, ThreadEvent, is_name};
 use ks_utility::sha256::Sha256;
 use serde::{Deserialize, Serialize};
 
@@ -31,17 +31,23 @@ enum First {
     },
 }
 
+/// A title as it is sent: cut where the other computer would refuse it. Cut again it stays the same.
+fn short(title: &str) -> String {
+    title.chars().take(LONGEST_NAME).collect()
+}
+
 /// An event as it is sent. `origin` is for a branch only. None: it is never sent.
 fn to_payload(event: &Event, origin: Option<&Origin>) -> Option<String> {
     match event {
         Event::ProjectAdded { .. } | Event::ProjectRenamed { .. } | Event::ProviderAgreed { .. } => None,
         Event::ThreadStarted { thread, title, model, .. } => {
-            serde_json::to_string(&First::ThreadStarted { thread: thread.clone(), title: title.clone(), model: model.clone() }).ok()
+            serde_json::to_string(&First::ThreadStarted { thread: thread.clone(), title: short(title), model: model.clone() }).ok()
         }
         Event::ThreadBranched { thread, from, title, .. } => {
-            let first = First::ThreadBranched { thread: thread.clone(), from: from.clone(), origin: origin?.clone(), title: title.clone() };
+            let first = First::ThreadBranched { thread: thread.clone(), from: from.clone(), origin: origin?.clone(), title: short(title) };
             serde_json::to_string(&first).ok()
         }
+        Event::ThreadRenamed { thread, title } => serde_json::to_string(&Event::ThreadRenamed { thread: thread.clone(), title: short(title) }).ok(),
         event => serde_json::to_string(event).ok(),
     }
 }
@@ -77,6 +83,11 @@ pub(super) fn read(sent: &ThreadEvent, thread: &ThreadId, number: u64) -> std::r
     }
     if !ids_fit(&event) {
         return Err("an event has an id that cannot be");
+    }
+    if let Event::ThreadStarted { title, .. } | Event::ThreadBranched { title, .. } | Event::ThreadRenamed { title, .. } = &event
+        && !is_name(title)
+    {
+        return Err("a title is too long");
     }
     // One event has one text. Otherwise the hash here would be another one than there.
     if to_payload(&event, origin.as_ref()).as_deref() != Some(&sent.payload) {
@@ -172,6 +183,8 @@ pub(super) struct Book {
     threads: HashMap<ThreadId, Line>,
     /// The thread each note was made in.
     notes: HashMap<NoteId, ThreadId>,
+    /// How much all events take, as [`MOST_KEPT`](ks_code_connected_wire::MOST_KEPT) counts.
+    size: usize,
 }
 
 impl Book {
@@ -194,6 +207,10 @@ impl Book {
 
     pub fn get(&self, thread: &ThreadId) -> Option<&Line> {
         self.threads.get(thread)
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
     }
 
     pub fn threads(&self) -> impl Iterator<Item = (&ThreadId, &Line)> {
@@ -254,6 +271,7 @@ impl Book {
             Event::NoteAdded { note, thread, .. } => {
                 self.notes.insert(note.clone(), thread.clone());
             }
+            Event::ProjectAdded { name, .. } | Event::ProjectRenamed { name, .. } => self.size += name.len() + EVENT_COSTS,
             _ => {}
         }
         let thread = match event {
@@ -262,6 +280,7 @@ impl Book {
         };
         let Some(thread) = thread.cloned() else { return };
         let sent = self.sent(&thread, stored);
+        self.size += sent.as_ref().map_or(0, |s| s.payload.len()) + EVENT_COSTS;
         let Some(line) = self.threads.get_mut(&thread) else { return };
         let mark = match &sent {
             Some(sent) if ids_fit(event) => {

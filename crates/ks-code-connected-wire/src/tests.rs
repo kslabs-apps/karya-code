@@ -23,6 +23,7 @@ fn all() -> Vec<Message> {
         Message::Given { thread: id("t"), lease, end: mark(3) },
         Message::Taken { thread: id("t"), number: 2 },
         Message::Refused { thread: id("t"), why: Refusal::Running },
+        Message::Refused { thread: id("t"), why: Refusal::Busy },
     ]
 }
 

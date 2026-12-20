@@ -190,6 +190,44 @@ fn a_lost_answer_is_given_again_and_old_messages_change_nothing() {
     assert!(writes(&mut w.a, &t) && !writes(&mut w.b, &t));
 }
 
+/// Each message between the two may get lost while the connection holds.
+#[test]
+fn what_gets_lost_is_asked_for_again_after_a_time() {
+    for lost in 0.. {
+        let (mut w, t, on_b) = ready("again");
+        // Something that the second one does not have yet goes before the answer.
+        w.b.continue_here(&t, Some(&on_b)).unwrap();
+        w.a.ask(&t, "q3", "a3");
+        let mut n = 0;
+        let mut quiet = 0;
+        while !w.b.notices.contains(&Notice::Here(t.clone())) {
+            let (to_b, to_a) = (w.a.poll(ROOM).unwrap(), w.b.poll(ROOM).unwrap());
+            if to_a.is_empty() && to_b.is_empty() {
+                quiet += 1;
+                assert!(quiet < 4, "{lost}: it waits for ever");
+                assert!(w.b.own().thread(&t).unwrap().is_none());
+                // Not before its time.
+                let again = w.b.on.as_ref().unwrap().1.next_look(A).unwrap();
+                w.b.now = again - Duration::from_millis(1);
+                assert!(w.b.poll(ROOM).unwrap().is_empty(), "{lost}");
+                w.b.now = again;
+            }
+            for (to_first, m) in to_b.into_iter().map(|m| (false, m)).chain(to_a.into_iter().map(|m| (true, m))) {
+                n += 1;
+                if n != lost + 1 {
+                    if to_first { w.a.got(m).unwrap() } else { w.b.got(m).unwrap() }
+                }
+            }
+        }
+        assert!(w.b.log(&t) == w.a.log(&t) && writes(&mut w.b, &t) && !writes(&mut w.a, &t), "{lost}");
+        assert!(w.b.on.as_ref().unwrap().1.next_look(A).is_none(), "nobody waits any more");
+        if n <= lost {
+            assert!(lost >= 3 && quiet == 0);
+            break;
+        }
+    }
+}
+
 #[test]
 fn a_thread_that_nobody_asked_for_is_not_taken() {
     let (mut w, t, _) = ready("unasked");
@@ -221,7 +259,7 @@ fn two_that_ask_at_once_do_not_both_get_it() {
     let (own, con) = w.a.on.as_mut().unwrap();
     con.add(own, c, shared).unwrap();
     con.connected(c).unwrap();
-    con.poll(own, c, ROOM).unwrap();
+    con.poll(own, c, ROOM, Instant::now()).unwrap();
     w.b.continue_here(&t, Some(&on_b)).unwrap();
     let mut ask = w.b.poll(ROOM).unwrap();
     let (own, con) = w.a.on.as_mut().unwrap();
@@ -229,7 +267,7 @@ fn two_that_ask_at_once_do_not_both_get_it() {
     con.got(own, c, ask.clone()).unwrap();
     w.a.got(ask).unwrap();
     let (own, con) = w.a.on.as_mut().unwrap();
-    let to_c = con.poll(own, c, ROOM).unwrap().0;
+    let to_c = con.poll(own, c, ROOM, Instant::now()).unwrap().0;
     assert!(to_c.iter().any(|m| matches!(m, Message::Given { lease, .. } if lease.holder == c)));
     w.run();
     assert!(w.b.noticed(&Notice::Refused(t.clone(), Refusal::NotHolder)));
@@ -622,7 +660,7 @@ fn another_app_that_writes_an_answer_is_waited_for() {
     w.a.own().refresh().unwrap();
     w.b.continue_here(&t, Some(&on_b)).unwrap();
     w.run();
-    assert!(w.b.noticed(&Notice::Refused(t.clone(), Refusal::Running)));
+    assert!(w.b.noticed(&Notice::Refused(t.clone(), Refusal::Busy)));
     command.end_turn(&other, &turn, &model(), "a", TurnOutcome::Done, "").unwrap();
     w.a.own().refresh().unwrap();
     w.b.continue_here(&t, Some(&on_b)).unwrap();

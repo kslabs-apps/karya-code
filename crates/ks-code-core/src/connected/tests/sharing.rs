@@ -170,6 +170,8 @@ fn branches_of_branches_start_at_the_same_place() {
 fn what_comes_is_checked_and_one_bad_event_stops_its_thread() {
     let msg = r#"{"event":"message-added","thread":"t","message":"m1","role":"user","text":"x"}"#;
     let long = format!(r#"{{"event":"message-added","thread":"t","message":"{}","role":"user","text":"x"}}"#, "a".repeat(65));
+    let title = |signs: usize| format!(r#"{{"event":"thread-renamed","thread":"t","title":"{}"}}"#, "क".repeat(signs));
+    let (title, fits) = (title(401), title(400));
     let cases: Vec<(&str, Vec<&str>)> = vec![
         ("not the beginning", vec![msg]),
         ("a beginning twice", vec![START, START]),
@@ -191,6 +193,7 @@ fn what_comes_is_checked_and_one_bad_event_stops_its_thread() {
         ("a model's words from a person", vec![START, r#"{"event":"message-added","thread":"t","message":"m","role":"user","text":"x","model":{"provider":"a","model":"b"}}"#]),
         ("a seq", vec![r#"{"event":"thread-branched","thread":"t","from":"f","at":1,"title":""}"#]),
         ("a branch that was not offered as one", vec![r#"{"event":"thread-branched","thread":"t","from":"f","origin":{"thread":"f","at":1},"title":""}"#]),
+        ("a title that is too long", vec![START, &title]),
         ("no JSON", vec![""]),
     ];
     for (n, (why, payloads)) in cases.iter().enumerate() {
@@ -205,6 +208,69 @@ fn what_comes_is_checked_and_one_bad_event_stops_its_thread() {
         w.b.got(events("t", Mark::START, &[START])).unwrap();
         assert!(w.b.copied(&ThreadId("t".into())).is_empty(), "{why}");
     }
+    let (mut w, ..) = two("title-fits");
+    w.connect();
+    w.b.got(offer(&[("t", None)])).unwrap();
+    w.b.got(events("t", Mark::START, &[START, &fits])).unwrap();
+    assert_eq!(w.b.copied(&ThreadId("t".into())).len(), 2);
+}
+
+/// The sender cuts it, and both work out the same hash, there and back.
+#[test]
+fn a_long_title_is_cut_and_the_thread_goes_on() {
+    let (mut w, on_a, on_b) = two("long-title");
+    let l = w.a.own();
+    let t = l.start_thread(&on_a, None).unwrap();
+    l.append(&[Event::ThreadRenamed { thread: t.clone(), title: "काम ".repeat(300) }]).unwrap();
+    w.a.ask(&t, "q", "a");
+    let at = w.a.own().entries(&t).unwrap()[0].seq;
+    let branch = w.a.own().branch(&t, at).unwrap();
+    w.meet();
+    for t in [&t, &branch] {
+        w.b.continue_here(t, Some(&on_b)).unwrap();
+        w.run();
+        assert!(w.b.noticed(&Notice::Here(t.clone())));
+        let titles = (w.a.own().thread(t).unwrap().unwrap().title, w.b.own().thread(t).unwrap().unwrap().title);
+        assert_eq!((titles.0.chars().count(), titles.1.chars().count()), (1200, 400));
+        assert!(titles.0.starts_with(&titles.1));
+        w.b.ask(t, "there", "ok");
+        w.run();
+        w.a.continue_here(t, None).unwrap();
+        w.run();
+        assert!(w.a.noticed(&Notice::Here(t.clone())), "{:?}", w.a.notices);
+        assert_eq!(w.a.own().thread(t).unwrap().unwrap().title.chars().count(), 1200, "here it is as it was");
+    }
+}
+
+#[test]
+fn a_copy_has_an_end_in_size() {
+    let (mut w, on_a, on_b) = two("full");
+    let small = w.a.own().start_thread(&on_a, None).unwrap();
+    w.a.ask(&small, "q", "a");
+    w.meet();
+    let most = w.b.con().links[&A].replica.book.size() + 20_000;
+    w.b.con().links.get_mut(&A).unwrap().replica.most = most;
+    let large = w.a.own().start_thread(&on_a, None).unwrap();
+    w.a.ask(&large, "q", &"x".repeat(20_000));
+    w.a.ask(&small, "q2", "a2");
+    w.run();
+    assert!(w.b.notices.iter().any(|n| matches!(n, Notice::Bad(t, _) if *t == large)), "{:?}", w.b.notices);
+    assert!(w.b.copied(&large).is_empty() && w.b.copied(&small) == w.a.log(&small), "what is small still comes");
+    assert!(matches!(w.b.continue_here(&large, Some(&on_b)), Err(Trouble::Not(_))), "it would never arrive");
+    // What counts is there again after a start, and goes with what is shared no longer.
+    let size = w.b.con().links[&A].replica.book.size();
+    w.b.start();
+    assert_eq!(w.b.con().links[&A].replica.book.size(), size);
+    w.a.own().set_private(&small, true).unwrap();
+    w.meet();
+    assert!(w.b.con().links[&A].replica.book.size() > 20_000 && w.b.copied(&large) == w.a.log(&large));
+    // Names are counted too: nobody fills the disk by naming a project again and again.
+    let named = |n: usize| Message::Offer { projects: vec![Project { id: id(on_a.as_str()), name: n.to_string() }], threads: vec![], more: false };
+    w.b.got(named(100)).unwrap();
+    let size = w.b.con().links[&A].replica.book.size();
+    w.b.con().links.get_mut(&A).unwrap().replica.most = size + 1000;
+    let ended = (0..10).map(|n| w.b.got(named(n))).find(|r| r.is_err());
+    assert!(matches!(ended, Some(Err(Trouble::Peer(_)))));
 }
 
 #[test]

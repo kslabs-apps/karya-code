@@ -29,8 +29,12 @@ pub const MOST_ENTRIES: usize = 5000;
 /// How many bytes may wait to be sent to one computer. The app counts with [`FromProgram::Sent`]; the program
 /// ends the connection when there is more.
 pub const MOST_WAITING: usize = 16 << 20;
+/// How much one computer keeps of another's threads: the payloads of all events, and [`EVENT_COSTS`] for each.
+/// What goes beyond is not added, and the app says so; the sender need not count.
+pub const MOST_KEPT: usize = 256 << 20;
+pub const EVENT_COSTS: usize = 200;
 pub const MOST_COMPUTERS: usize = 8;
-/// Signs of a computer's, project's or model's name and of a title.
+/// Signs (`char`s) of a computer's or project's name and of a title.
 pub const LONGEST_NAME: usize = 400;
 
 /// Why a value was refused.
@@ -163,6 +167,11 @@ impl Mark {
 }
 
 /// The last entry that a branch shares with the thread it was made from.
+///
+/// For a branch of a branch `thread` is the one that this event was written in, which may be further back than
+/// the one it was branched from. That one is not said here on purpose: the branch's first event names it as
+/// `from`, and the hash covers it. Nobody needs it earlier, since a branch is offered only together with every
+/// thread it comes from, and after them; said twice, the two could differ.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Origin {
@@ -206,8 +215,21 @@ pub struct ThreadEvent {
     pub at_ms: i64,
     /// `EVENT_VERSION` of the ledger it comes from.
     pub version: i64,
-    /// The event as JSON text. It is the ledger's event, only that it names no project, and a branch names its
-    /// [`Origin`] in place of the `seq`, which means nothing on another computer.
+    /// The event as the JSON text that the ledger writes for it, sign for sign: no spaces, the fields in their
+    /// order, `event` first, nothing said that is the default. Another text is refused, since the hash is of it.
+    ///
+    /// Three things are not as in the ledger:
+    ///
+    /// - The first event of a thread names no project: `{"event":"thread-started","thread":…,"title":…}`, and
+    ///   `"model"` when there is one. [`Offered::project`] says it.
+    /// - That of a branch has `origin` in the place of `at`, which is a `seq` and means nothing elsewhere:
+    ///   `{"event":"thread-branched","thread":…,"from":…,"origin":{"thread":…,"at":…},"title":…}`. It has to be
+    ///   the one in [`Offered::origin`].
+    /// - A title has at most [`LONGEST_NAME`] signs. The sender cuts a longer one, also for the hash, so both
+    ///   have the same; the receiver refuses it.
+    ///
+    /// The first event is one of these two, and no other is. Events of a project (added, renamed, a provider
+    /// agreed) are never sent.
     pub payload: String,
 }
 
@@ -223,6 +245,8 @@ pub enum Refusal {
     Running,
     /// What the other one knows of the thread is not the beginning of this one.
     Different,
+    /// Not now, and not because of this thread: another app there is writing. Later it may work.
+    Busy,
 }
 
 /// What two apps say to each other over a connection whose both ends are known. The program carries it and
@@ -247,7 +271,8 @@ pub enum Message {
     Quiet { thread: Id },
     /// Asks the holder to stop the running answer.
     Stop { thread: Id },
-    /// "Continue here". `known` is what the asker has; `number` is the lease it saw.
+    /// "Continue here". `known` is what the asker has; `number` is the lease it saw. Without an answer it is
+    /// asked again after a while, on the same connection too.
     Ask { thread: Id, number: u64, known: Mark },
     /// The answer, after the giver has written it down: from now on it does not write in the thread. Asked
     /// again for the same `lease.number - 1`, it says the same again.
@@ -509,6 +534,11 @@ pub enum FromProgram {
     /// ones in each pairing. `number` comes back in [`ToProgram::Agreed`].
     Agree { number: u64, name: String, signs: String },
     /// Both agreed; to be kept.
+    ///
+    /// On the side that typed the PIN this is not certain yet: when the window was closed there, or the
+    /// connection was lost, in the moment after its last word, the other side kept nothing. Then this one gets
+    /// [`Trouble::Revoked`], also when the two were paired before, since its new token took the old one's
+    /// place here. Pairing once more helps.
     Paired { computer: Computer },
     /// `open`: the same PIN still counts. `claimed`: both are only what the other side says, before it showed
     /// that it knows the PIN, so anybody at that address may have said it.
@@ -556,7 +586,9 @@ pub enum Trouble {
     NotReached,
     /// The computer there has another key than the one that was paired.
     OtherKey,
-    /// It does not know this computer any more.
+    /// It does not know this computer, or not its token. Not the last word: just after a pairing it is also
+    /// said while the other app is slow to take in its [`FromProgram::Paired`]. The program goes on trying, and
+    /// the app must not forget the computer because of it, or call it removed before it has lasted a while.
     Revoked,
     OtherVersion,
     /// Nothing was heard for too long, or the connection ended.

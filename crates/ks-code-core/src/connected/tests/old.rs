@@ -89,7 +89,7 @@ fn reopened(folder: &Path) -> Two {
     let side = |name: &str, me, peer| {
         let folder = folder.join(name);
         std::fs::create_dir_all(&folder).unwrap();
-        let mut s = Side { folder, key: Key::new("test", &[7; 32]).unwrap(), me, peer, shared: BTreeSet::new(), on: None, notices: Vec::new() };
+        let mut s = Side { folder, key: Key::new("test", &[7; 32]).unwrap(), me, peer, shared: BTreeSet::new(), on: None, notices: Vec::new(), now: Instant::now() };
         s.start();
         let projects = s.own().projects().unwrap();
         let project = match projects.first() {

@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use ks_code_connected_wire::{Bytes32, Id, Mark, Origin, Project, ThreadEvent};
+use ks_code_connected_wire::{Bytes32, EVENT_COSTS, Id, MOST_KEPT, Mark, Origin, Project, ThreadEvent};
 
 use super::share::{Book, read, step};
 use crate::ledger::{Event, FILE, Key, Ledger, LedgerError, ProjectId, Result, Stored, ThreadId, crash};
@@ -40,6 +40,8 @@ pub(super) struct Replica {
     peer: Bytes32,
     ledger: Ledger,
     pub book: Book,
+    /// [`MOST_KEPT`]; less in a test.
+    pub most: usize,
 }
 
 fn folder_of(app: &Path, peer: &Bytes32) -> PathBuf {
@@ -132,7 +134,7 @@ impl Replica {
                 (Ledger::open_replica(&folder, &key)?, Book::default())
             }
         };
-        Ok(Replica { folder, peer, ledger, book })
+        Ok(Replica { folder, peer, ledger, book, most: MOST_KEPT })
     }
 
     /// "Remove that computer's threads". The copy must not be open.
@@ -166,8 +168,13 @@ impl Replica {
         self.ledger.event_at(seq)
     }
 
-    /// The projects that are shared now, by their names now.
-    pub fn name_projects(&mut self, projects: &[Project]) -> Result<()> {
+    fn has_room(&self, texts: impl Iterator<Item = usize>) -> bool {
+        texts.fold(self.book.size(), |all, text| all.saturating_add(text).saturating_add(EVENT_COSTS)) <= self.most
+    }
+
+    /// The projects that are shared now, by their names now. False, and nothing is written, when they were named
+    /// so often that there is no room any more.
+    pub fn name_projects(&mut self, projects: &[Project]) -> Result<bool> {
         let there: HashMap<String, String> = self.ledger.projects()?.into_iter().map(|p| (p.id.0, p.name)).collect();
         let now = self.ledger.now();
         let mut events = Vec::new();
@@ -179,7 +186,12 @@ impl Replica {
                 _ => {}
             }
         }
-        self.write(&events)
+        let names = |(_, e): &(i64, Event)| if let Event::ProjectAdded { name, .. } | Event::ProjectRenamed { name, .. } = e { name.len() } else { 0 };
+        if !events.is_empty() && !self.has_room(events.iter().map(names)) {
+            return Ok(false);
+        }
+        self.write(&events)?;
+        Ok(true)
     }
 
     fn write(&mut self, events: &[(i64, Event)]) -> Result<()> {
@@ -218,6 +230,9 @@ impl Replica {
         }
         if new.is_empty() {
             return Ok(Came::Kept { new: false });
+        }
+        if !self.has_room(new.iter().map(|e| e.payload.len())) {
+            return Ok(Came::Bad("that computer shares more than is kept here"));
         }
         let mut checked = Vec::with_capacity(new.len());
         let mut notes = HashSet::new();

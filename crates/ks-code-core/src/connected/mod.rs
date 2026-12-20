@@ -3,7 +3,8 @@
 //! (`karya-connected`); what is said is in `ks-code-connected-wire`.
 //!
 //! [`Connected`] takes every message that came ([`Connected::got`]) and says what is to be sent
-//! ([`Connected::poll`]). It has no thread, timer or file of its own beside the copies. Only
+//! ([`Connected::poll`]). It has no thread, timer or file of its own beside the copies; when it wants to be asked
+//! again although nothing happened, [`Connected::next_look`] says so. Only
 //! [`Connected::continue_here`] and [`Connected::copy_here`], which a person asks for, lead to anything being
 //! written into this computer's own threads; an [`Message::Ask`] of the other computer only takes the right to
 //! write away.
@@ -17,6 +18,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ks_code_connected_wire::{Bytes32, Id, LARGEST_MESSAGE, Lease, MOST_ENTRIES, MOST_EVENTS, Mark, Message, Offered, Origin, Project, Refusal, USUAL_MESSAGE};
 
@@ -29,6 +31,8 @@ use share::{Book, Offers};
 const MOST_OFFERED: usize = 20 * MOST_ENTRIES;
 /// Answers that wait to be sent. The other computer asks for more than it reads.
 const MOST_ANSWERS: usize = 10_000;
+/// "Continue here" without an answer, and nothing new of the thread: the question or the answer was lost.
+const ASK_AGAIN: Duration = Duration::from_secs(20);
 
 /// Why something did not work.
 #[derive(Debug)]
@@ -104,6 +108,8 @@ struct Asked {
     /// The lease it was asked for with, once it was asked.
     number: Option<u64>,
     given: Option<(u64, Mark)>,
+    /// Since when nothing came of it.
+    since: Option<Instant>,
 }
 
 /// One computer that this one is paired with.
@@ -286,7 +292,7 @@ impl Connected {
                 let answer = if !link.offered.contains(&name) {
                     Err(Refusal::Unknown)
                 } else if !own.take_over_if_idle()? {
-                    Err(Refusal::Running) // another app of this computer is in the middle of an answer
+                    Err(Refusal::Busy) // another app of this computer is in the middle of an answer
                 } else {
                     lease::give(own, book, peer, &name, number, known)?
                 };
@@ -337,8 +343,9 @@ impl Connected {
     /// What is to be sent to a computer now, about `room` bytes of it. Called after everything that changes
     /// something, and again whenever some of it went out. Nothing at all while it is not connected.
     ///
-    /// Also here a thread that was given may arrive, when the ledger was busy before.
-    pub fn poll(&mut self, own: &mut Ledger, peer: Bytes32, room: usize) -> Result<(Vec<Message>, Vec<Notice>)> {
+    /// Also here a thread that was given may arrive, when the ledger was busy before. `now` is only for asking
+    /// again ([`Self::next_look`]); who may write never depends on it.
+    pub fn poll(&mut self, own: &mut Ledger, peer: Bytes32, room: usize, now: Instant) -> Result<(Vec<Message>, Vec<Notice>)> {
         self.book.follow(own)?;
         let mut notices = Vec::new();
         let book = &mut self.book;
@@ -350,8 +357,15 @@ impl Connected {
             self.changes += 1;
         }
         link.work_out(own, book, self.me, self.changes)?;
+        link.ask_again(now);
         let messages = link.next(own, book, self.me, peer, room, &mut notices)?;
         Ok((messages, notices))
+    }
+
+    /// When to call [`Self::poll`] again although nothing happened: while "Continue here" waits for an answer.
+    pub fn next_look(&self, peer: Bytes32) -> Option<Instant> {
+        let link = self.links.get(&peer).filter(|l| l.connected)?;
+        link.asked.values().filter_map(|a| a.since).min().map(|since| since + ASK_AGAIN)
     }
 
     /// "Continue here": asks the computer that has the thread for it. `place` is the project here for a thread
@@ -364,6 +378,9 @@ impl Connected {
         let offered = link.theirs.as_ref().and_then(|t| t.get(thread));
         let offered = offered.filter(|_| link.heard).ok_or(Trouble::Not("the computer does not offer this thread now"))?;
         asks_with(offered, me, peer).ok_or(Trouble::Not("another computer has this thread"))?;
+        if link.bad.contains(thread) {
+            return Err(Trouble::Not("the thread cannot be synced"));
+        }
         // A branch goes to the project of the thread it comes from.
         let first = link.replica.book.lineage(thread).and_then(|l| l.into_iter().next());
         if first.as_ref().and_then(|f| book.get(f)).is_none() {
@@ -372,7 +389,7 @@ impl Connected {
                 return Err(Trouble::Not("no such project"));
             }
         }
-        link.asked.insert(thread.clone(), Asked { place, number: None, given: None });
+        link.asked.insert(thread.clone(), Asked { place, number: None, given: None, since: None });
         Ok(())
     }
 
@@ -481,7 +498,22 @@ impl Link {
         self.live.clear();
         // What it offered is still shown, but nothing is asked for before it offers again.
         for asked in self.asked.values_mut() {
-            (asked.number, asked.given) = (None, None);
+            (asked.number, asked.given, asked.since) = (None, None, None);
+        }
+    }
+
+    /// Begins a "Continue here" again from which nothing was heard for long: what is missing of the thread, then
+    /// the question. Whoever gave it already says the same once more.
+    fn ask_again(&mut self, now: Instant) {
+        for (id, asked) in &mut self.asked {
+            if now.saturating_duration_since(*asked.since.get_or_insert(now)) < ASK_AGAIN {
+                continue;
+            }
+            (asked.number, asked.given, asked.since) = (None, None, Some(now));
+            self.wanted.remove(id);
+            for before in self.replica.book.lineage(id).unwrap_or_default() {
+                self.wanted.remove(&before);
+            }
         }
     }
 
@@ -557,7 +589,9 @@ impl Link {
         if !gone.is_empty() || gone_project {
             self.drop_threads(own, gone)?;
         }
-        self.replica.name_projects(&projects)?;
+        if !self.replica.name_projects(&projects)? {
+            return Err(Trouble::Peer("more is shared than is kept here"));
+        }
         out.push(Notice::Offers);
 
         let leases = own.leases()?;
@@ -618,6 +652,9 @@ impl Link {
                 for waiting in self.waiting.drain() {
                     self.wanted.remove(&waiting);
                 }
+                for asked in self.asked.values_mut() {
+                    asked.since = None; // it comes, only slowly
+                }
                 out.push(Notice::Thread(thread.clone()));
             }
             // Asked for again, with what is here.
@@ -635,6 +672,7 @@ impl Link {
             }
             Came::Bad(why) => {
                 self.bad.insert(thread.clone());
+                self.asked.remove(thread); // it would wait for ever
                 out.push(Notice::Bad(thread.clone(), why));
             }
         }
