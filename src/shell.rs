@@ -115,7 +115,7 @@ fn approver(data: PathBuf) -> Arc<Approver> {
     Arc::new(move |answer, call| {
         let call = ks_code_browser::message::call(&call.tool, &call.input)?;
         let held = ks_code_browser::link::approve(&data.join("browser"), answer, &call).ok()?;
-        Some(Box::new(move || held.wait()))
+        Some(Box::new(move |over: &dyn Fn() -> bool| held.wait(over)))
     })
 }
 

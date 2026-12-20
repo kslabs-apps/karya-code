@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 
 const A: &str = "https://a.example";
 const APP_ID: &str = ks_code_browser::APP_ID;
+/// The app's program under its own name in another folder.
+const COPY: &str = "copy";
 
 /// A home folder of its own, with a short path: a socket's must not be long.
 struct Home(PathBuf, RefCell<Option<App>>);
@@ -128,9 +130,9 @@ struct App {
 impl App {
     fn new(home: &Home, who: &str) -> App {
         let built = std::env::var_os("KARYA_TEST_APP").map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_karya-browser")).with_file_name("examples").join(format!("app{}", std::env::consts::EXE_SUFFIX)), PathBuf::from);
-        let folder = home.0.join(if !cfg!(windows) { "app" } else if cfg!(feature = "dev") { "Karya Code DEV" } else { "Karya Code" });
+        let folder = home.0.join(if who == COPY { "elsewhere" } else if !cfg!(windows) { "app" } else if cfg!(feature = "dev") { "Karya Code DEV" } else { "Karya Code" });
         std::fs::create_dir_all(&folder).unwrap();
-        let program = folder.join(if cfg!(unix) { who } else if who == APP_ID { "ks-code.exe" } else { "other.exe" });
+        let program = folder.join(if cfg!(unix) { who } else if who == APP_ID || who == COPY { "ks-code.exe" } else { "other.exe" });
         if !program.exists() {
             std::fs::copy(built, &program).unwrap();
             #[cfg(target_os = "macos")]
@@ -142,7 +144,11 @@ impl App {
     }
 
     fn approve(&mut self, answer: &str, tool: &str, arguments: &Value) -> String {
-        writeln!(self.child.stdin.as_mut().unwrap(), "{}", json!({ "answer": answer, "tool": tool, "arguments": arguments })).unwrap();
+        self.say(json!({ "answer": answer, "tool": tool, "arguments": arguments }))
+    }
+
+    fn say(&mut self, what: Value) -> String {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{what}").unwrap();
         let mut line = String::new();
         self.lines.read_line(&mut line).unwrap();
         line.trim_end().into()
@@ -390,7 +396,7 @@ fn without_the_persons_yes_in_the_app_nothing_is_done() {
         refused(script.call_alone("read", read.clone()));
     }
     // Another program, one with a name like the app's, and the `karya` command beside it.
-    for who in ["other", "com.ks.code.x", "karya"] {
+    for who in ["other", "com.ks.code.x", "karya", COPY] {
         assert_eq!(home.approve(who, "one", "read", &read), "not_the_app", "{who}");
     }
     // This test itself, which is signed as whatever the compiler calls it.
@@ -425,6 +431,12 @@ fn an_approval_is_for_one_call_of_one_answer_once_and_while_the_app_is_there() {
     refused(Karya::new(&home).call_alone("click", click("Save")));
     chrome.say(json!({ "type": "done", "id": 1, "result": { "away": false } }));
     assert!(one.answer().0);
+    refused(one.call_alone("click", click("Save")));
+
+    // The person presses Stop in between, and the app goes on.
+    home.yes("one", "click", &click("Save"));
+    assert_eq!(home.1.borrow_mut().as_mut().unwrap().say(json!("stop")), "stopped");
+    std::thread::sleep(Duration::from_millis(100));
     refused(one.call_alone("click", click("Save")));
 
     // The app is ended between the yes and the call.

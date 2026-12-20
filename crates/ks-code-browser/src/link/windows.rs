@@ -236,3 +236,33 @@ impl Write for Stream {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A program that began after the connection has only the number of the one that made it. This test is both ends:
+    /// it starts itself once more as the caller.
+    #[test]
+    fn a_caller_that_began_after_the_connection_is_nobody() {
+        const AT: &str = "KARYA_TEST_PIPE";
+        if let Some(at) = std::env::var_os(AT) {
+            let mut to = Stream::to(&at.into_string().unwrap()).unwrap().unwrap();
+            let _ = to.read_within(&mut [0], Duration::from_secs(20));
+            return;
+        }
+        let (listener, at) = Listener::open(Path::new("")).unwrap();
+        let before = calls::now();
+        let here = std::env::current_exe().unwrap();
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = std::process::Command::new(&here).args(["--exact", &name]).env(AT, &at).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let met = listener.accept().unwrap();
+        assert_eq!(calls::caller(&met.0, before), None);
+        assert_eq!(calls::caller(&met.0, met.1).map(|p| std::fs::canonicalize(p).unwrap()), Some(std::fs::canonicalize(&here).unwrap()));
+        assert!(!met.is_app());
+        // One that has ended, though its number is still held here, is nobody either.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(calls::caller(&met.0, met.1), None);
+    }
+}

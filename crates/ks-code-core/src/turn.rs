@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::context::{self, CompileError, Request};
 use crate::ledger::{CallId, Ledger, LedgerError, Mode, ModelRef, ProjectId, Result, Standing, ThreadId, ToolStatus, TurnId, TurnOutcome};
@@ -77,6 +78,17 @@ pub struct Turn {
     uses: HashMap<String, Use>,
     /// The name of the browser helper, when this turn has it.
     helper: Option<String>,
+    over: Over,
+}
+
+/// Says to what still runs beside the window that the turn has ended, also when it is only dropped.
+#[derive(Default)]
+struct Over(Arc<AtomicBool>);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// What comes after an answer, or after a question was written down.
@@ -121,6 +133,7 @@ impl Turn {
             workers: None,
             uses: HashMap::new(),
             helper,
+            over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
             turn.workers = Some(Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str(), agreed));
@@ -290,11 +303,16 @@ impl Turn {
             // Told before the reply, since the call may come at once; beside the window, which waits for nothing.
             (Some(_), Some(approver)) if reply != Reply::Deny && self.is_for_window(&ask) => {
                 let answer = self.id.as_str().to_owned();
+                let over = Arc::clone(&self.over.0);
                 std::thread::spawn(move || {
-                    let held = ask.server.as_ref().and_then(|call| approver(&answer, call));
-                    replier.reply(&ask, reply);
+                    let over = || over.load(Ordering::Relaxed);
+                    let held = ask.server.as_ref().filter(|_| !over()).and_then(|call| approver(&answer, call));
+                    if !over() {
+                        replier.reply(&ask, reply);
+                    }
+                    // Stop takes back what was not used yet.
                     if let Some(hold) = held {
-                        hold();
+                        hold(&over);
                     }
                 });
             }
@@ -323,6 +341,7 @@ impl Turn {
     }
 
     fn end(&mut self, ledger: &mut Ledger, outcome: TurnOutcome, detail: &str) -> Result<()> {
+        self.over.0.store(true, Ordering::Relaxed);
         self.workers = None;
         for (_, call) in self.runs.drain() {
             // Nobody knows how far it came.
@@ -387,7 +406,13 @@ mod tests {
         let approver = move |answer: &str, call: &ServerCall| {
             told.send(format!("told {answer} {} {}", call.tool, call.input)).unwrap();
             let told = told.clone();
-            Some(Box::new(move || told.send("held".into()).unwrap()) as Box<dyn FnOnce() + Send>)
+            Some(Box::new(move |over: &dyn Fn() -> bool| {
+                told.send("held".into()).unwrap();
+                while !over() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                told.send("let go".into()).unwrap();
+            }) as Box<crate::provider::Hold>)
         };
         let in_command = plain.with_kept(&data, Default::default());
         let in_window = in_command.clone().with_approver(Arc::new(approver));
@@ -421,7 +446,35 @@ mod tests {
                 assert_eq!(next(), "held");
             }
             assert_eq!(said.recv_timeout(std::time::Duration::from_millis(50)), Err(RecvTimeoutError::Timeout));
-            turn.finish(&mut ledger).unwrap();
+            turn.cancel(&mut ledger).unwrap();
+            if is_told {
+                assert_eq!(next(), "let go", "Stop takes it back");
+            }
+        }
+        // A turn that is stopped while the helper is being told: the yes goes nowhere. And one that is only dropped.
+        for drops in [false, true] {
+            let (reached, go_on) = (channel(), channel::<()>());
+            let (wait, held) = (std::sync::Mutex::new(go_on.1), say.clone());
+            let slow = move |_: &str, _: &ServerCall| {
+                reached.0.send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+                let held = held.clone();
+                Some(Box::new(move |over: &dyn Fn() -> bool| held.send(format!("over {}", over())).unwrap()) as Box<crate::provider::Hold>)
+            };
+            let providers = in_command.clone().with_approver(Arc::new(slow));
+            let thread = ledger.start_thread(&ledger.projects().unwrap()[0].id.clone(), None).unwrap();
+            let (mut turn, _) = Turn::start(&mut ledger, &providers, &thread, "q", &fake("wide"), Mode::Build).unwrap().unwrap();
+            let replied = say.clone();
+            turn.listen(Some(crate::provider::Replier::new(move |_| replied.send("replied".into()).unwrap())));
+            turn.add(&mut ledger, Delta::Asks(ask("shared-browser", AskKind::Other))).unwrap();
+            assert!(turn.decide("1", Reply::Allow));
+            reached.1.recv().unwrap();
+            if !drops {
+                turn.cancel(&mut ledger).unwrap();
+            }
+            drop(turn);
+            go_on.0.send(()).unwrap();
+            assert_eq!(next(), "over true", "without a reply before");
         }
         std::fs::remove_dir_all(&data).unwrap();
     }

@@ -67,7 +67,9 @@ pub struct ServerCall {
 
 /// Tells a helper of the app that the person said yes to exactly this call of this answer. What comes back, if it
 /// was told, is run after the reply: the helper believes it only as long as that takes.
-pub type Approver = dyn Fn(&str, &ServerCall) -> Option<Box<dyn FnOnce() + Send>> + Send + Sync;
+pub type Approver = dyn Fn(&str, &ServerCall) -> Option<Box<Hold>> + Send + Sync;
+/// Holds an approval until it was used, or until what it is given says that the turn is over.
+pub type Hold = dyn FnOnce(&dyn Fn() -> bool) + Send;
 
 /// The helpers for the browser and the computer, and the app's data folder with their keys and the list of servers.
 const OWN: [&str; 4] = ["karya-browser", "karya-computer", "karya computer", "com.ks.code"];

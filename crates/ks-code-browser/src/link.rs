@@ -190,10 +190,10 @@ pub fn approve(folder: &Path, answer: &str, call: &Call) -> io::Result<Held> {
 pub struct Held(Stream);
 
 impl Held {
-    /// Until it was used or its time is over.
-    pub fn wait(mut self) {
+    /// Until it was used, its time is over, or `over` says that it is not wanted any more.
+    pub fn wait(mut self, over: &dyn Fn() -> bool) {
         let until = Instant::now() + crate::approvals::FOR + TO_SAY_IT;
-        while Instant::now() < until && !left(&mut self.0) {}
+        while !over() && Instant::now() < until && !left_in(&mut self.0, Duration::from_millis(5)) {}
     }
 }
 
