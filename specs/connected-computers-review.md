@@ -1,0 +1,53 @@
+---
+type: Handover
+title: Security review of Connected Computers
+description: For whoever reviews the network program before its release - what was chosen and why, where it is in the code, what to look at, and what is known to be open.
+tags: [security, review, pairing, tls, cryptography]
+---
+
+# Security review of Connected Computers
+
+For somebody who did not write it. [The design](connected-computers.md) has the threats. **Nothing here may be released before this review**, above all `jpake.rs`: it is hand-written, and tests show that it does what was meant, not that what was meant is safe.
+
+Scope: `crates/ks-code-connected` (the program) and `crates/ks-code-connected-wire` (what is said). Not in it yet: the app's side (copies of threads, the lease), which is in `ks-code-core/src/connected/`. Commands on the other computer do not exist.
+
+## What was chosen
+
+| Choice | Where | Why, and what to question |
+|---|---|---|
+| J-PAKE over ristretto255, SHA-512 for challenges, HMAC-SHA256 | `jpake.rs` | RFC 8236 allows any group of prime order but does not name this one. Encodings are ours: see the head of the file |
+| The PIN becomes a number by SHA-512 with a label | `First::new` | RFC 8236 leaves it open. Zero is refused |
+| Identity = role and public key; every proof also covers TLS's exported keying material | `pairing.rs` `place`, `jpake.rs` `challenge` | binds J-PAKE to this TLS session, so nobody in between can pass it on |
+| The listening side counts a try before it sends round 2 | `pairing.rs` `listening`, `node.rs` `spend` | from then on one guess can be tested without answering |
+| The connecting side confirms first | `pairing.rs` | a wrong guess gets no confirmation back |
+| Raw Ed25519 keys (RFC 7250), one check for both directions | `tls.rs` `Keys` | `dangerous()` of rustls is used on purpose: there is no authority. The signature is still checked by rustls' own function |
+| Who comes in is decided in the handshake | `node.rs` `accept_all` | while a PIN is shown every key gets through TLS; `greet` and `pair` then decide |
+| A token beside the key | `node.rs` `greet` | 256 random bits; the listening side keeps the SHA-256. Compared in ordinary time: it is a hash of a random value |
+| TLS 1.3 only, no tickets, no early data, no name | `tls.rs` | |
+
+## What a reviewer must look at
+
+1. **`jpake.rs`, line by line** against RFC 8236 (3.2, 5) and 8235 (3). Is the base of the second proof right on each side (`g1+g3+g4`, `g1+g2+g3`)? Is every point from outside checked for the neutral element? Is there a way to send a round that makes the key known without the PIN? Are the secret numbers handled in constant time (they are only used in `curve25519-dalek`'s ordinary operations)?
+2. **One guess for each run.** Can anything be learned about the PIN before `spend`? Can a run end without it being counted after round 2 went out? Can two runs use the same PIN at once (`busy`)?
+3. **The order of the last steps** in `listening`: the key is let in before the token is sent, and taken back when no `kept` comes.
+4. **`Keys`:** a key is exactly 44 bytes with a fixed beginning. Does rustls ever take a connection without asking it? Tests cover no key, a foreign key, and a key without its private half.
+5. **Limits before a side is known:** 4 connections, 10 seconds and 64 KB for each, 4 KB a message (`Timed`, `SMALL`, `MOST_UNKNOWN`).
+6. **`frame.rs` and `Message::read`:** everything a paired but malicious computer can send. Memory is bounded by 8 MB a message and what has been read from the socket.
+7. **Revoking** (`Node::hear`): key and token go, then the link is cut. A message that was being given to the app at that moment may still arrive there; the app must drop what comes from a computer that it revoked.
+8. **Secrets:** PIN, token and private key are in `Secret`, wiped when let go of, and not printed. Copies inside serde, the pipe's buffers and TLS are not wiped.
+
+## Known, and accepted so far
+
+- Somebody in the network can use up the three tries while a PIN is shown, or keep pairing busy. The person sees it failing and cannot pair; nothing is let in.
+- Four silent connections keep others out for 10 seconds at a time. A link that runs is not touched.
+- The count of ten wrong PINs in an hour is in memory: a new start of the program begins again. Only the person at the computer can start it and open a PIN.
+- Who listens tells everybody on the network that Karya Code is there (the purpose `karya-link` in the handshake).
+- The 8 signs that both persons compare are 32 bits. The PIN is what protects; they only help against picking the wrong computer.
+- Two computers with the same private key, after a copy of a whole profile, would pass for each other. Pairing a key with itself is refused.
+- The program trusts the app completely, and what comes from its input.
+
+## How it was tested
+
+`cargo test -p ks-code-connected -p ks-code-connected-wire`, and with two real programs `tests/two_computers.py`. Results and what was not proven are in [the design](connected-computers.md#state).
+
+**No published test vectors fit.** RFC 8235 and 8236 have none for any group. Instead: the first multiples of the generator from RFC 9496, and `tests/jpake_second.py`, a second implementation with its own arithmetic. It has the same author, so it finds slips in writing, not mistakes in understanding.
