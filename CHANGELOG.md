@@ -6,6 +6,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ### Fixed
 - The tools that read a document by its headings now refuse files that git ignores or that may hold a password or key, such as `.env`.
+- Updates on the Mac: the new version now stays when you take longer than a minute to answer the question of the Keychain. Until now the previous one came back.
 
 ## [1.0.4] - 2026-12-20
 

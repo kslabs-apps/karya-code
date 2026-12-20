@@ -3,6 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gpui::{App, AppContext, AsyncApp, Context, GraphicalEnvironment, KeyBinding, Menu, MenuItem, OsAction, QuitMode, Render, TitlebarOptions, Window, WindowOptions, WindowingRequest, actions, div, prelude::*, px, relative, size};
 use ks_code_core::ledger::{self, Ledger, LedgerError, Locked};
@@ -153,8 +154,24 @@ pub(crate) fn said(e: LedgerError) -> (&'static str, String) {
 /// it gives the key, and a large ledger takes a moment to read: neither holds up this thread.
 async fn open_ledger(folder: &Path, keys: &Keys, cx: &AsyncApp) -> Result<Ledger, (&'static str, String)> {
     let locked = Locked::open(folder).map_err(said)?;
-    let key = keys.key_for(&locked, cx).await.map_err(NoKey::said)?;
+    let key = while_asked(keys.key_for(&locked, cx), || _ = confirm::confirm_startup(), cx).await.map_err(NoKey::said)?;
     cx.background_executor().spawn(async move { locked.unlock(&key) }).await.map_err(said)
+}
+
+/// After this long without the key the system is asking the person for it, as macOS does once after each update.
+/// Finding the key without a question takes a moment only.
+pub(crate) const ASKED_AFTER: Duration = Duration::from_secs(15);
+
+/// Waits for the key. An update that was just installed counts as a good one when that takes long: the app runs
+/// and waits for a person. Without this the previous version came back while the question was still open
+/// (`specs/updates.md`).
+pub(crate) async fn while_asked<T>(key: impl Future<Output = T>, confirm: impl FnOnce() + 'static, cx: &AsyncApp) -> T {
+    let timer = cx.background_executor().timer(ASKED_AFTER);
+    let _ends_with_the_wait = cx.spawn(async move |_| {
+        timer.await;
+        confirm();
+    });
+    key.await
 }
 
 /// The options of the app's window, also for a test that opens it out of sight.

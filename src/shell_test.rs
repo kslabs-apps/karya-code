@@ -1138,3 +1138,34 @@ fn files_are_listed_previewed_and_named_in_the_question(cx: &mut TestAppContext)
     shell.read_with(cx, |s, _| assert!(!s.files_shown()));
     std::fs::remove_dir_all(&place).unwrap();
 }
+
+// issue: CD-019
+#[gpui::test]
+async fn an_update_stands_while_the_system_asks_for_the_key(cx: &mut TestAppContext) {
+    use crate::app::{ASKED_AFTER, while_asked};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CONFIRMED: AtomicUsize = AtomicUsize::new(0);
+    let confirm = || _ = CONFIRMED.fetch_add(1, Ordering::Relaxed);
+    let wait = |cx: &mut TestAppContext, time: Duration| {
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+    };
+    for asked in [false, true] {
+        // The person answers long after the question, or the key is there without one.
+        let answer = cx.executor().timer(if asked { ASKED_AFTER * 8 } else { ASKED_AFTER / 4 });
+        let waiting = cx.spawn(async move |cx| {
+            let key = async move {
+                answer.await;
+                7
+            };
+            while_asked(key, confirm, &cx).await
+        });
+        wait(cx, ASKED_AFTER / 2);
+        assert_eq!(CONFIRMED.load(Ordering::Relaxed), 0, "not before it is clear that somebody is asked");
+        wait(cx, ASKED_AFTER);
+        assert_eq!(CONFIRMED.load(Ordering::Relaxed), usize::from(asked), "a person is waited for, or the window confirms");
+        wait(cx, ASKED_AFTER * 8);
+        assert_eq!(waiting.await, 7);
+        assert_eq!(CONFIRMED.load(Ordering::Relaxed), usize::from(asked), "once at most");
+    }
+}

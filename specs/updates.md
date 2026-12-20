@@ -14,9 +14,10 @@ ks-utility's rules for every app ([app update](https://github.com/kslabs-apps/ks
 - **The network is the system's `curl`**, started by its full path without its settings file: HTTPS only, also after a redirect, with a limit for every size. "Not now" ends it at once.
 - **Before an installer is opened:** the list of checksums has to be signed by the suite's key, and the file has to match it. Otherwise it is deleted and the app says so. ks-utility then checks the app inside the disk image and replaces the running one; on Windows the installer opens and the app quits.
 - **The pop-up** takes the focus to "Not now", so Enter meant for something else installs nothing. It does not come while an answer is being written, but at the next start.
+- **On the Mac the new version confirms its start** with its window, and then the old one is deleted. macOS may first ask the person for the ledger's key; after 15 seconds of waiting the app confirms without the window, because it runs. Until 1.0.4 an answer after more than a minute brought the old version back (CD-019).
 - **A DEV build** and one from source look for nothing and say so.
 - Choices and the last answer are in `settings.toml`; a changed file cannot lead to another address.
 
 **Report a problem** opens GitHub's form for a new issue in the browser, with only the version and the system in it.
 
-Tested without a network, with a key made for the tests, and once by hand against the real site (`cargo test --lib -- --ignored the_real`): a signed list of a released KS Labs app, and a page saved as a file. **Not tested:** a whole update, which needs two releases.
+Tested without a network, with a key made for the tests, and once by hand against the real site (`cargo test --lib -- --ignored the_real`): a signed list of a released KS Labs app, and a page saved as a file. **Whole updates** from one release to the next were done by hand on both systems since 1.0.3.
