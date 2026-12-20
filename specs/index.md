@@ -15,6 +15,7 @@ okf_version: "0.2"
 * [Helpers](workers.md) - How a model gives tasks to other models, their copies of the project, and what the person decides.
 * [Looking things up, notes and private threads](lookup.md) - The reading tools, project notes, private threads, and the notice before anything leaves the computer.
 * [The log helper](logs.md) - The extension for debug logs, and how an extension stays out of the app.
+* [karya-voice](karya-voice.md) - Design of the optional program for dictation without a network: engine, models, microphone, dictionary, and what is open.
 * [The karya command](cli.md) - The same threads in a terminal, sharing them with the window, links, and installing it.
 * [Changes and commands of models by API](cloud-tools.md) - What a model without its own program may do, what is refused, and how a command ends.
 * [Servers for every model](servers.md) - The person's own MCP servers for all models, and the app's client.
