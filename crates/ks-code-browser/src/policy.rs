@@ -24,6 +24,9 @@ pub struct Rules {
     host_labels: Vec<String>,
     /// One of the first two folders of an address.
     paths: Vec<String>,
+    /// Ends of addresses of files. Only the extension uses them, which also knows where a click leads.
+    #[allow(dead_code)]
+    files: Vec<String>,
     field_types: Vec<String>,
     field_autocomplete: Vec<String>,
     /// A whole word of a field's names.
@@ -32,6 +35,8 @@ pub struct Rules {
     field_parts: Vec<String>,
     click_words: Vec<String>,
     click_parts: Vec<String>,
+    /// With an amount of money beside it.
+    amount_words: Vec<String>,
 }
 
 impl Rules {
@@ -51,8 +56,7 @@ impl Rules {
     /// A page for signing in or paying, by its address. The extension also looks for the fields on it.
     pub fn refuse_page(&self, url: &str) -> bool {
         let Some(site) = Site::of(url) else { return true };
-        let path = url.splitn(4, '/').nth(3).unwrap_or_default().split(['?', '#']).next().unwrap_or_default().to_lowercase();
-        self.refuse_site(&site) || path.split('/').filter(|f| !f.is_empty()).take(2).any(|f| self.paths.iter().any(|p| p == f))
+        self.refuse_site(&site) || folders(url).iter().any(|f| self.paths.contains(f))
     }
 
     /// A field whose content is never read and that is never filled.
@@ -65,8 +69,37 @@ impl Rules {
 
     /// A button that pays or buys: the person presses it.
     pub fn refuse_click(&self, label: &str) -> bool {
-        says(label, &self.click_words, &self.click_parts)
+        let amount = label.contains(['₹', '$', '€', '£', '¥']) && label.contains(|c: char| c.is_ascii_digit());
+        says(label, &self.click_words, &self.click_parts) || (amount && says(label, &self.amount_words, &[]))
     }
+}
+
+/// The first two folders of an address, as a server reads them: with signs written as numbers, and ways up, undone.
+fn folders(url: &str) -> Vec<String> {
+    let mut path = url.splitn(4, '/').nth(3).unwrap_or_default().split(['?', '#']).next().unwrap_or_default().to_owned();
+    loop {
+        let (mut plain, mut rest) = (String::with_capacity(path.len()), path.as_str());
+        while let Some(c) = rest.chars().next() {
+            let sign = if c == '%' { rest.get(1..3).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|h| u8::from_str_radix(h, 16).ok()).filter(u8::is_ascii) } else { None };
+            plain.push(sign.map_or(c, char::from));
+            rest = &rest[if sign.is_some() { 3 } else { c.len_utf8() }..];
+        }
+        if plain == path {
+            break;
+        }
+        path = plain;
+    }
+    let path = path.to_lowercase();
+    let mut folders = Vec::new();
+    for part in path.split(['/', '\\']) {
+        match part.split(';').next().unwrap_or_default() {
+            "" | "." => {}
+            ".." => drop(folders.pop()),
+            folder => folders.push(folder.split('.').next().unwrap_or_default().to_owned()),
+        }
+    }
+    folders.truncate(2);
+    folders
 }
 
 /// `words` as whole words, `parts` anywhere when all between the words is left out.
@@ -242,13 +275,16 @@ impl Policy {
             return Err(No::Moved);
         }
         match call {
-            Call::Click { label, .. } => self.named(label).and_then(|()| if self.rules.refuse_click(label) { Err(No::Person) } else { Ok(()) }),
+            // The words of its row are no name of the button: there may well be "paid" in them.
+            Call::Click { label, .. } => {
+                self.named(label).and_then(|()| if self.rules.refuse_click(label.split(" (in: ").next().unwrap_or_default()) { Err(No::Person) } else { Ok(()) })
+            }
             Call::Fill { label, text, .. } => {
                 self.named(label)?;
                 if text.len() > LONGEST_TEXT || text.chars().any(|c| c.is_control() && c != '\n') {
                     return Err(No::Bad);
                 }
-                let field = Field { names: vec![label.clone()], ..Field::default() };
+                let field = Field { names: vec![label.split(" (in: ").next().unwrap_or_default().into()], ..Field::default() };
                 if self.rules.refuse_field(&field) || has_card(text) { Err(No::Person) } else { Ok(()) }
             }
             Call::Open { url, .. } => {
@@ -366,6 +402,7 @@ mod tests {
         let policy = given();
         let click = |label: &str| policy.check(&Call::Click { tab: 1, site: A.into(), target: 1, label: label.into() });
         assert_eq!((click("Send"), click("Pay now"), click(" ")), (Ok(()), Err(No::Person), Err(No::Bad)));
+        assert_eq!((click("Delete (in: How to pay)"), click("Pay (in: Invoice 7)")), (Ok(()), Err(No::Person)));
         let write = |label: &str, text: &str| policy.check(&Call::Fill { tab: 1, site: A.into(), target: 1, label: label.into(), text: text.into() });
         assert_eq!(write("Comment", "two\nlines"), Ok(()));
         assert_eq!(write("Password", "x"), Err(No::Person));

@@ -30,7 +30,7 @@ test("a page goes from the worker through the program to the model's side", { sk
     i18n: { getMessage: (k) => k },
     tabs: { onRemoved: listen("removed"), onUpdated: listen("updated"), get: async () => tab, group: async () => 5, ungroup: nothing },
     tabGroups: { update: nothing },
-    scripting: { executeScript: async ({ func }) => [{ result: func === look ? { url: tab.url, parts: [{ as: "text", text: "नमस्ते" }], frames: [], solved: false, cut: false } : null }] },
+    scripting: { executeScript: async ({ func }) => [{ frameId: 0, result: func === look ? { url: tab.url, parts: [{ as: "text", text: "नमस्ते" }], frames: [], solved: false, cut: false } : null }] },
     permissions: { onRemoved: listen("taken"), request: async () => true },
     runtime: {
       onMessage: listen("message"),

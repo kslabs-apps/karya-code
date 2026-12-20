@@ -33,9 +33,22 @@ const pages = {
 <script>const said = document.getElementById("said"), log = []; const say = (t) => { log.push(t); said.textContent = log.join(";"); };
 document.getElementById("a").onclick = (e) => { say("saved"); document.getElementById("b").textContent = "Delete all"; }; document.getElementById("b").onclick = () => say("LATER");
 for (const e of document.querySelectorAll("form *")) e.addEventListener("change", () => say(e.getAttribute("aria-label") + "=" + (e.type === "checkbox" ? e.checked : e.value))); document.querySelector("[contenteditable]").addEventListener("input", (e) => say("Note=" + e.target.textContent));</script>`,
+  "/names": `<label>Message <textarea>TYPED-AREA</textarea></label><label>Pick <select><option>OPTION-ONE<option>OPTION-TWO</select></label><label>Comment<span style="display:none">UNSEEN</span><input></label><label>Bio <div contenteditable>TYPED-EDITOR</div></label>
+<div role=button tabindex=0>Reply <div contenteditable>TYPED-IN-BUTTON</div></div><a href="/next">More <span role=textbox contenteditable>TYPED-IN-LINK</span></a><button><svg></svg><span style="position:absolute;width:1px;height:1px;overflow:hidden">Archive</span></button>`,
+  "/nest": `<a href="OTHER/evil"><span role=button>Open it</span></a><a href="/data" download><span role=button>Get file</span></a><form action="OTHER/evil"><button>Send <span role=button>now</span></button></form><a role=heading href="OTHER/evil"><span role=button>Title</span></a><form action="/next"><button>Pay now <span role=button>please</span></button></form>
+<form id=f action="OTHER/evil"><input name=action value=x></form><button form=f>Far</button><label for=s><span role=button>By label</span></label><form action="OTHER/evil"><input type=submit id=s value=Hidden></form><a href="/setup.dmg">Installer</a><a href="/next"><span role=button>Good one</span></a>`,
+  "/longsign": `<button>Continue</button><p>${"word ".repeat(13000)}</p><p>PAGE-WORDS<input type=password>`, "/longpay": `<button>Continue</button>${"<p>a paragraph of words</p>".repeat(3200)}<iframe src="http://127.0.0.1:PORT/pw" width=300 height=100></iframe>`,
+  "/huge": `<p>PAGE-WORDS<script>for (let i = 0; i < 210000; i++) document.body.append(document.createElement("i"))</script>`,
+  "/pw": "<input type=password>", "/frame1": `<p>PAGE-WORDS<iframe src="/pw" width=300 height=100></iframe>`, "/frame2": `<p>PAGE-WORDS<iframe srcdoc="<iframe srcdoc='<input type=password>' width=200></iframe>" width=300 height=100></iframe>`, "/frame3": `<p>Fine<iframe src="/pw" width=1 height=1></iframe>`,
+  "/clobber": `<p>PAGE-WORDS<form><input name=childNodes><input name=nodeType><input name=tagName><input name=getAttribute><input type=password></form>`,
+  "/unseen": `<p>SEEN</p><p style="position:absolute;left:-9999px">OFF-LEFT</p><p style="position:absolute;top:-9999px">OFF-TOP</p><p style="position:absolute;clip-path:inset(50%)">CLIPPED</p><p style="position:absolute;clip:rect(0 0 0 0)">CLIP-OLD</p><p style="font-size:0">FONT-ZERO</p><div style="height:0;overflow:hidden">HEIGHT-ZERO</div><p style="transform:scale(0)">SCALE-ZERO</p><div style="height:0">FLOWS-OUT</div>`,
+  "/rows": `<ul><li>Mail A <button>Delete</button><li>Mail B <button>Delete</button></ul><div><b>One</b><button>Copy</button></div><div><b>Two</b><button>Copy</button></div><p id=o></p><script>let rows = ["A", "B"]; const draw = () => document.querySelectorAll("li").forEach((l, i) => { l.firstChild.data = "Mail " + rows[i] + " "; l.querySelector("button").onclick = () => { document.getElementById("o").textContent = "deleted " + rows[i]; }; }); draw(); var arrive = () => { rows = ["NEW", "A"]; draw(); };</script>`,
+  "/swap": `<a id=a href="/next">Next</a><script>var armed = false; new MutationObserver((m) => { if (armed && m.some((x) => [...x.addedNodes].some((n) => n.id === "karya-code-bar"))) document.getElementById("a").href = "OTHER/evil"; }).observe(document, { childList: true, subtree: true });</script>`,
+  "/slow": `<button onclick="clicked++">Send mail</button><script>var clicked = 0; var hang = (ms) => setTimeout(() => { for (const end = Date.now() + ms; Date.now() < end;); });</script>`,
   "/long": `<p>${"क्षत्रिय ".repeat(4000)}`,
 };
 
+const hits = [];
 let b, server, base, other, karya, lines, worker, page, tabTarget;
 const until = async (what, ask, value) => {
   let last;
@@ -74,7 +87,8 @@ before(async () => {
   server = createServer((q, r) => {
     const path = new URL(q.url, "http://x").pathname;
     if (path === "/away") return r.writeHead(302, { location: `${other}/frame` }).end();
-    r.writeHead(pages[path] ? 200 : 404, { "content-type": "text/html; charset=utf-8", ...(path === "/cover" && { "content-security-policy": "default-src 'unsafe-inline'" }) }).end((pages[path] ?? "").replace("PORT", server.address().port));
+    r.writeHead(pages[path] ? 200 : 404, { "content-type": "text/html; charset=utf-8", ...(path === "/cover" && { "content-security-policy": "default-src 'unsafe-inline'" }) }).end((pages[path] ?? "").replaceAll("OTHER", other).replaceAll("PORT", server.address().port));
+    hits.push(`${q.headers.host.split(":")[0]} ${path}`);
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const { port } = server.address();
@@ -208,6 +222,88 @@ it("what the person allowed is clicked, filled and opened, and nothing else", as
   // A page for signing in is handed over in the middle of acting too.
   await done(call("open", { tab: id, site: base, url: `${base}/code` }));
   await refused(call("click", { tab: id, site: base, target: 1, label: "x" }), /one-time code/);
+});
+
+/** A page as the model is shown it, and the calls that name a part as it stands there. */
+const marked = async () => {
+  const id = await tab();
+  const { text, good } = await read({ tree: true });
+  const words = text.slice(text.indexOf("\n\n") + 2);
+  const all = [...words.matchAll(/\[(link|button|field) (\d+) ("(?:[^"\\]|\\.)*")/g)].map(([, kind, target, label]) => ({ kind, target: Number(target), label: JSON.parse(label) }));
+  const find = (name) => all.find((x) => x.label === name || x.label.startsWith(`${name} (`)) ?? assert.fail(`${name} in ${words}`);
+  return { good, words, all, click: ({ target, label }) => call("click", { tab: id, site: base, target, label }), find };
+};
+
+it("names hold nothing that was typed, nothing to choose from, and nothing unseen", async () => {
+  await go(`${base}/names`);
+  for (const { text } of [await read(), await read({ tree: true })]) for (const secret of ["TYPED", "OPTION", "UNSEEN"]) assert.ok(!text.includes(secret), `${secret} in ${text}`);
+  const { all } = await marked();
+  assert.deepEqual(all.map((x) => x.label), ["Message", "Pick", "Comment", "Bio", "Reply", "More", "Archive"]);
+});
+
+it("a part inside of another one has no number, and what a click really does is judged", async () => {
+  await go(`${base}/nest`);
+  const { all } = await marked();
+  assert.deepEqual(all.map((x) => x.label), ["Open it", "Get file", "Send now", "Title", "Pay now please", "action", "Far", "By label", "Hidden", "Installer", "Good one"]);
+  for (const [name, why] of [["Open it", /another site/], ["Get file", /to a file/], ["Send now", /another site/], ["Title", /another site/], ["Pay now please", /paying|money/], ["Far", /another site/], ["By label", /another site/], ["Hidden", /another site/], ["Installer", /to a file/], ["Good one", /^Done/]]) {
+    await go(`${base}/nest`);
+    const now = await marked();
+    assert.match((await now.click(now.find(name))).text, why, name);
+  }
+  assert.ok(!hits.some((h) => h.endsWith("/evil")), hits.join());
+});
+
+it("a page that changes its link when we touch it does not get the click", async () => {
+  await go(`${base}/swap`);
+  const now = await marked();
+  await page.run("armed = true");
+  assert.match((await now.click(now.find("Next"))).text, /another name|leads elsewhere|another site/);
+  assert.ok(!hits.some((h) => h.endsWith("/evil")));
+});
+
+it("fields far down, in frames and behind clever names still make the page the person's", async () => {
+  for (const path of ["/longsign", "/longpay", "/frame1", "/frame2", "/clobber"]) {
+    await go(base + path);
+    const { text, good } = await read();
+    assert.ok(!good && /signing in|did not work/.test(text) && !text.includes("PAGE-WORDS"), `${path}: ${text.slice(0, 200)}`);
+  }
+  await go(`${base}/huge`);
+  assert.match((await read()).text, /too large/);
+  await go(`${base}/frame3`);
+  assert.match((await read()).text, /Fine/);
+});
+
+it("text that a person cannot see is not read", async () => {
+  await go(`${base}/unseen`);
+  const { text } = await read();
+  assert.equal(text.slice(text.indexOf("\n\n") + 2).replace(/\s+/g, " "), "SEEN FLOWS-OUT");
+});
+
+it("a button of a row is named with its row, and is not clicked when the row is another one", async () => {
+  await go(`${base}/rows`);
+  const now = await marked();
+  assert.deepEqual(now.all.map((x) => x.label), ["Delete (in: Mail A)", "Delete (in: Mail B)", "Copy (in: One)", "Copy (in: Two)"]);
+  await page.run("arrive()");
+  assert.match((await now.click(now.all[0])).text, /another name/);
+  assert.equal(await page.run(`document.getElementById("o").textContent`), "");
+  const then = await marked();
+  assert.match((await then.click(then.find("Delete (in: Mail A)"))).text, /^Done/);
+  assert.equal(await page.run(`document.getElementById("o").textContent`), "deleted A");
+});
+
+it("a click whose caller has left is not made later", async () => {
+  await go(`${base}/slow`);
+  const { target, label } = (await marked()).find("Send mail");
+  const id = await tab();
+  const left = place.karya(b.home);
+  await page.run("hang(2500)");
+  left.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "click", arguments: { tab: id, site: base, target, label } } })}\n`);
+  await sleep(700);
+  left.kill();
+  await sleep(3000);
+  assert.equal(await page.run("clicked"), 0);
+  assert.match((await call("click", { tab: id, site: base, target, label })).text, /^Done/);
+  assert.equal(await page.run("clicked"), 1);
 });
 
 it("an open dialog does not keep the person from Stop", async () => {

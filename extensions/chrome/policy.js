@@ -31,12 +31,29 @@ export function refuseSite(rules, site) {
   );
 }
 
+/** The first two folders of an address, as a server reads them: with signs written as numbers, and ways up, undone. */
+export function foldersOf(url) {
+  let path = url.split("/").slice(3).join("/").split(/[?#]/)[0];
+  for (let was = null; was !== path; ) {
+    was = path;
+    path = path.replace(/%([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  }
+  const folders = [];
+  for (const part of path.toLowerCase().split(/[/\\]/)) {
+    const folder = part.split(";")[0];
+    if (folder === "..") folders.pop();
+    else if (folder && folder !== ".") folders.push(folder);
+  }
+  return folders.slice(0, 2).map((f) => f.split(".")[0]);
+}
+
 export function refusePage(rules, url) {
   const site = siteOf(url);
-  if (!site || refuseSite(rules, site)) return true;
-  const path = url.split("/").slice(3).join("/").split(/[?#]/)[0].toLowerCase();
-  return path.split("/").filter(Boolean).slice(0, 2).some((folder) => rules.paths.includes(folder));
+  return !site || refuseSite(rules, site) || foldersOf(url).some((folder) => rules.paths.includes(folder));
 }
+
+/** What the browser would put on the disk, by the end of its address. A server may send any other address so too. */
+export const isFile = (rules, url) => rules.files.includes(/\.([a-z0-9]+)$/i.exec(url.split(/[?#]/)[0].split("/").slice(3).join("/"))?.[1].toLowerCase());
 
 /** `words` as whole words, `parts` anywhere when all between the words is left out. */
 export function says(text, words, parts) {
@@ -54,7 +71,8 @@ export function refuseField(rules, { type = "", autocomplete = "", names = [] })
   );
 }
 
-export const refuseClick = (rules, label) => says(label, rules.click_words, rules.click_parts);
+/** A button that pays, also by an amount: "Send ₹500". */
+export const refuseClick = (rules, label) => says(label, rules.click_words, rules.click_parts) || (/[₹$€£¥]/.test(label) && /[0-9]/.test(label) && says(label, rules.amount_words, []));
 
 /** A number like that of a payment card: 13 to 19 digits, perhaps in groups, whose check digit is right. */
 export function hasCard(text) {

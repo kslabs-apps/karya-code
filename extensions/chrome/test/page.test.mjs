@@ -11,7 +11,7 @@ function el(tag, attributes = {}, ...children) {
   const { hidden, faint, display = "block", shadow = null, size = 50, ...given } = attributes;
   const childNodes = children.map((c) => (typeof c === "string" ? text(c) : c));
   return {
-    nodeType: 1, tagName: tag, childNodes, shadowRoot: shadow && { childNodes: shadow }, value: "", checked: false, type: "text", id: "", ...given, display,
+    nodeType: 1, tagName: tag, childNodes, shadowRoot: shadow && { childNodes: shadow }, value: "", labels: [], checked: false, type: "text", id: "", ...given, display,
     getAttribute: (n) => given[n] ?? null, checkVisibility: ({ opacityProperty }) => !hidden && !(faint && opacityProperty) && display !== "contents", getBoundingClientRect: () => ({ width: size, height: size }), assignedNodes: () => given.assigned ?? [], hasAttribute: (n) => n in given, querySelector: () => null,
     get innerText() { return hidden ? "" : this.textContent; },
     get textContent() { return childNodes.map((c) => c.data ?? c.textContent).join(""); },
@@ -42,7 +42,7 @@ test("what a field contains never leaves the page", () => {
   const typed = "4711-typed";
   const body = el("BODY", {},
     el("INPUT", { "aria-label": "Email", value: typed }), el("TEXTAREA", { placeholder: "Comment", value: typed }, typed), el("DIV", { contenteditable: "true", "aria-label": "Mail" }, typed), el("SELECT", { name: "land", value: typed }, el("OPTION", {}, typed)),
-    el("INPUT", { name: "pan", value: typed }), el("INPUT", { type: "checkbox", labels: [{ textContent: " I  agree " }] }), el("INPUT", { type: "submit", value: "Send" }));
+    el("INPUT", { name: "pan", value: typed }), el("INPUT", { type: "checkbox", labels: [el("LABEL", {}, " I  agree ")] }), el("INPUT", { type: "submit", value: "Send" }));
   const found = seen(body);
   assert.ok(!JSON.stringify(found).includes(typed));
   assert.equal(textOf(rules, found, true).text, '[field "Email", filled] [field "Comment", filled] [field "Mail", filled] [field "land", filled] [field: pan, for the person] [field "I agree", empty] [button "Send"]');
@@ -58,6 +58,10 @@ test("pages for the person are found by their fields, frames and addresses", () 
     [frame("https://www.google.com/recaptcha/api2/anchor?size=normal"), "person_captcha"], [frame("https://newassets.hcaptcha.com/x"), "person_captcha"], [frame("https://challenges.cloudflare.com/x"), "person_captcha"],
     [el("BODY", {}, el("X-FORM", { shadow: [el("INPUT", { type: "password" })] })), "person_sign_in"],
     [el("BODY", {}, "4 7 1 1", el("INPUT", { autocomplete: "one-time-code", faint: true })), "person_code"],
+    [field({ "aria-label": "Enter the 6-digit code" }), "person_code"], [el("BODY", {}, ...[1, 2, 3, 4].map((i) => el("INPUT", { "aria-label": `Digit ${i}` }))), "person_code"], [el("BODY", {}, ...[1, 2, 3, 4].map(() => el("INPUT", { maxlength: "1" }))), "person_code"],
+    ...["2FA code", "Authenticator code", "Código de verificación", "Bestätigungscode", "Security code"].map((name) => [field({ "aria-label": name }), "person_code"]), [field({ name: "code", inputmode: "numeric", maxlength: "6" }), "person_code"], [field({ inputmode: "numeric", maxlength: "6" }), "person_code"],
+    ...["Kartennummer", "Numéro de carte"].map((name) => [field({ "aria-label": name }), "person_payment"]), [field({ "aria-label": "Enter the captcha" }), "person_captcha"], [el("BODY", {}, el("DIV", { contenteditable: "true" }, el("INPUT", { type: "password" }))), "person_sign_in"],
+    ...["pincode", "Postal code", "Discount code", "Country code"].map((name) => [field({ name, inputmode: "numeric", maxlength: "6" }), null]), [field({ name: "year", inputmode: "numeric", maxlength: "4" }), null], [field({ name: "qty", type: "number", maxlength: "2" }), null],
     [field({ type: "password", hidden: true }), null], [frame("https://js.stripe.com/v3/controller", { size: 1 }), null], [frame("https://www.google.com/recaptcha/api2/anchor?size=invisible"), null],
     [frame("https://evil.example/hcaptcha.com/"), null], [field({ "aria-label": "Search" }), null], [field({ name: "pincode" }), null],
   ]) assert.equal(reason(body), why, JSON.stringify(body));
@@ -78,21 +82,25 @@ test("long pages are cut at a whole sign, and hidden signs are left out", () => 
   assert.ok(seen(el("BODY", {}, "x".repeat(50), el("P", {}, "y".repeat(60))), { most: 100 }).cut);
   let deep = el("B", {}, "x");
   for (let i = 0; i < 2_000; i++) deep = el("B", {}, deep);
-  assert.ok(seen(el("BODY", {}, deep)).cut);
+  assert.equal(reason(el("BODY", {}, deep)), "too_large");
+  assert.equal(reason(el("BODY", {}, "x".repeat(70_000), el("INPUT", { type: "password" }))), "person_sign_in");
+  assert.equal(reason(el("BODY", {}, "x".repeat(70_000), el("IFRAME", { src: "https://js.stripe.com/v3/elements" }))), "person_payment");
   assert.equal(read(el("BODY", {}, "a\u200bb\u{e0041}\u202ec क्\u200dष")), "abc क्\u200dष");
 });
 
 test("only what the person said yes to is clicked or filled, and never what is theirs", () => {
   const A = "https://a.example";
-  const button = { as: "open", kind: "button", name: "Send", to: null, file: false, disabled: false };
-  const link = { ...button, kind: "link", name: "Docs", to: `${A}/docs` };
+  const button = { as: "open", kind: "button", name: "Send", to: [], near: [], also: [], file: false, disabled: false };
+  const link = { ...button, kind: "link", name: "Docs", to: [`${A}/docs`] };
   const field = { as: "field", type: "text", autocomplete: "", names: ["Email", "mail"], filled: false, disabled: false };
   const no = (part, label, tool = "click", text = "x") => refuseAct(rules, part, { tool, label, text }, A);
   for (const [why, found] of [
-    [null, no(button, "Send")], [null, no(link, "Docs")], [null, no({ ...link, to: "javascript:void(0)" }, "Docs")], [null, no({ ...field, type: "checkbox" }, "Email")], [null, no(field, "Email", "fill")],
+    [null, no(button, "Send")], [null, no(link, "Docs")], [null, no({ ...link, to: ["javascript:void(0)"] }, "Docs")], [null, no({ ...field, type: "checkbox" }, "Email")], [null, no(field, "Email", "fill")],
     ["gone", no(undefined, "Send")], ["changed", no(button, "send")], ["changed", no(field, "mail", "fill")], ["disabled", no({ ...button, disabled: true }, "Send")], ["disabled", no(field, "Email")],
-    ["person_payment", no({ ...button, name: "Pay now" }, "Pay now")], ["person_sign_in", no({ ...link, to: `${A}/login` }, "Docs")],
-    ["other_site", no({ ...link, to: "https://b.example/" }, "Docs")], ["other_site", no({ ...link, to: "mailto:a@b.example" }, "Docs")], ["other_site", no({ ...link, file: true }, "Docs")], ["other_site", no({ ...button, to: "https://b.example/form" }, "Send")],
+    ["person_payment", no({ ...button, name: "Pay now" }, "Pay now")], ["person_sign_in", no({ ...link, to: [`${A}/login`] }, "Docs")],
+    ["other_site", no({ ...link, to: ["https://b.example/"] }, "Docs")], ["other_site", no({ ...link, to: ["mailto:a@b.example"] }, "Docs")], ["other_site", no({ ...link, file: true }, "Docs")], ["other_site", no({ ...link, to: [`${A}/a.zip?x`] }, "Docs")],
+    ["other_site", no({ ...button, to: [`${A}/x`, "https://b.example/"] }, "Send")], ["other_site", no({ ...button, near: ["https://b.example/"] }, "Send")], ["person_payment", no({ ...button, also: ["Pay now"] }, "Send")],
+    ["changed", no({ ...button, row: "Mail A" }, "Send")], [null, no({ ...button, row: "Mail A" }, "Send (in: Mail A)")], ["changed", no({ ...button, changed: true }, "Send")], ["other_site", no({ ...button, to: ["https://b.example/form"] }, "Send")],
     ["for_the_person", no({ ...field, names: ["Email", "upi"] }, "Email", "fill")], ["for_the_person", no(field, "Email", "fill", "4111 1111 1111 1111")], ["not_taken", no({ ...field, type: "radio" }, "Email", "fill")], ["not_taken", no(button, "Send", "fill")],
   ]) assert.equal(found, why);
 });
