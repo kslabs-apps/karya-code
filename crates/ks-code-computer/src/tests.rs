@@ -400,6 +400,28 @@ fn without_the_stop_control_the_log_or_the_permission_nothing_is_done() {
 }
 
 #[test]
+fn nothing_is_done_while_stop_cannot_be_seen() {
+    let mut s = session(ALL);
+    s.fake.0.borrow_mut().panel_gone = Some(1);
+    assert!(s.on("type_text", "Text", json!({ "text": "x".repeat(60) })).1.contains("cannot be seen"));
+    assert_eq!(s.fake.done().len(), 1);
+    for (tool, label, more) in [("click", "Save", json!({})), ("click", "Share", json!({})), ("scroll", "Text", json!({ "lines": 1 })), ("press_key", "Text", json!({ "key": "enter" }))] {
+        assert!(!s.on(tool, label, more).0, "{tool}");
+    }
+    assert_eq!(s.fake.done().len(), 1);
+}
+
+#[test]
+fn nothing_is_seen_when_the_person_does_not_agree() {
+    let mut s = session(ALL);
+    s.fake.0.borrow_mut().not_agreed = true;
+    for tool in ["list_windows", "read_window", "click"] {
+        assert!(s.call(tool, json!({})).1.contains("did not allow"), "{tool}");
+    }
+    assert!(s.fake.0.borrow().asked.is_empty());
+}
+
+#[test]
 fn the_log_says_what_was_done_and_never_a_text() {
     let mut s = session(ALL);
     assert!(s.on("type_text", "Title", json!({ "text": "a private line" })).0);

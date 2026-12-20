@@ -42,3 +42,10 @@ impl Journal {
         place.flush()
     }
 }
+
+impl Journal {
+    /// The one that the person named, if any.
+    pub fn of(policy: &crate::policy::Policy) -> Result<Journal, String> {
+        policy.log.as_deref().map_or(Ok(Journal::none()), Journal::open).map_err(|e| format!("the log cannot be opened: {e}"))
+    }
+}

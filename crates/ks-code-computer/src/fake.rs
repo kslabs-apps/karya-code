@@ -20,6 +20,9 @@ pub struct Screen {
     pub stop_after: Option<(usize, Stop)>,
     pub missing: Option<Need>,
     pub no_panel: bool,
+    /// The panel is covered after so many pieces of typing.
+    pub panel_gone: Option<usize>,
+    pub not_agreed: bool,
     /// No app answers.
     pub silent: bool,
     /// The apps that were asked for their windows.
@@ -129,6 +132,15 @@ impl Desktop for Fake {
 
     fn show_stop(&mut self, _: &App) -> Result<(), Fault> {
         if self.0.borrow().no_panel { Err(Fault::Absent) } else { Ok(()) }
+    }
+
+    fn agree(&mut self, _: &[String], _: bool) -> Result<(), Fault> {
+        if self.0.borrow().not_agreed { Err(Fault::NotAgreed) } else { Ok(()) }
+    }
+
+    fn stop_shown(&mut self) -> bool {
+        let screen = self.0.borrow();
+        screen.panel_gone.is_none_or(|n| screen.typed < n)
     }
 
     fn press(&mut self, handle: u64) -> Result<(), Fault> {

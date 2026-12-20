@@ -26,8 +26,8 @@ fn it_answers_line_by_line_and_ends_with_its_input() {
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 3);
     let said = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
     let why = if cfg!(target_os = "macos") { "Privacy & Security, Accessibility" } else { "on this system yet" };
-    // Whoever runs this test may have the Mac's permission.
-    let seen = cfg!(target_os = "macos") && said.starts_with("No window of an app that the person granted");
+    // Whoever runs this test may have the Mac's permission, and Windows asks for none.
+    let seen = cfg!(any(target_os = "macos", windows)) && said.starts_with("No window of an app that the person granted");
     assert!(seen || (lines[2]["result"]["isError"] == true && said.contains(why)), "{said}");
 }
 
@@ -38,4 +38,29 @@ fn arguments_that_are_wrong_start_nothing_and_are_not_repeated() {
         let said = String::from_utf8(out.stderr).unwrap();
         assert!(out.status.code() == Some(2) && out.stdout.is_empty() && !said.contains("hunter2"), "{args:?}: {said}");
     }
+}
+
+/// For the page in Settings. Nothing is started for it.
+#[test]
+fn an_app_is_looked_at_before_it_can_be_granted() {
+    let look = |path: &str| serde_json::from_slice::<serde_json::Value>(&ask(&["--look-at", path], "").stdout).unwrap();
+    assert!(look("/no/such/thing")["app"].is_null());
+    #[cfg(target_os = "macos")]
+    {
+        let (text, finder) = (look("/System/Applications/TextEdit.app"), look("/System/Library/CoreServices/Finder.app"));
+        assert!(text["app"] == "com.apple.TextEdit" && text["never"].is_null(), "{text}");
+        assert!(finder["app"] == "com.apple.finder" && finder["never"].is_string(), "{finder}");
+    }
+    #[cfg(windows)]
+    {
+        let here = std::env::current_exe().unwrap();
+        assert_eq!(look(here.to_str().unwrap())["app"], here.to_str().unwrap());
+        assert!(look(r"C:\Windows\explorer.exe")["never"].is_string() && look(r"C:\Windows\win.ini")["app"].is_null());
+    }
+}
+
+#[test]
+fn it_says_whether_the_system_permits_it() {
+    let said: serde_json::Value = serde_json::from_slice(&ask(&["--permission"], "").stdout).unwrap();
+    assert!(said["permission"].is_boolean(), "{said}");
 }

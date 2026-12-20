@@ -1,4 +1,4 @@
-//! Windows and their elements on macOS, through the system's C interface for accessibility, declared here by hand.
+//! macOS: reading, clicks and keys through the system's C interfaces, declared here by hand.
 //!
 //! It never makes the system ask the person: `AXIsProcessTrusted` only looks, and nothing else of the system is
 //! called before it said yes. Nothing is asked of an app that was not named by the caller, and no call of the kind
@@ -10,15 +10,19 @@ use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null, null_mut};
 use std::time::{Duration, Instant};
 
-use crate::desktop::{App, Desktop, Element, Fault, Need, Role, Tree, Value, Window};
+use crate::desktop::{App, Button, Desktop, Element, Fault, Hit, Key, Need, Role, Tree, Value, Window};
+use crate::mac_panel::Panel;
+use crate::panel::MARK;
 use crate::picture::Rect;
 use crate::policy;
+use crate::walk::walk;
 
 /// How long an app may take for one answer, in seconds, and for all of a window.
 const ONE_ANSWER: f32 = 1.0;
 const ONE_WINDOW: Duration = Duration::from_secs(10);
-const DEEPEST: usize = 60;
 const MOST_WINDOWS: usize = 100;
+/// How long something is waited for that an app does by itself.
+const MOMENT: Duration = Duration::from_secs(1);
 /// The longest text that is taken over from an app, in UTF-16 units.
 const LONGEST: isize = 4_000;
 
@@ -30,9 +34,17 @@ struct Range {
     length: isize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFTypeArrayCallBacks: c_void;
+    static kCFBooleanTrue: Ref;
     fn CFRetain(it: Ref) -> Ref;
     fn CFRelease(it: Ref);
     fn CFEqual(a: Ref, b: Ref) -> u8;
@@ -66,6 +78,24 @@ unsafe extern "C" {
     fn AXUIElementSetMessagingTimeout(element: Ref, seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(element: Ref, name: Ref, value: *mut Ref) -> i32;
     fn AXUIElementCopyMultipleAttributeValues(element: Ref, names: Ref, options: u32, values: *mut Ref) -> i32;
+    fn AXUIElementSetAttributeValue(element: Ref, name: Ref, value: Ref) -> i32;
+    fn AXUIElementCopyActionNames(element: Ref, names: *mut Ref) -> i32;
+    fn AXUIElementPerformAction(element: Ref, name: Ref) -> i32;
+    fn AXUIElementCopyElementAtPosition(program: Ref, x: f32, y: f32, element: *mut Ref) -> i32;
+    fn AXUIElementGetPid(element: Ref, pid: *mut i32) -> i32;
+    fn CGEventCreate(source: Ref) -> Ref;
+    fn CGEventGetLocation(event: Ref) -> Point;
+    fn CGEventCreateMouseEvent(source: Ref, kind: u32, at: Point, button: u32) -> Ref;
+    fn CGEventCreateKeyboardEvent(source: Ref, key: u16, down: bool) -> Ref;
+    fn CGEventCreateScrollWheelEvent2(source: Ref, unit: u32, wheels: u32, first: i32, second: i32, third: i32) -> Ref;
+    fn CGEventKeyboardSetUnicodeString(event: Ref, length: usize, text: *const u16);
+    fn CGEventKeyboardGetUnicodeString(event: Ref, most: usize, length: *mut usize, text: *mut u16);
+    fn CGEventSetFlags(event: Ref, flags: u64);
+    fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
+    fn CGEventPost(place: u32, event: Ref);
+    fn CGEventSourceFlagsState(state: i32) -> u64;
+    fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    fn CGWarpMouseCursorPosition(at: Point) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetType(value: Ref) -> u32;
     fn AXValueGetValue(value: Ref, kind: u32, to: *mut c_void) -> u8;
@@ -83,6 +113,15 @@ const NUMBER_F64: isize = 13;
 const AX_POINT: u32 = 1;
 const AX_SIZE: u32 = 2;
 const AX_ERROR: u32 = 5;
+/// The field of an event that its maker may use, and the one that counts the clicks.
+pub(crate) const USER: u32 = 42;
+const CLICKS: u32 = 1;
+const SHIFT: u64 = 0x2_0000;
+const COMMAND: u64 = 0x10_0000;
+/// Shift, Control, Option and Command.
+const HOLDS: u64 = 0x1E_0000;
+/// The handle of an element that was not among those read.
+const UNKNOWN: u64 = u64::MAX;
 const NOT_THERE: i32 = -25202;
 const NO_ANSWER: i32 = -25204;
 const UNSUPPORTED: i32 = -25205;
@@ -250,7 +289,7 @@ fn app_of(pid: i32, program: &Path) -> Option<App> {
 }
 
 /// The bundle id, and whether the app says that it opens web addresses, as every browser does.
-fn about(folder: &Path) -> Option<(String, bool)> {
+pub fn about(folder: &Path) -> Option<(String, bool)> {
     let path = folder.as_os_str().as_bytes();
     // SAFETY: the bytes are copied, and are as many as said.
     let url = Held::made(unsafe { CFURLCreateFromFileSystemRepresentation(null(), path.as_ptr(), path.len() as isize, 1) })?;
@@ -353,7 +392,7 @@ fn element(it: &Held, asked: &Held, handle: u64, depth: usize, most: usize) -> R
         value: if secure(kind, &subrole) { Value::Secret } else { Value::None },
         // What does not say is not off.
         enabled: enabled.ok().and_then(|e| e.yes()).unwrap_or(true),
-        // Looked up when something can be pressed at all: no action is built for this system yet.
+        // Looked up for the one that is to be pressed.
         pressable: false,
         place: Rect { x, y, width, height },
     };
@@ -377,37 +416,118 @@ fn element(it: &Held, asked: &Held, handle: u64, depth: usize, most: usize) -> R
     Ok((e, inside.into_iter().filter(|c| c.is(AXUIElementGetTypeID)).collect()))
 }
 
-/// What was found, with the node of each, and whether that is all.
-type Walked<N> = (Vec<(N, Element)>, bool);
+// ---- Keys and the mouse ----
 
-/// All of a window, parents first, up to a number, a depth and a moment. What goes away meanwhile is left out.
-fn walk<N>(top: N, most: usize, until: Instant, mut read: impl FnMut(&N, usize, usize) -> Result<(Element, Vec<N>), Fault>) -> Result<Walked<N>, Fault> {
-    let (mut found, mut waiting, mut whole) = (Vec::new(), vec![(top, 0)], true);
-    while let Some((node, depth)) = waiting.pop() {
-        if found.len() >= most || Instant::now() >= until {
-            whole = false;
-            break;
-        }
-        let (element, mut inside) = match read(&node, found.len(), depth) {
-            Ok(read) => read,
-            Err(fault) if found.is_empty() || matches!(fault, Fault::NotPermitted(_)) => return Err(fault),
-            Err(Fault::Gone) => continue,
-            Err(_) => {
-                whole = false;
-                continue;
-            }
-        };
-        if depth >= DEEPEST && !inside.is_empty() {
-            (whole, inside) = (false, Vec::new());
-        }
-        found.push((node, element));
-        waiting.extend(inside.into_iter().rev().map(|n| (n, depth + 1)));
+/// Sends it, with the mark of this program in it.
+fn post(event: Option<Held>, flags: u64) -> Result<(), Fault> {
+    let event = event.ok_or(Fault::System("macOS made no event".into()))?;
+    // SAFETY: an event that is alive.
+    unsafe {
+        CGEventSetFlags(event.at(), flags);
+        CGEventSetIntegerValueField(event.at(), USER, MARK as i64);
+        CGEventPost(0, event.at());
     }
-    Ok((found, whole))
+    Ok(())
 }
 
-/// The Mac, for looking. Pictures, clicks and keys are not built.
+fn stroke(key: u16, down: bool) -> Option<Held> {
+    // SAFETY: takes numbers; what comes back is ours.
+    Held::made(unsafe { CGEventCreateKeyboardEvent(null(), key, down) })
+}
+
+/// Keys that the person holds would change what ours mean.
+fn free() -> Result<(), Fault> {
+    // SAFETY: only looks.
+    let busy = unsafe { CGEventSourceFlagsState(1) & HOLDS != 0 || CGEventSourceButtonState(1, 0) || CGEventSourceButtonState(1, 1) };
+    if busy { Err(Fault::System("the person is using the keyboard or the mouse".into())) } else { Ok(()) }
+}
+
+/// The number of a key. A letter is looked up in the keyboard's language: where A is on one, Q is on another, and
+/// Command+Q ends the app.
+fn code(button: Button) -> Option<u16> {
+    Some(match button {
+        Button::Enter => 36,
+        Button::Tab => 48,
+        Button::Escape => 53,
+        Button::Space => 49,
+        Button::Backspace => 51,
+        Button::Delete => 117,
+        Button::Up => 126,
+        Button::Down => 125,
+        Button::Left => 123,
+        Button::Right => 124,
+        Button::Home => 115,
+        Button::End => 119,
+        Button::PageUp => 116,
+        Button::PageDown => 121,
+        Button::Letter(letter) => return (0..=50).find(|key| sign_of(*key, COMMAND).is_some_and(|s| s == letter)),
+    })
+}
+
+/// What a key writes, with these others held.
+fn sign_of(key: u16, flags: u64) -> Option<char> {
+    let event = stroke(key, true)?;
+    let (mut to, mut long) = ([0u16; 4], 0);
+    // SAFETY: an event that is alive, and the size is that of the place.
+    unsafe {
+        CGEventSetFlags(event.at(), flags);
+        CGEventKeyboardGetUnicodeString(event.at(), to.len(), &mut long, to.as_mut_ptr());
+    }
+    char::decode_utf16(to[..long.min(to.len())].iter().copied()).next()?.ok()
+}
+
+/// Does something with the mouse at a place, and puts it back where the person had it.
+fn with_mouse(x: f64, y: f64, act: impl FnOnce(Point) -> Result<(), Fault>) -> Result<(), Fault> {
+    free()?;
+    let at = Point { x, y };
+    // SAFETY: plain calls; the event is ours.
+    let before = Held::made(unsafe { CGEventCreate(null()) }).map(|e| unsafe { CGEventGetLocation(e.at()) });
+    unsafe { CGWarpMouseCursorPosition(at) };
+    let done = act(at);
+    // The events are still on their way.
+    std::thread::sleep(Duration::from_millis(50));
+    if let Some(before) = before {
+        unsafe { CGWarpMouseCursorPosition(before) };
+    }
+    done
+}
+
+fn set_true(element: &Held, name: &str) -> Result<(), Fault> {
+    let name = Held::word(name).ok_or(Fault::Gone)?;
+    // SAFETY: all three are alive.
+    match unsafe { AXUIElementSetAttributeValue(element.at(), name.at(), kCFBooleanTrue) } {
+        0 => Ok(()),
+        error => Err(fault(error)),
+    }
+}
+
+fn perform(element: &Held, name: &str) -> Result<(), Fault> {
+    let name = Held::word(name).ok_or(Fault::Gone)?;
+    // SAFETY: both are alive.
+    match unsafe { AXUIElementPerformAction(element.at(), name.at()) } {
+        // It was pressed, and the app is busy with it, for example with a question that it shows.
+        0 | NO_ANSWER => Ok(()),
+        error => Err(fault(error)),
+    }
+}
+
+fn can_press(element: &Held) -> bool {
+    let mut names: Ref = null();
+    // SAFETY: alive; what comes back is ours.
+    let error = unsafe { AXUIElementCopyActionNames(element.at(), &mut names) };
+    error == 0 && Held::made(names).is_some_and(|n| n.items(50).iter().any(|a| a.text().as_deref() == Some("AXPress")))
+}
+
+fn pid_of(element: &Held) -> Option<i32> {
+    let mut pid = 0;
+    // SAFETY: alive, and the place is there.
+    (unsafe { AXUIElementGetPid(element.at(), &mut pid) } == 0).then_some(pid)
+}
+
+/// The Mac. Pictures are not built. Without a window for Stop nothing can be done, only looked at.
 pub struct Mac {
+    panel: Option<Panel>,
+    system: Held,
     asked: Held,
     /// Windows that were listed: their number, program and element. A window keeps its number.
     windows: Vec<(u64, u32, Held)>,
@@ -419,12 +539,40 @@ pub struct Mac {
 
 impl Mac {
     /// None only when the system has no memory for a few words.
-    pub fn new() -> Option<Mac> {
+    pub fn new(panel: Option<Panel>) -> Option<Mac> {
         let names: Option<Vec<Held>> = ASKED.iter().map(|n| Held::word(n.to_str().ok()?)).collect();
         // SAFETY: takes nothing; the element for the whole system sets the time for all.
         let system = Held::made(unsafe { AXUIElementCreateSystemWide() })?;
         unsafe { AXUIElementSetMessagingTimeout(system.at(), ONE_ANSWER) };
-        Some(Mac { asked: Held::list(&names?)?, windows: Vec::new(), next: 1, elements: Vec::new(), first: 1 })
+        Some(Mac { panel, system, asked: Held::list(&names?)?, windows: Vec::new(), next: 1, elements: Vec::new(), first: 1 })
+    }
+
+    fn held(&self, handle: u64) -> Result<&Held, Fault> {
+        handle.checked_sub(self.first).and_then(|n| self.elements.get(usize::try_from(n).ok()?)).ok_or(Fault::Gone)
+    }
+
+    fn now(&self, it: &Held, handle: u64) -> Result<Element, Fault> {
+        let mut e = element(it, &self.asked, handle, 0, 0)?.0;
+        e.pressable = can_press(it);
+        Ok(e)
+    }
+
+    /// Where an element is. It is said to be the nearest one around it that was read; else itself.
+    fn hit(&self, it: Held) -> Result<Hit, Fault> {
+        let pid = pid_of(&it).ok_or(Fault::Gone)?;
+        let app = path_of(pid).and_then(|p| app_of(pid, &p)).ok_or(Fault::Gone)?;
+        // A window is in no window.
+        let window = ask(&it, "AXWindow")?.or(unsafe { Held::also(it.at()) });
+        let window = window.and_then(|w| self.windows.iter().find(|(_, p, known)| *p == app.pid && *known == w)).map_or(0, |(id, ..)| *id);
+        let mut at = unsafe { Held::also(it.at()) };
+        for _ in 0..8 {
+            let Some(here) = at else { break };
+            if let Some(n) = self.elements.iter().position(|e| *e == here) {
+                return Ok(Hit { window, app, element: Some(self.now(&here, self.first + n as u64)?) });
+            }
+            at = ask(&here, "AXParent")?.filter(|p| p.is(AXUIElementGetTypeID));
+        }
+        Ok(Hit { window, app, element: Some(self.now(&it, UNKNOWN)?) })
     }
 }
 
@@ -433,8 +581,19 @@ impl Desktop for Mac {
         match need {
             Need::Look if trusted() => Ok(()),
             Need::Look => Err(Fault::NotPermitted(need)),
+            Need::Act if self.panel.is_some() => self.ready(Need::Look).map_err(|_| Fault::NotPermitted(need)),
             Need::Picture | Need::Act => Err(Fault::Absent),
         }
+    }
+
+    /// The permission is this app's own, and any program could have started it. Without a window there is no app of
+    /// its own, and no permission that the one who started it has not.
+    fn agree(&mut self, apps: &[String], actions: bool) -> Result<(), Fault> {
+        let Some(panel) = &self.panel else { return Ok(()) };
+        let running = running();
+        // The name that the person knows, and the id, which nobody can make up as easily.
+        let name = |id: &String| running.iter().find(|a| a.id.to_lowercase() == *id).map_or(id.clone(), |a| format!("{} ({id})", a.name));
+        if panel.agree(apps.iter().map(name).collect::<Vec<_>>().join(", "), actions) { Ok(()) } else { Err(Fault::NotAgreed) }
     }
 
     fn apps(&mut self) -> Result<Vec<App>, Fault> {
@@ -488,9 +647,115 @@ impl Desktop for Mac {
 
     fn again(&mut self, handle: u64) -> Result<Element, Fault> {
         self.ready(Need::Look)?;
-        let at = handle.checked_sub(self.first).and_then(|n| usize::try_from(n).ok()).ok_or(Fault::Gone)?;
-        let it = self.elements.get(at).ok_or(Fault::Gone)?;
-        Ok(element(it, &self.asked, handle, 0, 0)?.0)
+        self.now(self.held(handle)?, handle)
+    }
+
+    fn at(&mut self, x: f64, y: f64) -> Result<Hit, Fault> {
+        self.ready(Need::Look)?;
+        let mut it: Ref = null();
+        // SAFETY: alive; what comes back is ours.
+        match unsafe { AXUIElementCopyElementAtPosition(self.system.at(), x as f32, y as f32, &mut it) } {
+            0 => self.hit(Held::made(it).ok_or(Fault::Gone)?),
+            error => Err(fault(error)),
+        }
+    }
+
+    fn focused(&mut self) -> Result<Hit, Fault> {
+        self.ready(Need::Look)?;
+        let program = ask(&self.system, "AXFocusedApplication")?.ok_or(Fault::Gone)?;
+        self.hit(ask(&program, "AXFocusedUIElement")?.ok_or(Fault::Gone)?)
+    }
+
+    fn show_stop(&mut self, app: &App) -> Result<(), Fault> {
+        let panel = self.panel.as_ref().ok_or(Fault::Absent)?;
+        let until = Instant::now() + MOMENT;
+        panel.show(app.name.clone());
+        while !panel.shown() {
+            if Instant::now() > until {
+                return Err(Fault::System("the window with Stop cannot be seen".into()));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn stop_shown(&mut self) -> bool {
+        self.panel.as_ref().is_some_and(Panel::shown)
+    }
+
+    fn press(&mut self, handle: u64) -> Result<(), Fault> {
+        self.ready(Need::Act)?;
+        perform(self.held(handle)?, "AXPress")
+    }
+
+    fn click(&mut self, x: f64, y: f64) -> Result<(), Fault> {
+        self.ready(Need::Act)?;
+        with_mouse(x, y, |at| {
+            for kind in [1, 2] {
+                // SAFETY: takes numbers; what comes back is ours.
+                let event = Held::made(unsafe { CGEventCreateMouseEvent(null(), kind, at, 0) });
+                if let Some(event) = &event {
+                    // SAFETY: alive.
+                    unsafe { CGEventSetIntegerValueField(event.at(), CLICKS, 1) };
+                }
+                post(event, 0)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn focus(&mut self, handle: u64) -> Result<(), Fault> {
+        self.ready(Need::Act)?;
+        let it = self.held(handle)?;
+        // SAFETY: a number.
+        let program = Held::made(unsafe { AXUIElementCreateApplication(pid_of(it).ok_or(Fault::Gone)?) }).ok_or(Fault::Gone)?;
+        set_true(&program, "AXFrontmost")?;
+        if let Some(window) = ask(it, "AXWindow")? {
+            perform(&window, "AXRaise")?;
+        }
+        // Not everything can have the keyboard by itself. Where it is, the caller looks before any key.
+        let _ = set_true(it, "AXFocused");
+        let until = Instant::now() + MOMENT;
+        while Instant::now() < until && !self.focused().is_ok_and(|h| h.element.is_some_and(|e| e.handle == handle)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), Fault> {
+        self.ready(Need::Act)?;
+        free()?;
+        let mut room = [0; 2];
+        for sign in text.chars() {
+            // As a text, so it does not depend on the keyboard's language.
+            let (key, units) = if sign == '\n' { (36, &[][..]) } else { (0, &*sign.encode_utf16(&mut room)) };
+            for down in [true, false] {
+                let event = stroke(key, down);
+                if let Some(event) = event.as_ref().filter(|_| !units.is_empty()) {
+                    // SAFETY: alive, and as many units as said, which are copied.
+                    unsafe { CGEventKeyboardSetUnicodeString(event.at(), units.len(), units.as_ptr()) };
+                }
+                post(event, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, key: Key) -> Result<(), Fault> {
+        self.ready(Need::Act)?;
+        free()?;
+        let it = code(key.button).ok_or(Fault::System("this keyboard has no such key".into()))?;
+        let flags = if key.primary { COMMAND } else { 0 } | if key.shift { SHIFT } else { 0 };
+        post(stroke(it, true), flags)?;
+        post(stroke(it, false), flags)
+    }
+
+    fn scroll(&mut self, x: f64, y: f64, lines: i32) -> Result<(), Fault> {
+        self.ready(Need::Act)?;
+        with_mouse(x, y, |_| {
+            // SAFETY: takes numbers; what comes back is ours. By lines, with one wheel.
+            post(Held::made(unsafe { CGEventCreateScrollWheelEvent2(null(), 1, 1, -lines, 0, 0) }), 0)
+        })
     }
 }
 
