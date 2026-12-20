@@ -2,8 +2,8 @@
 //! the apps that the person granted. It is never part of Karya Code's start.
 //!
 //! What decides is here and the same on every system: the protocol, the tools, what is refused, what is hidden.
-//! What touches a computer is behind [`desktop::Desktop`]: on macOS reading windows (`mac.rs`), elsewhere nothing
-//! yet, and the program says so. The tests use a made-up desktop.
+//! What touches a computer is behind [`desktop::Desktop`]: `mac.rs` and
+//! `win.rs`. On another system the program says that it cannot. The tests use a made-up desktop.
 
 pub mod desktop;
 #[cfg(test)]
@@ -11,6 +11,11 @@ mod fake;
 pub mod journal;
 #[cfg(target_os = "macos")]
 pub mod mac;
+#[cfg(target_os = "macos")]
+pub mod mac_app;
+#[cfg(target_os = "macos")]
+mod mac_panel;
+pub mod panel;
 pub mod picture;
 pub mod policy;
 pub mod server;
@@ -18,3 +23,9 @@ pub mod server;
 mod tests;
 pub mod text;
 pub mod tools;
+#[cfg(any(target_os = "macos", windows, test))]
+mod walk;
+#[cfg(windows)]
+pub mod win;
+#[cfg(windows)]
+mod win_panel;

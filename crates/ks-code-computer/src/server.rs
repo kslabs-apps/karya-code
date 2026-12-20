@@ -28,7 +28,7 @@ const MOST_WINDOWS: usize = 100;
 const LONGEST_SIDE: usize = 1_280;
 const LARGEST_PICTURE: usize = 4 << 20;
 /// So many characters are typed between two looks at Stop and at where the keyboard is.
-const AT_ONCE: usize = 20;
+const AT_ONCE: usize = 10;
 
 const STOPPED: &str = "The person stopped this. Do nothing more on the screen; say what was done so far.";
 const CHANGED: &str = "This has changed since it was read. Read the window again.";
@@ -69,13 +69,15 @@ pub struct Server<D> {
     seen: Option<Seen>,
     pictured: Option<Pictured>,
     next: u64,
+    /// The person agreed to this session.
+    agreed: bool,
 }
 
 type Said = Result<Vec<Json>, String>;
 
 impl<D: Desktop> Server<D> {
     pub fn new(desktop: D, policy: Policy, journal: Journal, stop: Stop) -> Server<D> {
-        Server { desktop, policy, journal, stop, seen: None, pictured: None, next: 1 }
+        Server { desktop, policy, journal, stop, seen: None, pictured: None, next: 1, agreed: false }
     }
 
     /// Until the input ends.
@@ -135,6 +137,7 @@ impl<D: Desktop> Server<D> {
         let words = |said: String| vec![json!({ "type": "text", "text": said })];
         Some(match name {
             _ if self.stop.is_set() => Err(STOPPED.into()),
+            tools::LIST | tools::READ | tools::SEE | tools::CLICK | tools::TYPE | tools::KEY | tools::SCROLL if !self.agreed && let Err(why) = self.agree() => Err(why),
             tools::LIST => tools::given::<tools::Nothing>(input).and_then(|_| self.list()).map(words),
             tools::READ => tools::given::<tools::Read>(input).and_then(|r| self.read(r.window, r.skip)).map(words),
             tools::SEE => tools::given::<tools::See>(input).and_then(|s| self.see(s.window)),
@@ -144,6 +147,13 @@ impl<D: Desktop> Server<D> {
     }
 
     // ---- Looking ----
+
+    fn agree(&mut self) -> Result<(), String> {
+        self.ready(Need::Look)?;
+        self.desktop.agree(self.policy.granted(), self.policy.actions).map_err(said)?;
+        self.agreed = true;
+        Ok(())
+    }
 
     fn list(&mut self) -> Result<String, String> {
         self.ready(Need::Look)?;
@@ -310,33 +320,40 @@ impl<D: Desktop> Server<D> {
         self.ready(Need::Act)?;
         self.desktop.show_stop(&window.app).map_err(|_| "The Stop control cannot be shown, so nothing is done.")?;
         self.note(tool, &window.app.id, role, "begins")?;
-        self.go_on()?;
         match (&act.deed, element) {
-            (Deed::Click, Some(e)) if e.pressable => self.desktop.press(e.handle).map_err(said),
+            (Deed::Click, Some(e)) if e.pressable => {
+                self.go_on()?;
+                self.desktop.press(e.handle).map_err(said)
+            }
             (Deed::Click, e) => {
                 let hit = self.meets(window, point)?;
                 if hit.element.as_ref().map(of) != e.as_ref().map(of) {
                     return Err("Something else is at this place now. Read the window again.".into());
                 }
+                self.go_on()?;
                 self.desktop.click(point.0, point.1).map_err(said)
             }
             (Deed::Scroll(lines), _) => {
                 self.meets(window, point)?;
+                self.go_on()?;
                 self.desktop.scroll(point.0, point.1, *lines).map_err(said)
             }
             (Deed::Type(text), Some(e)) => {
+                self.go_on()?;
                 self.desktop.focus(e.handle).map_err(said)?;
                 let signs: Vec<char> = text.chars().collect();
                 for part in signs.chunks(AT_ONCE) {
-                    self.go_on()?;
                     self.has_keyboard(window, &e)?;
+                    self.go_on()?;
                     self.desktop.type_text(&part.iter().collect::<String>()).map_err(said)?;
                 }
                 Ok(())
             }
             (Deed::Key(key), Some(e)) => {
+                self.go_on()?;
                 self.desktop.focus(e.handle).map_err(said)?;
                 self.has_keyboard(window, &e)?;
+                self.go_on()?;
                 self.desktop.key(*key).map_err(said)
             }
             (Deed::Type(_) | Deed::Key(_), None) => Err(CHANGED.into()),
@@ -345,8 +362,16 @@ impl<D: Desktop> Server<D> {
 
     // ---- What is checked each time ----
 
-    fn go_on(&self) -> Result<(), String> {
-        if self.stop.is_set() { Err(STOPPED.into()) } else { Ok(()) }
+    /// Right before each single step: the person can stop it, and did not.
+    fn go_on(&mut self) -> Result<(), String> {
+        let shown = self.desktop.stop_shown();
+        if self.stop.is_set() {
+            Err(STOPPED.into())
+        } else if shown {
+            Ok(())
+        } else {
+            Err("The Stop control cannot be seen, so this was not done.".into())
+        }
     }
 
     fn ready(&mut self, need: Need) -> Result<(), String> {
@@ -468,6 +493,7 @@ fn said(fault: Fault) -> String {
             let place = if need == Need::Picture { "Screen & System Audio Recording" } else { "Accessibility" };
             format!("The system does not permit karya-computer {what}. Only the person can allow it: on a Mac in System Settings, Privacy & Security, {place}. Tell them, and do not try another way.")
         }
+        Fault::NotAgreed => "The person did not allow karya-computer for this answer. Do nothing more on the screen, and do not try another way.".into(),
         Fault::Gone => CHANGED.into(),
         Fault::System(words) => format!("The system said: {}", shown(&words, LONGEST_LABEL)),
     }

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use crate::desktop::{App, Element, Role, Value};
+use crate::panel::Language;
 
 /// What the person said when the program was started. A model cannot change it.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -12,6 +13,7 @@ pub struct Policy {
     /// Clicks and keys too, not only looking.
     pub actions: bool,
     pub log: Option<PathBuf>,
+    pub language: Language,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,10 +62,16 @@ impl Policy {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--allow-actions" => policy.actions = true,
-                "--target-app" | "--exclude-app" | "--log" => {
+                "--target-app" | "--exclude-app" | "--log" | "--language" => {
                     let given = args.next().filter(|g| !g.trim().is_empty() && !g.starts_with("--")).ok_or(format!("{arg} needs a name after it"))?;
                     if arg == "--log" {
                         policy.log = Some(given.into());
+                    } else if arg == "--language" {
+                        policy.language = match given.as_str() {
+                            "en" => Language::English,
+                            "hi" => Language::Hindi,
+                            _ => return Err("--language is en or hi".into()),
+                        };
                     } else if given.contains(['*', '?']) {
                         return Err(format!("{arg} takes one app, not a pattern"));
                     } else {
@@ -79,6 +87,10 @@ impl Policy {
             return Err("--allow-actions needs --log and a file".into());
         }
         Ok(policy)
+    }
+
+    pub fn granted(&self) -> &[String] {
+        &self.granted
     }
 
     pub fn judge(&self, app: &App) -> Result<(), Refusal> {

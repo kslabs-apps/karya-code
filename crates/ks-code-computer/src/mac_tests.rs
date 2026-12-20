@@ -1,7 +1,6 @@
 //! None of these reads another app or makes the system ask: what needs the permission is not called here.
 
 use super::*;
-use crate::fake;
 
 #[test]
 fn texts_lists_and_errors_of_the_system_are_read() {
@@ -54,11 +53,31 @@ fn running_programs_are_found_without_asking_them() {
 
 #[test]
 fn without_the_permission_it_says_so_and_what_is_not_built_too() {
-    let mut mac = Mac::new().unwrap();
+    let mut mac = Mac::new(None).unwrap();
     assert_eq!(mac.ready(Need::Look).is_ok(), trusted());
     assert_eq!((mac.ready(Need::Act), mac.ready(Need::Picture)), (Err(Fault::Absent), Err(Fault::Absent)));
     assert!(matches!(mac.tree(1, 10), Err(Fault::Gone | Fault::NotPermitted(Need::Look))) && mac.again(1).is_err());
     assert_eq!((fault(NOT_PERMITTED), fault(NOT_THERE)), (Fault::NotPermitted(Need::Look), Fault::Gone));
+}
+
+/// Makes events and sends none.
+#[test]
+fn a_letter_is_the_key_that_writes_it_and_an_event_is_marked() {
+    for letter in ['a', 's', 'z'] {
+        // A keyboard without Latin letters may have none, and then nothing is pressed.
+        assert!(code(Button::Letter(letter)).is_none_or(|key| sign_of(key, COMMAND) == Some(letter)), "{letter}");
+    }
+    assert_eq!((code(Button::Enter), code(Button::Letter('é'))), (Some(36), None));
+    assert!(stroke(0, true).is_some());
+}
+
+#[test]
+fn nothing_is_done_without_a_window_for_stop() {
+    let mut mac = Mac::new(None).unwrap();
+    let app = App { id: "a".into(), name: "A".into(), pid: 1, elevated: false, browser: false };
+    let key = Key { primary: false, shift: false, button: Button::Escape };
+    assert!(!mac.stop_shown());
+    assert_eq!([mac.show_stop(&app), mac.press(1), mac.click(0.0, 0.0), mac.focus(1), mac.type_text("a"), mac.key(key), mac.scroll(0.0, 0.0, 1)], [const { Err(Fault::Absent) }; 7]);
 }
 
 #[test]
@@ -68,28 +87,4 @@ fn a_field_that_may_be_a_password_is_never_asked_for_its_value() {
     assert!(!secure(Role::Field, &Err(NO_VALUE)) && !secure(Role::Field, &Err(UNSUPPORTED)));
     assert!(secure(Role::Field, &Err(NO_ANSWER)) && !secure(Role::Text, &Err(NO_ANSWER)));
     assert_eq!((role_of("AXTextField", "AXSecureTextField"), role_of("AXRadioButton", "AXTabButton"), role_of("AXNew", "")), (Role::Field, Role::Tab, Role::Other));
-}
-
-/// A node is its number; each has the numbers that follow from `inside`.
-fn walked(most: usize, until: Instant, inside: impl Fn(usize) -> Result<Vec<usize>, Fault>) -> Result<(Vec<usize>, Vec<usize>, bool), Fault> {
-    let (found, whole) = walk(0, most, until, |n, _, depth| Ok((Element { depth, ..fake::element(*n as u64, Role::Group, "", Rect::default()) }, inside(*n)?)))?;
-    let (numbers, depths) = found.into_iter().map(|(n, e)| (n, e.depth)).unzip();
-    Ok((numbers, depths, whole))
-}
-
-#[test]
-fn a_window_is_walked_from_the_top_and_always_ends() {
-    let later = Instant::now() + Duration::from_secs(60);
-    let small = |n| Ok(match n { 0 => vec![1, 4], 1 => vec![2, 3], _ => vec![] });
-    assert_eq!(walked(9, later, small), Ok((vec![0, 1, 2, 3, 4], vec![0, 1, 2, 2, 1], true)));
-    assert_eq!(walked(5, later, small).map(|w| w.2), Ok(true));
-    assert_eq!(walked(3, later, small), Ok((vec![0, 1, 2], vec![0, 1, 2], false)));
-    assert_eq!(walked(9, Instant::now(), small).map(|w| (w.0.len(), w.2)), Ok((0, false)));
-    // An app that says it is inside itself.
-    let (numbers, _, whole) = walked(1_000, later, |n| Ok(vec![n])).unwrap();
-    assert!(numbers.len() == DEEPEST + 1 && !whole);
-    let fails = |at: usize, fault: Fault| walked(9, later, move |n| if n == at { Err(fault.clone()) } else { small(n) });
-    assert_eq!(fails(1, Fault::Gone), Ok((vec![0, 4], vec![0, 1], true)));
-    assert_eq!(fails(1, super::fault(NO_ANSWER)).map(|w| w.2), Ok(false));
-    assert_eq!((fails(0, Fault::Gone), fails(4, Fault::NotPermitted(Need::Look))), (Err(Fault::Gone), Err(Fault::NotPermitted(Need::Look))));
 }

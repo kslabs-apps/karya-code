@@ -150,6 +150,8 @@ pub enum Fault {
     Absent,
     /// The system's permission for it is missing.
     NotPermitted(Need),
+    /// The person said no to this program as a whole, or nothing.
+    NotAgreed,
     /// The window or element is no longer there.
     Gone,
     /// The system's words.
@@ -161,6 +163,13 @@ pub enum Fault {
 pub trait Desktop {
     /// Whether the system permits it. Looks only: never makes the system ask the person.
     fn ready(&mut self, need: Need) -> Result<(), Fault> {
+        Err(Fault::Absent)
+    }
+
+    /// Asks the person, in a window of this program's own, whether these apps may be seen and operated until the
+    /// program ends. Needed where the system gave this program more than others have: whoever started it could be
+    /// any program.
+    fn agree(&mut self, apps: &[String], actions: bool) -> Result<(), Fault> {
         Err(Fault::Absent)
     }
 
@@ -206,6 +215,11 @@ pub trait Desktop {
     /// Shows the person which app is operated, with Stop. Without it nothing is done.
     fn show_stop(&mut self, app: &App) -> Result<(), Fault> {
         Err(Fault::Absent)
+    }
+
+    /// Whether the person can see it and press Stop at this moment.
+    fn stop_shown(&mut self) -> bool {
+        false
     }
 
     fn press(&mut self, handle: u64) -> Result<(), Fault> {
