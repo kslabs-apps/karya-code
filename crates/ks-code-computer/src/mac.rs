@@ -11,11 +11,12 @@ use std::ptr::{NonNull, null, null_mut};
 use std::time::{Duration, Instant};
 
 use crate::desktop::{App, Button, Desktop, Element, Fault, Hit, Key, Need, Role, Tree, Value, Window};
+use crate::mac_peer::signer_of;
 use crate::mac_panel::Panel;
-use crate::panel::MARK;
+use crate::panel::{self, MARK};
 use crate::picture::Rect;
 use crate::policy;
-use crate::walk::walk;
+use crate::walk::{around, walk, with_value};
 
 /// How long an app may take for one answer, in seconds, and for all of a window.
 const ONE_ANSWER: f32 = 1.0;
@@ -127,8 +128,6 @@ const SHIFT: u64 = 0x2_0000;
 const COMMAND: u64 = 0x10_0000;
 /// Shift, Control, Option and Command.
 const HOLDS: u64 = 0x1E_0000;
-/// The handle of an element that was not among those read.
-const UNKNOWN: u64 = u64::MAX;
 const NOT_THERE: i32 = -25202;
 const NO_ANSWER: i32 = -25204;
 const UNSUPPORTED: i32 = -25205;
@@ -224,7 +223,7 @@ impl Held {
         Held::made(unsafe { CFArrayCreate(null(), all.as_ptr(), all.len() as isize, &raw const kCFTypeArrayCallBacks) })
     }
 
-    fn text(&self) -> Option<String> {
+    pub(crate) fn text(&self) -> Option<String> {
         if !self.is(CFStringGetTypeID) {
             return None;
         }
@@ -239,7 +238,7 @@ impl Held {
     }
 
     /// At most so many. Not a list: none.
-    fn items(&self, most: usize) -> Vec<Held> {
+    pub(crate) fn items(&self, most: usize) -> Vec<Held> {
         if !self.is(CFArrayGetTypeID) {
             return Vec::new();
         }
@@ -247,7 +246,7 @@ impl Held {
         unsafe { (0..CFArrayGetCount(self.at()).min(most as isize)).filter_map(|n| Held::also(CFArrayGetValueAtIndex(self.at(), n))).collect() }
     }
 
-    fn field(&self, name: &str) -> Option<Held> {
+    pub(crate) fn field(&self, name: &str) -> Option<Held> {
         let name = Held::word(name)?;
         // SAFETY: it is a dictionary, and what is in it lives as long as it does.
         if self.is(CFDictionaryGetTypeID) { unsafe { Held::also(CFDictionaryGetValue(self.at(), name.at())) } } else { None }
@@ -258,7 +257,7 @@ impl Held {
         self.is(CFBooleanGetTypeID).then(|| unsafe { CFBooleanGetValue(self.at()) != 0 })
     }
 
-    fn number(&self) -> Option<f64> {
+    pub(crate) fn number(&self) -> Option<f64> {
         let mut to = 0f64;
         // SAFETY: it is a number, and an f64 is asked for and has its place.
         (self.is(CFNumberGetTypeID) && unsafe { CFNumberGetValue(self.at(), NUMBER_F64, (&raw mut to).cast()) } != 0).then_some(to)
@@ -397,7 +396,7 @@ fn secure(role: Role, subrole: &Result<String, i32>) -> bool {
     }
 }
 
-/// An element, and those in it. `handle` and `depth` are what the caller counts.
+/// An element, and those in it, `most` of them and never 0. `handle` and `depth` are what the caller counts.
 fn element(it: &Held, asked: &Held, handle: u64, depth: usize, most: usize) -> Result<(Element, Vec<Held>), Fault> {
     let mut values: Ref = null();
     // SAFETY: both are alive; what comes back is ours to let go.
@@ -436,19 +435,22 @@ fn element(it: &Held, asked: &Held, handle: u64, depth: usize, most: usize) -> R
         e.value = Value::Secret;
         return Ok((e, Vec::new()));
     }
-    if matches!(kind, Role::Text | Role::Field | Role::Area | Role::Choice | Role::CheckBox) {
-        e.value = match ask(it, "AXValue")? {
-            Some(v) => v.text().or_else(|| v.number().map(|n| n.to_string())).or_else(|| v.yes().map(|y| u8::from(y).to_string())).filter(|t| !t.is_empty()).map_or(Value::None, Value::Text),
-            None => Value::None,
-        };
-    }
+    // When it does not say what is in it, there may be something.
+    let unsure = matches!(children, Err(error) if error != NO_VALUE && error != UNSUPPORTED);
     // Of a long list only what can be seen, if the app knows it.
     let seen = match kind {
         Role::List => ["AXVisibleRows", "AXVisibleChildren"].iter().find_map(|name| ask(it, name).ok()?).filter(|s| s.is(CFArrayGetTypeID)),
         _ => None,
     };
-    let inside = seen.or(children.ok()).map_or(Vec::new(), |c| c.items(most));
-    Ok((e, inside.into_iter().filter(|c| c.is(AXUIElementGetTypeID)).collect()))
+    let inside: Vec<Held> = seen.or(children.ok()).map_or(Vec::new(), |c| c.items(most)).into_iter().filter(|c| c.is(AXUIElementGetTypeID)).collect();
+    let number = |v: &Held| v.number().map(|n| n.to_string()).or_else(|| v.yes().map(|y| u8::from(y).to_string()));
+    match kind {
+        // On or off, whatever is in it.
+        Role::CheckBox => e.value = ask(it, "AXValue")?.and_then(|v| number(&v)).map_or(Value::None, Value::Text),
+        Role::Text | Role::Field | Role::Area | Role::Choice if !unsure => return with_value(e, inside, || Ok(ask(it, "AXValue")?.and_then(|v| v.text().or_else(|| number(&v))))),
+        _ => {}
+    }
+    Ok((e, inside))
 }
 
 // ---- Keys and the mouse ----
@@ -463,6 +465,14 @@ fn post(event: Option<Held>, flags: u64) -> Result<(), Fault> {
         CGEventPost(0, event.at());
     }
     Ok(())
+}
+
+/// A press and its end: both are made before the first one is sent, so that nothing stays down.
+fn post_all(both: [Option<Held>; 2], flags: u64) -> Result<(), Fault> {
+    if both.iter().any(Option::is_none) {
+        return Err(Fault::System("macOS made no event".into()));
+    }
+    both.into_iter().try_for_each(|event| post(event, flags))
 }
 
 fn stroke(key: u16, down: bool) -> Option<Held> {
@@ -574,6 +584,10 @@ pub struct Mac {
     /// The elements of the last window that was read; the first one has the handle `first`.
     elements: Vec<Held>,
     first: u64,
+    /// The program whose window that was. Of no other one anything is asked.
+    read: i32,
+    /// Who signed the programs that were asked about.
+    signers: Vec<(App, Option<String>)>,
 }
 
 impl Mac {
@@ -583,7 +597,7 @@ impl Mac {
         // SAFETY: takes nothing; the element for the whole system sets the time for all.
         let system = Held::made(unsafe { AXUIElementCreateSystemWide() })?;
         unsafe { AXUIElementSetMessagingTimeout(system.at(), ONE_ANSWER) };
-        Some(Mac { panel, system, asked: Held::list(&names?)?, windows: Vec::new(), next: 1, elements: Vec::new(), first: 1 })
+        Some(Mac { panel, system, asked: Held::list(&names?)?, windows: Vec::new(), next: 1, elements: Vec::new(), first: 1, read: 0, signers: Vec::new() })
     }
 
     fn held(&self, handle: u64) -> Result<&Held, Fault> {
@@ -591,27 +605,23 @@ impl Mac {
     }
 
     fn now(&self, it: &Held, handle: u64) -> Result<Element, Fault> {
-        let mut e = element(it, &self.asked, handle, 0, 0)?.0;
+        let mut e = element(it, &self.asked, handle, 0, 1)?.0;
         e.pressable = can_press(it);
         Ok(e)
     }
 
-    /// Where an element is. It is said to be the nearest one around it that was read; else itself.
     fn hit(&self, it: Held) -> Result<Hit, Fault> {
         let pid = pid_of(&it).ok_or(Fault::Gone)?;
         let app = path_of(pid).and_then(|p| app_of(pid, &p)).ok_or(Fault::Gone)?;
+        if pid != self.read {
+            return Ok(Hit { window: 0, app, element: None, exact: false, secret: false });
+        }
         // A window is in no window.
         let window = ask(&it, "AXWindow")?.or(unsafe { Held::also(it.at()) });
         let window = window.and_then(|w| self.windows.iter().find(|(_, p, known)| *p == app.pid && *known == w)).map_or(0, |(id, ..)| *id);
-        let mut at = unsafe { Held::also(it.at()) };
-        for _ in 0..8 {
-            let Some(here) = at else { break };
-            if let Some(n) = self.elements.iter().position(|e| *e == here) {
-                return Ok(Hit { window, app, element: Some(self.now(&here, self.first + n as u64)?) });
-            }
-            at = ask(&here, "AXParent")?.filter(|p| p.is(AXUIElementGetTypeID));
-        }
-        Ok(Hit { window, app, element: Some(self.now(&it, UNKNOWN)?) })
+        let known = |e: &Held| self.elements.iter().position(|o| o == e).map(|n| self.first + n as u64);
+        let found = around(it, known, |e, handle| self.now(e, handle), |e| Ok(ask(e, "AXParent")?.filter(|p| p.is(AXUIElementGetTypeID))))?;
+        Ok(Hit { window, app, element: Some(found.element), exact: found.exact, secret: found.secret })
     }
 }
 
@@ -631,13 +641,24 @@ impl Desktop for Mac {
         let Some(panel) = &self.panel else { return Ok(()) };
         let running = running();
         // The name that the person knows, and the id, which nobody can make up as easily.
-        let name = |id: &String| running.iter().find(|a| a.id.to_lowercase() == *id).map_or(id.clone(), |a| format!("{} ({id})", a.name));
-        if panel.agree(apps.iter().map(name).collect::<Vec<_>>().join(", "), actions) { Ok(()) } else { Err(Fault::NotAgreed) }
+        let name = |id: &String| running.iter().find(|a| a.id.to_lowercase() == *id).map_or(String::new(), |a| a.name.clone());
+        let rows = panel::rows(&apps.iter().map(|id| (name(id), id.clone())).collect::<Vec<_>>()).map_err(Fault::System)?;
+        if panel.agree(rows, actions).map_err(Fault::System)? { Ok(()) } else { Err(Fault::NotAgreed) }
+    }
+
+    fn signer(&mut self, app: &App) -> Result<Option<String>, Fault> {
+        if let Some((_, signer)) = self.signers.iter().find(|(known, _)| known == app) {
+            return Ok(signer.clone());
+        }
+        let signer = signer_of(app.pid as i32).map_err(|e| Fault::System(format!("signature error {e}")))?;
+        self.signers.push((app.clone(), signer.clone()));
+        Ok(signer)
     }
 
     fn apps(&mut self) -> Result<Vec<App>, Fault> {
         let apps = running();
         self.windows.retain(|(_, pid, _)| apps.iter().any(|a| a.pid == *pid));
+        self.signers.retain(|(known, _)| apps.contains(known));
         Ok(apps)
     }
 
@@ -675,7 +696,8 @@ impl Desktop for Mac {
         self.ready(Need::Look)?;
         self.first += self.elements.len() as u64;
         self.elements.clear();
-        let (.., top) = self.windows.iter().find(|(id, ..)| *id == window).ok_or(Fault::Gone)?;
+        let (_, pid, top) = self.windows.iter().find(|(id, ..)| *id == window).ok_or(Fault::Gone)?;
+        self.read = *pid as i32;
         // SAFETY: it is held here, so it is alive.
         let top = unsafe { Held::also(top.at()) }.ok_or(Fault::Gone)?;
         let (found, whole) = walk(top, most, Instant::now() + ONE_WINDOW, |it, n, depth| element(it, &self.asked, self.first + n as u64, depth, most))?;
@@ -702,13 +724,18 @@ impl Desktop for Mac {
     fn focused(&mut self) -> Result<Hit, Fault> {
         self.ready(Need::Look)?;
         let program = ask(&self.system, "AXFocusedApplication")?.ok_or(Fault::Gone)?;
+        let pid = pid_of(&program).ok_or(Fault::Gone)?;
+        if pid != self.read {
+            let app = path_of(pid).and_then(|p| app_of(pid, &p)).ok_or(Fault::Gone)?;
+            return Ok(Hit { window: 0, app, element: None, exact: false, secret: false });
+        }
         self.hit(ask(&program, "AXFocusedUIElement")?.ok_or(Fault::Gone)?)
     }
 
-    fn show_stop(&mut self, app: &App) -> Result<(), Fault> {
+    fn show_stop(&mut self, window: &Window) -> Result<(), Fault> {
         let panel = self.panel.as_ref().ok_or(Fault::Absent)?;
         let until = Instant::now() + MOMENT;
-        panel.show(app.name.clone());
+        panel.show(window.app.name.clone(), window.place);
         while !panel.shown() {
             if Instant::now() > until {
                 return Err(Fault::System("the window with Stop cannot be seen".into()));
@@ -730,16 +757,13 @@ impl Desktop for Mac {
     fn click(&mut self, x: f64, y: f64) -> Result<(), Fault> {
         self.ready(Need::Act)?;
         with_mouse(x, y, |at| {
-            for kind in [1, 2] {
-                // SAFETY: takes numbers; what comes back is ours.
-                let event = Held::made(unsafe { CGEventCreateMouseEvent(null(), kind, at, 0) });
-                if let Some(event) = &event {
-                    // SAFETY: alive.
-                    unsafe { CGEventSetIntegerValueField(event.at(), CLICKS, 1) };
-                }
-                post(event, 0)?;
+            // SAFETY: takes numbers; what comes back is ours.
+            let both = [1, 2].map(|kind| Held::made(unsafe { CGEventCreateMouseEvent(null(), kind, at, 0) }));
+            for event in both.iter().flatten() {
+                // SAFETY: alive.
+                unsafe { CGEventSetIntegerValueField(event.at(), CLICKS, 1) };
             }
-            Ok(())
+            post_all(both, 0)
         })
     }
 
@@ -768,14 +792,12 @@ impl Desktop for Mac {
         for sign in text.chars() {
             // As a text, so it does not depend on the keyboard's language.
             let (key, units) = if sign == '\n' { (36, &[][..]) } else { (0, &*sign.encode_utf16(&mut room)) };
-            for down in [true, false] {
-                let event = stroke(key, down);
-                if let Some(event) = event.as_ref().filter(|_| !units.is_empty()) {
-                    // SAFETY: alive, and as many units as said, which are copied.
-                    unsafe { CGEventKeyboardSetUnicodeString(event.at(), units.len(), units.as_ptr()) };
-                }
-                post(event, 0)?;
+            let both = [true, false].map(|down| stroke(key, down));
+            for event in both.iter().flatten().filter(|_| !units.is_empty()) {
+                // SAFETY: alive, and as many units as said, which are copied.
+                unsafe { CGEventKeyboardSetUnicodeString(event.at(), units.len(), units.as_ptr()) };
             }
+            post_all(both, 0)?;
         }
         Ok(())
     }
@@ -785,8 +807,7 @@ impl Desktop for Mac {
         free()?;
         let it = code(key.button).ok_or(Fault::System("this keyboard has no such key".into()))?;
         let flags = if key.primary { COMMAND } else { 0 } | if key.shift { SHIFT } else { 0 };
-        post(stroke(it, true), flags)?;
-        post(stroke(it, false), flags)
+        post_all([stroke(it, true), stroke(it, false)], flags)
     }
 
     fn scroll(&mut self, x: f64, y: f64, lines: i32) -> Result<(), Fault> {

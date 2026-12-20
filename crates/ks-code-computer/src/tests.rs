@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value as Json, json};
 
-use crate::desktop::{Button, Hit, Key, Need, Role, Value};
+use crate::desktop::{Button, Element, Hit, Key, Need, Role, Value};
 use crate::fake::{Fake, app, element, rect};
 use crate::journal::Journal;
 use crate::picture::{Picture, Rect};
@@ -338,7 +338,7 @@ fn what_changed_after_it_was_read_is_not_touched() {
 #[test]
 fn a_window_over_this_one_gets_no_click() {
     let mut s = session(ALL);
-    s.fake.0.borrow_mut().over = Some(Hit { window: 5, app: app("com.example.mail", "Mail"), element: None });
+    s.fake.0.borrow_mut().over = Some(Hit { window: 5, app: app("com.example.mail", "Mail"), element: None, exact: false, secret: false });
     assert!(s.on("click", "Share", json!({})).1.contains("Another window"));
     assert!(!s.on("scroll", "Text", json!({ "lines": 1 })).0);
     assert!(s.fake.done().is_empty());
@@ -383,7 +383,7 @@ fn only_plain_text_is_typed_and_only_into_fields() {
 #[test]
 fn typing_ends_when_the_keyboard_goes_elsewhere() {
     let mut s = session(ALL);
-    let mail = Hit { window: 5, app: app("com.example.mail", "Mail"), element: Some(element(50, Role::Field, "To", Rect::default())) };
+    let mail = Hit { window: 5, app: app("com.example.mail", "Mail"), element: Some(element(50, Role::Field, "To", Rect::default())), exact: false, secret: false };
     s.fake.0.borrow_mut().focus_taken = Some((1, mail));
     assert!(s.on("type_text", "Text", json!({ "text": "x".repeat(50) })).1.contains("somewhere else"));
     assert_eq!(s.fake.done().len(), 1);
@@ -485,4 +485,115 @@ fn unknown_or_contradicting_arguments_do_nothing() {
 fn base64_is_the_usual_one() {
     let all = ["", "f", "fo", "foo", "foob", "fooba", "foobar"].map(|t| base64(t.as_bytes()));
     assert_eq!(all, ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"]);
+}
+
+// ---- What a review found on 2026-12-20 ----
+
+#[test]
+fn what_changes_while_the_window_with_stop_comes_is_not_touched() {
+    for (tool, handle, label, more) in [("click", 14, "Save", json!({})), ("click", 15, "Share", json!({})), ("type_text", 11, "Title", json!({ "text": "x" })), ("press_key", 12, "Text", json!({ "key": "enter" }))] {
+        let mut s = session(ALL);
+        s.fake.0.borrow_mut().relabel = Some((handle, "Delete everything"));
+        let (good, text) = s.on(tool, label, more);
+        assert!(!good && s.fake.done().is_empty(), "{tool} {label}: {text} {:?}", s.fake.done());
+    }
+}
+
+fn two_rows(s: &Session) {
+    let at = |depth, e: Element| Element { depth, ..e };
+    s.fake.0.borrow_mut().elements[0].1.extend([
+        at(1, element(20, Role::Row, "", rect(100.0, 260.0, 300.0, 20.0))),
+        at(2, element(23, Role::Text, "Milk", rect(200.0, 260.0, 60.0, 20.0))),
+        at(2, element(21, Role::Button, "Delete", rect(110.0, 260.0, 60.0, 20.0))),
+        at(1, element(30, Role::Row, "", rect(100.0, 290.0, 300.0, 20.0))),
+        at(2, element(24, Role::Text, "Bread", rect(200.0, 290.0, 60.0, 20.0))),
+        at(2, element(22, Role::Button, "Delete", rect(110.0, 290.0, 60.0, 20.0))),
+    ]);
+}
+
+#[test]
+fn of_two_with_one_name_the_one_that_was_meant_is_clicked() {
+    let mut s = session(ALL);
+    two_rows(&s);
+    assert!(s.read().contains("button \"Delete\" where \"Milk (1 of 2)\""));
+    s.fake.0.borrow_mut().swap = vec![(20, 30), (23, 24), (21, 22)];
+    // It went down, and is clicked where it is now.
+    let (good, text) = s.on("click", "Delete", json!({ "where": "Milk (1 of 2)" }));
+    assert!(good && s.fake.done() == ["click 140 300"], "{text} {:?}", s.fake.done());
+}
+
+#[test]
+fn another_one_of_that_name_over_it_is_not_clicked() {
+    let mut s = session(ALL);
+    two_rows(&s);
+    s.fake.change(22, |e| e.place = rect(110.0, 260.0, 60.0, 20.0));
+    let (good, text) = s.on("click", "Delete", json!({ "where": "Milk (1 of 2)" }));
+    assert!(!good && text.contains("Something else") && s.fake.done().is_empty(), "{text}");
+}
+
+#[test]
+fn the_question_says_which_of_several_it_is_and_that_stays_true() {
+    let mut s = session(ALL);
+    two_rows(&s);
+    for wrong in [json!({}), json!({ "where": "Bread (2 of 2)" })] {
+        assert!(s.on("click", "Delete", wrong).1.contains("where \"Milk (1 of 2)\""));
+    }
+    assert!(s.on("click", "Save", json!({ "where": "Milk" })).1.contains("Leave it out"));
+    assert!(s.on("scroll", "Delete", json!({ "lines": 1 })).0);
+    // A list that shows something else in the same row.
+    s.fake.0.borrow_mut().relabel = Some((23, "Bank account"));
+    let (good, text) = s.on("click", "Delete", json!({ "where": "Milk (1 of 2)" }));
+    assert!(!good && s.fake.done() == ["scroll 140 270 1"], "{text} {:?}", s.fake.done());
+}
+
+#[test]
+fn a_field_that_came_after_the_reading_gets_no_key_and_no_click() {
+    for (role, value, says) in [(Role::Field, Value::Secret, "password field"), (Role::Field, Value::None, "somewhere else"), (Role::Text, Value::None, "somewhere else")] {
+        let mut s = session(ALL);
+        s.fake.0.borrow_mut().inside = vec![(12, Element { value: value.clone(), ..element(60, role, "", rect(200.0, 130.0, 100.0, 20.0)) })];
+        for (tool, more) in [("type_text", json!({ "text": "x" })), ("press_key", json!({ "key": "enter" }))] {
+            let (good, text) = s.on(tool, "Text", more);
+            assert!(!good && text.contains(says), "{tool}: {text}");
+        }
+        // Words in what was meant are that itself; a field in it is not.
+        assert_eq!(s.on("click", "Text", json!({})).0, role == Role::Text);
+        assert_eq!(s.fake.done().len(), usize::from(role == Role::Text), "{:?}", s.fake.done());
+    }
+}
+
+#[test]
+fn an_app_with_the_id_of_a_granted_one_and_another_signature_is_not_that_app() {
+    let signed = "0123456789abcdef0123456789abcdef";
+    let grant = format!("com.example.notes@{signed}");
+    for (grant, signer, good) in [(grant.as_str(), Some(signed), true), (&grant, Some("ffffffffffffffffffffffffffffffff"), false), (&grant, None, false), ("com.example.notes", Some(signed), false), ("com.example.notes", None, true)] {
+        let mut s = session(&["--target-app", grant]);
+        s.fake.0.borrow_mut().signer = signer.map(|signer| ("Notes", signer));
+        assert_eq!(s.call("read_window", json!({ "window": 3 })).0, good, "{grant} {signer:?}");
+        assert_eq!(s.call("list_windows", json!({})).1.contains("not its signature"), !good);
+        assert_eq!(s.fake.0.borrow().asked.is_empty(), !good, "nothing is asked of it");
+    }
+    assert_eq!(crate::policy::parted(r"C:\me@home\a.exe"), (r"C:\me@home\a.exe", None));
+}
+
+#[test]
+fn labels_of_secrets_are_known_in_more_ways_and_languages() {
+    for label in ["Passwort", "Contraseña", "Mot de passe", "Card number", "cardNumber", "API key", "Secret key", "Recovery code", "Access token", "One-time code", "Verification code", "MPIN", "UPI PIN", "CVV2", "Private key", "कार्ड नंबर", "पासवर्ड", "пароль", "密码"] {
+        assert!(secret(&element(1, Role::Field, label, Rect::default())), "{label}");
+    }
+    for label in ["Title", "Shopping list", "Pinned", "Spinning", "Keyboard", "Notes", "Compass"] {
+        assert!(!secret(&element(1, Role::Field, label, Rect::default())), "{label}");
+    }
+}
+
+#[test]
+fn more_apps_that_start_anything_are_refused() {
+    for name in ["ConEmu64", "Hyper", "Tabby", "wscript", "cscript", "mshta", "python", "python3.12", "pythonw", "node", "javaw", "notepad++", "browser", "KeeperPasswordManager", "RoboForm", "Authy Desktop"] {
+        assert!(crate::policy::refused(&format!(r"C:\Apps\{name}.exe"), false).is_some(), "{name}");
+    }
+    for id in ["ru.yandex.desktop.yandex-browser", "com.callpod.keepermac", "com.siber.roboform", "com.raycast.macos", "org.python.IDLE", "org.tabby"] {
+        assert!(crate::policy::refused(id, false).is_some(), "{id}");
+    }
+    for id in [r"C:\Apps\notepad.exe", r"C:\Apps\winword.exe", "com.apple.TextEdit", "com.apple.Notes"] {
+        assert!(crate::policy::refused(id, false).is_none(), "{id}");
+    }
 }

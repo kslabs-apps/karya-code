@@ -17,19 +17,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Error, Interface, PWSTR};
 
 use crate::desktop::{App, Button, Desktop, Element, Fault, Hit, Key, Need, Role, Tree, Value, Window};
+use crate::keys::still_down;
 use crate::panel::{Language, MARK};
 use crate::picture::Rect;
 use crate::policy;
 use crate::server::Stop;
-use crate::walk::walk;
+use crate::walk::{around, walk, with_value};
 use crate::win_panel::Panel;
 
 const ONE_ANSWER_MS: u32 = 1_000;
 const ONE_WINDOW: Duration = Duration::from_secs(10);
 /// The longest text that is taken over from an app, in UTF-16 units.
 const LONGEST: i32 = 4_000;
-/// The handle of an element that was not among those read.
-const UNKNOWN: u64 = u64::MAX;
 
 fn fault(error: Error) -> Fault {
     match error.code() {
@@ -41,7 +40,7 @@ fn fault(error: Error) -> Fault {
 
 // ---- Apps and windows ----
 
-fn rect(r: RECT) -> Rect {
+pub(crate) fn rect(r: RECT) -> Rect {
     Rect { x: r.left.into(), y: r.top.into(), width: (r.right - r.left).into(), height: (r.bottom - r.top).into() }
 }
 
@@ -50,7 +49,7 @@ fn handle(window: u64) -> HWND {
 }
 
 /// The windows that a person sees, from the front.
-fn visible() -> Vec<HWND> {
+pub(crate) fn visible() -> Vec<HWND> {
     unsafe extern "system" fn one(window: HWND, to: LPARAM) -> BOOL {
         // SAFETY: the list below, which lives as long as the call.
         unsafe { &mut *(to.0 as *mut Vec<HWND>) }.push(window);
@@ -188,7 +187,7 @@ impl Asker {
         }
     }
 
-    /// What `it` was, as it was asked for with the cache.
+    /// What `it` was, as it was asked for with the cache. Its value is another question.
     fn element(&self, it: &IUIAutomationElement, number: u64, depth: usize) -> Result<Element, Fault> {
         // SAFETY: plain calls; what is not in the cache is an error.
         let (kind, label, open, enabled, place) = unsafe {
@@ -204,10 +203,28 @@ impl Asker {
         let mut e = Element { handle: number, depth, role: role_of(kind), label, value: if open { Value::None } else { Value::Secret }, enabled, pressable: false, place: rect(place) };
         if policy::secret(&e) {
             e.value = Value::Secret;
-        } else if matches!(e.role, Role::Field | Role::Area | Role::Choice | Role::CheckBox) {
-            e.value = self.value(it).filter(|v| !v.is_empty()).map_or(Value::None, Value::Text);
         }
         Ok(e)
+    }
+
+    /// The element with its value, and what is in it. Nothing is asked of what is in a secure field.
+    fn whole(&self, it: &IUIAutomationElement, number: u64, depth: usize, most: usize) -> Result<(Element, Vec<IUIAutomationElement>), Fault> {
+        let mut e = self.element(it, number, depth)?;
+        if e.value == Value::Secret {
+            return Ok((e, Vec::new()));
+        }
+        let inside = self.inside(it, most)?;
+        match e.role {
+            // On or off, whatever is in it.
+            Role::CheckBox => {
+                // SAFETY: plain calls.
+                let state = unsafe { it.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).and_then(|t| t.CurrentToggleState()) };
+                e.value = state.map_or(Value::None, |s| Value::Text(s.0.to_string()));
+                Ok((e, inside))
+            }
+            Role::Field | Role::Area | Role::Choice => with_value(e, inside, || Ok(self.value(it))),
+            _ => Ok((e, inside)),
+        }
     }
 
     fn value(&self, it: &IUIAutomationElement) -> Option<String> {
@@ -216,11 +233,8 @@ impl Asker {
             if let Ok(text) = it.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
                 return text.DocumentRange().and_then(|r| r.GetText(LONGEST)).ok().map(|t| t.to_string());
             }
-            if let Ok(value) = it.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-                return value.CurrentValue().ok().map(|t| t.to_string().chars().take(LONGEST as usize).collect());
-            }
-            let toggle = it.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).ok()?;
-            toggle.CurrentToggleState().ok().map(|s| s.0.to_string())
+            let value = it.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+            value.CurrentValue().ok().map(|t| t.to_string().chars().take(LONGEST as usize).collect())
         }
     }
 
@@ -261,8 +275,55 @@ fn press_of(it: &IUIAutomationElement) -> Option<Press> {
 
 fn send(all: &[INPUT]) -> Result<(), Fault> {
     // SAFETY: as many as are there, each of the size that is said.
-    let sent = unsafe { SendInput(all, size_of::<INPUT>() as i32) };
-    if sent as usize == all.len() { Ok(()) } else { Err(Fault::System("Windows did not take the keys".into())) }
+    let give = |some: &[INPUT]| unsafe { SendInput(some, size_of::<INPUT>() as i32) } as usize;
+    let sent = give(all);
+    if sent == all.len() {
+        return Ok(());
+    }
+    // A Ctrl that stays down would turn the person's next letters into commands.
+    for _ in 0..20 {
+        let up: Vec<INPUT> = still_down(all[..sent].iter().filter_map(part_of)).into_iter().map(released).collect();
+        if up.is_empty() || give(&up) == up.len() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Err(Fault::System("Windows did not take the keys".into()))
+}
+
+/// A key, or one of the two buttons.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Part {
+    Key(VIRTUAL_KEY, u16, KEYBD_EVENT_FLAGS),
+    Left,
+    Right,
+}
+
+/// What goes down or comes up in it, and whether it comes up.
+fn part_of(it: &INPUT) -> Option<(Part, bool)> {
+    // SAFETY: the type says which of them is in it.
+    unsafe {
+        if it.r#type == INPUT_KEYBOARD {
+            let key = it.Anonymous.ki;
+            let up = key.dwFlags.contains(KEYEVENTF_KEYUP);
+            return Some((Part::Key(key.wVk, key.wScan, KEYBD_EVENT_FLAGS(key.dwFlags.0 & !KEYEVENTF_KEYUP.0)), up));
+        }
+        match it.Anonymous.mi.dwFlags {
+            MOUSEEVENTF_LEFTDOWN => Some((Part::Left, false)),
+            MOUSEEVENTF_LEFTUP => Some((Part::Left, true)),
+            MOUSEEVENTF_RIGHTDOWN => Some((Part::Right, false)),
+            MOUSEEVENTF_RIGHTUP => Some((Part::Right, true)),
+            _ => None,
+        }
+    }
+}
+
+fn released(part: Part) -> INPUT {
+    match part {
+        Part::Key(key, sign, flags) => stroke(key, sign, flags | KEYEVENTF_KEYUP),
+        Part::Left => mouse(MOUSEEVENTF_LEFTUP, 0),
+        Part::Right => mouse(MOUSEEVENTF_RIGHTUP, 0),
+    }
 }
 
 fn stroke(key: VIRTUAL_KEY, sign: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -313,6 +374,8 @@ pub struct Win {
     /// The elements of the last window that was read; the first one has the handle `first`.
     elements: Vec<IUIAutomationElement>,
     first: u64,
+    /// That window. Nothing is asked of another one.
+    read: u64,
     panel: Option<Panel>,
     stop: Stop,
     language: Language,
@@ -323,31 +386,27 @@ impl Win {
         // SAFETY: once, before anything asks for a place. An error says that it is set already.
         let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let asker = Asker::new().map_err(|e| format!("Windows gave no UI Automation: {e}"))?;
-        Ok(Win { asker, elements: Vec::new(), first: 1, panel: None, stop, language })
+        Ok(Win { asker, elements: Vec::new(), first: 1, read: 0, panel: None, stop, language })
     }
 
     fn held(&self, handle: u64) -> Result<&IUIAutomationElement, Fault> {
         handle.checked_sub(self.first).and_then(|n| self.elements.get(usize::try_from(n).ok()?)).ok_or(Fault::Gone)
     }
 
-    /// The element or the nearest one around it that was read; else what it is itself.
-    fn known(&self, it: &IUIAutomationElement) -> Result<Element, Fault> {
+    /// What `Hit` says of what is there.
+    fn hit(&self, window: HWND, app: App, it: IUIAutomationElement) -> Result<Hit, Fault> {
         // SAFETY: plain calls.
-        unsafe {
-            let walker = self.asker.ui.ControlViewWalker().map_err(fault)?;
-            let mut at = it.clone();
-            for _ in 0..8 {
-                let same = |e: &IUIAutomationElement| self.asker.ui.CompareElements(e, &at).is_ok_and(|s| s.as_bool());
-                if let Some(n) = self.elements.iter().position(same) {
-                    return self.now(&self.elements[n], self.first + n as u64);
-                }
-                match walker.GetParentElement(&at) {
-                    Ok(parent) => at = parent,
-                    Err(_) => break,
-                }
-            }
-        }
-        self.now(it, UNKNOWN)
+        let same = |a: &IUIAutomationElement, b: &IUIAutomationElement| unsafe { self.asker.ui.CompareElements(a, b) }.is_ok_and(|s| s.as_bool());
+        let known = |it: &IUIAutomationElement| self.elements.iter().position(|e| same(e, it)).map(|n| self.first + n as u64);
+        let walker = unsafe { self.asker.ui.ControlViewWalker() }.map_err(fault)?;
+        let parent = |it: &IUIAutomationElement| match unsafe { walker.GetParentElement(it) } {
+            Ok(parent) => Ok(Some(parent)),
+            // The desktop is in nothing, and says so in this way.
+            Err(e) if e.code().is_ok() => Ok(None),
+            Err(e) => Err(fault(e)),
+        };
+        let found = around(it, known, |it, number| self.now(it, number), parent)?;
+        Ok(Hit { window: window.0 as usize as u64, app, element: Some(found.element), exact: found.exact, secret: found.secret })
     }
 
     fn now(&self, it: &IUIAutomationElement, number: u64) -> Result<Element, Fault> {
@@ -369,6 +428,11 @@ impl Desktop for Win {
         Ok(())
     }
 
+    /// An app is known by its place here.
+    fn signer(&mut self, _: &App) -> Result<Option<String>, Fault> {
+        Ok(None)
+    }
+
     fn apps(&mut self) -> Result<Vec<App>, Fault> {
         let mut seen = HashSet::new();
         Ok(visible().into_iter().map(pid_of).filter(|pid| seen.insert(*pid)).filter_map(app_of).collect())
@@ -381,12 +445,11 @@ impl Desktop for Win {
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree, Fault> {
         self.first += self.elements.len() as u64;
         self.elements.clear();
+        self.read = window;
         // SAFETY: a window that is gone is an error.
         let top = unsafe { self.asker.ui.ElementFromHandleBuildCache(handle(window), &self.asker.asked) }.map_err(fault)?;
         let (found, whole) = walk(top, most, Instant::now() + ONE_WINDOW, |it, n, depth| {
-            let e = self.asker.element(it, self.first + n as u64, depth)?;
-            let inside = if e.value == Value::Secret { Vec::new() } else { self.asker.inside(it, most)? };
-            Ok((e, inside))
+            self.asker.whole(it, self.first + n as u64, depth, most)
         })?;
         let (held, elements) = found.into_iter().unzip();
         self.elements = held;
@@ -400,29 +463,38 @@ impl Desktop for Win {
     fn at(&mut self, x: f64, y: f64) -> Result<Hit, Fault> {
         let point = POINT { x: x as i32, y: y as i32 };
         // SAFETY: plain calls; a window that is not there is an error further on.
-        let (window, it) = unsafe { (GetAncestor(WindowFromPoint(point), GA_ROOT), self.asker.ui.ElementFromPoint(point)) };
+        let window = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
         let app = app_of(pid_of(window)).ok_or(Fault::Gone)?;
-        let element = match it {
-            Ok(it) => Some(self.known(&it)?),
-            Err(e) if e.code() == E_ACCESSDENIED => return Err(Fault::System("what is there belongs to a program with more rights".into())),
-            Err(_) => None,
-        };
-        Ok(Hit { window: window.0 as usize as u64, app, element })
+        let nothing = Hit { window: window.0 as usize as u64, app: app.clone(), element: None, exact: false, secret: false };
+        if nothing.window != self.read {
+            return Ok(nothing);
+        }
+        match unsafe { self.asker.ui.ElementFromPoint(point) } {
+            Ok(it) => self.hit(window, app, it),
+            Err(e) if e.code() == E_ACCESSDENIED => Err(Fault::System("what is there belongs to a program with more rights".into())),
+            // It has nothing there, which is something else than no answer.
+            Err(e) if e.code().is_ok() => Ok(nothing),
+            Err(e) => Err(fault(e)),
+        }
     }
 
     fn focused(&mut self) -> Result<Hit, Fault> {
         // SAFETY: plain calls.
-        let (window, it) = unsafe { (GetForegroundWindow(), self.asker.ui.GetFocusedElement().map_err(fault)?) };
+        let window = unsafe { GetForegroundWindow() };
         let app = app_of(pid_of(window)).ok_or(Fault::Gone)?;
-        Ok(Hit { window: window.0 as usize as u64, app, element: Some(self.known(&it)?) })
+        if window.0 as usize as u64 != self.read {
+            return Ok(Hit { window: window.0 as usize as u64, app, element: None, exact: false, secret: false });
+        }
+        let it = unsafe { self.asker.ui.GetFocusedElement() }.map_err(fault)?;
+        self.hit(window, app, it)
     }
 
-    fn show_stop(&mut self, app: &App) -> Result<(), Fault> {
+    fn show_stop(&mut self, window: &Window) -> Result<(), Fault> {
         if self.panel.is_none() {
             self.panel = Some(Panel::new(self.stop.clone(), self.language).map_err(Fault::System)?);
         }
         let panel = self.panel.as_ref().ok_or(Fault::Absent)?;
-        panel.show(&app.name);
+        panel.show(&window.app.name, handle(window.id));
         let until = Instant::now() + Duration::from_secs(2);
         while !panel.shown() {
             if Instant::now() > until {

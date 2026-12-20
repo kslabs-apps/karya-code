@@ -74,10 +74,10 @@ fn a_letter_is_the_key_that_writes_it_and_an_event_is_marked() {
 #[test]
 fn nothing_is_done_without_a_window_for_stop() {
     let mut mac = Mac::new(None).unwrap();
-    let app = App { id: "a".into(), name: "A".into(), pid: 1, elevated: false, browser: false };
+    let window = Window { id: 1, title: String::new(), app: App { id: "a".into(), name: "A".into(), pid: 1, elevated: false, browser: false }, place: Rect::default() };
     let key = Key { primary: false, shift: false, button: Button::Escape };
     assert!(!mac.stop_shown());
-    assert_eq!([mac.show_stop(&app), mac.press(1), mac.click(0.0, 0.0), mac.focus(1), mac.type_text("a"), mac.key(key), mac.scroll(0.0, 0.0, 1)], [const { Err(Fault::Absent) }; 7]);
+    assert_eq!([mac.show_stop(&window), mac.press(1), mac.click(0.0, 0.0), mac.focus(1), mac.type_text("a"), mac.key(key), mac.scroll(0.0, 0.0, 1)], [const { Err(Fault::Absent) }; 7]);
 }
 
 #[test]

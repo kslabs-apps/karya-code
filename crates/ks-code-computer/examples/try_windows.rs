@@ -11,6 +11,7 @@ fn main() {}
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("overlay") => there::overlay(),
         Some("window") => there::window(&args[1], args.get(2).is_some_and(|a| a == "stretched")),
         first => there::drive(first == Some("admin")),
     }
@@ -35,7 +36,12 @@ mod there {
     const TITLE: i32 = 12;
     const TEXT: i32 = 13;
     const LIST: i32 = 14;
+    const CAME: i32 = 17;
+    /// The next time that the text has the keyboard, a password field comes into it and takes it. With 0 it goes again.
+    const ARM: u32 = WM_APP;
     const SECRET: &str = "sesame4711";
+
+    static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     unsafe extern "system" fn act(it: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         unsafe {
@@ -44,6 +50,18 @@ mod there {
                     let status = GetDlgItem(Some(it), STATUS).unwrap();
                     let n: u32 = text_of(status).rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
                     let _ = SetWindowTextW(status, &HSTRING::from(format!("pressed {}", n + 1)));
+                }
+                ARM if w.0 == 1 => ARMED.store(true, std::sync::atomic::Ordering::SeqCst),
+                ARM => {
+                    if let Ok(field) = GetDlgItem(GetDlgItem(Some(it), TEXT).ok(), CAME) {
+                        let _ = DestroyWindow(field);
+                    }
+                }
+                WM_COMMAND if w.0 == (EN_SETFOCUS as usize) << 16 | TEXT as usize && ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) => {
+                    let text = GetDlgItem(Some(it), TEXT).unwrap();
+                    let style = WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_PASSWORD as u32);
+                    let field = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), style, 10, 10, 200, 26, Some(text), Some(HMENU(CAME as usize as *mut _)), None, None).unwrap();
+                    let _ = SetFocus(Some(field));
                 }
                 WM_DESTROY => PostQuitMessage(0),
                 _ => return DefWindowProcW(it, message, w, l),
@@ -79,6 +97,30 @@ mod there {
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
+            }
+        }
+    }
+
+    /// Over the window with Stop, seen by the eye only: clicks go through it. It comes to the front again and again.
+    pub fn overlay() {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let class = WNDCLASSW { lpfnWndProc: Some(act), lpszClassName: w!("KaryaOverlay"), ..Default::default() };
+            RegisterClassW(&class);
+            let mut place = RECT::default();
+            GetWindowRect(find(w!("KaryaComputerStop"), PCWSTR::null()), &mut place).unwrap();
+            let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let it = CreateWindowExW(style, w!("KaryaOverlay"), w!(""), WS_POPUP, place.left, place.top, place.right - place.left, place.bottom - place.top, None, None, None, None).unwrap();
+            SetLayeredWindowAttributes(it, Default::default(), 255, LWA_ALPHA).unwrap();
+            // Ends by itself too, should the test be killed.
+            let until = Instant::now() + Duration::from_secs(30);
+            let mut message = MSG::default();
+            while Instant::now() < until {
+                let _ = SetWindowPos(it, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
     }
@@ -136,8 +178,12 @@ mod there {
         /// On the element of this kind with this label, after a fresh reading.
         fn on(&mut self, tool: &str, role: &str, label: &str, more: Value) -> (bool, String) {
             let text = self.read();
-            let Some(element) = text.lines().map(str::trim).find(|l| l.contains(&format!(" {role} \"{label}\""))).and_then(|l| l.split(' ').next()) else { return (false, format!("no {role} {label} in: {text}")) };
+            let line = text.lines().map(str::trim).find(|l| l.contains(&format!(" {role} \"{label}\"")));
+            let Some((line, element)) = line.and_then(|l| Some((l, l.split(' ').next()?))) else { return (false, format!("no {role} {label} in: {text}")) };
             let mut input = json!({ "app": self.app, "window": self.window, "element": element, "label": label });
+            if let Some((_, after)) = line.split_once(" where \"") {
+                input["where"] = json!(after.rsplit_once('"').unwrap().0);
+            }
             input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             self.call(tool, input)
         }
@@ -245,6 +291,36 @@ mod there {
         let over = unsafe { WindowFromPoint(windows::Win32::Foundation::POINT { x: place.right - 40, y: (place.top + place.bottom) / 2 }) };
         check("Stop comes back to the front before anything is done", good && unsafe { GetAncestor(over, GA_ROOT) } == panel, &said);
         let _ = unsafe { SetWindowPos(covering, Some(HWND_NOTOPMOST), 1_000, 250, 300, 300, SWP_NOACTIVATE) };
+
+        // One that the eye sees and a click does not meet.
+        let overlay = Ended(Command::new(&me).arg("overlay").spawn().unwrap());
+        find(w!("KaryaOverlay"), PCWSTR::null());
+        std::thread::sleep(Duration::from_millis(300));
+        let count = text_of(part(STATUS));
+        let (good, said) = s.on("click", "button", "Count", json!({}));
+        check("nothing is done while something lies over Stop, also when clicks go through it", !good && said.contains("Stop control") && text_of(part(STATUS)) == count, &said);
+        drop(overlay);
+        std::thread::sleep(Duration::from_millis(300));
+        let (good, said) = s.on("click", "button", "Count", json!({}));
+        check("it works again when that is gone", good, &said);
+
+        // A password field that comes into the text after it was read, and takes the keyboard.
+        s.on("press_key", "field", "Title", json!({ "key": "end" }));
+        unsafe { SendMessageW(mine, ARM, Some(WPARAM(1)), None) };
+        let (good, said) = s.on("type_text", "text area", "Text", json!({ "text": "x" }));
+        std::thread::sleep(Duration::from_millis(200));
+        let came = unsafe { GetDlgItem(Some(part(TEXT)), CAME) }.unwrap_or_default();
+        check("a password field that came gets no key", !good && said.contains("password field") && !came.is_invalid() && text_of(came).is_empty() && text_of(part(TEXT)).is_empty(), &said);
+        // What holds a secure field may have its text in its own.
+        let whole = HSTRING::from(format!("all {SECRET}"));
+        unsafe { SendMessageW(part(TEXT), WM_SETTEXT, None, Some(LPARAM(whole.as_ptr() as isize))) };
+        let said = s.read();
+        check("what has a secure field in it has no value", said.contains("text area \"Text\"") && !said.contains(SECRET), &said);
+        unsafe {
+            SendMessageW(mine, ARM, Some(WPARAM(0)), None);
+            SendMessageW(part(TEXT), WM_SETTEXT, None, Some(LPARAM(w!("").as_ptr() as isize)));
+        }
+        println!("INFO the window with Stop says: {}", text_of(unsafe { FindWindowExW(Some(panel), None, w!("STATIC"), PCWSTR::null()) }.unwrap()));
 
         for _ in 0..2 {
             s.on("press_key", "button", "Count", json!({ "key": "escape" }));

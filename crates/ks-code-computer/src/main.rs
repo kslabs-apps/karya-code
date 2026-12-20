@@ -8,12 +8,22 @@
 
 use ks_code_computer::policy;
 
-/// The id to grant an app by, from where it is, and whether it is a browser.
+/// The id of an app, from where it is, and whether it is a browser.
 fn app_at(path: &std::path::Path) -> Option<(String, bool)> {
     #[cfg(target_os = "macos")]
     return ks_code_computer::mac::about(path);
     #[cfg(not(target_os = "macos"))]
     return (path.is_absolute() && path.is_file() && path.extension()?.eq_ignore_ascii_case("exe")).then(|| Some((path.to_str()?.to_owned(), false)))?;
+}
+
+/// What to grant it by: the id, and on the Mac who signed it, because anybody can write an id into an app.
+fn chosen(id: &str, path: &std::path::Path) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(signer) = ks_code_computer::mac_peer::signer_at(path) {
+        return format!("{id}@{signer}");
+    }
+    let _ = path;
+    id.to_owned()
 }
 
 fn main() {
@@ -22,7 +32,7 @@ fn main() {
         && option == "--look-at"
     {
         let found = app_at(path.as_ref());
-        println!("{}", serde_json::json!({ "app": found.as_ref().map(|f| &f.0), "never": found.as_ref().and_then(|(id, browser)| policy::refused(id, *browser)) }));
+        println!("{}", serde_json::json!({ "app": found.as_ref().map(|f| chosen(&f.0, path.as_ref())), "never": found.as_ref().and_then(|(id, browser)| policy::refused(id, *browser)) }));
         return;
     }
     if let Err(why) = run() {

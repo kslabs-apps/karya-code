@@ -21,7 +21,7 @@ use crate::journal::Journal;
 use crate::mac::{Mac, elevated, trusted, trusted_with};
 use crate::mac_peer::same_program;
 use crate::mac_panel;
-use crate::policy::Policy;
+use crate::policy::{Policy, parted};
 use crate::server::{Server, Stop};
 
 const SESSION: &str = "--session";
@@ -58,7 +58,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
 fn permission(args: &[String]) -> String {
     // As it was given: to the system a capital letter is another letter.
     let ids = args.windows(2).filter(|w| w[0] == "--target-app").map(|w| &w[1]);
-    let apps: serde_json::Map<_, _> = ids.map(|id| (id.clone(), json!(trusted_with(id)))).collect();
+    let apps: serde_json::Map<_, _> = ids.map(|id| (id.clone(), json!(trusted_with(parted(id).0)))).collect();
     json!({ "permission": trusted(), "apps": apps }).to_string()
 }
 
