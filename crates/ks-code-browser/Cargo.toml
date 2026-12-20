@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-# The DEV variant: its own extension, name and folder, so it never meets the released one.
+# The DEV variant: its own names, folder and extension. Never in a release.
 dev = []
 
 [dependencies]

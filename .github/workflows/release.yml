@@ -146,7 +146,7 @@ jobs:
         id: extensions
         run: |
           cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-voice $KSC_EXTENSION_FEATURES
-          archives=$(node scripts/pack-extensions.mjs "${{ needs.version.outputs.variant }}" macos release --sign "$KS_MAC_IDENTITY")
+          archives=$(node scripts/pack-archives.mjs "${{ needs.version.outputs.variant }}" macos release --sign "$KS_MAC_IDENTITY")
           echo "archives=$archives" >> "$GITHUB_OUTPUT"
       - name: Remove the temporary keychain
         if: always()
@@ -240,7 +240,7 @@ jobs:
         id: extensions
         run: |
           cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-voice $KSC_EXTENSION_FEATURES
-          archives=$(node scripts/pack-extensions.mjs "${{ needs.version.outputs.variant }}" windows release)
+          archives=$(node scripts/pack-archives.mjs "${{ needs.version.outputs.variant }}" windows release)
           echo "archives=$archives" >> "$GITHUB_OUTPUT"
       - name: Install, look, uninstall
         run: sh desktop/windows/test-installer.sh "release/$KSC_MSI" "$KSC_NAME"

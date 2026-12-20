@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as soon } from "node:timers/promises";
-import { BAR, bar, look } from "../page.js";
+import { BAR, act, bar, look } from "../page.js";
 import rules from "../rules.js";
 import { AWAY, HOST, serve } from "../session.js";
 
@@ -9,7 +9,7 @@ import { AWAY, HOST, serve } from "../session.js";
 function fake({ yes = true, open = {}, pages = {} } = {}) {
   const listeners = {};
   const on = (name) => ({ addListener: (f) => (listeners[name] = f) });
-  const seen = { asked: [], ports: [], badge: {}, bar: {}, groups: {}, named: [], timers: [], looked: 0 };
+  const seen = { asked: [], ports: [], badge: {}, bar: {}, groups: {}, named: [], timers: [], looked: 0, acted: [], went: [] };
   let last = 100;
   const chrome = {
     action: { onClicked: on("click"), setBadgeText: async ({ tabId, text }) => void (seen.badge[tabId] = text), setTitle: async () => {} },
@@ -18,6 +18,7 @@ function fake({ yes = true, open = {}, pages = {} } = {}) {
       onRemoved: on("removed"),
       onUpdated: on("updated"),
       get: async (id) => (open[id] ? { groupId: -1, windowId: 1, ...open[id] } : Promise.reject(new Error("no tab"))),
+      update: async (id, { url }) => void seen.went.push(url),
       group: async ({ tabIds: [id], groupId = ++last }) => ((seen.groups[id] = open[id].groupId = groupId), groupId),
       ungroup: async ([id]) => void (seen.groups[id] = open[id].groupId = -1),
     },
@@ -26,7 +27,9 @@ function fake({ yes = true, open = {}, pages = {} } = {}) {
       async executeScript({ target, func, args }) {
         assert.deepEqual(target.frameIds, [0]);
         if (func === bar) return (seen.bar[target.tabId] = args[1]?.text ?? null), [{}];
+        if (func === act) return seen.acted.push(args), [{ result: null }];
         assert.equal(func, look);
+        seen.job = args[0];
         seen.looked++;
         return [{ result: await pages[target.tabId]() }];
       },
@@ -42,9 +45,9 @@ function fake({ yes = true, open = {}, pages = {} } = {}) {
       },
     },
   };
-  serve(chrome, rules, (f, time) => seen.timers.push([f, time]));
+  serve(chrome, rules, (f, time) => (time < 1000 ? f() : seen.timers.push([f, time])));
   const click = async (id) => (await listeners.click(open[id]), await soon());
-  return { ...seen, count: () => seen.looked, open, on: listeners, click };
+  return { ...seen, count: () => seen.looked, job: () => seen.job, open, on: listeners, click };
 }
 const tab = (id, url, more = {}) => ({ [id]: { id, url, title: "T", ...more } });
 const page = (url, more = {}) => ({ url, parts: [{ as: "text", text: "Hello" }], frames: [], solved: false, cut: false, ...more });
@@ -141,7 +144,7 @@ test("a page is read as it is now, or handed to the person, and the bar says whi
   assert.deepEqual((await ask(read)).result, { text: "Hello", cut: false });
   assert.equal((await ask({ ...read, tab: 2 })).why, "no_tab");
   assert.equal((await ask({ ...read, site: "https://b.example" })).why, "moved");
-  assert.equal((await ask({ ...read, tool: "click" })).why, "not_yet");
+  assert.equal((await ask({ ...read, tool: "cookies" })).why, "failed");
   now = page(`${A}/`, { parts: [{ as: "text", text: "secret" }, { as: "field", type: "password", autocomplete: "", names: [], filled: true }] });
   const refused = await ask(read);
   assert.deepEqual([refused, c.bar[1]], [{ type: "refused", id: 5, why: "person_sign_in" }, "person_sign_in"]);
@@ -154,6 +157,32 @@ test("a page is read as it is now, or handed to the person, and the bar says whi
   assert.equal((await ask(read)).why, "moved");
   await port.hear({ type: "run", code: "1" });
   assert.equal(port.open, false);
+});
+
+test("an act looks at the page again first, and hands it over as a read does", async () => {
+  const button = { as: "open", kind: "button", name: "Send", to: null, file: false, disabled: false, wanted: true };
+  let now = page(`${A}/`, { parts: [button] });
+  const c = fake({ open: tab(1, `${A}/`, { status: "complete" }), pages: { 1: () => now } });
+  await c.click(1);
+  const [port] = c.ports;
+  const ask = async (call) => (await port.hear({ type: "call", id: 5, call: { tab: 1, site: A, ...call } }), port.said.at(-1));
+  await ask({ tool: "read", tree: true });
+  const { first } = c.job();
+  await ask({ tool: "read", tree: true });
+  assert.ok(c.job().first > first + 1_000, "no number is given twice");
+  const send = { tool: "click", target: 7, label: "Send" };
+  assert.deepEqual((await ask(send)).result, { away: false });
+  assert.deepEqual([c.job().target, c.job().first, c.acted], [7, null, [[7, null]]]);
+  assert.equal((await ask({ ...send, label: "Cancel" })).why, "changed");
+  now = page(`${A}/`, { parts: [button, { as: "field", type: "password", autocomplete: "", names: [], filled: false }] });
+  assert.equal((await ask(send)).why, "person_sign_in");
+  assert.equal(c.bar[1], "person_sign_in");
+  assert.equal((await ask({ tool: "open", url: `${A}/x` })).why, "person_sign_in", "a page that the person is busy with is not taken away");
+  now = page(`${A}/`, { parts: [button] });
+  for (const [url, why] of [["https://b.example/", "other_site"], [`${A}/login`, "for_the_person"], ["javascript:1", "other_site"]]) assert.equal((await ask({ tool: "open", url })).why, why);
+  assert.deepEqual([c.acted.length, c.went], [1, []]);
+  assert.deepEqual((await ask({ tool: "open", url: `${A}/x` })).result, { away: false });
+  assert.deepEqual(c.went, [`${A}/x`]);
 });
 
 test("Stop while a page is read gives nothing away", async () => {

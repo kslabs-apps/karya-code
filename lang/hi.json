@@ -232,7 +232,7 @@
   "extensions.voice.no_model": "पहले मॉडल डाउनलोड करें।",
   "extensions.voice.soon": "सवाल के पास माइक्रोफ़ोन का बटन बाद के वर्ज़न में आएगा।",
   "extensions.error.not_there": "Karya Code के इस वर्ज़न के साथ यह अभी नहीं आता। ऐप के अगले अपडेट के बाद फिर देखें।",
-  "extensions.error.not_there_dev": "DEV बिल्ड: इसकी फ़ाइल ऐप के डेटा फ़ोल्डर के archives फ़ोल्डर में नहीं है (scripts/pack-extensions.mjs)।",
+  "extensions.error.not_there_dev": "DEV बिल्ड: इसकी फ़ाइल ऐप के डेटा फ़ोल्डर के archives फ़ोल्डर में नहीं है (scripts/pack-archives.mjs)।",
   "extensions.error.download": "डाउनलोड नहीं हो सका। अपना इंटरनेट कनेक्शन देखें और फिर कोशिश करें।",
   "extensions.error.refused": "जो आया वह KS Labs का बनाया हुआ नहीं है, या खराब है। उसे हटा दिया गया और कुछ नहीं बदला गया।",
   "extensions.error.does_not_run": "इसका प्रोग्राम इस कंप्यूटर पर नहीं चलता। कुछ नहीं बदला गया।",

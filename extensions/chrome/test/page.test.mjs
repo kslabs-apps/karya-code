@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BAR, bar, look } from "../page.js";
-import { forPerson, textOf } from "../reading.js";
+import { forPerson, refuseAct, textOf } from "../reading.js";
 import rules from "../rules.js";
 
 const text = (data) => ({ nodeType: 3, data });
@@ -12,7 +12,8 @@ function el(tag, attributes = {}, ...children) {
   const childNodes = children.map((c) => (typeof c === "string" ? text(c) : c));
   return {
     nodeType: 1, tagName: tag, childNodes, shadowRoot: shadow && { childNodes: shadow }, value: "", checked: false, type: "text", id: "", ...given, display,
-    getAttribute: (n) => given[n] ?? null, checkVisibility: ({ opacityProperty }) => !hidden && !(faint && opacityProperty) && display !== "contents", getBoundingClientRect: () => ({ width: size, height: size }), assignedNodes: () => given.assigned ?? [],
+    getAttribute: (n) => given[n] ?? null, checkVisibility: ({ opacityProperty }) => !hidden && !(faint && opacityProperty) && display !== "contents", getBoundingClientRect: () => ({ width: size, height: size }), assignedNodes: () => given.assigned ?? [], hasAttribute: (n) => n in given, querySelector: () => null,
+    get innerText() { return hidden ? "" : this.textContent; },
     get textContent() { return childNodes.map((c) => c.data ?? c.textContent).join(""); },
   };
 }
@@ -22,8 +23,8 @@ function inPage(func, globals, ...args) {
   const names = Object.keys(globals);
   return new Function(...names, `return (${func})(...arguments[${names.length}])`)(...Object.values(globals), args);
 }
-const seen = (body, { url = "https://a.example/", answers = [], most = 60_000, chrome } = {}) =>
-  inPage(look, { document: { body, querySelectorAll: () => answers }, location: { href: url }, getComputedStyle: (e) => ({ display: e.display }), chrome, globalThis: { chrome } }, most, BAR);
+const seen = (body, { url = "https://a.example/", answers = [], most = 60_000, chrome, first = null } = {}) =>
+  inPage(look, { document: { body, querySelectorAll: () => answers }, location: { href: url }, getComputedStyle: (e) => ({ display: e.display }), chrome, globalThis: { chrome } }, { most, bar: BAR, first, target: null });
 const read = (body, tree = false, more) => textOf(rules, seen(body, more), tree).text;
 const reason = (body, more) => forPerson(rules, seen(body, more));
 
@@ -33,8 +34,8 @@ test("what is visible is read, in its order, and nothing else", () => {
     el("SCRIPT", {}, "let x"), el("div", { id: BAR }, "our own bar"), el("PRE", {}, "a\n  b"), el("X-PART", { shadow: [text("inside")] }, "outside"), el("IMG", { alt: "A cat" }), el("TR", {}, el("TD", {}, "1"), el("TD", {}, "2")));
   assert.equal(read(body), "Title here\n\nOne two three\n\nbut this\n\na\n  b\n\ninside\n[image: A cat]\n1 2");
   const links = el("BODY", {}, el("A", { href: "/x" }, "Docs"), " ", el("BUTTON", { "aria-label": "Close" }, "×"), " ", el("A", {}, "no link"), el("H2", {}, "Part"));
-  assert.equal(read(links, true), "[link: Docs] [button: Close] no link\n[heading: Part]");
-  assert.equal(read(links), "Docs Close no link\nPart");
+  assert.equal(read(links, true), "[link \"Docs\"] [button \"× (Close)\"] no link\n[heading: Part]");
+  assert.equal(read(links), "Docs × no link\nPart");
 });
 
 test("what a field contains never leaves the page", () => {
@@ -44,7 +45,7 @@ test("what a field contains never leaves the page", () => {
     el("INPUT", { name: "pan", value: typed }), el("INPUT", { type: "checkbox", labels: [{ textContent: " I  agree " }] }), el("INPUT", { type: "submit", value: "Send" }));
   const found = seen(body);
   assert.ok(!JSON.stringify(found).includes(typed));
-  assert.equal(textOf(rules, found, true).text, "[field: Email, filled][field: Comment, filled][field: Mail, filled][field: land, filled][field: pan, for the person][field: I agree, empty][button: Send]");
+  assert.equal(textOf(rules, found, true).text, '[field "Email", filled] [field "Comment", filled] [field "Mail", filled] [field "land", filled] [field: pan, for the person] [field "I agree", empty] [button "Send"]');
 });
 
 test("pages for the person are found by their fields, frames and addresses", () => {
@@ -81,6 +82,28 @@ test("long pages are cut at a whole sign, and hidden signs are left out", () => 
   assert.equal(read(el("BODY", {}, "a\u200bb\u{e0041}\u202ec क्\u200dष")), "abc क्\u200dष");
 });
 
+test("only what the person said yes to is clicked or filled, and never what is theirs", () => {
+  const A = "https://a.example";
+  const button = { as: "open", kind: "button", name: "Send", to: null, file: false, disabled: false };
+  const link = { ...button, kind: "link", name: "Docs", to: `${A}/docs` };
+  const field = { as: "field", type: "text", autocomplete: "", names: ["Email", "mail"], filled: false, disabled: false };
+  const no = (part, label, tool = "click", text = "x") => refuseAct(rules, part, { tool, label, text }, A);
+  for (const [why, found] of [
+    [null, no(button, "Send")], [null, no(link, "Docs")], [null, no({ ...link, to: "javascript:void(0)" }, "Docs")], [null, no({ ...field, type: "checkbox" }, "Email")], [null, no(field, "Email", "fill")],
+    ["gone", no(undefined, "Send")], ["changed", no(button, "send")], ["changed", no(field, "mail", "fill")], ["disabled", no({ ...button, disabled: true }, "Send")], ["disabled", no(field, "Email")],
+    ["person_payment", no({ ...button, name: "Pay now" }, "Pay now")], ["person_sign_in", no({ ...link, to: `${A}/login` }, "Docs")],
+    ["other_site", no({ ...link, to: "https://b.example/" }, "Docs")], ["other_site", no({ ...link, to: "mailto:a@b.example" }, "Docs")], ["other_site", no({ ...link, file: true }, "Docs")], ["other_site", no({ ...button, to: "https://b.example/form" }, "Send")],
+    ["for_the_person", no({ ...field, names: ["Email", "upi"] }, "Email", "fill")], ["for_the_person", no(field, "Email", "fill", "4111 1111 1111 1111")], ["not_taken", no({ ...field, type: "radio" }, "Email", "fill")], ["not_taken", no(button, "Send", "fill")],
+  ]) assert.equal(found, why);
+});
+
+test("numbers are given only with the marks, from the one that was asked for, and never to what is the person's", () => {
+  const body = el("BODY", {}, el("A", { href: "/x", to: 1 }, "Docs"), el("INPUT", { name: "pan" }), el("BUTTON", { disabled: true }, "Send"));
+  const found = seen(body, { first: 41 });
+  assert.equal(textOf(rules, found, true).text, '[link 41 "Docs"] [field: pan, for the person] [button 43 "Send", disabled]');
+  assert.ok(!/4[123]/.test(read(body, true)));
+});
+
 test("the bar takes only real clicks, replaces itself and goes", () => {
   const made = [];
   const there = {};
@@ -89,7 +112,7 @@ test("the bar takes only real clicks, replaces itself and goes", () => {
     made.push(e);
     return e;
   };
-  const document = { createElement: element, getElementById: (id) => there[id] ?? null, documentElement: { append: (e) => (there[e.id] = e) } };
+  const document = { createElement: element, getElementById: (id) => there[id] ?? null, querySelectorAll: () => [], documentElement: { append: (e) => (there[e.id] = e) } };
   const sent = [];
   const chrome = { runtime: { sendMessage: async (m) => sent.push(m) } };
   inPage(bar, { document, chrome }, BAR, { text: "one", stop: "Stop" });

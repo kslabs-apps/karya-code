@@ -25,7 +25,7 @@ No pull request waits for a hosted Mac: `scripts/prepush.sh` runs the same check
 |---|---|---|
 | macOS | `ks-code-v<version>-macos-arm64.dmg` | `desktop/mac/make-app.sh`, `scripts/mac/sign-app.sh`, `desktop/mac/make-dmg.sh` |
 | Windows | `ks-code-v<version>-windows-x64.msi` | `desktop/windows/make-msi.sh` with WiX 3, which GitHub's Windows image has |
-| both | `karya-<name>-v<version>-….tar`, the [optional programs](extensions.md#packing-and-releasing) | `scripts/pack-extensions.mjs` |
+| both | `karya-<name>-v<version>-….tar`, the [optional programs](extensions.md#packing-and-releasing) | `scripts/pack-archives.mjs` |
 
 - The installer is for one user, without administrator rights and without questions. Its few texts come from Windows, in the person's language. A new version replaces the old one by the upgrade code, which never changes.
 - The app needs no Visual C++ runtime: it is compiled in (`.cargo/config.toml`), and `scripts/check-production.mjs` refuses a program that asks for it.

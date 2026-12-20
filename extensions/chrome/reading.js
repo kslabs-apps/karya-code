@@ -1,6 +1,6 @@
 // What becomes of a page that was looked at (`page.js`): for the person, or a text for the model. Pure.
 
-import { refuseField, refusePage, says } from "./policy.js";
+import { hasCard, refuseClick, refuseField, refusePage, says, siteOf } from "./policy.js";
 
 /** Somewhat less than the app hands on. */
 const LONGEST = 18_000;
@@ -27,19 +27,36 @@ export function forPerson(rules, { url, parts, frames, solved }) {
   return url.split("/").slice(3, 5).some((folder) => PAY_PATHS.includes(folder.split(/[?#]/)[0].toLowerCase())) ? "person_payment" : "person_sign_in";
 }
 
-/** The text for the model. With `tree`, headings, links, buttons and images are marked. */
+/**
+ * The text for the model. With `tree`, headings and images are marked, and links, buttons and fields stand there
+ * with their number and name, as `click` and `fill` take them.
+ */
 export function textOf(rules, { parts, cut }, tree) {
   let out = "";
   const open = [];
+  let named = 0; // inside of something whose name stands there already
+  const put = (text) => (out += `${/\S$/.test(out) ? " " : ""}${text} `);
+  const mark = (p, kind, name) => `${kind}${p.number ? ` ${p.number}` : ""} ${JSON.stringify(name)}`;
   for (const p of parts) {
-    if (p.as === "text") out += p.text;
-    else if (p.as === "line") out += "\n";
-    else if (p.as === "open") {
-      open.push(p.kind);
-      if (tree || p.kind === "image") out += `[${p.kind}: `;
+    if (p.as === "open") {
+      const whole = tree && p.name !== undefined;
+      open.push({ whole, close: tree || p.kind === "image" });
+      if (named) void 0;
+      else if (whole) put(`[${mark(p, p.kind, p.name)}${p.disabled ? ", disabled" : ""}]`);
+      else if (tree || p.kind === "image") out += `[${p.kind}: `;
+      named += whole ? 1 : 0;
     } else if (p.as === "close") {
-      if (open.pop() === "image" || tree) out += "]";
-    } else if (!p.faint) out += `[field: ${p.names[0] ?? p.type}, ${refuseField(rules, p) ? "for the person" : p.filled ? "filled" : "empty"}]`;
+      const { whole, close } = open.pop();
+      named -= whole ? 1 : 0;
+      if (!named && !whole && close) out += "]";
+    } else if (named) continue;
+    else if (p.as === "text") out += !p.plain && /(^|\s)$/.test(out.slice(-1)) ? p.text.trimStart() : p.text;
+    else if (p.as === "line") out += "\n";
+    else if (!p.faint) {
+      const name = p.names[0] ?? p.type;
+      const refused = refuseField(rules, p);
+      put(`[${tree && !refused ? mark(p, "field", name) : `field: ${name}`}, ${refused ? "for the person" : p.filled ? "filled" : "empty"}${p.disabled ? ", disabled" : ""}]`);
+    }
   }
   // Signs that nobody sees can carry words for a model. The joiners stay: Hindi needs them.
   out = out.replace(/[\u00AD\u200B\u2060-\u2064\u202A-\u202E\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu, "");
@@ -47,4 +64,21 @@ export function textOf(rules, { parts, cut }, tree) {
   const bytes = new TextEncoder().encode(out);
   if (bytes.length <= LONGEST) return { text: out, cut };
   return { text: new TextDecoder().decode(bytes.subarray(0, LONGEST)).replace(/\uFFFD+$/, ""), cut: true };
+}
+
+/** Why this part of the page is not clicked or filled, or null. `call`: the one that the person said yes to. */
+export function refuseAct(rules, part, call, site) {
+  if (!part) return "gone";
+  const field = part.as === "field";
+  if ((field ? (part.names[0] ?? part.type) : part.name) !== call.label) return "changed";
+  if (field && refuseField(rules, part)) return "for_the_person";
+  if (part.disabled) return "disabled";
+  const tick = field && (part.type === "checkbox" || part.type === "radio");
+  if (call.tool === "fill") return !field || tick ? "not_taken" : hasCard(call.text) ? "for_the_person" : null;
+  if (field) return tick ? null : "disabled";
+  if (refuseClick(rules, part.name)) return "person_payment";
+  // A script of the page may still go anywhere, as with any button; then the tab is not given any more.
+  if (part.to === null || (part.to.startsWith("javascript:") && !part.file)) return null;
+  if (part.file || siteOf(part.to) !== site) return "other_site";
+  return refusePage(rules, part.to) ? "person_sign_in" : null;
 }

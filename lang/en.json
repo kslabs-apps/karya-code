@@ -232,7 +232,7 @@
   "extensions.voice.no_model": "Download the model first.",
   "extensions.voice.soon": "The microphone button at the prompt comes with a later version.",
   "extensions.error.not_there": "This version of Karya Code does not come with it yet. Look again after the next update of the app.",
-  "extensions.error.not_there_dev": "DEV build: its archive is not in the folder archives in the app's data folder (scripts/pack-extensions.mjs).",
+  "extensions.error.not_there_dev": "DEV build: its archive is not in the folder archives in the app's data folder (scripts/pack-archives.mjs).",
   "extensions.error.download": "The download did not work. Check your internet connection and try again.",
   "extensions.error.refused": "What came is not what KS Labs made, or it is damaged. It was deleted, and nothing was changed.",
   "extensions.error.does_not_run": "Its program does not run on this computer. Nothing was changed.",

@@ -6,15 +6,15 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DEV_ID } from "../../../scripts/pack-extensions.mjs";
 import { look } from "../page.js";
 import rules from "../rules.js";
 import { serve } from "../session.js";
 import cases from "./cases.json" with { type: "json" };
 
 const program = fileURLToPath(new URL("../../../target/debug/karya-browser", import.meta.url));
+const DEV = JSON.parse(readFileSync(new URL("../dev.json", import.meta.url), "utf8"));
 // A test of the DEV variant leaves the DEV program here, which knows only its own extension.
-const extension = existsSync(program) && readFileSync(program).includes(DEV_ID) ? DEV_ID : cases.extension_id;
+const extension = existsSync(program) && readFileSync(program).includes(DEV.id) ? DEV.id : cases.extension_id;
 const skip = process.platform === "win32" || !existsSync(program) ? "the program is not built here" : false;
 
 test("a page goes from the worker through the program to the model's side", { skip, timeout: 20_000 }, async () => {

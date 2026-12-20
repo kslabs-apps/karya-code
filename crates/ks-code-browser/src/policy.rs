@@ -8,10 +8,9 @@ use crate::message::{Call, Tab};
 
 const RULES: &str = include_str!("../../../extensions/chrome/rules.js");
 const LONGEST_URL: usize = 2_048;
-const LONGEST_LABEL: usize = 300;
+/// 200 signs, as the extension cuts them.
+const LONGEST_LABEL: usize = 800;
 const LONGEST_TEXT: usize = 20_000;
-/// The app waits 120 seconds for a call.
-const LONGEST_WAIT: u32 = 30_000;
 
 /// Lower case throughout.
 #[derive(Debug, Deserialize)]
@@ -244,7 +243,7 @@ impl Policy {
         }
         match call {
             Call::Click { label, .. } => self.named(label).and_then(|()| if self.rules.refuse_click(label) { Err(No::Person) } else { Ok(()) }),
-            Call::Type { label, text, .. } => {
+            Call::Fill { label, text, .. } => {
                 self.named(label)?;
                 if text.len() > LONGEST_TEXT || text.chars().any(|c| c.is_control() && c != '\n') {
                     return Err(No::Bad);
@@ -252,17 +251,16 @@ impl Policy {
                 let field = Field { names: vec![label.clone()], ..Field::default() };
                 if self.rules.refuse_field(&field) || has_card(text) { Err(No::Person) } else { Ok(()) }
             }
-            Call::Navigate { url, .. } => {
-                let site = Site::of(url).ok_or(No::Bad)?;
+            Call::Open { url, .. } => {
+                let to = Site::of(url).ok_or(No::Bad)?;
                 if self.rules.refuse_page(url) {
                     Err(No::Person)
-                } else if self.sites.contains(&site) {
+                } else if to.as_str() == site {
                     Ok(())
                 } else {
                     Err(No::NotGranted)
                 }
             }
-            Call::Wait { text, ms, .. } if *ms > LONGEST_WAIT || text.as_ref().is_some_and(|t| t.is_empty() || t.len() > LONGEST_LABEL) => Err(No::Bad),
             _ => Ok(()),
         }
     }
@@ -297,10 +295,9 @@ mod tests {
     fn the_cases_that_the_extension_is_tested_with_too() {
         let cases: Cases = serde_json::from_str(include_str!("../../../extensions/chrome/test/cases.json")).unwrap();
         let rules = Rules::ours();
-        // The DEV variant has an ID of its own, which the test of `scripts/pack-extensions.mjs` compares.
-        if cfg!(not(feature = "dev")) {
-            assert_eq!(cases.extension_id, crate::EXTENSION_ID);
-        }
+        let dev: serde_json::Value = serde_json::from_str(include_str!("../../../extensions/chrome/dev.json")).unwrap();
+        assert_eq!(crate::EXTENSION_ID, if cfg!(feature = "dev") { dev["id"].as_str().unwrap() } else { &cases.extension_id });
+        assert!(!cfg!(feature = "dev") || dev["host"] == crate::HOST_NAME);
         for (url, site) in &cases.sites {
             assert_eq!(Site::of(url).as_ref().map(Site::as_str), site.as_deref(), "{url}");
         }
@@ -357,7 +354,7 @@ mod tests {
     #[test]
     fn a_call_holds_only_for_the_tab_and_the_site_that_the_person_saw() {
         let policy = given();
-        let shot = |tab, site: &str| policy.check(&Call::Screenshot { tab, site: site.into() });
+        let shot = |tab, site: &str| policy.check(&Call::Read { tab, site: site.into(), tree: false });
         assert_eq!(shot(1, A), Ok(()));
         assert_eq!(shot(1, "https://b.example"), Err(No::Moved));
         assert_eq!(shot(2, "https://www.paypal.com"), Err(No::NoTab), "also when the extension says that it was given");
@@ -369,18 +366,16 @@ mod tests {
         let policy = given();
         let click = |label: &str| policy.check(&Call::Click { tab: 1, site: A.into(), target: 1, label: label.into() });
         assert_eq!((click("Send"), click("Pay now"), click(" ")), (Ok(()), Err(No::Person), Err(No::Bad)));
-        let write = |label: &str, text: &str| policy.check(&Call::Type { tab: 1, site: A.into(), target: 1, label: label.into(), text: text.into() });
+        let write = |label: &str, text: &str| policy.check(&Call::Fill { tab: 1, site: A.into(), target: 1, label: label.into(), text: text.into() });
         assert_eq!(write("Comment", "two\nlines"), Ok(()));
         assert_eq!(write("Password", "x"), Err(No::Person));
         assert_eq!(write("Comment", "4111 1111 1111 1111"), Err(No::Person));
         assert_eq!((write("Comment", "a\u{1b}[0m"), write("Comment", &"x".repeat(LONGEST_TEXT + 1))), (Err(No::Bad), Err(No::Bad)));
-        let go = |url: &str| policy.check(&Call::Navigate { tab: 1, site: A.into(), url: url.into() });
-        assert_eq!((go("https://b.example/x?y=1"), go("https://d.example/")), (Ok(()), Err(No::NotGranted)));
-        assert_eq!((go("https://b.example/login"), go("https://www.paypal.com/")), (Err(No::Person), Err(No::Person)));
+        let go = |url: &str| policy.check(&Call::Open { tab: 1, site: A.into(), url: url.into() });
+        assert_eq!((go("https://a.example/x?y=1"), go("https://b.example/")), (Ok(()), Err(No::NotGranted)));
+        assert_eq!((go("https://a.example/login"), go("https://www.paypal.com/")), (Err(No::Person), Err(No::Person)));
         for url in ["javascript:alert(1)", "file:///etc/passwd", "https://b.example@evil.example/", "chrome://settings", "http://b.example/"] {
             assert_eq!(go(url), Err(No::Bad), "{url}");
         }
-        let wait = |ms| policy.check(&Call::Wait { tab: 1, site: A.into(), text: None, ms });
-        assert_eq!((wait(LONGEST_WAIT), wait(LONGEST_WAIT + 1)), (Ok(()), Err(No::Bad)));
     }
 }

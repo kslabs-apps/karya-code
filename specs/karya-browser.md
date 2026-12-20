@@ -7,7 +7,7 @@ tags: [extension, browser, chrome, mcp, native-messaging, security]
 
 # The browser helper
 
-**In work** (2026-12-20). The program and the extension work together for `tabs` and `read`, tested without a browser. Nothing of it is in the disk image or the installer, and it has not run in a real Chrome. What is built stands under [Built so far](#built-so-far).
+**In work** (2026-12-20). The program and the extension have `tabs`, `read`, `click`, `fill` and `open`, and were tested together in a real Chrome for Testing on macOS; the program also on Windows. Nothing of it is in the disk image or the installer. What is proven and what is not stands under [Tests](#tests).
 
 `karya-browser` lets a model see and use a web page in the person's own Chrome: look at a page that is being built, read a document behind a sign-in, fill in a form. The person gives it tabs one by one; money, passwords and signing in stay with them.
 
@@ -43,16 +43,17 @@ A socket path above macOS's 103 bytes is refused, never moved to a shared folder
 | Tool | Given | Answers |
 |---|---|---|
 | `tabs` | | the tabs that were given: number, site, title. Others are not mentioned |
-| `read` | tab, site, `tree` | the visible text, with `tree` also which parts are headings, links and buttons; 18,000 bytes at most, and it says when it was cut |
-| `screenshot` | tab, site | a picture of what is visible |
-| `click` | tab, site, number, label | what changed |
-| `type` | tab, site, number, label, text | what changed. It never presses Enter |
-| `navigate` | tab, site, address | the new title; only to a site that was given |
-| `wait` | tab, site, text or time | whether the text came; 30 s at most |
+| `read` | tab, site, `tree` | the visible text, with `tree` also the headings, and a number and the name for each link, button and field; 18,000 bytes at most, and it says when it was cut |
+| `click` | tab, site, number, label | that it was done. For links, buttons and checkboxes |
+| `fill` | tab, site, number, label, text | that it was done. The text takes the place of what was there; of a list it chooses the option with this text. Enter is never pressed |
+| `open` | tab, site, address | that it was done. Only another page of the same site, in the same tab |
 
-Only `tabs` and `read` are offered now; the rest is not in the list that a model gets. No tool runs a script, reads cookies, history or storage, downloads, uploads or opens a window.
+A model reads again to see what came of it: no act shows anything of the page. No tool runs a script of the model's, reads cookies, history or storage, downloads, uploads or opens a window. Pictures and waiting for a text are left out for now.
 
-**The person's question is true.** They see exactly what is sent, so a call says in words what it means: `site` and `label` beside the numbers. The extension refuses when the tab is elsewhere by then (`moved`) or the part has another name. A model therefore cannot show "Cancel" and press "Delete".
+**Before an act** the extension looks at the whole page again. It hands over as `read` does, and does nothing then, so a page that the person is busy with is not taken away either. A number counts only for the page as it was read last, and never comes twice. It refuses when the part is gone, has another name or cannot be used; when a link or a form leads to another site, a file, another program or a page for signing in or paying; and when the name of a button says that it pays. What a script of the page does after a click nobody can see before: if the tab leaves the site, it is not there for the model.
+
+
+**The person's question is true.** They see exactly what is sent, so a call says in words what it means: `site` and `label` beside the numbers. The extension refuses when the tab is elsewhere by then (`moved`) or the part has another name. A button that shows one thing and calls itself another has both in its name: `Save (Delete)`. A model therefore cannot show "Cancel" and press "Delete".
 
 ## Security
 
@@ -86,21 +87,23 @@ The page is looked at with each `read`, not all the time. So the bar keeps its w
 ### What stays open to attack
 
 - A page can write a false label on a button, or act on a harmless click in a harmful way.
-- What the model reads goes to its provider, as the app's notice says. A page that was read can lead it to ask for a `navigate` whose address carries what was read; the whole address is in the question.
+- What the model reads goes to its provider, as the app's notice says. A page that was read can lead it to ask for an `open` whose address carries what was read; the whole address is in the question.
 - A site that signs the person in by other words than ours, or with a picture puzzle of its own, is not recognised.
+- A button may do something else between the look and the click, and a form may send what the page put into it unseen.
+- A dialog that a page opens over itself makes everything outside it dead, also the bar, until the next call puts the bar into the dialog. The icon ends it all the same.
 - Text can be hidden from people in more ways than we look for, such as white on white.
 
 ## The service worker's life
 
-Chrome ends an idle worker after 30 s. An open `connectNative` port keeps it (since Chrome 105), and Chrome keeps the host for as long as the port is open. So the port is opened with the first tab that is given and closed with the last one, and **what was given is only in the worker's memory**: when the worker, the host or Chrome ends, nothing is given. There is no silent reconnecting. Listeners are set while the worker loads, or Chrome could not wake it. A single event may take 5 minutes, so `wait` ends at 30 s.
+Chrome ends an idle worker after 30 s. An open `connectNative` port keeps it (since Chrome 105), and Chrome keeps the host for as long as the port is open. So the port is opened with the first tab that is given and closed with the last one, and **what was given is only in the worker's memory**: when the worker, the host or Chrome ends, nothing is given. There is no silent reconnecting. Listeners are set while the worker loads, or Chrome could not wake it.
 
-**Screenshots** need `activeTab` or `<all_urls>` in Chrome; leave for the one site is not enough. `activeTab` comes with the click on the icon and goes when the tab changes its site: after signing in elsewhere the person has to click again for a picture. The tab has to be in front; the extension looks before and after that it is the same page. Chrome allows two a second.
+**Clicks and typing** are events made by the script, with `isTrusted` false, so some pages ignore them: the answer says that it was done, not that the page took it. The way around is the `debugger` permission, which Chrome cannot ask for later and which opens everything: not taken.
 
-**Clicks and typing** are events made by the script, with `isTrusted` false, so some pages ignore them. The way around is the `debugger` permission, which Chrome cannot ask for later and which opens everything: not taken.
+**Pictures,** if they come, need `activeTab` or `<all_urls>` in Chrome; leave for the one site is not enough. `activeTab` comes with the click on the icon and goes when the tab changes its site.
 
 ## What the app has to do
 
-Built on 2026-12-20 as the shared page [Extensions](extensions.md). `<data>` is the app's data folder, `<program>` is `<data>/extensions/karya-browser/karya-browser` (`.exe` on Windows). The program and the extension's files, without `test/`, come in one archive from the app's release, not in the app.
+Built on 2026-12-20 as the shared page [Extensions](extensions.md), but for Windows, where the key below is not written yet: that waits for the owner's word. `<data>` is the app's data folder, `<program>` is `<data>/extensions/karya-browser/karya-browser` (`.exe` on Windows). The program and the extension's files, as `scripts/pack-extension.mjs` puts them into a new folder, come in one archive from the app's release, not in the app.
 
 | Step | The app | Afterwards |
 |---|---|---|
@@ -158,7 +161,17 @@ Each time:
 
 The folder has to stay where it is: Chrome reads it from there. Chrome may remind people of extensions in developer mode now and then.
 
-**The ID** comes from the public `key` in the manifest, so it is the same on every computer. The private half was never stored; an unpacked extension needs none. The Web Store gives an entry an ID of its own, unless the key's private half goes along with the first upload: then a second ID stands in `allowed_origins`, or a new key is made before anybody uses this one. A DEV build has its own key (`gffbhfkmofjkpjjlmgbkjbfgbanffdab`), host name and folder: feature `dev` of the crate, and `scripts/pack-extensions.mjs` for the extension's files.
+**The ID** comes from the public `key` in the manifest, so it is the same on every computer. The private half was never stored; an unpacked extension needs none. The Web Store gives an entry an ID of its own, unless the key's private half goes along with the first upload: then a second ID stands in `allowed_origins`, or a new key is made before anybody uses this one.
+
+**DEV** is apart in everything, so both can be on one computer: the crate's feature `dev`, and `node scripts/pack-extension.mjs --dev <new folder>`.
+
+| | Production | DEV |
+|---|---|---|
+| Data folder | `com.ks.code` | `com.ks.code.dev` |
+| Name for Chrome | `com.ks.code.browser` | `com.ks.code.dev.browser` |
+| Extension | "Karya Code", `ehlgbakgofnhhpojcepfiaphbcfkocaj` | "Karya Code DEV", the ID in `extensions/chrome/dev.json` |
+
+A DEV program holds `com.ks.code.dev`, which `scripts/check-production.mjs` looks for in a production one.
 
 **From Garuda Downloader** come the fixed ID, the origin check before the first byte, the manifests and the `reg.exe` way. Different here: no site at the installation, no cookies or downloads, a connection that stays open, no fallback folder in `/tmp`, and no Tokio or `windows-sys`: the pipe is six calls and one structure declared by hand (`link/windows.rs`, 187 lines with its remarks).
 
@@ -182,30 +195,35 @@ The folder has to stay where it is: Chrome reads it from there. Chrome may remin
 
 - **The program** (`cargo test -p ks-code-browser`): framing, broken input, messages, rules, the protocol. `tests/whole.rs` starts the real program twice and plays Chrome on one side and Karya Code on the other: a read there and back, rights of the files, used, wrong and missing keys, twelve callers at once, a caller that leaves, two hosts, a killed host, a folder that is open to others.
 - **The extension** (`npm test`): the rules, the manifest, the worker against a stand-in for Chrome, and the scripts for the page against plain objects that stand for a page. When the program is built, also the worker and the real program together.
-- **Not proven:** anything that only Chrome can show (the questions, the group, the bar, `checkVisibility`, the worker's life), and the pipe on Windows, which is compiled and linked here and has not run. The tests above run there as they are.
-- **In a browser, next:** a page from Node's own web server on `127.0.0.1` with a form, a password field, a hidden field with a secret, a frame of another port, a redirect, and a text that gives orders. A headless browser with a throw-away profile loads the extension with `Extensions.loadUnpacked` over its debugging pipe, as Garuda's test does. The manifest goes into that profile's own `NativeMessagingHosts`, and its `path` is a small script that sets `HOME` to a test folder and starts the program. A click on the icon and Chrome's own question cannot be made by a page script: they need a person, or the debugging commands for them if Chrome has any. Never the person's own profile.
+- **In a real browser** (`extensions/chrome/test/browser.test.mjs`): the packed extension, the real program and a page of Node's own web server, in a Chrome without a window, with a home folder and profile of its own that are removed afterwards. It runs only when `KARYA_TEST_CHROME` names a Chrome for Testing, and refuses one in `/Applications`; `KARYA_TEST_SLOW=1` adds the 40 seconds for the worker's life. Never the person's own Chrome.
+- **On Windows:** the crate's tests, built on the Mac for `x86_64-pc-windows-gnu` and run on a real Windows 11. `KARYA_TEST_PROGRAM` names the program there.
+- **Proven so, 2026-12-20,** with Chrome for Testing 159.0.8154.112 on macOS: the icon, the group and the bar; the bar on the next page, over a dialog, under a strict content policy and after the page removed it; that a click made by the page does not press Stop and a real one does; the hand-over, also for a password in a closed part and a transparent field for a code; a tab that goes to another site and comes back; that no secret of the page is in an answer; that the worker stays for 40 idle seconds; clicks, filling of each kind of field, sending a form, opening, and each refusal.
+- **Not proven:** Chrome's own question for a site. No debugging command answers it, so the test gives the leave beforehand on the test browser's own `chrome://extensions`, with the manifest as it is. That needs a person once, as do the look of the bar and of the group in a window; Chrome on Windows; real reCAPTCHA and payment frames; pages built with React and the like; the 15 minutes as real time.
+- The downloaded Chrome had the size and the MD5 that Google's server names. Its Apple signature did not verify, so address and hash are the only proof.
 - **In the app:** every call asks, with Bypass too; after Uninstall no file is left.
 
 ## Milestones
 
 | | What | |
 |---|---|---|
-| 1 | the program: host, socket, key, MCP side, with `tabs` and `read`; the group, the bar, the hand-over; the Windows pipe | built, not yet run in Chrome or on Windows |
-| 2 | Install to Uninstall in Settings, packing, DEV identity | built, not yet tried with a real Chrome or release |
-| 3 | `click`, `type`, `navigate`, `wait`; reading a long page in parts | |
-| 4 | `screenshot` | the app's own client shows only text: "[image is not shown]" (`mcp_client.rs`) |
+| 1 | the program: host, socket, key, MCP side, with `tabs` and `read`; the group, the bar, the hand-over; the Windows pipe | done |
+| 2 | `click`, `fill`, `open`; DEV identity; packing | done |
+| 3 | Install to Uninstall in Settings; a round by hand in Chrome on both systems | the page is built; the round and the key on Windows are open |
+| 4 | reading a long page in parts; waiting for a text; pictures | the app's own client shows only text: "[image is not shown]" (`mcp_client.rs`) |
 
 No milestone needs a new dependency.
 
 ## Built so far
 
 - **Program:** `frame.rs`, `message.rs`, `policy.rs`, `link.rs` (socket, pipe, key), `host.rs`, `mcp.rs`, `main.rs`. It is not in `default-members`, so a plain build does not make it.
-- **Extension:** `session.js` (what was given, the group, the connection), `page.js` (what runs in the page), `reading.js` (hand-over, and the text for the model), `policy.js` with `rules.js`, texts in English and Hindi. Permissions: `activeTab`, `nativeMessaging`, `scripting`, `tabGroups`.
-- The rules for clicks, typing and addresses are there and tested, and not used yet.
+- **Extension:** `session.js` (what was given, the group, the connection), `page.js` (what runs in the page), `reading.js` (hand-over, the text for the model, and what is not clicked or filled), `policy.js` with `rules.js`, texts in English and Hindi. Permissions: `activeTab`, `nativeMessaging`, `scripting`, `tabGroups`.
+- **Packing:** `scripts/pack-extension.mjs`.
 
-## Questions for the owner
+## Decisions
 
-| | Question | Recommended |
+The owner took all recommended answers on 2026-12-20.
+
+| | Question | Answer |
 |---|---|---|
 | 1 | Web Store, or unpacked? | unpacked for the first version; the store later, as *unlisted*. It needs a developer account with a fee, a privacy page and a review |
 | 2 | May reading a given tab go without a question for one answer? | no: every call asks, until use shows that it is too much |

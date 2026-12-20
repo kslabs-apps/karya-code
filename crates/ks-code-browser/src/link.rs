@@ -227,10 +227,10 @@ mod tests {
         assert_eq!((with("0".repeat(64)), with(String::new())), (no.clone(), no.clone()));
         assert_eq!(place().key, key, "a wrong one spends nothing");
         assert_eq!((with(key.clone()), with(key)), (Answer::Done(serde_json::json!({ "tool": "tabs" })), no));
-        let many: Vec<_> = (1..=12).map(|ms| (ms, folder.clone())).map(|(ms, f)| std::thread::spawn(move || (ms, ask(&f, &Call::Wait { tab: 1, site: String::new(), text: None, ms })))).collect();
+        let many: Vec<_> = (1..=12).map(|ms| (ms, folder.clone())).map(|(ms, f)| std::thread::spawn(move || (ms, ask(&f, &Call::Read { tab: ms, site: String::new(), tree: false })))).collect();
         for caller in many {
             let (ms, answer) = caller.join().unwrap();
-            assert!(matches!(answer.unwrap(), Answer::Done(said) if said["ms"] == ms));
+            assert!(matches!(answer.unwrap(), Answer::Done(said) if said["tab"] == ms));
         }
         home.leave();
         assert!(ask(&folder, &Call::Tabs {}).is_err());

@@ -310,7 +310,7 @@ fn the_arguments_of_karya_computer() {
     assert_eq!((with_actions(&on, true), with_actions(&on, false)), (on.clone(), args));
 }
 
-/// The archives that `scripts/pack-extensions.mjs dev` made, with their real programs, in a folder of their own:
+/// The archives that `scripts/pack-archives.mjs dev` made, with their real programs, in a folder of their own:
 /// `KS_CODE_ARCHIVES=<folder> cargo test --features ks-selftest --lib -- --ignored the_real_archives`.
 #[cfg(feature = "dev")]
 #[test]

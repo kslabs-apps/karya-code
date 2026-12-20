@@ -17,13 +17,13 @@ pub(crate) fn lock<T>(guarded: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_
     guarded.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The extension's ID, which the public `key` in `extensions/chrome/manifest.json` fixes.
-/// For the DEV variant `scripts/pack-extensions.mjs` puts another key there.
-pub const EXTENSION_ID: &str = if cfg!(feature = "dev") { "gffbhfkmofjkpjjlmgbkjbfgbanffdab" } else { "ehlgbakgofnhhpojcepfiaphbcfkocaj" };
-/// The name under which Chrome knows the program.
-pub const HOST_NAME: &str = if cfg!(feature = "dev") { "com.ks.code.browser.dev" } else { "com.ks.code.browser" };
-/// The app's own folder, as `settings.rs` of the app names it.
+/// The app's name for the system, as `settings.rs` of the app has it. The DEV variant is apart in everything: its
+/// folder, its name for Chrome and its extension.
 pub const APP_ID: &str = if cfg!(feature = "dev") { "com.ks.code.dev" } else { "com.ks.code" };
+/// The extension's ID, which the public `key` in `extensions/chrome/manifest.json` fixes, or that in `dev.json`.
+pub const EXTENSION_ID: &str = if cfg!(feature = "dev") { "mclcnfhpodjbidgcnahcnoefhjogijkc" } else { "ehlgbakgofnhhpojcepfiaphbcfkocaj" };
+/// The name under which Chrome knows the program.
+pub const HOST_NAME: &str = if cfg!(feature = "dev") { "com.ks.code.dev.browser" } else { "com.ks.code.browser" };
 
 /// Whether Chrome started this program for our own extension. `args` is the whole command line. To be asked before
 /// anything is read: Chrome gives the caller's origin as the first argument, and on Windows a window after it.

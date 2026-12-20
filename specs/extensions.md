@@ -7,7 +7,7 @@ tags: [extension, settings, security, updates, release]
 
 # Extensions
 
-[karya-browser](karya-browser.md), [karya-computer](karya-computer.md) and [karya-voice](karya-voice.md) are programs of their own. This page says how they get onto a computer and off it again; what each does and may do stands in its own page. Code: `src/extensions.rs` (no window), `src/extensions_view.rs` (the cards), `src/unpack.rs`, `scripts/pack-extensions.mjs`. The [log helper](logs.md) comes with the app and has its line below them.
+[karya-browser](karya-browser.md), [karya-computer](karya-computer.md) and [karya-voice](karya-voice.md) are programs of their own. This page says how they get onto a computer and off it again; what each does and may do stands in its own page. Code: `src/extensions.rs` (no window), `src/extensions_view.rs` (the cards), `src/unpack.rs`, `scripts/pack-archives.mjs`. The [log helper](logs.md) comes with the app and has its line below them.
 
 - **Off costs nothing.** They are not in the disk image or the installer. The app's start reads nothing of them. What is on the disk is read when Settings open and after each change, beside the window. Nothing is asked over the network before a click.
 - **The app keeps no list of its own.** *Installed* is that the program and its `about.json` are in `<data>/extensions/<name>`. *On* is `enabled` of the entry in [`mcp.toml`](servers.md); for dictation it is `[voice]` in `settings.toml`, as no model gets it.
@@ -38,7 +38,7 @@ On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome 
 
 ```sh
 cargo build --release -p ks-code-browser -p ks-code-computer -p ks-code-voice --features ks-code-browser/dev
-node scripts/pack-extensions.mjs dev macos <folder>
+node scripts/pack-archives.mjs dev macos <folder>
 ```
 
 | | |

@@ -32,7 +32,9 @@ impl Home {
     fn program(&self, arg: &str) -> Child {
         let root = std::env::var_os("SYSTEMROOT").map(|r| ("SYSTEMROOT", r));
         let place = if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" };
-        Command::new(env!("CARGO_BIN_EXE_karya-browser")).arg(arg).env_clear().envs(root).env(place, &self.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
+        // On another computer than the one that built this, the program is somewhere else.
+        let program = std::env::var_os("KARYA_TEST_PROGRAM").unwrap_or_else(|| env!("CARGO_BIN_EXE_karya-browser").into());
+        Command::new(program).arg(arg).env_clear().envs(root).env(place, &self.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
     }
 
     /// The extension, not yet connected.
