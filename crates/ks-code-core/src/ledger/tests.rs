@@ -486,7 +486,6 @@ fn an_owner_that_was_taken_over_from_can_write_nothing_more() {
     assert!(dir.open().is_ok());
 }
 
-/// The window and the command take turns without a word, but never into the middle of an answer.
 /// A program that another test starts at this moment holds a copy of a lock that was just given back, until it runs:
 /// 0.15 ms were seen. So what was in use is tried again for a second.
 fn soon<T>(mut what: impl FnMut() -> Result<T>) -> T {
@@ -499,6 +498,7 @@ fn soon<T>(mut what: impl FnMut() -> Result<T>) -> T {
     }
 }
 
+/// The window and the command take turns without a word, but never into the middle of an answer.
 #[test]
 fn whoever_writes_takes_over_unless_an_answer_is_running() {
     let dir = Folder::new("idle");

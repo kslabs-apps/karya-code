@@ -1403,8 +1403,7 @@ fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
 
     // The extension, with one tab given. It writes down every call that reaches it.
     let site = "https://a.example";
-    let cases: Value = serde_json::from_str(include_str!("../extensions/chrome/test/cases.json")).unwrap();
-    let mut host = Command::new(&program).arg(format!("chrome-extension://{}/", cases["extension_id"].as_str().unwrap())).env("HOME", &home).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut host = Command::new(&program).arg(format!("chrome-extension://{}/", ks_code_browser::EXTENSION_ID)).env("HOME", &home).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let (mut to, mut from) = (host.stdin.take().unwrap(), host.stdout.take().unwrap());
     let mut tell = move |m: Value| {
         let body = m.to_string();
@@ -1431,7 +1430,7 @@ fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
         }
     });
 
-    // The system looks at a new program before it runs it, which can take longer than the first questions here.
+    // It ends without a word when it is of the other variant (DEV or not), and a new program can be slow to start.
     welcomed.recv_timeout(Duration::from_secs(30)).unwrap();
 
     // The model: all tools in one answer, then an end. Twice.
