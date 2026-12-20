@@ -147,6 +147,48 @@ fn documents_come_in_small_pieces_and_nothing_from_outside() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+#[test]
+fn code_is_searched_within_bounds_and_never_in_secrets_links_or_ignored_files() {
+    let here = std::env::temp_dir().join(format!("ks-code-search-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&here);
+    std::fs::create_dir_all(here.join("src")).unwrap();
+    std::fs::create_dir_all(here.join("out")).unwrap();
+    let outside = std::env::temp_dir().join(format!("ks-code-search-out-{}.txt", std::process::id()));
+    std::fs::write(&outside, "needle outside").unwrap();
+    let many: String = (0..300).map(|n| format!("needle {n}\n")).collect();
+    for (file, text) in [("src/a.rs", "let Needle = 1;\nlet needles = 2;\n"), ("b.txt", "no\nthe needle here\n"), ("many.txt", &many), (".gitignore", "out/\n"), ("out/x.txt", "needle planted"), (".env", "needle planted"), ("src/my.pem", "needle planted"), ("bin.dat", "needle\0planted")] {
+        std::fs::write(here.join(file), text).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, here.join("link.txt")).unwrap();
+    let ask = |input: Value| of_files(&here, "search_code", &input);
+    git(&here, &["init", "-q"]).unwrap();
+    git(&here, &["add", "-f", ".env", "src/my.pem"]).unwrap();
+    let (good, said) = ask(json!({ "text": "NEEDLE", "folder": "src" }));
+    assert!(good && said.starts_with("src/a.rs:1: let Needle = 1;\nsrc/a.rs:2: let needles = 2;\n"), "{said}");
+    assert!(!said.contains("planted") && !said.contains("outside"), "{said}");
+    let (_, whole) = ask(json!({ "text": "needle", "word": true, "folder": "src" }));
+    assert!(whole.starts_with("src/a.rs:1:") && !whole.contains("a.rs:2"), "{whole}");
+    let (_, all) = ask(json!({ "text": "needle" }));
+    assert!(all.contains("b.txt:2: the needle here") && all.contains("many.txt:1: needle 0") && !all.contains("planted") && !all.contains("outside"), "{all}");
+    assert!(all.len() <= LONGEST && all.contains("[Cut: it found as many matches as it shows;"), "{}", &all[all.len() - 100..]);
+    let (good, none) = ask(json!({ "text": "absent" }));
+    assert!(good && none.starts_with("Nothing found in 5 of "), "{none}");
+    assert!(!ask(json!({ "text": "" })).0 && !ask(json!({ "text": "x", "folder": "../" })).0 && !ask(json!({ "text": "x", "folder": "/etc" })).0);
+    // A line is cut, and the other bounds say what stopped it.
+    std::fs::write(here.join("wide.txt"), format!("needle {}\n", "w".repeat(1000))).unwrap();
+    let wide = search(&here, "needle", false, "", &Limits { matches: 1000, ..Limits::USUAL }).unwrap();
+    assert!(wide.lines().all(|l| l.len() < 300), "{wide}");
+    let few = search(&here, "needle", false, "", &Limits { files: 1, ..Limits::USUAL }).unwrap();
+    assert!(few.contains("[Cut: it looked at as many files as it may;"), "{few}");
+    let small = search(&here, "needle", false, "", &Limits { bytes: 10, ..Limits::USUAL }).unwrap();
+    assert!(small.contains("it read as much as it may"), "{small}");
+    let slow = search(&here, "needle", false, "", &Limits { time: Duration::ZERO, ..Limits::USUAL }).unwrap();
+    assert!(slow.contains("it took as long as it may") || slow.contains("it looked"), "{slow}");
+    std::fs::remove_dir_all(here).unwrap();
+    std::fs::remove_file(outside).unwrap();
+}
+
 // issue: CD-018
 #[test]
 fn a_file_with_keys_is_not_read_by_its_headings_either() {

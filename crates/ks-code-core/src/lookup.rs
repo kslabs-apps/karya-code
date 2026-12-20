@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -40,7 +41,7 @@ pub const CHATS: [Tool; 4] = [
     },
 ];
 
-pub const FILES: [Tool; 4] = [
+pub const FILES: [Tool; 5] = [
     Tool {
         name: "read_index",
         about: "The project's index of documents, or with path the headings of one Markdown file. Cheaper than reading files.",
@@ -55,6 +56,11 @@ pub const FILES: [Tool; 4] = [
         name: "read_lines",
         about: "The text of any file of the project, such as code. from: the first line, 1 without it; a long file comes in parts.",
         input: r#"{"type":"object","properties":{"path":{"type":"string"},"from":{"type":"integer"}},"required":["path"]}"#,
+    },
+    Tool {
+        name: "search_code",
+        about: "Finds text in the project's files, case does not matter. Returns path:line: text. word: only whole words. folder: only there.",
+        input: r#"{"type":"object","properties":{"text":{"type":"string"},"word":{"type":"boolean"},"folder":{"type":"string"}},"required":["text"]}"#,
     },
     Tool { name: "repo_map", about: "The files and folders of a folder of the project, with counts.", input: r#"{"type":"object","properties":{"folder":{"type":"string"}}}"# },
 ];
@@ -113,6 +119,7 @@ pub(crate) fn of_files(folder: &Path, name: &str, input: &Value) -> Said {
         "read_index" => index(folder, &word("path")),
         "read_section" => section(folder, &word("path"), &word("heading")),
         "read_lines" => lines(folder, &word("path"), input["from"].as_u64().unwrap_or(1)),
+        "search_code" => search(folder, &word("text"), input["word"].as_bool().unwrap_or(false), &word("folder"), &Limits::USUAL),
         _ => map(folder, &word("folder")),
     };
     match done {
@@ -233,6 +240,88 @@ fn lines(folder: &Path, path: &str, from: u64) -> io::Result<String> {
     }
     let more = if next <= all { format!("[It goes on: from {next}.]") } else { String::new() };
     Ok(format!("{path}, lines {first} to {} of {all}\n\n{out}{more}", next - 1))
+}
+
+/// What one search may cost: files looked at, bytes read, matches, a line's length, and time.
+struct Limits {
+    files: usize,
+    bytes: u64,
+    matches: usize,
+    line: usize,
+    time: Duration,
+}
+
+impl Limits {
+    const USUAL: Limits = Limits { files: 5000, bytes: 16 << 20, matches: 100, line: 200, time: Duration::from_secs(3) };
+}
+
+/// Whether `line` has `text` (both already in lower case), as a whole word if asked.
+fn has(line: &str, text: &str, whole: bool) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(text).any(|(at, found)| !whole || (!line[..at].chars().next_back().is_some_and(word) && !line[at + found.len()..].chars().next().is_some_and(word)))
+}
+
+/// Text in the project's files, in the order of their paths. Files git ignores, files that may hold a password
+/// or key, links, large files and files that are no text are passed by. It says when it stopped early.
+fn search(folder: &Path, text: &str, whole: bool, within: &str, limit: &Limits) -> io::Result<String> {
+    if text.is_empty() {
+        return Err(io::Error::other("Say what to look for."));
+    }
+    let (start, root) = (Instant::now(), folder.canonicalize()?);
+    let prefix = match within.trim_matches('/') {
+        "" | "." => String::new(),
+        part => format!("{}/", inside(folder, part)?.strip_prefix(&root).map_err(|_| io::Error::other("This is not in the project."))?.to_string_lossy().replace('\\', "/")),
+    };
+    let mut all: Vec<String> = files(&root).into_iter().filter(|f| f.starts_with(&prefix)).collect();
+    all.sort_unstable();
+    let (wanted, mut out, mut found, mut looked, mut read) = (text.to_lowercase(), String::new(), 0, 0, 0);
+    let mut stopped = None;
+    for file in &all {
+        let path = root.join(file);
+        let name = file.rsplit('/').next().unwrap_or(file);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.is_file() || meta.len() > LARGEST_FILE || file.split('/').any(may_be_secret) || name.is_empty() {
+            continue;
+        }
+        stopped = if looked >= limit.files {
+            Some("it looked at as many files as it may")
+        } else if read + meta.len() > limit.bytes {
+            Some("it read as much as it may")
+        } else if start.elapsed() > limit.time {
+            Some("it took as long as it may")
+        } else {
+            None
+        };
+        if stopped.is_some() {
+            break;
+        }
+        looked += 1;
+        read += meta.len();
+        let Ok(content) = std::fs::read(&path).map_err(drop).and_then(|b| if b.contains(&0) { Err(()) } else { String::from_utf8(b).map_err(drop) }) else { continue };
+        for (n, line) in content.lines().enumerate() {
+            if !has(&line.to_lowercase(), &wanted, whole) {
+                continue;
+            }
+            let shown = line.trim();
+            let shown = &shown[..shown.floor_char_boundary(limit.line)];
+            out.push_str(&format!("{file}:{}: {shown}\n", n + 1));
+            found += 1;
+            if found >= limit.matches || out.len() > LONGEST - 400 {
+                stopped = Some("it found as many matches as it shows");
+                break;
+            }
+        }
+        if stopped.is_some() {
+            break;
+        }
+    }
+    let (searched, cut) = (format!("{looked} of {} files", all.len()), stopped.map(|why| format!("[Cut: {why}; narrow it with folder or other words.]")));
+    Ok(match (found, cut) {
+        (0, None) => format!("Nothing found in {searched}."),
+        (0, Some(cut)) => format!("Nothing found in {searched}.\n{cut}"),
+        (_, None) => format!("{out}[{found} matches in {searched}.]"),
+        (_, Some(cut)) => format!("{out}{cut}"),
+    })
 }
 
 /// What git does not know or ignores is no part of the project.

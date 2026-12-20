@@ -16,6 +16,7 @@ Code in `crates/ks-code-core/src`: `lookup.rs` (the tools), `ledger/mod.rs` ("Wh
 | `read_index` | the project's `specs/index.md`, `docs/index.md` or README, or the headings of one Markdown file with their lengths |
 | `read_section` | one section of a Markdown file |
 | `read_lines` | the text of any file, such as code, in parts |
+| `search_code` | text in the project's files (case does not matter, `word` for whole words, `folder` to narrow), as `path:line: text` in the order of the paths; the same refusals as `read_lines`, no links, no large or binary files; at most 5,000 files, 16 MB read, 100 matches, 200 bytes a line and 3 seconds, and the answer says when it was cut |
 | `repo_map` | the files and folders of one folder, with counts, without what git ignores |
 
 **None of them reads** what git ignores, or a file whose name says that it holds a password or key (`.env`, `*.pem` and the like).
