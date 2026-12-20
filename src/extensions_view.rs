@@ -33,8 +33,8 @@ impl Shell {
 
     fn origin(&self, place: &Place) -> Origin {
         let u = &self.updating.updater;
-        // A released app has no way to an archive without a signature.
-        let folder = (cfg!(feature = "dev") && updates::is_dev_build(u.version)).then(|| place.data.join("archives"));
+        // A DEV build never takes what is released, and a released app has no way to an archive without a signature.
+        let folder = cfg!(feature = "dev").then(|| place.data.join("archives"));
         Origin { net: u.net.clone(), version: u.version, public_keys: u.trust.public_keys.clone(), folder }
     }
 
@@ -208,7 +208,11 @@ impl Shell {
 
     fn extension_card(&self, kind: Kind, place: &Place, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         let word = kind.word();
-        let name = l.t(&format!("extensions.{word}"));
+        let (name, about) = match kind {
+            Kind::Browser => (l.t("extensions.browser"), l.t("extensions.browser.about")),
+            Kind::Computer => (l.t("extensions.computer"), l.t("extensions.computer.about")),
+            Kind::Voice => (l.t("extensions.voice"), l.t("extensions.voice.about")),
+        };
         let id = |what: &str| ElementId::Name(format!("{word}-{what}").into());
         let small = |what: &str, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id(what), said));
         // Three cards have the same words on their buttons: a screen reader also says whose they are.
@@ -236,7 +240,7 @@ impl Shell {
         };
         // Of another version than the app: the person decides when.
         let version = there.and_then(|s| s.version.clone()).filter(|v| v != self.updating.updater.version);
-        let body = div().flex().flex_col().gap_2().pt_4().child(title).child(small("about", l.t(&format!("extensions.{word}.about")))).child(small("size", size));
+        let body = div().flex().flex_col().gap_2().pt_4().child(title).child(small("about", about)).child(small("size", size));
         let body = body.children(state.and_then(|s| s.trouble.as_ref()).map(|why| small("trouble", trouble(l, why)).text_color(c.warning)));
         let body = match there {
             None => body,
@@ -259,7 +263,8 @@ impl Shell {
         let small = |n: usize, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = ("browser-step", n), said));
         let folder = place.for_chrome();
         let path = folder.display().to_string();
-        let steps = (1..=4).map(|n| small(n, l.t(&format!("extensions.browser.step{n}"))));
+        let steps = ["extensions.browser.step1", "extensions.browser.step2", "extensions.browser.step3", "extensions.browser.step4"];
+        let steps = steps.into_iter().enumerate().map(|(n, key)| small(n + 1, l.t(key)));
         body.when(state.is_some_and(|s| !s.chrome), |d| d.child(small(0, l.t("extensions.browser.no_chrome")).text_color(c.warning)))
             .children(steps)
             .when(cfg!(feature = "dev") && cfg!(not(windows)), |d| d.child(small(9, l.with("extensions.browser.dev", "folder", &place.data.join("chrome-for-tests").display().to_string()))))

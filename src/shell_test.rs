@@ -1314,8 +1314,9 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
     until(&shell, cx, "the release was asked", idle);
     let said = spoken(cx);
     let asked = net.asked();
-    assert!(said.contains("The download did not work") && !said.contains("no answer"), "{said}");
-    assert!(!asked.is_empty() && asked.iter().all(|a| a.starts_with("https://github.com/kslabs-apps/karya-code/releases/download/v2.0.0/")), "{asked:?}");
+    let sentence = if cfg!(feature = "dev") { "its archive is not in the folder" } else { "The download did not work" };
+    assert!(said.contains(sentence) && !said.contains("no answer"), "{said}");
+    assert!(asked.is_empty() == cfg!(feature = "dev") && asked.iter().all(|a| a.starts_with("https://github.com/kslabs-apps/karya-code/releases/download/v2.0.0/")), "{asked:?}");
 
     let origin = Origin { net: net.clone(), version: "0.0.0", public_keys: Vec::new(), folder: Some(data.join("archives")) };
     for kind in Kind::ALL {

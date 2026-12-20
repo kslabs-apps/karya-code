@@ -157,7 +157,7 @@ Step 6 should say no, no, yes: an app of its own has a permission of its own, an
 
 ## What the app has to do
 
-Nothing of this is built. It assumes an app of its own on the Mac (`Karya Computer.app`, `com.ks.code.computer`) with the small program inside it. `<data>` is the app's data folder, where `mcp.toml` is, and `<place>` is `<data>/extensions/karya-computer`. The page stands under Extensions in Settings. It keeps no state of its own: *installed* is that the program is in `<place>`, *on* is `enabled` of its entry.
+Built on 2026-12-20 as the shared page [Extensions](extensions.md), but for the start through the system and the relay. It assumes an app of its own on the Mac (`Karya Computer.app`, `com.ks.code.computer`) with the small program inside it. `<data>` is the app's data folder, where `mcp.toml` is, and `<place>` is `<data>/extensions/karya-computer`. The page stands under Extensions in Settings. It keeps no state of its own: *installed* is that the program is in `<place>`, *on* is `enabled` of its entry.
 
 **Install** (button)
 1. Show the size, and start only by the person's click. No download at any other time.
@@ -177,7 +177,7 @@ enabled = false
    On Windows the command is `<place>\karya-computer.exe`. Before it is written, the new text has to read back as the old servers and this one. Every later change of the entry is checked in the same way, and none is made when the file says something else than the person saw.
 
 **Choose apps** (only while it is off)
-- The person picks an app. The page shows its name, and the id or path under it, and adds `"--target-app", "<id or path>"` to `args`; taking it away removes both. An app that the program never operates cannot be picked. For that the program needs one more argument that answers this and ends: to be built with the page.
+- The person picks an app. The page shows its name, and the id or path under it, and adds `"--target-app", "<id or path>"` to `args`; taking it away removes both. An app that the program never operates cannot be picked. For that the program has `--look-at <path>`, which answers and ends.
 - "May click and type" adds or removes `--allow-actions`. Off at first.
 
 **Turn on** (switch)

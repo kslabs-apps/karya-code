@@ -39,7 +39,8 @@ Text appears at the end of each spoken part (a pause found by the VAD), not word
 | the model files | `model.rs` | their addresses, sizes and checksums; built |
 | the person's choices, and the dictionary's file | `crates/ks-code-cli/src/voice.rs`, `[voice]` in `settings.toml` | built |
 | sealing | `ledger/seal.rs`, `close_words` and `open_words` | built |
-| download, page, button, key, inserting | app | open. The program starts at the first use and ends after 5 minutes without use, which frees its memory |
+| download and page | app, [Extensions](extensions.md) | built |
+| button, key, inserting | app | open. The program starts at the first use and ends after 5 minutes without use, which frees its memory |
 | microphones | `mic_mac.rs`, `mic_windows.rs` | open. 16 kHz, one channel, 32-bit float |
 | engine | `engine.rs`, `engine/shim.cpp` | open. whisper.cpp behind about five C functions of our own |
 
@@ -97,11 +98,11 @@ Never in the `.dmg` or `.msi`. Sizes and SHA-256 were read from Hugging Face's f
 
 **Licences:** all MIT: Whisper's models (OpenAI), the converted files (ggerganov/whisper.cpp), Silero (Silero Team) and whisper.cpp with ggml. Their texts go with the program.
 
-**Download:** the system's `curl`, as for [updates](updates.md): https only, a limit on the size, into a `.part` file that can be continued, free space checked first, then the SHA-256, then renamed. The only connection karya-voice ever causes, and only after Install. Hugging Face sees the person's address; the page says so.
+**Download:** the system's `curl`, as for [updates](updates.md): https only, a limit on the size, into a `.part` file that can be continued, then the SHA-256, then renamed. The only connection karya-voice ever causes, and only after Install. Hugging Face sees the person's address; the page says so.
 
 **Which model on Windows:** after the install a short built-in test sentence is timed. If it takes longer than three times its length, the small model is offered, with what it costs in quality. The person decides.
 
-**Where:** `voice/` in the app's data folder (program, models, dictionary). Uninstalling stops the program and removes that folder and the setting. The microphone's permission on the Mac only the person can take away; the page says where.
+**Where:** models and dictionary in `voice/` in the app's data folder, the program in `extensions/karya-voice`. Uninstalling removes both and the setting. The microphone's permission on the Mac only the person can take away; the page says where.
 
 ## Microphone
 

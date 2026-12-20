@@ -79,12 +79,14 @@ jobs:
       contents: read
     outputs:
       verified: ${{ steps.verify.outputs.verified }}
+      archives: ${{ steps.extensions.outputs.archives }}
     env:
       KSC_TAG: ${{ needs.version.outputs.tag }}
       KSC_APP: target/app/Karya Code${{ needs.version.outputs.variant == 'dev' && ' DEV' || '' }}.app
       KSC_DMG: ${{ needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version) }}-macos-arm64.dmg
       # A DEV build holds the self-test, run on real devices before the tag (specs/self-test.md); a production build never does.
       KSC_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-selftest' || '' }}
+      KSC_EXTENSION_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-code-browser/dev' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,6 +141,13 @@ jobs:
         run: |
           sh scripts/mac/verify-signed.sh "$KSC_APP" "$KS_MAC_IDENTITY"
           echo "Mac signing: $KS_MAC_MODE" >> "$GITHUB_STEP_SUMMARY"
+      # The optional programs (specs/extensions.md): archives beside the disk image, never in it.
+      - name: Build, sign and pack the extensions
+        id: extensions
+        run: |
+          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-voice $KSC_EXTENSION_FEATURES
+          archives=$(node scripts/pack-extensions.mjs "${{ needs.version.outputs.variant }}" macos release --sign "$KS_MAC_IDENTITY")
+          echo "archives=$archives" >> "$GITHUB_OUTPUT"
       - name: Remove the temporary keychain
         if: always()
         run: sh scripts/mac/remove-keychain.sh
@@ -178,6 +187,7 @@ jobs:
       contents: read
     outputs:
       verified: ${{ steps.verify.outputs.verified }}
+      archives: ${{ steps.extensions.outputs.archives }}
     defaults:
       run:
         shell: bash
@@ -186,6 +196,7 @@ jobs:
       KSC_MSI: ${{ needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version) }}-windows-x64.msi
       # A DEV build holds the self-test, run on real devices before the tag (specs/self-test.md); a production build never does.
       KSC_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-selftest' || '' }}
+      KSC_EXTENSION_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-code-browser/dev' || '' }}
       KSC_NAME: ${{ needs.version.outputs.variant == 'dev' && 'Karya Code DEV' || 'Karya Code' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -224,6 +235,13 @@ jobs:
           cargo build --locked --release $KSC_FEATURES
           sh desktop/windows/make-msi.sh "${{ needs.version.outputs.variant }}" "release/$KSC_MSI"
       # What verify-installer does not look at: the Start menu entry, and that nothing is left behind.
+      # The optional programs (specs/extensions.md): archives beside the installer, never in it.
+      - name: Build and pack the extensions
+        id: extensions
+        run: |
+          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-voice $KSC_EXTENSION_FEATURES
+          archives=$(node scripts/pack-extensions.mjs "${{ needs.version.outputs.variant }}" windows release)
+          echo "archives=$archives" >> "$GITHUB_OUTPUT"
       - name: Install, look, uninstall
         run: sh desktop/windows/test-installer.sh "release/$KSC_MSI" "$KSC_NAME"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -265,5 +283,6 @@ jobs:
       files: >-
         ${{ needs.version.outputs.platform != 'windows' && format('{0}-macos-arm64.dmg', needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version)) || '' }}
         ${{ needs.version.outputs.platform != 'mac' && format('{0}-windows-x64.msi', needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version)) || '' }}
+        ${{ needs.mac.outputs.archives }} ${{ needs.windows.outputs.archives }}
       title: Karya Code ${{ needs.version.outputs.heading }}
       notes: node scripts/release-notes.mjs "$KS_TAG" > notes.md

@@ -7,7 +7,7 @@ tags: [extension, browser, chrome, mcp, native-messaging, security]
 
 # The browser helper
 
-**In work** (2026-12-20). The program and the extension work together for `tabs` and `read`, tested without a browser. Nothing of it is in the app, the disk image or the installer, and it has not run in a real Chrome. What is built stands under [Built so far](#built-so-far).
+**In work** (2026-12-20). The program and the extension work together for `tabs` and `read`, tested without a browser. Nothing of it is in the disk image or the installer, and it has not run in a real Chrome. What is built stands under [Built so far](#built-so-far).
 
 `karya-browser` lets a model see and use a web page in the person's own Chrome: look at a page that is being built, read a document behind a sign-in, fill in a form. The person gives it tabs one by one; money, passwords and signing in stay with them.
 
@@ -100,15 +100,15 @@ Chrome ends an idle worker after 30 s. An open `connectNative` port keeps it (si
 
 ## What the app has to do
 
-Nothing of this is written yet. `<data>` is the app's data folder, `<program>` the whole path of `karya-browser` in the installed app (macOS: `Karya Code.app/Contents/MacOS/karya-browser`; Windows: `karya-browser.exe` beside `karya.exe`). The app carries the program and the extension's files without `test/`, and never starts or reads them by itself.
+Built on 2026-12-20 as the shared page [Extensions](extensions.md). `<data>` is the app's data folder, `<program>` is `<data>/extensions/karya-browser/karya-browser` (`.exe` on Windows). The program and the extension's files, without `test/`, come in one archive from the app's release, not in the app.
 
 | Step | The app | Afterwards |
 |---|---|---|
-| **Install** (Settings, Extensions, Browser helper) | 1. copies the extension's files to `<data>/browser-extension`, beside it first and then renamed. 2. writes the host manifest, see below. 3. adds the server to `mcp.toml`, with `enabled = false`; a server `browser` of the person's own stays and is named as the reason. 4. shows the person's steps and a button that opens the folder | off; nothing runs |
+| **Install** (Settings, Extensions, Browser helper) | 1. fetches and checks the archive, and puts it in its place; Chrome loads `browser-extension` in there. 2. writes the host manifest, see below. 3. adds the server to `mcp.toml`, with `enabled = false`; a server `browser` of the person's own stays and is named as the reason. 4. shows the person's steps and a button that opens the folder | off; nothing runs |
 | **Turn on** | changes `enabled` to `true`, as the switch of any shared server does. Before that it looks whether the manifest names `<program>`, and writes it again if not, as after the app was moved | the next answer has the tools |
 | **Turn off** | changes `enabled` to `false`. The manifest stays, so that the extension can say what is missing | the next answer has none. A tab that is given stays given until the person stops it |
-| **Update of the app** | when it is installed: copies the extension's files again. It tells the person to press the reload arrow in `chrome://extensions`; Chrome also takes them with its next start | an old extension with a new program is refused and shows "not connected" |
-| **Uninstall** | 1. removes the entry from `mcp.toml`. 2. removes the manifest, and on Windows its key. 3. removes `<data>/browser-extension` and `<data>/browser`, each only under that exact name and never through a link. 4. tells the person to remove the extension in Chrome: no program may do that | nothing is left; a host that runs ends with the extension |
+| **Update** | by a click, when its version is not the app's: the archive of the new release takes the old one's place. It tells the person to press the reload arrow in `chrome://extensions`; Chrome also takes them with its next start | an old extension with a new program is refused and shows "not connected" |
+| **Uninstall** | 1. removes the entry from `mcp.toml`. 2. removes the manifest, and on Windows its key. 3. removes `<data>/extensions/karya-browser` and `<data>/browser`, each only under that exact name and never through a link. 4. tells the person to remove the extension in Chrome: no program may do that | nothing is left; a host that runs ends with the extension |
 
 All of it happens on a click in Settings and never at the app's start. The entry:
 
@@ -158,7 +158,7 @@ Each time:
 
 The folder has to stay where it is: Chrome reads it from there. Chrome may remind people of extensions in developer mode now and then.
 
-**The ID** comes from the public `key` in the manifest, so it is the same on every computer. The private half was never stored; an unpacked extension needs none. The Web Store gives an entry an ID of its own, unless the key's private half goes along with the first upload: then a second ID stands in `allowed_origins`, or a new key is made before anybody uses this one. A DEV build needs its own key, host name and folder before the first device test, as in KS Garuda Downloader.
+**The ID** comes from the public `key` in the manifest, so it is the same on every computer. The private half was never stored; an unpacked extension needs none. The Web Store gives an entry an ID of its own, unless the key's private half goes along with the first upload: then a second ID stands in `allowed_origins`, or a new key is made before anybody uses this one. A DEV build has its own key (`gffbhfkmofjkpjjlmgbkjbfgbanffdab`), host name and folder: feature `dev` of the crate, and `scripts/pack-extensions.mjs` for the extension's files.
 
 **From Garuda Downloader** come the fixed ID, the origin check before the first byte, the manifests and the `reg.exe` way. Different here: no site at the installation, no cookies or downloads, a connection that stays open, no fallback folder in `/tmp`, and no Tokio or `windows-sys`: the pipe is six calls and one structure declared by hand (`link/windows.rs`, 187 lines with its remarks).
 
@@ -191,7 +191,7 @@ The folder has to stay where it is: Chrome reads it from there. Chrome may remin
 | | What | |
 |---|---|---|
 | 1 | the program: host, socket, key, MCP side, with `tabs` and `read`; the group, the bar, the hand-over; the Windows pipe | built, not yet run in Chrome or on Windows |
-| 2 | Install to Uninstall in Settings, packing, installer, DEV identity | hooks in the app |
+| 2 | Install to Uninstall in Settings, packing, DEV identity | built, not yet tried with a real Chrome or release |
 | 3 | `click`, `type`, `navigate`, `wait`; reading a long page in parts | |
 | 4 | `screenshot` | the app's own client shows only text: "[image is not shown]" (`mcp_client.rs`) |
 

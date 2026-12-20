@@ -14,6 +14,7 @@ okf_version: "0.2"
 * [Ways of working](modes.md) - Quick, Plan, Spec, Build and Review, locking a spec, and deciding about changes and commands.
 * [Helpers](workers.md) - How a model gives tasks to other models, their copies of the project, and what the person decides.
 * [Looking things up, notes and private threads](lookup.md) - The reading tools, project notes, private threads, and the notice before anything leaves the computer.
+* [Extensions](extensions.md) - The page that installs, switches, updates and uninstalls the optional programs, what is checked, DEV builds, packing and releasing.
 * [The log helper](logs.md) - The extension for debug logs, and how an extension stays out of the app.
 * [The browser helper](karya-browser.md) - An optional Chrome extension with a program of its own: which tabs a model may read, what it never gets, and what the app has to do.
 * [karya-voice](karya-voice.md) - The optional program for dictation without a network: what is built without an engine, engine, models, microphone, dictionary, and what is open.
