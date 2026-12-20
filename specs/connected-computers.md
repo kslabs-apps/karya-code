@@ -32,16 +32,16 @@ It works only while Karya Code runs on both computers.
 
 ### Messages
 
-Length (4 bytes) and JSON. First message: protocol version, app version, token. Another main version: both say which side to update.
+Length (4 bytes) and JSON (`ks-code-connected-wire`, `frame.rs`). First message: protocol version, app version, token. Another main version: both say which side to update.
 
 | Limit | |
 |---|---|
 | A message | 1 MB; a larger event in parts, 8 MB together |
 | An event above that | this thread is not synced, and the app says so. Nothing is cut silently |
 | Before a side is known | 4 connections, 10 seconds, 64 KB, no thread data |
-| Waiting to be taken | 8 MB, then the sender waits |
+| Waiting to be sent | 16 MB; the app counts by the program's answers, and more than that ends the connection |
 | Still there? | a ping every 15 s; gone after 45 s, by the monotonic clock |
-| Connecting again | after 1 s, growing to 60 s, with some chance in it |
+| Connecting again | after 1 to 1.5 s, growing to 60 to 90 s |
 | Paired computers | 8 |
 
 An unknown field, kind or number ends the connection. It is never guessed.
@@ -51,7 +51,7 @@ An unknown field, kind or number ends the connection. It is never guessed.
 1. On the listening computer the person presses "Connect a computer". It shows its address and a PIN of 6 digits, for 2 minutes, for one computer.
 2. On the other one they type both.
 3. J-PAKE (RFC 8236) over this TLS connection. The two identities in its proofs are role and public key. The confirmation covers the whole exchange and TLS's exported keying material. Someone in between has two TLS sessions, so the confirmation fails.
-4. Both show the other's name and the last 8 signs of its key, and the person agrees on both. Only now both keys are pinned and the listener gives a random 256-bit token. It keeps only the token's SHA-256.
+4. Both show the other's name and the same 8 signs, made from both keys, and the person agrees on both. Only now both keys are pinned and the listener gives a random 256-bit token. It keeps only the token's SHA-256.
 
 **Guesses:** one for each run. After 3 wrong ones the PIN is gone; after 10 in an hour pairing is closed for an hour. Three guesses in a million are 0.0003 %.
 
@@ -192,15 +192,15 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 | **C. `spake2` 0.4.0** | RustCrypto | never audited; no confirmation; another protocol |
 | **D. No PIN protocol: a random code of 26 signs** | only HMAC, no new cryptography | long to type, or to carry over by hand |
 
-**A is acceptable to build and try, not to release unseen.** Before a release: a review by somebody who did not write it, every check of the RFC with a test that fails without it (proofs, identities, own proof sent back, the zero point), and agreement with a second small implementation written from the RFC. D is the way out if that review does not come.
+**A is acceptable to build and try, not to release unseen.** Before a release: a review by somebody who did not write it, every check of the RFC with a test that fails without it (proofs, identities, own proof sent back, the zero point), and agreement with a second small implementation written from the RFC. The tests and the second implementation are there; the review is not ([handover](connected-computers-review.md)). D is the way out if that review does not come.
 
 ## Parts
 
 | | Files, all its own | Needs |
 |---|---|---|
 | 0 | `crates/ks-code-connected-wire` (a crate of its own, so that the app never has the program's crates), `Cargo.toml`s, empty modules | first, alone. Done |
-| 1 | `…/jpake.rs`, `pairing.rs` | 0 |
-| 2 | `…/tls.rs`, `frame.rs`, `link.rs`, `main.rs` | 0 |
+| 1 | `crates/ks-code-connected/src/jpake.rs`, `pairing.rs` | 0. Built |
+| 2 | `…/tls.rs`, `frame.rs`, `link.rs`, `node.rs`, `main.rs` | 0. Built |
 | 3 | `crates/ks-code-core/src/connected/{share,replica}.rs`, `ledger/*` (nobody else touches it) | 0 |
 | 4 | `…/connected/lease.rs`, tested on a made-up ledger; joins with 3 at the end | 0 |
 | 5 | `…/connected/commands.rs`, `provider/web_work.rs` | 0, last |

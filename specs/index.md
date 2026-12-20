@@ -19,6 +19,7 @@ okf_version: "0.2"
 * [Changes and commands of models by API](cloud-tools.md) - What a model without its own program may do, what is refused, and how a command ends.
 * [Servers for every model](servers.md) - The person's own MCP servers for all models, and the app's client.
 * [Connected Computers](connected-computers.md) - Design: two computers share threads in the same network; pairing, sync, who may write, threats, and what is open.
+* [Security review of Connected Computers](connected-computers-review.md) - What was chosen, where it is in the code, and what a reviewer must look at.
 * [Updates](updates.md) - Looking for a newer version, what is checked before it is installed, and "Report a problem".
 * [Window](shell.md) - The gpui window, its keys, text field, settings and how it is tested without taking the screen.
 * [Files view](files.md) - The project's files in the sidebar, the preview, where git stands, and what is read when.

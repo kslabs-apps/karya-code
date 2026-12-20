@@ -26,6 +26,7 @@ pub const MOST_ENTRIES: usize = 5000;
 /// How many bytes may wait to be sent to one computer. The app counts with [`FromProgram::Sent`]; the program
 /// ends the connection when there is more.
 pub const MOST_WAITING: usize = 16 << 20;
+pub const MOST_COMPUTERS: usize = 8;
 /// Signs of a computer's, project's or model's name and of a title.
 pub const LONGEST_NAME: usize = 400;
 
@@ -396,6 +397,12 @@ pub enum PairingTrouble {
     TimeOver,
     /// One of the two persons said no, or closed the window.
     NotAgreed,
+    /// The other computer shows no PIN now.
+    NotOpen,
+    /// Another computer is pairing at this moment.
+    Busy,
+    /// [`MOST_COMPUTERS`] are paired already.
+    TooManyComputers,
     NotReached,
     /// The address is not in a private network.
     NotPrivate,
