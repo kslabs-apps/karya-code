@@ -8,8 +8,12 @@ pub struct App {
     /// The bundle id on macOS, the whole path of the program on Windows. Empty when the system does not say.
     pub id: String,
     pub name: String,
+    /// The number of the running program.
+    pub pid: u32,
     /// It runs with more rights than this program.
     pub elevated: bool,
+    /// It opens web addresses, so it is a browser whatever its name.
+    pub browser: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,7 +164,13 @@ pub trait Desktop {
         Err(Fault::Absent)
     }
 
-    fn windows(&mut self) -> Result<Vec<Window>, Fault> {
+    /// The running apps. No app is asked anything for this.
+    fn apps(&mut self) -> Result<Vec<App>, Fault> {
+        Err(Fault::Absent)
+    }
+
+    /// The windows of one app, which the person granted. A window keeps its number.
+    fn windows(&mut self, app: &App) -> Result<Vec<Window>, Fault> {
         Err(Fault::Absent)
     }
 

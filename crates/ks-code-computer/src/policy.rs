@@ -22,6 +22,9 @@ pub enum Refusal {
     Elevated,
 }
 
+/// Bank, mail and shops are in them, with the person signed in. Until there is `karya-browser`.
+const BROWSER: &str = "a browser";
+
 /// Names are in small letters; `*` at the end stands for anything. On macOS a bundle id, on Windows the name of the
 /// program's file without `.exe`, in whatever folder it is.
 const NEVER: &[(&str, &[&str])] = &[
@@ -41,6 +44,11 @@ const NEVER: &[(&str, &[&str])] = &[
         "com.apple.systempreferences*", "com.apple.systemsettings*", "com.apple.finder", "com.apple.dock", "com.apple.spotlight", "com.apple.loginwindow", "com.apple.securityagent*", "com.apple.localauthentication*",
         "com.apple.coreservices.uiagent", "com.apple.usernotificationcenter", "com.apple.notificationcenterui", "com.apple.controlcenter", "com.apple.activitymonitor", "com.apple.diskutility", "com.apple.installer", "com.apple.accessibility.*",
         "systemsettings", "applicationframehost", "control", "explorer", "regedit*", "mmc", "taskmgr", "msiexec", "rundll32", "consent", "logonui", "lockapp", "credentialuibroker", "securityhealth*", "searchhost", "startmenuexperiencehost", "shellexperiencehost", "systemsettingsadminflows",
+    ]),
+    (BROWSER, &[
+        "com.apple.safari*", "com.google.chrome*", "org.chromium.*", "org.mozilla.*", "com.microsoft.edge*", "com.brave.*", "com.operasoftware.*", "com.vivaldi.*", "company.thebrowser.*", "app.zen-browser.*",
+        "com.duckduckgo.*", "com.kagi.*", "org.torproject.*", "com.openai.atlas*", "ai.perplexity.comet*", "io.gitlab.librewolf*", "net.waterfox.*",
+        "chrome", "chromium", "msedge*", "firefox*", "brave*", "opera*", "vivaldi*", "arc", "zen", "iexplore", "duckduckgo*", "librewolf*", "waterfox*", "tor", "comet", "atlas",
     ]),
     ("Karya Code itself", &["com.ks.code*", "karya*", "ks-code*"]),
 ];
@@ -78,7 +86,7 @@ impl Policy {
         if id.is_empty() || self.excluded.contains(&id) || !self.granted.contains(&id) {
             return Err(Refusal::NotGranted);
         }
-        if let Some(what) = never(&id) {
+        if let Some(what) = never(&id).or(app.browser.then_some(BROWSER)) {
             return Err(Refusal::Never(what));
         }
         if app.elevated { Err(Refusal::Elevated) } else { Ok(()) }

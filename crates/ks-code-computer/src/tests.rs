@@ -147,7 +147,7 @@ fn every_tool_has_a_closed_schema_and_actions_are_offered_only_when_allowed() {
 fn nothing_is_granted_until_the_person_names_it() {
     let mut s = session(&[]);
     let (good, text) = s.call("list_windows", json!({}));
-    assert!(good && text.contains("3 windows of other apps") && !text.contains("Notes") && !text.contains("private"), "{text}");
+    assert!(good && text.contains("3 other running apps") && !text.contains("Notes") && !text.contains("private"), "{text}");
     assert!(!s.call("read_window", json!({ "window": 3 })).0);
 }
 
@@ -155,21 +155,41 @@ fn nothing_is_granted_until_the_person_names_it() {
 fn a_window_that_was_not_granted_looks_like_one_that_is_not_there() {
     let mut s = session(ALL);
     let text = s.call("list_windows", json!({})).1;
-    assert!(text.contains("3 Notes \"Shopping\"") && text.contains("2 windows of other apps") && !text.contains("Mail"), "{text}");
+    assert!(text.contains("3 Notes \"Shopping\"") && text.contains("1 other running apps") && !text.contains("Mail"), "{text}");
+    assert_eq!(s.fake.0.borrow().asked, ["Notes"], "no other app is asked anything");
     assert_eq!(s.call("read_window", json!({ "window": 5 })), s.call("read_window", json!({ "window": 99 })));
 }
 
 #[test]
 fn some_apps_are_refused_also_when_granted() {
     let mut s = session(ALL);
-    let (good, text) = s.call("read_window", json!({ "window": 4 }));
-    assert!(!good && text.contains("terminal"), "{text}");
+    let text = s.call("list_windows", json!({})).1;
+    assert!(text.contains("No windows of Terminal: it is a terminal") && !text.contains("private title") && !s.call("read_window", json!({ "window": 4 })).0, "{text}");
     for id in [
         "com.1password.1password", "com.apple.Passwords", "com.ks.vault", r"C:\Program Files\KeePassXC\KeePassXC.exe", "com.apple.systempreferences", r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe",
         r"C:\Windows\explorer.exe", "com.microsoft.VSCode", r"D:\somewhere\PowerShell.exe", "com.ks.code", "com.ks.code.dev", r"C:\Program Files\Karya Code\karya-code.exe", "com.ks.code.computer",
     ] {
         assert!(matches!(policy(&["--target-app", id]).judge(&app(id, "x")), Err(Refusal::Never(_))), "{id}");
     }
+}
+
+#[test]
+fn browsers_are_refused_by_name_and_by_what_they_open() {
+    for id in ["com.apple.Safari", "com.apple.Safari.WebApp.1", "com.google.Chrome.beta", "org.mozilla.firefox", "com.microsoft.edgemac", "company.thebrowser.Browser", r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\x\msedge.exe", r"C:\x\firefox.exe"] {
+        assert_eq!(policy(&["--target-app", id]).judge(&app(id, "x")), Err(Refusal::Never("a browser")), "{id}");
+    }
+    let mut new = app("org.example.new", "New");
+    assert_eq!(policy(&["--target-app", "org.example.new"]).judge(&new), Ok(()));
+    new.browser = true;
+    assert_eq!(policy(&["--target-app", "org.example.new"]).judge(&new), Err(Refusal::Never("a browser")));
+}
+
+#[test]
+fn an_app_that_does_not_answer_is_named() {
+    let mut s = session(ALL);
+    s.fake.0.borrow_mut().silent = true;
+    let (good, text) = s.call("list_windows", json!({}));
+    assert!(good && text.contains("No windows of Notes: The system said: the app does not answer"), "{text}");
 }
 
 #[test]

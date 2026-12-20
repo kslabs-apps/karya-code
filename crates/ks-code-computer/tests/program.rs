@@ -1,4 +1,4 @@
-//! The program as Karya Code starts it. No system stands behind it yet, so it answers and touches nothing.
+//! The program as Karya Code starts it. The app that is granted here does not exist, so nothing is read.
 
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -24,8 +24,11 @@ fn it_answers_line_by_line_and_ends_with_its_input() {
     assert!(out.status.success() && out.stderr.is_empty() && lines.len() == 3, "{text}");
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 3);
-    assert_eq!(lines[2]["result"]["isError"], true);
-    assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("on this system yet"));
+    let said = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let why = if cfg!(target_os = "macos") { "Privacy & Security, Accessibility" } else { "on this system yet" };
+    // Whoever runs this test may have the Mac's permission.
+    let seen = cfg!(target_os = "macos") && said.starts_with("No window of an app that the person granted");
+    assert!(seen || (lines[2]["result"]["isError"] == true && said.contains(why)), "{said}");
 }
 
 #[test]

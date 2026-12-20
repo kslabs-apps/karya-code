@@ -20,6 +20,10 @@ pub struct Screen {
     pub stop_after: Option<(usize, Stop)>,
     pub missing: Option<Need>,
     pub no_panel: bool,
+    /// No app answers.
+    pub silent: bool,
+    /// The apps that were asked for their windows.
+    pub asked: Vec<String>,
     pub done: Vec<String>,
     pub typed: usize,
     pub png: Option<Picture>,
@@ -29,7 +33,7 @@ pub struct Screen {
 pub struct Fake(pub Rc<RefCell<Screen>>);
 
 pub fn app(id: &str, name: &str) -> App {
-    App { id: id.into(), name: name.into(), elevated: false }
+    App { id: id.into(), name: name.into(), pid: id.len() as u32, elevated: false, browser: false }
 }
 
 pub fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
@@ -76,8 +80,16 @@ impl Desktop for Fake {
         if self.0.borrow().missing == Some(need) { Err(Fault::NotPermitted(need)) } else { Ok(()) }
     }
 
-    fn windows(&mut self) -> Result<Vec<Window>, Fault> {
-        Ok(self.0.borrow().windows.clone())
+    fn apps(&mut self) -> Result<Vec<App>, Fault> {
+        let mut apps: Vec<App> = self.0.borrow().windows.iter().map(|w| w.app.clone()).collect();
+        apps.dedup();
+        Ok(apps)
+    }
+
+    fn windows(&mut self, app: &App) -> Result<Vec<Window>, Fault> {
+        let mut screen = self.0.borrow_mut();
+        screen.asked.push(app.name.clone());
+        if screen.silent { Err(Fault::System("the app does not answer".into())) } else { Ok(screen.windows.iter().filter(|w| w.app == *app).cloned().collect()) }
     }
 
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree, Fault> {

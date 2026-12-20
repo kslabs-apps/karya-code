@@ -147,17 +147,32 @@ impl<D: Desktop> Server<D> {
 
     fn list(&mut self) -> Result<String, String> {
         self.ready(Need::Look)?;
-        let all = self.desktop.windows().map_err(said)?;
-        let (shown_ones, others): (Vec<_>, Vec<_>) = all.iter().partition(|w| self.policy.judge(&w.app).is_ok());
-        let mut out = String::from("Window, app, title:\n");
-        for w in shown_ones.iter().take(MOST_WINDOWS) {
-            out += &format!("{} {} \"{}\"\n", w.id, name_of(&w.app), shown(&w.title, LONGEST_LABEL));
+        let (mut lines, mut count, mut others) = (String::new(), 0, 0);
+        for app in self.desktop.apps().map_err(said)? {
+            let name = name_of(&app);
+            let problem = match self.policy.judge(&app) {
+                // Nothing is asked of it, and which apps these are would leave the computer with the answer.
+                Err(Refusal::NotGranted) => {
+                    others += 1;
+                    continue;
+                }
+                Err(why) => refused(why),
+                Ok(()) => match self.desktop.windows(&app) {
+                    Ok(windows) => {
+                        for w in windows.iter().take(MOST_WINDOWS - count) {
+                            lines += &format!("{} {name} \"{}\"\n", w.id, shown(&w.title, LONGEST_LABEL));
+                        }
+                        count = (count + windows.len()).min(MOST_WINDOWS);
+                        continue;
+                    }
+                    Err(fault @ (Fault::NotPermitted(_) | Fault::Absent)) => return Err(said(fault)),
+                    Err(fault) => said(fault),
+                },
+            };
+            lines += &format!("No windows of {name}: {problem}\n");
         }
-        if shown_ones.is_empty() {
-            out = "No window of an app that the person granted is open.\n".into();
-        }
-        // Which apps these are is the person's matter, and would leave the computer with the answer.
-        out += &format!("Not shown: {} windows of other apps. Only the person can grant an app, in Karya Code.", others.len() + shown_ones.len().saturating_sub(MOST_WINDOWS));
+        let begin = if count == 0 { "No window of an app that the person granted can be seen." } else { "Window, app, title:" };
+        let out = format!("{begin}\n{lines}Not shown: {others} other running apps. Only the person can grant an app, in Karya Code.");
         self.note(tools::LIST, "", "", "done")?;
         Ok(out)
     }
@@ -341,16 +356,24 @@ impl<D: Desktop> Server<D> {
     /// The window as it is now, if the person granted its app.
     fn window(&mut self, id: u64, tool: &str) -> Result<Window, String> {
         self.ready(Need::Look)?;
-        let found = self.desktop.windows().map_err(said)?.into_iter().find(|w| w.id == id);
-        let why = match found.as_ref().map(|w| self.policy.judge(&w.app)) {
-            Some(Ok(())) => return found.ok_or(CHANGED.into()),
-            // Whether there is such a window is not said.
-            None | Some(Err(Refusal::NotGranted)) => "There is no such window of an app that the person granted. List the windows again. Do not look for another way: only the person can grant an app.".into(),
-            Some(Err(Refusal::Never(what))) => format!("This app is {what}. It is never seen or operated, also when the person granted it."),
-            Some(Err(Refusal::Elevated)) => "This app runs with more rights than Karya Code. It is not operated.".into(),
-        };
-        self.note(tool, found.as_ref().map_or("", |w| &w.app.id), "", "refused")?;
-        Err(why)
+        for app in self.desktop.apps().map_err(said)? {
+            if self.policy.judge(&app).is_err() {
+                continue;
+            }
+            match self.desktop.windows(&app) {
+                Ok(windows) => {
+                    if let Some(window) = windows.into_iter().find(|w| w.id == id) {
+                        return Ok(window);
+                    }
+                }
+                Err(fault @ (Fault::NotPermitted(_) | Fault::Absent)) => return Err(said(fault)),
+                // Another app may have it.
+                Err(_) => {}
+            }
+        }
+        // Whether there is such a window of another app is not known, and not looked for.
+        self.note(tool, "", "", "refused")?;
+        Err("There is no such window of an app that the person granted. List the windows again. Do not look for another way: only the person can grant an app.".into())
     }
 
     /// An element that was read, as it is now.
@@ -386,6 +409,14 @@ impl<D: Desktop> Server<D> {
     /// Without a line in the log nothing is done.
     fn note(&mut self, tool: &str, app: &str, role: &str, state: &str) -> Result<(), String> {
         self.journal.note(tool, app, role, state).map_err(|_| "The log cannot be written, so this is not done.".into())
+    }
+}
+
+fn refused(why: Refusal) -> String {
+    match why {
+        Refusal::NotGranted => "the person did not grant it.".into(),
+        Refusal::Never(what) => format!("it is {what}, which is never seen or operated, also when granted."),
+        Refusal::Elevated => "it runs with more rights than Karya Code, or as another user.".into(),
     }
 }
 
@@ -434,7 +465,8 @@ fn said(fault: Fault) -> String {
                 Need::Picture => "to take pictures of windows",
                 Need::Act => "to click and type",
             };
-            format!("The system does not permit karya-computer {what}. Only the person can allow it, in the system's settings.")
+            let place = if need == Need::Picture { "Screen & System Audio Recording" } else { "Accessibility" };
+            format!("The system does not permit karya-computer {what}. Only the person can allow it: on a Mac in System Settings, Privacy & Security, {place}. Tell them, and do not try another way.")
         }
         Fault::Gone => CHANGED.into(),
         Fault::System(words) => format!("The system said: {}", shown(&words, LONGEST_LABEL)),
