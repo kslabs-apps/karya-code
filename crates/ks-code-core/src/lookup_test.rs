@@ -147,7 +147,7 @@ fn documents_come_in_small_pieces_and_nothing_from_outside() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
-/// issue: CD-018
+// issue: CD-018
 #[test]
 fn a_file_with_keys_is_not_read_by_its_headings_either() {
     let here = std::env::temp_dir().join(format!("ks-code-lookup-headings-{}", std::process::id()));
