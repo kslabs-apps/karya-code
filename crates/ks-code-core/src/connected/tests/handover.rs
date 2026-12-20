@@ -406,7 +406,7 @@ fn nothing_is_taken_from_a_computer_that_was_revoked() {
         w.a.got(m).unwrap();
     }
     let late = w.a.poll(ROOM).unwrap();
-    assert!(matches!(late[..], [Message::Given { .. }]));
+    assert!(matches!(late[..], [Message::Offer { .. }, Message::Given { .. }]), "{late:?}");
     let before = w.b.own().last();
     w.b.con().remove(A).unwrap();
     for m in late {
