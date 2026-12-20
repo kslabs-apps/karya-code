@@ -16,5 +16,29 @@
   },
   "not_connected": {
     "message": "Karya Code is not connected. Turn on the browser helper in its Settings."
+  },
+  "away": {
+    "message": "Karya Code waits until this tab is back at its site. Click to stop."
+  },
+  "busy": {
+    "message": "Karya Code is already connected in another Chrome profile."
+  },
+  "bar": {
+    "message": "Karya Code can use this tab."
+  },
+  "bar_stop": {
+    "message": "Stop"
+  },
+  "person_sign_in": {
+    "message": "Please sign in yourself, then write to Karya Code. It does not read this page."
+  },
+  "person_code": {
+    "message": "Please type the code yourself, then write to Karya Code. It does not read this page."
+  },
+  "person_captcha": {
+    "message": "Please solve the check on this page yourself, then write to Karya Code."
+  },
+  "person_payment": {
+    "message": "Paying is for you alone. Karya Code does not read this page."
   }
 }

@@ -38,7 +38,8 @@ export function refusePage(rules, url) {
   return path.split("/").filter(Boolean).slice(0, 2).some((folder) => rules.paths.includes(folder));
 }
 
-function says(text, words, parts) {
+/** `words` as whole words, `parts` anywhere when all between the words is left out. */
+export function says(text, words, parts) {
   const split = text.replace(/([a-z])(?=[A-Z])/g, "$1 ").toLowerCase();
   const joined = split.replace(/[\s._-]/g, "");
   return split.split(/[^\p{Alphabetic}\p{N}]/u).some((w) => words.includes(w)) || parts.some((p) => joined.includes(p));
