@@ -403,6 +403,9 @@ impl Shell {
         }
         let asked = self.settings_path.as_deref().and_then(Path::parent).and_then(handoff::asked_to_show);
         if let Some(thread) = asked {
+            // The command may have made the thread a moment ago.
+            self.skipped = 0;
+            self.look_at_ledger(cx);
             if let Some(id) = thread.filter(|id| self.ledger.thread(id).is_ok_and(|t| t.is_some())) {
                 self.settings_shown = false;
                 self.show(&id, window, cx);

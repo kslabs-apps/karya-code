@@ -848,6 +848,29 @@ fn behind_another_window_the_ledger_waits_and_a_link_does_not(cx: &mut TestAppCo
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+// issue: CD-020
+#[gpui::test]
+fn a_thread_the_command_has_just_made_opens_behind_another_window(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-just-made-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let (shell, cx) = open_with(cx, Ledger::open(&dir, &key).unwrap(), fake(), Settings::default(), Some(dir.join("settings.toml")));
+    let mut command = Ledger::open(&dir, &key).unwrap();
+    command.take_over().unwrap();
+    cx.update(|window, _| assert!(!window.is_window_active()));
+    let project = command.add_project("new", None).unwrap();
+    let thread = command.start_thread(&project, None).unwrap();
+    handoff::ask_to_show(&dir, Some(&thread)).unwrap();
+    // The first second, long before the ledger's turn.
+    cx.executor().advance_clock(LOOK_EVERY);
+    cx.run_until_parked();
+    assert!(!dir.join("show.txt").exists(), "the link was taken");
+    assert_eq!(shell.read_with(cx, |s, _| s.open.as_ref().map(|t| t.id.clone())), Some(thread));
+    drop(command);
+    close(shell, cx);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The window starts helpers, shows them, and takes their changes over only when the person says so.
 #[gpui::test]
 fn helpers_are_shown_and_their_changes_wait_for_the_person(cx: &mut TestAppContext) {
