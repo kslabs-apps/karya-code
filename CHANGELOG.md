@@ -4,6 +4,12 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+### Added
+- Models can search the text of the project's files (`search_code`). What git ignores and files that may hold a password or key are left out.
+
+### Changed
+- Less work while the window is behind another one: it reads the conversations every fifth second, and at once when it comes forward.
+
 ## [1.0.5] - 2026-12-20
 
 ### Fixed
