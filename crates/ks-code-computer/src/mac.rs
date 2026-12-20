@@ -305,7 +305,7 @@ fn running() -> Vec<App> {
     pids.into_iter().filter(|p| *p > 0).filter_map(|pid| app_of(pid, &path_of(pid)?)).collect()
 }
 
-fn path_of(pid: i32) -> Option<PathBuf> {
+pub(crate) fn path_of(pid: i32) -> Option<PathBuf> {
     let mut to = [0u8; 4096];
     // SAFETY: the size is that of the place.
     let long = unsafe { proc_pidpath(pid, to.as_mut_ptr().cast(), to.len() as u32) };

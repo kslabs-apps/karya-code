@@ -12,8 +12,8 @@ use crate::desktop::{App, Desktop, Element, Fault, Hit, Need, Role, UNREAD, Valu
 use crate::journal::Journal;
 use crate::picture::{Picture, Rect};
 use crate::policy::{Policy, Refusal, secret};
-use crate::rows::{Rows, words_of};
-use crate::text::{base64, shown};
+use crate::rows::{self, Rows, words_of};
+use crate::text::{LONGEST_LABEL, base64, shown};
 use crate::tools::{self, Act, Deed, Place};
 
 /// The versions of the protocol in which these few messages are the same; the newest first.
@@ -22,7 +22,6 @@ const LONGEST_LINE: u64 = 1 << 20;
 /// The most elements of a window, and what one answer holds of them: Karya Code cuts a result at 20,000 bytes.
 const MOST_ELEMENTS: usize = 3_000;
 const LONGEST_ANSWER: usize = 18_000;
-const LONGEST_LABEL: usize = 200;
 const LONGEST_VALUE: usize = 1_000;
 const MOST_WINDOWS: usize = 100;
 /// The longest side of a picture in pixels, and the largest file.
@@ -217,7 +216,7 @@ impl<D: Desktop> Server<D> {
         let mut until = seen.elements.len();
         let rows = Rows::of(&seen.elements);
         for (n, e) in seen.elements.iter().enumerate().skip(skip) {
-            let row = if e.role.passive() || e.role == Role::List { None } else { rows.place(n).map(|p| p.words) };
+            let row = if e.role.passive() || e.role == Role::List { None } else { rows.place(n).map(|p| told(&p)) };
             let line = line_of(seen.first + n as u64, e, row.as_deref());
             if out.len() + line.len() > LONGEST_ANSWER {
                 until = n;
@@ -235,7 +234,8 @@ impl<D: Desktop> Server<D> {
 
     /// Reads the window's elements and remembers them, without what is secret. Whether these are all.
     fn look(&mut self, window: u64) -> Result<bool, String> {
-        self.seen = None;
+        // Of another window than the one read last, nothing can be said about what is at a place.
+        (self.seen, self.pictured) = (None, None);
         let mut tree = self.desktop.tree(window, MOST_ELEMENTS).map_err(said)?;
         let whole = tree.whole && tree.elements.len() <= MOST_ELEMENTS;
         tree.elements.truncate(MOST_ELEMENTS);
@@ -371,7 +371,7 @@ impl<D: Desktop> Server<D> {
         let (element, pixel) = match &act.place {
             Place::Element(name) => (Some(self.element(window.id, name)?), None),
             Place::Pixel(x, y) => {
-                let seen = self.pictured.as_ref().filter(|p| p.window == window.id).ok_or("Look at this window with see_window first.")?;
+                let seen = self.pictured.as_ref().filter(|p| p.window == window.id && self.seen.as_ref().is_some_and(|s| s.window == window.id)).ok_or("Look at this window with see_window first.")?;
                 if seen.frame.place != window.place {
                     return Err(MOVED.into());
                 }
@@ -393,14 +393,17 @@ impl<D: Desktop> Server<D> {
             let at = s.elements.iter().position(|o| o.handle == e.handle)?;
             Some((s, Rows::of(&s.elements).place(at)?))
         });
-        let given = act.row.as_deref().filter(|r| !r.is_empty());
-        match (place, given) {
-            (Some((s, place)), Some(given)) if given == place.words || given == shown(&place.words, LONGEST_LABEL) => Ok(place.parts.iter().map(|p| (s.elements[*p].handle, words_of(&s.elements[*p]).to_owned())).collect()),
-            (_, None) if matches!(act.deed, Deed::Scroll(_)) => Ok(Vec::new()),
-            (Some((_, place)), _) => Err(format!("This one is where \"{}\". Give that as \"where\", so that the person sees which one it is.", shown(&place.words, LONGEST_LABEL))),
-            (None, Some(_)) => Err("There is nothing to say as \"where\" for this element. Leave it out.".into()),
-            (None, None) => Ok(Vec::new()),
+        let given = (act.which.as_deref().unwrap_or_default(), act.row.as_deref().unwrap_or_default());
+        if matches!(act.deed, Deed::Scroll(_)) && given == ("", "") {
+            return Ok(Vec::new());
         }
+        let Some((seen, place)) = place else {
+            return if given == ("", "") { Ok(Vec::new()) } else { Err("There is nothing to say as \"which\" or \"where\" for this element. Leave it out.".into()) };
+        };
+        if given.0 != place.which.as_deref().unwrap_or_default() || (given.1 != place.words && given.1 != shown(&place.words, usize::MAX)) {
+            return Err(format!("This one is{}. Give exactly that as \"which\" and \"where\", so that the person sees which one it is.", told(&place)));
+        }
+        Ok(place.parts.iter().map(|p| (seen.elements[*p].handle, words_of(&seen.elements[*p]).to_owned())).collect())
     }
 
     // ---- What is checked each time ----
@@ -409,6 +412,12 @@ impl<D: Desktop> Server<D> {
     /// the same words. Gives the window and the point as they are now.
     fn still(&mut self, window: &Window, target: &Target) -> Result<(Window, (f64, f64)), String> {
         let now = self.desktop.windows(&window.app).map_err(said)?.into_iter().find(|w| w.id == window.id).ok_or(CHANGED)?;
+        for (handle, words) in &target.row {
+            if words_of(&self.desktop.again(*handle).map_err(said)?) != words {
+                return Err(CHANGED.into());
+            }
+        }
+        // The element itself last, right before it is used.
         let point = match (&target.pixel, &target.element) {
             (Some(_), _) if now.place != window.place => return Err(MOVED.into()),
             (Some(point), _) => *point,
@@ -422,11 +431,6 @@ impl<D: Desktop> Server<D> {
             }
             (None, None) => return Err(CHANGED.into()),
         };
-        for (handle, words) in &target.row {
-            if words_of(&self.desktop.again(*handle).map_err(said)?) != words {
-                return Err(CHANGED.into());
-            }
-        }
         self.not_stopped()?;
         Ok((now, point))
     }
@@ -564,6 +568,12 @@ fn typeable(element: Option<&Element>, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Which of several it is, first the number, which is ours, and then the app's words. Never cut: they are few.
+fn told(place: &rows::Place) -> String {
+    let number = place.which.as_ref().map_or(String::new(), |w| format!(" which {w}"));
+    if place.words.is_empty() { number } else { format!("{number} where \"{}\"", shown(&place.words, usize::MAX)) }
+}
+
 fn line_of(number: u64, e: &Element, row: Option<&str>) -> String {
     let mut out = format!("{}e{number} {}", "  ".repeat(e.depth.min(12)), e.role.name());
     if !e.label.is_empty() {
@@ -575,7 +585,7 @@ fn line_of(number: u64, e: &Element, row: Option<&str>) -> String {
         Value::Secret => out += " (secret: never read, never typed into)",
     }
     if let Some(row) = row {
-        out += &format!(" where \"{}\"", shown(row, LONGEST_LABEL));
+        out += row;
     }
     out + if e.enabled { "\n" } else { " (off)\n" }
 }

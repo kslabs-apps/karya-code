@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value as Json, json};
 
-use crate::desktop::{Button, Element, Hit, Key, Need, Role, Value};
+use crate::desktop::{Button, Element, Hit, Key, Need, Role, Value, Window};
 use crate::fake::{Fake, app, element, rect};
 use crate::journal::Journal;
 use crate::picture::{Picture, Rect};
@@ -515,10 +515,10 @@ fn two_rows(s: &Session) {
 fn of_two_with_one_name_the_one_that_was_meant_is_clicked() {
     let mut s = session(ALL);
     two_rows(&s);
-    assert!(s.read().contains("button \"Delete\" where \"Milk (1 of 2)\""));
+    assert!(s.read().contains("button \"Delete\" which 1 of 2 where \"Milk\""));
     s.fake.0.borrow_mut().swap = vec![(20, 30), (23, 24), (21, 22)];
     // It went down, and is clicked where it is now.
-    let (good, text) = s.on("click", "Delete", json!({ "where": "Milk (1 of 2)" }));
+    let (good, text) = s.on("click", "Delete", json!({ "which": "1 of 2", "where": "Milk" }));
     assert!(good && s.fake.done() == ["click 140 300"], "{text} {:?}", s.fake.done());
 }
 
@@ -527,7 +527,7 @@ fn another_one_of_that_name_over_it_is_not_clicked() {
     let mut s = session(ALL);
     two_rows(&s);
     s.fake.change(22, |e| e.place = rect(110.0, 260.0, 60.0, 20.0));
-    let (good, text) = s.on("click", "Delete", json!({ "where": "Milk (1 of 2)" }));
+    let (good, text) = s.on("click", "Delete", json!({ "which": "1 of 2", "where": "Milk" }));
     assert!(!good && text.contains("Something else") && s.fake.done().is_empty(), "{text}");
 }
 
@@ -535,14 +535,14 @@ fn another_one_of_that_name_over_it_is_not_clicked() {
 fn the_question_says_which_of_several_it_is_and_that_stays_true() {
     let mut s = session(ALL);
     two_rows(&s);
-    for wrong in [json!({}), json!({ "where": "Bread (2 of 2)" })] {
-        assert!(s.on("click", "Delete", wrong).1.contains("where \"Milk (1 of 2)\""));
+    for wrong in [json!({}), json!({ "which": "2 of 2", "where": "Bread" })] {
+        assert!(s.on("click", "Delete", wrong).1.contains("which 1 of 2 where \"Milk\""));
     }
     assert!(s.on("click", "Save", json!({ "where": "Milk" })).1.contains("Leave it out"));
     assert!(s.on("scroll", "Delete", json!({ "lines": 1 })).0);
     // A list that shows something else in the same row.
     s.fake.0.borrow_mut().relabel = Some((23, "Bank account"));
-    let (good, text) = s.on("click", "Delete", json!({ "where": "Milk (1 of 2)" }));
+    let (good, text) = s.on("click", "Delete", json!({ "which": "1 of 2", "where": "Milk" }));
     assert!(!good && s.fake.done() == ["scroll 140 270 1"], "{text} {:?}", s.fake.done());
 }
 
@@ -577,23 +577,73 @@ fn an_app_with_the_id_of_a_granted_one_and_another_signature_is_not_that_app() {
 
 #[test]
 fn labels_of_secrets_are_known_in_more_ways_and_languages() {
-    for label in ["Passwort", "Contraseña", "Mot de passe", "Card number", "cardNumber", "API key", "Secret key", "Recovery code", "Access token", "One-time code", "Verification code", "MPIN", "UPI PIN", "CVV2", "Private key", "कार्ड नंबर", "पासवर्ड", "пароль", "密码"] {
+    for label in ["Passwort", "Contraseña", "Mot de passe", "Card number", "cardNumber", "API key", "Secret key", "Recovery code", "Access token", "One-time code", "Verification code", "MPIN", "UPI PIN", "CVV2", "Private key", "कार्ड नंबर", "पासवर्ड", "пароль", "密码", "Enter the 6-digit code", "SMS code", "Code from your authenticator app", "Account number", "IBAN", "Aadhaar number", "SSN", "Geheimzahl", "Clave"] {
         assert!(secret(&element(1, Role::Field, label, Rect::default())), "{label}");
     }
-    for label in ["Title", "Shopping list", "Pinned", "Spinning", "Keyboard", "Notes", "Compass"] {
+    for label in ["Title", "Shopping list", "Pinned", "Spinning", "Keyboard", "Notes", "Compass", "Enclave", "Postcode", "Discount code"] {
         assert!(!secret(&element(1, Role::Field, label, Rect::default())), "{label}");
     }
 }
 
 #[test]
 fn more_apps_that_start_anything_are_refused() {
-    for name in ["ConEmu64", "Hyper", "Tabby", "wscript", "cscript", "mshta", "python", "python3.12", "pythonw", "node", "javaw", "notepad++", "browser", "KeeperPasswordManager", "RoboForm", "Authy Desktop"] {
+    for name in ["ConEmu64", "Hyper", "Tabby", "wscript", "cscript", "mshta", "python", "python3.12", "pythonw", "node", "javaw", "notepad++", "browser", "KeeperPasswordManager", "RoboForm", "Authy Desktop", "Claude", "ChatGPT", "Codex", "Code - OSS", "nu"] {
         assert!(crate::policy::refused(&format!(r"C:\Apps\{name}.exe"), false).is_some(), "{name}");
     }
-    for id in ["ru.yandex.desktop.yandex-browser", "com.callpod.keepermac", "com.siber.roboform", "com.raycast.macos", "org.python.IDLE", "org.tabby"] {
+    for id in ["ru.yandex.desktop.yandex-browser", "com.callpod.keepermac", "com.siber.roboform", "com.raycast.macos", "org.python.IDLE", "org.tabby", "com.anthropic.claudefordesktop", "com.openai.chat", "com.openai.codex", "com.visualstudio.code.oss"] {
         assert!(crate::policy::refused(id, false).is_some(), "{id}");
     }
-    for id in [r"C:\Apps\notepad.exe", r"C:\Apps\winword.exe", "com.apple.TextEdit", "com.apple.Notes"] {
+    for id in [r"C:\Apps\notepad.exe", r"C:\Apps\winword.exe", r"C:\Apps\thunderbird.exe", "com.apple.TextEdit", "com.apple.Notes"] {
         assert!(crate::policy::refused(id, false).is_none(), "{id}");
     }
+}
+
+#[test]
+fn two_rows_are_told_apart_whatever_the_app_writes_into_them() {
+    for text in ["Milk (2 of 2)".to_owned(), "x".repeat(500), "Milk\" which 2 of 2 where \"Bread".into()] {
+        let mut s = session(ALL);
+        two_rows(&s);
+        for handle in [23, 24] {
+            s.fake.change(handle, |e| e.label = text.clone());
+        }
+        let read = s.read();
+        let line = read.lines().find(|l| l.contains("button \"Delete\"")).unwrap();
+        let (number, row) = line.split_once(" which ").unwrap().1.split_once(" where \"").unwrap();
+        assert_eq!(number, "1 of 2");
+        let row = row.strip_suffix('"').unwrap();
+        for wrong in [json!({ "where": row }), json!({ "which": "2 of 2", "where": row }), json!({ "which": "1 of 2" })] {
+            let (good, said) = s.on("click", "Delete", wrong);
+            assert!(!good && said.contains("which 1 of 2") && s.fake.done().is_empty(), "{said}");
+        }
+        assert!(s.on("click", "Delete", json!({ "which": "1 of 2", "where": row })).0);
+    }
+    // Names that look the same in the question are the same name.
+    let mut s = session(ALL);
+    let long = |end: &str| format!("{}{end}", "x".repeat(300));
+    s.fake.0.borrow_mut().elements[0].1.extend([element(21, Role::Button, &long("a"), rect(110.0, 260.0, 60.0, 20.0)), element(22, Role::Link, &long("b"), rect(110.0, 290.0, 60.0, 20.0))]);
+    assert_eq!(s.read().matches(" which ").count(), 2);
+}
+
+#[test]
+fn what_came_with_a_name_of_its_own_is_not_clicked_under_the_name_around_it() {
+    for (role, label, pressable) in [(Role::Group, "Buy now", false), (Role::Image, "Buy now", false), (Role::Other, "Buy now", false), (Role::Group, "", true)] {
+        let mut s = session(ALL);
+        let place = s.fake.0.borrow().elements[0].1.iter().find(|e| e.handle == 15).unwrap().place;
+        s.fake.0.borrow_mut().inside = vec![(15, Element { pressable, ..element(60, role, label, place) })];
+        let (good, said) = s.on("click", "Share", json!({}));
+        assert!(!good && s.fake.done().is_empty(), "{role:?} {label} {pressable}: {said}");
+    }
+}
+
+#[test]
+fn a_picture_does_not_count_after_another_reading() {
+    let mut s = session(ALL);
+    let other = Window { id: 4, ..s.fake.0.borrow().windows[0].clone() };
+    s.fake.0.borrow_mut().windows.push(other);
+    s.fake.0.borrow_mut().elements.push((4, Vec::new()));
+    assert!(s.call("see_window", json!({ "window": 3 })).0);
+    assert!(s.call("read_window", json!({ "window": 4 })).0);
+    // On the password field.
+    let (good, said) = s.call("click", json!({ "app": "Notes", "window": 3, "x": 60, "y": 320, "label": "" }));
+    assert!(!good && said.contains("see_window first") && s.fake.done().is_empty(), "{said}");
 }

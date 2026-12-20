@@ -164,6 +164,8 @@ struct Asker {
     ui: IUIAutomation,
     asked: IUIAutomationCacheRequest,
     all: IUIAutomationCondition,
+    /// Everything that is there, also what apps mark as not worth reading.
+    raw: IUIAutomationTreeWalker,
 }
 
 impl Asker {
@@ -183,7 +185,8 @@ impl Asker {
                 asked.AddProperty(property)?;
             }
             let all = ui.ControlViewCondition()?;
-            Ok(Asker { ui, asked, all })
+            let raw = ui.RawViewWalker()?;
+            Ok(Asker { ui, asked, all, raw })
         }
     }
 
@@ -222,9 +225,17 @@ impl Asker {
                 e.value = state.map_or(Value::None, |s| Value::Text(s.0.to_string()));
                 Ok((e, inside))
             }
+            // Where something is that is not read, nobody knows whether it is secret.
+            Role::Field | Role::Area | Role::Choice if inside.is_empty() && self.holds(it) => Ok((e, inside)),
             Role::Field | Role::Area | Role::Choice => with_value(e, inside, || Ok(self.value(it))),
             _ => Ok((e, inside)),
         }
+    }
+
+    /// Whether anything is in it. When it does not say, something may be.
+    fn holds(&self, it: &IUIAutomationElement) -> bool {
+        // SAFETY: a plain call. Nothing there is an answer without an error code.
+        !matches!(unsafe { self.raw.GetFirstChildElement(it) }, Err(e) if e.code().is_ok())
     }
 
     fn value(&self, it: &IUIAutomationElement) -> Option<String> {
@@ -398,8 +409,7 @@ impl Win {
         // SAFETY: plain calls.
         let same = |a: &IUIAutomationElement, b: &IUIAutomationElement| unsafe { self.asker.ui.CompareElements(a, b) }.is_ok_and(|s| s.as_bool());
         let known = |it: &IUIAutomationElement| self.elements.iter().position(|e| same(e, it)).map(|n| self.first + n as u64);
-        let walker = unsafe { self.asker.ui.ControlViewWalker() }.map_err(fault)?;
-        let parent = |it: &IUIAutomationElement| match unsafe { walker.GetParentElement(it) } {
+        let parent = |it: &IUIAutomationElement| match unsafe { self.asker.raw.GetParentElement(it) } {
             Ok(parent) => Ok(Some(parent)),
             // The desktop is in nothing, and says so in this way.
             Err(e) if e.code().is_ok() => Ok(None),

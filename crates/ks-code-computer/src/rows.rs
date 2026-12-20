@@ -4,12 +4,15 @@
 use std::collections::HashMap;
 
 use crate::desktop::{Element, Role, Value};
+use crate::text::{LONGEST_LABEL, shown};
 
 const MOST_WORDS: usize = 6;
 
-/// The words, and the elements that they are from.
+/// What the person is told. The number is never among the words: those are the app's, which can write anything.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Place {
+    /// "1 of 2", if several look the same in the question.
+    pub which: Option<String>,
     pub words: String,
     pub parts: Vec<usize>,
 }
@@ -20,7 +23,8 @@ pub struct Rows<'a> {
     parent: Vec<Option<usize>>,
     /// Where what is in an element ends.
     end: Vec<usize>,
-    alike: HashMap<(Role, &'a str), Vec<usize>>,
+    /// By what the question says of them, which is the label and not the kind. Words and frames are none of them.
+    alike: HashMap<(bool, String), Vec<usize>>,
 }
 
 /// What an element says for itself. Never what stands in a field.
@@ -30,6 +34,10 @@ pub fn words_of(e: &Element) -> &str {
         Value::Text(text) if e.role == Role::Text => text.trim(),
         _ => "",
     }
+}
+
+fn seen_as(e: &Element) -> (bool, String) {
+    (e.role.passive(), shown(&e.label, LONGEST_LABEL))
 }
 
 impl<'a> Rows<'a> {
@@ -42,7 +50,7 @@ impl<'a> Rows<'a> {
             }
             parent.push(open.last().copied());
             open.push(n);
-            alike.entry((e.role, e.label.as_str())).or_default().push(n);
+            alike.entry(seen_as(e)).or_default().push(n);
         }
         Rows { all, parent, end, alike }
     }
@@ -50,7 +58,7 @@ impl<'a> Rows<'a> {
     /// None where the label alone says which one it is.
     pub fn place(&self, n: usize) -> Option<Place> {
         let e = &self.all[n];
-        let twins = &self.alike[&(e.role, e.label.as_str())];
+        let twins = &self.alike[&seen_as(e)];
         let above = |from: usize| std::iter::successors(self.parent[from], |p| self.parent[*p]);
         // A row without a label is known by what is in it.
         let own = (e.role == Role::Row && e.label.trim().is_empty()).then_some(n);
@@ -66,8 +74,7 @@ impl<'a> Rows<'a> {
         };
         if twins.len() > 1 {
             let which = twins.iter().position(|t| *t == n).unwrap_or(0) + 1;
-            let space = if place.words.is_empty() { "" } else { " " };
-            place.words += &format!("{space}({which} of {})", twins.len());
+            place.which = Some(format!("{which} of {}", twins.len()));
         }
         Some(place)
     }
@@ -108,7 +115,7 @@ mod tests {
 
     fn places(of: &[Element]) -> Vec<Option<String>> {
         let rows = Rows::of(of);
-        (0..of.len()).map(|n| rows.place(n).map(|p| p.words)).collect()
+        (0..of.len()).map(|n| rows.place(n).map(|p| format!("{}: {}", p.which.unwrap_or_default(), p.words))).collect()
     }
 
     #[test]
@@ -116,23 +123,23 @@ mod tests {
         use Role::*;
         let of = all(&[(0, Window, "Notes"), (1, List, ""), (2, Row, ""), (3, Row, ""), (4, Text, "Milk"), (3, Row, ""), (4, Button, "Delete"), (2, Row, ""), (3, Text, "Bread"), (3, Button, "Delete"), (1, Button, "Save")]);
         let of = places(&of);
-        assert_eq!((of[6].as_deref(), of[9].as_deref(), of[10].as_deref(), of[0].as_deref()), (Some("Milk (1 of 2)"), Some("Bread (2 of 2)"), None, None));
-        assert_eq!((of[2].as_deref(), of[7].as_deref()), (Some("Milk (1 of 4)"), Some("Bread (4 of 4)")));
+        assert_eq!((of[6].as_deref(), of[9].as_deref(), of[10].as_deref(), of[0].as_deref()), (Some("1 of 2: Milk"), Some("2 of 2: Bread"), None, None));
+        assert_eq!((of[2].as_deref(), of[7].as_deref()), (Some("2 of 5: Milk"), Some("5 of 5: Bread")));
     }
 
     #[test]
     fn what_is_in_no_row_is_known_by_what_is_around_it_or_by_its_number() {
         use Role::*;
         let cards = all(&[(0, Window, "Shop"), (1, Group, ""), (2, Text, "Milk"), (2, Button, "Delete"), (1, Group, ""), (2, Text, "Bread"), (2, Button, "Delete")]);
-        assert_eq!((places(&cards)[3].as_deref(), places(&cards)[6].as_deref()), (Some("Milk (1 of 2)"), Some("Bread (2 of 2)")));
+        assert_eq!((places(&cards)[3].as_deref(), places(&cards)[6].as_deref()), (Some("1 of 2: Milk"), Some("2 of 2: Bread")));
         let bare = all(&[(0, Window, "Shop"), (1, Button, "Delete"), (1, Button, "Delete")]);
-        assert_eq!(places(&bare)[2].as_deref(), Some("(2 of 2)"));
+        assert_eq!(places(&bare)[2].as_deref(), Some("2 of 2: "));
     }
 
     #[test]
     fn the_words_of_a_row_are_never_those_in_a_field() {
         let mut of = all(&[(0, Role::Row, ""), (1, Role::Field, "Name"), (1, Role::Field, "Lock"), (1, Role::Text, ""), (1, Role::Button, "Delete")]);
         (of[1].value, of[2].value, of[3].value) = (Value::Text("typed".into()), Value::Secret, Value::Text("Milk".into()));
-        assert_eq!(places(&of)[4].as_deref(), Some("Name, Milk"));
+        assert_eq!(places(&of)[4].as_deref(), Some(": Name, Milk"));
     }
 }

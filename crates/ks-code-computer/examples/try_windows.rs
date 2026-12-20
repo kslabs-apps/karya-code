@@ -181,8 +181,12 @@ mod there {
             let line = text.lines().map(str::trim).find(|l| l.contains(&format!(" {role} \"{label}\"")));
             let Some((line, element)) = line.and_then(|l| Some((l, l.split(' ').next()?))) else { return (false, format!("no {role} {label} in: {text}")) };
             let mut input = json!({ "app": self.app, "window": self.window, "element": element, "label": label });
-            if let Some((_, after)) = line.split_once(" where \"") {
-                input["where"] = json!(after.rsplit_once('"').unwrap().0);
+            let after = line.split_once(&format!(" {role} \"{label}\"")).unwrap().1;
+            if let Some((_, number)) = after.split_once(" which ") {
+                input["which"] = json!(number.split(' ').take(3).collect::<Vec<_>>().join(" "));
+            }
+            if let Some((_, row)) = after.split_once(" where \"") {
+                input["where"] = json!(row.rsplit_once('"').unwrap().0);
             }
             input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             self.call(tool, input)
@@ -200,6 +204,18 @@ mod there {
         }
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount() -> u32;
+    }
+
+    /// How long nobody touched the keyboard or the mouse.
+    fn idle() -> Duration {
+        let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        let now = unsafe { GetTickCount() };
+        if unsafe { GetLastInputInfo(&mut last) }.as_bool() { Duration::from_millis(u64::from(now.wrapping_sub(last.dwTime))) } else { Duration::ZERO }
+    }
+
     /// As a person: without the mark that the program puts into its own keys.
     fn press(key: VIRTUAL_KEY) {
         let one = |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() } } };
@@ -215,6 +231,15 @@ mod there {
 
     pub fn drive(admin: bool) {
         let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let until = Instant::now() + Duration::from_secs(40);
+        while idle() < Duration::from_secs(20) {
+            if Instant::now() > until {
+                println!("FAIL somebody is using this computer, so nothing was done");
+                std::process::exit(3);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        println!("INFO nobody touched this computer for {:?}", idle());
         let me = std::env::current_exe().unwrap();
         let folder = me.parent().unwrap();
         let (program, other, log) = (folder.join("karya-computer.exe"), folder.join("other.exe"), folder.join("try.log"));

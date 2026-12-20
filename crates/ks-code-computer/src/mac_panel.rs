@@ -17,7 +17,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObject, NSOperationQueue, NSPoint, NSRect, NSSize, NSString};
 
-use crate::mac::{Held, Ref};
+use crate::mac::{Held, Ref, path_of};
 use crate::panel::{Language, MARK, Twice, covered, screen_of};
 use crate::picture::Rect;
 use crate::server::Stop;
@@ -229,7 +229,7 @@ fn uncovered(window: u32) -> bool {
     let (mut mine, mut above) = (None, Vec::new());
     for it in list.items(10_000) {
         let place = it.field("kCGWindowBounds").map_or(Rect::default(), |b| Rect { x: number(&b, "X"), y: number(&b, "Y"), width: number(&b, "Width"), height: number(&b, "Height") });
-        let cursor = number(&it, "kCGWindowLayer") == CURSOR && it.field("kCGWindowOwnerName").and_then(|n| n.text()).as_deref() == Some("Window Server");
+        let cursor = number(&it, "kCGWindowLayer") == CURSOR && system_draws(number(&it, "kCGWindowOwnerPID") as i32);
         if number(&it, "kCGWindowNumber") == f64::from(window) {
             mine = Some(place);
         } else if number(&it, "kCGWindowAlpha") > 0.0 && !cursor {
@@ -237,6 +237,11 @@ fn uncovered(window: u32) -> bool {
         }
     }
     mine.is_some_and(|mine| !covered(&mine, &above))
+}
+
+/// By its file, as any program can give itself a name.
+fn system_draws(pid: i32) -> bool {
+    path_of(pid).is_some_and(|p| p.starts_with("/System/Library/PrivateFrameworks/SkyLight.framework") && p.ends_with("WindowServer"))
 }
 
 /// What the rest of the program has of the window, on whatever thread.
@@ -305,6 +310,16 @@ pub fn run(stop: Stop, language: Language, work: impl FnOnce(Panel) + Send + 'st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_program_that_draws_the_screen_is_known_by_its_file() {
+        let found = std::process::Command::new("/usr/bin/pgrep").args(["-x", "WindowServer"]).output().unwrap();
+        // A computer without a screen has none.
+        if let Ok(pid) = String::from_utf8_lossy(&found.stdout).trim().parse() {
+            assert!(super::system_draws(pid));
+        }
+        assert!(!super::system_draws(std::process::id() as i32));
+    }
+
     #[test]
     fn a_window_that_is_not_there_is_not_seen() {
         assert!(!super::uncovered(u32::MAX));

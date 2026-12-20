@@ -18,6 +18,8 @@ pub struct Screen {
     pub focus: Option<Hit>,
     /// Came after the reading, each in the element of this number.
     pub inside: Vec<(u64, Element)>,
+    /// The window that was read last. Of another one only whose it is can be said.
+    pub read: u64,
     /// Who signed an app, by its name.
     pub signer: Option<(&'static str, &'static str)>,
     /// The keyboard goes there after so many pieces of typing.
@@ -122,6 +124,7 @@ impl Desktop for Fake {
     }
 
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree, Fault> {
+        self.0.borrow_mut().read = window;
         let screen = self.0.borrow();
         let (_, all) = screen.elements.iter().find(|(id, _)| *id == window).ok_or(Fault::Gone)?;
         Ok(Tree { elements: all.iter().take(most).cloned().collect(), whole: all.len() <= most })
@@ -137,6 +140,9 @@ impl Desktop for Fake {
             return Ok(over.clone());
         }
         let window = screen.windows.iter().find(|w| w.place.holds(x, y)).ok_or(Fault::Gone)?;
+        if screen.read != window.id {
+            return Ok(Hit { window: window.id, app: window.app.clone(), element: None, exact: false, secret: false });
+        }
         let old = screen.elements.iter().filter(|(id, _)| *id == window.id).flat_map(|(_, all)| all);
         let new = screen.inside.iter().map(|(_, e)| (usize::MAX, e));
         match old.map(|e| (e.depth, e)).chain(new).filter(|(_, e)| e.place.holds(x, y)).max_by_key(|(depth, _)| *depth).map(|(_, e)| e) {

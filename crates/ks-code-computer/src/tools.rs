@@ -28,7 +28,8 @@ pub fn offered(actions: bool) -> Value {
             "window": window,
             "element": { "type": "string", "description": "from read_window, such as e12" },
             "label": { "type": "string", "description": "the element's label, exactly as read; empty if it has none" },
-            "where": { "type": "string", "description": "what read_window says after the word where, exactly; leave it out if it says nothing" },
+            "which": { "type": "string", "maxLength": 20, "description": "what read_window says after the word which, such as 1 of 2; leave it out if it says nothing" },
+            "where": { "type": "string", "description": "the text that read_window has in quotes after the word where, exactly; leave it out if it says nothing" },
         });
         for (name, about) in more.as_object().into_iter().flatten() {
             all[name] = about.clone();
@@ -91,6 +92,7 @@ struct Given {
     app: String,
     window: u64,
     label: String,
+    which: Option<String>,
     #[serde(rename = "where")]
     row: Option<String>,
     element: Option<String>,
@@ -122,7 +124,8 @@ pub struct Act {
     pub app: String,
     pub window: u64,
     pub label: String,
-    /// Which of several with that label.
+    /// Which of several with that label, and what stands beside it.
+    pub which: Option<String>,
     pub row: Option<String>,
     pub place: Place,
     pub deed: Deed,
@@ -149,7 +152,7 @@ impl Act {
             (SCROLL, None, None, Some(lines)) if lines != 0 && lines.unsigned_abs() <= MOST_LINES as u32 => Deed::Scroll(lines),
             _ => return Err(wrong()),
         };
-        Ok(Act { app: g.app, window: g.window, label: g.label, row: g.row, place, deed })
+        Ok(Act { app: g.app, window: g.window, label: g.label, which: g.which, row: g.row, place, deed })
     }
 }
 

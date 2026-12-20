@@ -1,5 +1,8 @@
 //! Text on its way to a model or a log.
 
+/// Of a label or a title, in signs.
+pub const LONGEST_LABEL: usize = 200;
+
 /// A text of the screen on one line and in quotation marks, so that it cannot pass for another line of the answer.
 /// Signs that cannot be seen or that turn the order around are written out, as Karya Code does in its questions.
 pub fn shown(text: &str, most: usize) -> String {

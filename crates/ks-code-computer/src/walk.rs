@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use crate::desktop::{Element, Fault, UNREAD, Value};
 use crate::policy;
+use crate::rows::words_of;
 
 const DEEPEST: usize = 60;
 
@@ -56,13 +57,18 @@ pub struct Found {
 /// From what is really there outwards to the first one that was read. Each on the way is looked at as it is now: a
 /// field that came after the reading may be a secure one.
 pub fn around<N>(raw: N, known: impl Fn(&N) -> Option<u64>, now: impl Fn(&N, u64) -> Result<Element, Fault>, parent: impl Fn(&N) -> Result<Option<N>, Fault>) -> Result<Found, Fault> {
-    let (mut at, mut found, mut first, mut secret) = (raw, None, None, false);
+    let (mut at, mut found, mut first, mut secret) = (raw, None::<(Element, bool)>, None, false);
     for step in 0..=DEEPEST {
         let number = known(&at);
         let e = now(&at, number.unwrap_or(UNREAD))?;
         secret |= policy::secret(&e);
-        // One that does something itself, and was never shown to anybody, is not its parent.
-        if found.is_none() && (number.is_some() || !e.role.passive()) {
+        // One that does something itself, or says something else, and was never shown to anybody, is not its parent.
+        // The words of a button, as an element of their own, are that button.
+        let only_words = |f: &Element| f.handle == UNREAD && f.role.passive() && !f.pressable && words_of(f) == words_of(&e);
+        if found.as_ref().is_some_and(|(f, _)| number.is_some() && only_words(f)) {
+            found = None;
+        }
+        if found.is_none() && (number.is_some() || !e.role.passive() || e.pressable || !words_of(&e).is_empty()) {
             found = Some((e.clone(), step == 0 && number.is_some()));
         }
         first.get_or_insert(e);
@@ -134,6 +140,13 @@ mod tests {
         assert_eq!(found(Role::Button, Value::None), (UNREAD, Role::Button, false, false));
         assert_eq!(found(Role::Field, Value::Secret), (UNREAD, Role::Field, false, true));
         assert!(found(Role::Text, Value::Secret).3);
+        // 0 is a button that was read, 1 what came into it.
+        let inside = |role, label: &str, pressable| {
+            let now = |n: &u64, handle| Ok(Element { handle, pressable, ..fake::element(*n, if *n == 0 { Role::Button } else { role }, if *n == 0 { "Save" } else { label }, Rect::default()) });
+            around(1u64, |n| (*n == 0).then_some(7), now, |n| Ok(n.checked_sub(1))).map(|f| (f.element.handle, f.exact)).unwrap()
+        };
+        assert_eq!((inside(Role::Text, "Save", false), inside(Role::Image, "", false)), ((7, false), (7, false)));
+        assert_eq!((inside(Role::Text, "Buy now", false), inside(Role::Group, "Save", true)), ((UNREAD, false), (UNREAD, false)));
         let now = |n: &u64, handle: u64| Ok(fake::element(handle.min(*n), Role::Group, "", Rect::default()));
         assert!(around(0u64, |_| Some(7), now, |_| Ok(None)).unwrap().exact);
         assert!(around(0u64, |_| None, now, |n| Ok(Some(*n))).is_err(), "one that is in itself");

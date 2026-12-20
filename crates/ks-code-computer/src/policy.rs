@@ -45,14 +45,14 @@ const NEVER: &[(&str, &[&str])] = &[
     ("a terminal or another app that runs commands", &[
         "com.apple.terminal", "com.googlecode.iterm2*", "com.mitchellh.ghostty*", "net.kovidgoyal.kitty*", "org.alacritty*", "io.alacritty*", "com.github.wez.wezterm*", "dev.warp.*", "co.zeit.hyper*",
         "com.apple.scripteditor*", "com.apple.automator*", "com.apple.shortcuts*",
-        "com.microsoft.vscode*", "com.vscodium*", "com.todesktop.*", "dev.zed.*", "com.jetbrains.*", "com.google.android.studio*", "com.apple.dt.xcode*", "com.sublimetext.*",
+        "com.microsoft.vscode*", "com.vscodium*", "com.todesktop.*", "dev.zed.*", "com.jetbrains.*", "com.google.android.studio*", "com.apple.dt.xcode*", "com.sublimetext.*", "com.visualstudio.code*", "com.anthropic.*", "com.openai.*",
         "org.tabby*", "com.eugeny.*", "com.panic.prompt*", "com.panic.nova*", "com.termius*", "com.barebones.*", "org.vim.*", "org.gnu.emacs*", "org.eclipse.*", "com.coteditor.*", "org.python.*", "com.apple.python*", "com.google.antigravity*",
         "com.runningwithcrayons.*", "com.raycast.*",
         "conemu*", "cmder*", "hyper", "tabby*", "termius*", "terminus*", "fluentterminal*", "mobaxterm*", "securecrt*", "kitty*", "rio", "contour",
         "wscript", "cscript", "mshta", "python*", "pythonw*", "py", "pyw", "node", "deno", "bun", "ruby*", "perl*", "php*", "java", "javaw", "dotnet", "autohotkey*", "autoit*",
         "notepad++*", "vim", "gvim*", "nvim*", "neovide*", "emacs*", "runemacs", "eclipse*", "netbeans*", "codium", "vscodium*", "kiro", "trae", "antigravity*", "positron", "rstudio*", "spyder*", "jupyter*", "fleet*", "atom", "lapce*",
         "flow.launcher*", "wox", "listary*", "powertoys*", "totalcmd*", "doublecmd*", "far", "onecommander*", "xyplorer*", "dopus*",
-        "cmd", "powershell*", "pwsh*", "windowsterminal*", "wt", "openconsole", "conhost", "mintty*", "git-bash*", "alacritty*", "wezterm*", "warp", "wsl*", "bash", "putty*",
+        "claude*", "chatgpt*", "codex*", "code - oss*", "nu", "cmd", "powershell*", "pwsh*", "windowsterminal*", "wt", "openconsole", "conhost", "mintty*", "git-bash*", "alacritty*", "wezterm*", "warp", "wsl*", "bash", "putty*",
         "code", "code - insiders", "cursor", "windsurf", "zed", "idea64", "pycharm64", "webstorm64", "rider64", "clion64", "rustrover64", "goland64", "phpstorm64", "studio64", "devenv", "sublime_text",
     ]),
     ("a part of the system or its settings", &[
@@ -162,6 +162,7 @@ static SECRETS: LazyLock<Vec<String>> = LazyLock::new(|| {
         "security code", "card number", "credit card", "debit card", "kartennummer", "sicherheitscode", "numéro de carte", "número de tarjeta", "कार्ड नंबर", "कार्ड संख्या", "card verification",
         "api key", "api token", "secret key", "app secret", "private key", "encryption key", "license key", "recovery code", "recovery key", "recovery phrase", "backup code", "seed phrase", "mnemonic",
         "access token", "auth token", "bearer token", "refresh token", "client secret", "one-time code", "one-time pass", "verification code", "authentication code", "confirmation code", "login code", "sign-in code", "2fa code", "bestätigungscode",
+        "digit code", "sms code", "authenticator", "account number", "kontonummer", "aadhaar", "aadhar", "आधार", "खाता संख्या", "social security", "geheimzahl",
         "código de verificación", "code de vérification", "ओटीपी", "सत्यापन कोड", "एटीएम पिन", "यूपीआई पिन",
     ];
     words.map(compact).into()
@@ -181,6 +182,6 @@ pub fn secret(element: &Element) -> bool {
         return false;
     }
     let (label, whole) = (element.label.to_lowercase(), compact(&element.label));
-    let word = |w: &str| ["pin", "mpin", "tpin", "upin", "otp", "totp", "cvv", "cvc", "csc", "pwd", "passwd", "token", "mfa", "secret", "पिन"].contains(&w.trim_end_matches(|c: char| c.is_ascii_digit()));
+    let word = |w: &str| ["pin", "mpin", "tpin", "upin", "otp", "totp", "cvv", "cvc", "csc", "pwd", "passwd", "token", "mfa", "secret", "iban", "ssn", "clave", "पिन"].contains(&w.trim_end_matches(|c: char| c.is_ascii_digit()));
     SECRETS.iter().any(|w| whole.contains(w)) || label.split(|c: char| !c.is_alphanumeric()).any(word)
 }
