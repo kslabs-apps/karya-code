@@ -11,7 +11,7 @@ tags: [extension, browser, chrome, mcp, native-messaging, security]
 
 `karya-browser` lets a model see and use a web page in the person's own Chrome: look at a page that is being built, read a document behind a sign-in, fill in a form. The person gives it tabs one by one; money, passwords and signing in stay with them.
 
-It is an [extension](logs.md) like the log helper: a program of its own that is installed and uninstalled in Settings. **While it is off the app starts, loads and reads nothing of it,** spends no token on it, and has no listener open. The app's only part is a row in Settings and one entry in `mcp.toml`.
+It is an [extension](logs.md) like the log helper: a program of its own that is installed and uninstalled in Settings. **While it is off the app starts, loads and reads nothing of it,** spends no token on it, and has no listener open. The app's part is a row in Settings, one entry in `mcp.toml`, and a word to the helper after each yes of the person: see [The person's yes](#the-persons-yes).
 
 ## The parts
 
@@ -26,15 +26,35 @@ model ── Karya Code ── karya-browser --mcp ══ socket or pipe ══ 
 | Host | `crates/ks-code-browser`, started by Chrome with the extension's origin | passes calls on; speaks Native Messaging: four bytes of length in the computer's byte order, then JSON |
 | MCP side | the same program with `--mcp`, started like any [shared server](servers.md) | offers the tools over its input and output, line by line |
 
-There is **no listener in the app**. The two ends that run anyway meet directly: the host listens, because it lives as long as the person has given a tab, and the MCP side calls, because it lives for one answer. So Karya Code does not have to run for Chrome, nor Chrome for Karya Code. With nobody listening every tool answers that the person has not given a tab, and how they do it.
+There is **no listener in the app**. The two ends that run anyway meet directly: the host listens, because it lives as long as the person has given a tab, and the MCP side calls, because it lives for one answer. So Chrome needs no Karya Code to start the host, but nothing is done without its window. With nobody listening every tool answers that the person has not given a tab, and how they do it.
 
 **Finding each other.** The host makes the folder `browser` in the app's data folder, for this user only. In it are `lock`, held while a host runs; `host.json`, with the place and the key; and on macOS the socket `host.sock` (`0600` in a `0700` folder). On Windows the place is a named pipe with a random name, closed to other computers, with rights for its owner alone. A folder on macOS that others can open, or that is another user's, is refused and not put right.
 
-**The one-time key.** A caller connects for **one call**: one line with the key and the call, one line back. The host compares the 32 random bytes in steady time, writes a new key to the file before it does anything, and then looks at the call. A wrong key spends nothing. Who comes second reads the file again, up to 40 times, which is enough for many at once. A call is never sent again once its key was taken, so nothing is done twice. On macOS each side also checks that the other process is the same user's; on Windows only the owner can open the pipe, and its name cannot be guessed.
+**The one-time key.** A caller connects for **one thing**: one line with the key, the answer of a model that it is for, and the call or the approval of one, and one line back. The host compares the 32 random bytes in steady time, writes a new key to the file before it does anything, and then looks at the call. A wrong key spends nothing. Who comes second reads the file again, up to 40 times, which is enough for many at once. A call is never sent again once its key was taken, so nothing is done twice. On macOS each side also checks that the other process is the same user's; on Windows only the owner can open the pipe, and its name cannot be guessed.
 
 A socket path above macOS's 103 bytes is refused, never moved to a shared folder. One host at a time: an extension in a second profile of Chrome is told `busy`. What a killed host left is replaced by the next one, which can be sure by the lock. When a caller leaves, its call is taken back: the extension looks just before it acts whether the call still holds, and the page itself refuses an act that reaches it more than 2 seconds later, as when a script of its own held it up.
 
-**What this is worth:** other users, web pages and other extensions cannot get in. The key does **not** tell Karya Code from any other program of the same user: whoever can read the file, or starts `karya-browser --mcp` itself, gets the tools without a question, for as long as the person has given a tab. What is done against a command of the model that tries this, and what is not, stands under [A command of the model](#a-command-of-the-model).
+**What this is worth:** other users, web pages and other extensions cannot get in. The key does **not** tell Karya Code from any other program of the same user, who can all read the file. That is what the next part is for.
+
+### The person's yes
+
+Since 2026-12-20 the host does **only what was approved in the window of Karya Code**, reading and listing the tabs included. Whoever starts `karya-browser --mcp` or speaks to the socket without that gets one plain sentence (`not_approved`), and nothing reaches the extension.
+
+1. The person says yes to the question in the window. The app connects to the host with an **approval**: the answer (the random number of the turn in the ledger) and the whole call.
+2. The host takes it only from the installed app, as below, and says so. Only then does the app pass the yes on to the provider's program, which makes the call through `karya-browser --mcp --answer <number>`.
+3. The host compares the call itself with the approved one, every field of it, and not a hash, so nothing can be hidden behind one. An approval is used up by the first call that fits.
+
+It holds for **10 seconds** from the moment the host has it, and only as long as the app's line is open: an app that is ended or killed takes it along. At most 16 wait at once. The app connects only then, on a thread of its own; at its start, and without the helper, it does nothing for this. "Bypass" and "Allow file changes" can never approve (`Turn::allow_beforehand`), and a yes that a provider's program remembers by itself is no approval either: that call is refused.
+
+**The `karya` command cannot approve.** It has no part that could: only the window hands one to the turn (`Providers::with_approver`). There the question is answered with no, and a text that says to use the window.
+
+**Who is the installed app:**
+
+| | Looked at | Counts |
+|---|---|---|
+| macOS | the audit token of the socket's other end, which belongs to that one process and is not given again; with it the system checks the signature of the running program (`link/mac_peer.rs`) | the name `com.ks.code` **and** the certificate that the host itself is signed with. A host without a certificate believes nobody |
+| Windows | the process at the pipe's other end. It is held open while it is looked at, and has to be older than the connection, so one that was given the same number later does not pass (`link/windows.rs`) | the whole path is `%LOCALAPPDATA%\Karya Code\ks-code.exe`. Our programs are not signed there |
+| DEV | the same, with the DEV names | signed with a certificate: as above. **Signed ad hoc: only the name `com.ks.code.dev`, which anybody can give their program.** So there the approval holds for one call but does not prove who gave it. This form is compiled only with the feature `dev`, never into a production program |
 
 **A localhost port was not chosen:** every web page can knock on it. Nor was Chrome's debugging port, which gives everything, cookies included, to whoever connects.
 
@@ -66,7 +86,7 @@ The page compares the same once more right before the click, in one step with it
 
 1. **Nothing at the installation.** No `host_permissions`, no content script, no `<all_urls>`. Chrome tells of two things: talking to the program, and seeing and managing tab groups. The sites stand in `optional_host_permissions`: that only lets the extension ask later, for one site.
 2. **Given one by one.** A click on the extension's icon gives this tab; for a new site Chrome itself asks. Given is a tab **on a site**: one that goes to another site is not there for the model at once, also behind a redirect. When it is back at its site within 15 minutes it is given again, so that the person can sign in elsewhere; after that it is taken back. `http` only for `localhost` and `127.0.0.1`.
-3. **Every call asks,** in every way of working, also with Bypass, and reading too. That is the [rule of the shared servers](servers.md#the-rules). It holds for calls that come through Karya Code. One way around it is a command that uses the program directly: see [below](#a-command-of-the-model).
+3. **Every call asks,** in every way of working, also with Bypass, and reading too. That is the [rule of the shared servers](servers.md#the-rules). The program keeps it too: it does nothing that was not [approved in the window](#the-persons-yes).
 4. **For the person alone:** banks, payment, sign-in and password sites, by a list and by the parts of a name (`.bank.in`, `netbanking…`, `login.`); pages whose address or fields say so; every field for passwords, PINs, one-time codes, cards, accounts and keys; buttons that pay or buy; and typing a number that could be a card's. An address is read as a server reads it, so `/%6cogin` and `/a/../login` are `/login`. The lists can never be whole, so the fields count as well, and there are sites, languages and spellings that they miss. It refuses too much rather than too little (`riverbank.example`, a postal "PIN code").
 5. **What a field contains is not read,** of any field, editor or list of choices: `read` says "filled", "empty" or "for the person", and no name is made of it. The script in the page does not even hand it to the extension's worker. What a page itself writes elsewhere of it, such as a preview, is text like any other.
 6. **All of the page is looked through for fields,** also behind the text that is given, in closed parts, under transparent or cut-off layers, in editors, and in every visible frame that the extension may see: those of the same site, those without an address (`srcdoc`), and those of sites that the person once allowed. A page with more than 200,000 parts, or more than 500 in each other, is refused as a whole. Of frames of other sites only the address is known.
@@ -94,22 +114,28 @@ The page is looked at with each `read`, not all the time. So the bar keeps its w
 
 ### A command of the model
 
-`karya-browser --mcp` serves whoever starts it, and the key lies in a file that every program of the person can read. So a command in a shell could use the browser without the question that each call has. Since 2026-12-20 a command, or a change of a file, that names `karya-browser`, `karya-computer`, `Karya Computer` or the app's data folder (`com.ks.code…`) is asked about like a tool of a server: each time, also with "Bypass" and "Allow file changes". This is decided at one place, where the questions of all providers arrive (`Ask::guarded`, called by `Turn::add`): Claude Code, Codex, Gemini and models by API. Quotes, `\`, `^` and line breaks within the name do not hide it, nor do capital letters. It also asks when somebody works on these helpers themselves.
+A command in a shell that starts `karya-browser --mcp`, or a script that reads the key, gets nothing since [each call needs the person's yes](#the-persons-yes). Beside that stands an older and weaker guard, which also serves the computer helper. A command, or a change of a file, that names `karya-browser`, `karya-computer`, `Karya Computer` or the app's data folder (`com.ks.code…`) is asked about like a tool of a server: each time, also with "Bypass" and "Allow file changes". This is decided at one place, where the questions of all providers arrive (`Ask::guarded`, called by `Turn::add`): Claude Code, Codex, Gemini and models by API. Quotes, `\`, `^` and line breaks within the name do not hide it, nor do capital letters. It also asks when somebody works on these helpers themselves.
 
-**This goes by the name and stops no one who wants to get around it.** It does not find
+**The guard goes by the name and stops no one who wants to get around it.** It does not find
 
 - a name that is put together as the command runs: variables, `karya-b*`, `base64`, `find … -exec`, a script in any language that builds it;
 - a copy or link under another name that such a command made before, or a program that the model wrote and that talks to the socket itself;
 - a script of the project or one written in an earlier turn or by a helper in its own copy, when the command names only the script;
 - files written after the person chose **Allow all file changes in this answer**: those changes are not shown to the app any more, so neither is a script that names a helper;
-- `karya`, the command, started in a made-up terminal: whoever runs that can also answer its question;
 - what a provider's program runs without asking at all, because it takes it for reading only. Codex runs commands in its own read-only box; whether that box keeps them from the socket or pipe was not tried.
 
-What still holds then: only tabs that the person gave at that time, and all that this page says of sites, fields and buttons, since the extension checks that for every caller. And every act shows on the page.
+None of these gets an approval by that. What still holds even with one: only tabs that the person gave at that time, and all that this page says of sites, fields and buttons, since the extension checks that for every call. And every act shows on the page.
 
 ### What stays open to attack
 
-- A command of the model, as just described.
+- **The yes itself** is only as good as the app. These can get calls approved without the person, each running as this user:
+  - code that gets into the running app. The app is signed with the hardened runtime, and so is not open to a debugger or a foreign library; a flaw in it would be another way;
+  - the app's or the helper's files replaced. On macOS the app's signature fails then, but a person's program can also replace the helper, which then asks nobody. On Windows the installed `ks-code.exe` can be written by every program of the user, and its path is all that is checked;
+  - a program that may operate other windows (Accessibility on macOS, any program on Windows) and clicks **Allow**. The computer helper is one such program;
+  - whoever has the private half of the certificate. It is our own, vouched for by nobody, so the check proves "signed by the same key as the helper" and no more.
+- A command that the model runs at the moment of a yes can read the number of the answer from the list of processes and make the approved call first. It gets that one call, once, with its answer; the model's own is refused then.
+- Between a yes and **Stop** in the app, an approval that no call has used yet holds until its 10 seconds are over.
+- What is named above as not found still runs as a command; only the browser is closed to it. The computer helper has no such approval yet.
 - A page can write a false name on a button, or act on a harmless click in a harmful way. A button outside of a form tells nobody what it does.
 - What the model reads goes to its provider, as the app's notice says. A page that was read can lead it to ask for an `open` whose address carries what was read; the whole address is in the question.
 - A site that signs the person in, asks for a code or takes money by other words than ours, or with a picture puzzle of its own, is not recognised. The same holds for a button that pays and is called "Next".
@@ -201,7 +227,7 @@ The folder has to stay where it is: Chrome reads it from there. Chrome may remin
 
 A DEV program holds `com.ks.code.dev`, which `scripts/check-production.mjs` looks for in a production one.
 
-**From Garuda Downloader** come the fixed ID, the origin check before the first byte, the manifests and the `reg.exe` way. Different here: no site at the installation, no cookies or downloads, a connection that stays open, no fallback folder in `/tmp`, and no Tokio or `windows-sys`: the pipe is six calls and one structure declared by hand (`link/windows.rs`, 187 lines with its remarks).
+**From Garuda Downloader** come the fixed ID, the origin check before the first byte, the manifests and the `reg.exe` way. Different here: no site at the installation, no cookies or downloads, a connection that stays open, no fallback folder in `/tmp`, and no Tokio or `windows-sys`: the pipe and the look at who called are ten calls and one structure declared by hand (`link/windows.rs`).
 
 ## Dependencies
 
@@ -209,7 +235,7 @@ A DEV program holds `com.ks.code.dev`, which `scripts/check-production.mjs` look
 
 | Package | Version | Licence | In the lock file | Size | For | Without it |
 |---|---|---|---|---|---|---|
-| `windows-sys` | 0.61.2 | MIT or Apache-2.0 | yes, through others | 2.5 MB | named pipe and the user check on Windows | done: six functions declared by hand, as for the Credential Manager |
+| `windows-sys` | 0.61.2 | MIT or Apache-2.0 | yes, through others | 2.5 MB | named pipe and the user check on Windows | done: by hand, as for the Credential Manager |
 | `interprocess` | 2.4.11 | 0BSD or Apache-2.0 | no | 157 KB | one interface for socket and pipe | `std` on macOS, the above on Windows |
 | `getrandom` | 0.4.4 | MIT or Apache-2.0 | yes, through others | 51 KB | the one-time key | done: `/dev/urandom`; `ProcessPrng` by hand |
 | `rmcp` | 3.16.0 | Apache-2.0 | no | 849 KB, and Tokio | the MCP side | done: four methods over lines of JSON |
@@ -221,15 +247,16 @@ A DEV program holds `com.ks.code.dev`, which `scripts/check-production.mjs` look
 
 ## Tests
 
-- **The program** (`cargo test -p ks-code-browser`): framing, broken input, messages, rules, the protocol. `tests/whole.rs` starts the real program twice and plays Chrome on one side and Karya Code on the other: a read there and back, rights of the files, used, wrong and missing keys, twelve callers at once, a caller that leaves, two hosts, a killed host, a folder that is open to others.
+- **The program** (`cargo test -p ks-code-browser`): framing, broken input, messages, rules, the protocol. `tests/whole.rs` starts the real program twice and plays Chrome on one side and Karya Code on the other: a read there and back, rights of the files, used, wrong and missing keys, twelve callers at once, a caller that leaves, two hosts, a killed host, a folder that is open to others. `examples/app.rs` stands for the window; on macOS it is signed ad hoc, so most of this runs only with `--features dev`. **The yes:** calls without one, with a wrong or no answer, for another call or other arguments, a second time, after its time, after the app was killed, and approvals from other programs, from one called `karya` and from one whose name only begins like the app's. The production program also refuses one that is signed ad hoc with the app's own name.
 - **The extension** (`npm test`): the rules, the manifest, the worker against a stand-in for Chrome, and the scripts for the page against plain objects that stand for a page. When the program is built, also the worker and the real program together.
-- **In a real browser** (`extensions/chrome/test/browser.test.mjs`): the packed extension, the real program and a page of Node's own web server, in a Chrome without a window, with a home folder and profile of its own that are removed afterwards. It runs only when `KARYA_TEST_CHROME` names a Chrome for Testing, and refuses one in `/Applications`; `KARYA_TEST_SLOW=1` adds the 40 seconds for the worker's life. Never the person's own Chrome.
+- **In a real browser** (`extensions/chrome/test/browser.test.mjs`): the packed extension, the real program and a page of Node's own web server, in a Chrome without a window, with a home folder and profile of its own that are removed afterwards. It uses the DEV program (`cargo build -p ks-code-browser --bins --examples --features dev`), and runs only when `KARYA_TEST_CHROME` names a Chrome for Testing, and refuses one in `/Applications`; `KARYA_TEST_SLOW=1` adds the 40 seconds for the worker's life. Never the person's own Chrome.
 - **After the review of 2026-12-20:** each finding has a test that failed before: names without what was typed, nested parts, a link that changes when the bar comes, fields behind long texts and in frames, fields of a form that hide the form's own properties, unseen text, rows that are used again, a caller that leaves while the page hangs, and (`src/shell_test.rs`, `turn.rs`) commands that name a helper. The reviewer's own pages were run again too. On macOS only.
 - **On Windows:** the crate's tests, built on the Mac for `x86_64-pc-windows-gnu` and run on a real Windows 11. `KARYA_TEST_PROGRAM` names the program there. The browser test runs there too, from the Mac over ssh, with the DEV program and extension: `KARYA_TEST_PLACE` names a module that says how (`browser.mjs`). The host's entry is in the registry only while the browser runs. Chrome for Testing writes a key of its own, `HKCU\Software\Google\Chrome for Testing`, which is removed afterwards; the registry is compared with a copy from before.
 - **Proven so, 2026-12-20,** with Chrome for Testing 159.0.8154.112 on macOS and on Windows 11 (there the DEV variant): the icon, the group and the bar; the bar on the next page, over a dialog, under a strict content policy and after the page removed it; that a click made by the page does not press Stop and a real one does; the hand-over, also for a password in a closed part and a transparent field for a code; a tab that goes to another site and comes back; that no secret of the page is in an answer; that the worker stays for 40 idle seconds; clicks, filling of each kind of field, sending a form, opening, and each refusal.
+- **The yes, not proven:** the whole way with the real certificate, since this Mac has none: the first DEV build of the release workflow has to show it. Tried here were its parts: how the certificate is read from a running program, and the system's check of exactly this requirement, against a program of another maker, with its certificate and with a wrong one. On Windows the check is compiled and looked through by Clippy, but **was never run**.
 - **Not proven:** Chrome's own question for a site. No debugging command answers it, so the test gives the leave beforehand on the test browser's own `chrome://extensions`, with the manifest as it is. That needs a person once, as do the look of the bar and of the group in a window; real reCAPTCHA and payment frames; pages built with React and the like. The 15 minutes were tested with a clock that the test moves, not in real time.
 - **Chrome for Testing is not signed by Google,** neither for macOS (only the mark that the linker puts on each arm64 program, so `codesign --verify` and `spctl` refuse the app) nor for Windows (`Get-AuthenticodeSignature`: `NotSigned`). Nothing was lost while unpacking: all 348 files have the archive's checksums, and the archive holds no signature. The size and the MD5 that Google's server names are the only proof.
-- **In the app** (`bypass_asks_before_each_tool_of_the_browser_helper` in `src/shell_test.rs`, not on Windows): the window with Bypass, this program from `mcp.toml`, and a test model by API that calls each tool. Each one asks, with all that is sent; by these calls nothing reaches the extension before a yes, nor after a no; and there is no tool that the test does not know. Not tested so: the providers' own programs, which have tests of their own for shared servers. Open: after Uninstall no file is left.
+- **In the app** (`bypass_asks_before_each_tool_of_the_browser_helper` in `src/shell_test.rs`, not on Windows): the window with Bypass, this program from `mcp.toml`, and a test model by API that calls each tool. Each one asks, with all that is sent; nothing reaches the extension before a yes, nor after a no; and there is no tool that the test does not know. The test runs as a copy of itself that is signed ad hoc with the app's name: built with `--features ks-code/dev` the calls are done after the yes, and as production each is refused even then. Not tested so: the providers' own programs, which have tests of their own for shared servers. Open: after Uninstall no file is left.
 
 ## Milestones
 
@@ -244,7 +271,7 @@ No milestone needs a new dependency.
 
 ## Built so far
 
-- **Program:** `frame.rs`, `message.rs`, `policy.rs`, `link.rs` (socket, pipe, key), `host.rs`, `mcp.rs`, `main.rs`. It is not in `default-members`, so a plain build does not make it.
+- **Program:** `frame.rs`, `message.rs`, `policy.rs`, `link.rs` (socket, pipe, key, who the app is), `approvals.rs`, `host.rs`, `mcp.rs`, `main.rs`. It is not in `default-members`, so a plain build does not make it.
 - **Extension:** `session.js` (what was given, the group, the connection), `page.js` (what runs in the page), `reading.js` (hand-over, the text for the model, and what is not clicked or filled), `policy.js` with `rules.js`, texts in English and Hindi. Permissions: `activeTab`, `nativeMessaging`, `scripting`, `tabGroups`.
 - **Packing:** `scripts/pack-extension.mjs`.
 
