@@ -86,7 +86,7 @@ pub(crate) fn place(name: &str) -> Place {
     std::fs::create_dir_all(&chrome).unwrap();
     // A program of the tests "runs" when it says so.
     let look = |kind: Kind, folder: &Path| if std::fs::read(kind.program(folder)).unwrap() == b"runs" { Ok(()) } else { Err(Trouble::DoesNotRun) };
-    Place { data, chrome: Chrome::Folder(chrome), look }
+    Place { data, chrome: Chrome::Folder(chrome), look, free: |_| None }
 }
 
 fn away(place: &Place) {
@@ -168,19 +168,19 @@ fn installing_turning_on_and_off_and_uninstalling_leaves_the_persons_file_as_it_
 
     let seen = |kind| place.state(kind).server.unwrap();
     // karya-computer: first an app, and nothing changes while it is on.
-    assert_eq!(place.switch(Kind::Computer, &seen(Kind::Computer)), Err(Trouble::NoApp));
+    assert_eq!(place.switch(Kind::Computer, &seen(Kind::Computer), "hi"), Err(Trouble::NoApp));
     place.choose(&seen(Kind::Computer), &with_app(&seen(Kind::Computer).args, "com.example.notes")).unwrap();
     place.choose(&seen(Kind::Computer), &with_actions(&seen(Kind::Computer).args, true)).unwrap();
-    place.switch(Kind::Computer, &seen(Kind::Computer)).unwrap();
+    place.switch(Kind::Computer, &seen(Kind::Computer), "hi").unwrap();
     assert!(place.state(Kind::Computer).is_on());
     assert_eq!(place.choose(&seen(Kind::Computer), &[]), Err(Trouble::Changed));
-    assert_eq!(seen(Kind::Computer).args, ["--log", place.log().to_str().unwrap(), "--target-app", "com.example.notes", ACTIONS]);
+    assert_eq!(seen(Kind::Computer).args, ["--log", place.log().to_str().unwrap(), "--target-app", "com.example.notes", ACTIONS, "--language", "hi"]);
     // The browser: Chrome is told again when its file is gone or changed.
     std::fs::write(&hosts, "{}").unwrap();
     let old = seen(Kind::Browser);
-    place.switch(Kind::Browser, &old).unwrap();
+    place.switch(Kind::Browser, &old, "hi").unwrap();
     assert!(std::fs::read_to_string(&hosts).unwrap().contains("karya-browser") && place.state(Kind::Browser).is_on());
-    assert_eq!(place.switch(Kind::Browser, &old), Err(Trouble::Changed), "the page showed something old");
+    assert_eq!(place.switch(Kind::Browser, &old, "hi"), Err(Trouble::Changed), "the page showed something old");
 
     // Another version: the switch and the apps stay.
     dev_archive(origin.folder.as_ref().unwrap(), Kind::Computer, "1.1.0", b"runs");
@@ -300,6 +300,29 @@ fn a_model_that_is_not_the_one_is_thrown_away() {
     away(&place);
 }
 
+/// Said before anything is asked over the network. A system that does not say how much is free stops nobody.
+#[test]
+fn without_room_on_the_disk_nothing_is_fetched() {
+    let mut place = place("room");
+    let net = Arc::new(Shelf::release("v2.0.0"));
+    let origin = Origin { net: net.clone(), ..from(Shelf::default()) };
+    place.free = |_| Some(ROOM - 1);
+    assert_eq!(place.install(Kind::Browser, &origin, &Progress::default()), Err(Trouble::NoRoom(135)));
+    let fetch = |place: &Place| place.fetch_model(&*net, Model::Small, &Progress::default());
+    assert_eq!(fetch(&place), Err(Trouble::NoRoom((DETECTOR.bytes + Model::Small.file().bytes + LEFT).div_ceil(1_000_000))));
+    assert!(net.asked.lock().unwrap().is_empty() && !place.data.join("extensions").exists());
+    // What came before counts, and what is there whole needs no room.
+    let half = |name: &str, bytes: u64| std::fs::File::create(place.models().join(name)).unwrap().set_len(bytes).unwrap();
+    half(&format!("{}.part", Model::Small.file().name), 100_000_000);
+    assert_eq!(fetch(&place), Err(Trouble::NoRoom((DETECTOR.bytes + Model::Small.file().bytes - 100_000_000 + LEFT).div_ceil(1_000_000))));
+    half(DETECTOR.name, DETECTOR.bytes);
+    half(Model::Small.file().name, Model::Small.file().bytes);
+    assert_eq!(fetch(&place), Ok(()));
+    place.free = |_| Some(ROOM);
+    place.install(Kind::Browser, &origin, &Progress::default()).unwrap();
+    away(&place);
+}
+
 #[test]
 fn the_arguments_of_karya_computer() {
     let args: Vec<String> = ["--log", "x", "--target-app", "a", "--target-app", "B"].map(String::from).into();
@@ -308,6 +331,15 @@ fn the_arguments_of_karya_computer() {
     assert_eq!(without_app(&args, "a"), ["--log", "x", "--target-app", "B"]);
     let on = with_actions(&args, true);
     assert_eq!((with_actions(&on, true), with_actions(&on, false)), (on.clone(), args));
+    assert_eq!(with_language(&with_language(&on, "hi"), "en")[on.len()..], ["--language", "en"], "once");
+}
+
+#[test]
+fn what_macos_says_of_the_permission() {
+    let of = |text: &str| serde_json::from_str::<Permission>(text).unwrap().missing().map(|m| m.join(" "));
+    assert_eq!(of(r#"{"permission":false,"apps":{"a":false}}"#), None);
+    assert_eq!(of(r#"{"permission":true,"apps":{"a":true,"b":false,"c":null}}"#).as_deref(), Some("b"));
+    assert_eq!(of(r#"{"permission":true,"apps":{}}"#).as_deref(), Some(""));
 }
 
 /// The archives that `scripts/pack-archives.mjs dev` made, with their real programs, in a folder of their own:

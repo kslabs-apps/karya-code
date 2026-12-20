@@ -1363,7 +1363,7 @@ fn an_extension_that_an_answer_may_use_is_not_taken_away(cx: &mut TestAppContext
     made::dev_archive(&archives, Kind::Browser, "1.0.0", b"runs");
     place.install(Kind::Browser, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives) }, &Default::default()).unwrap();
     let seen = place.state(Kind::Browser).server.unwrap();
-    place.switch(Kind::Browser, &seen).unwrap();
+    place.switch(Kind::Browser, &seen, "en").unwrap();
     shell.update(cx, |s, cx| {
         s.extensions.place = Some(place.clone());
         s.elsewhere = true;

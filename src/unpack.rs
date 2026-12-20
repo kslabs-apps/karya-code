@@ -8,7 +8,7 @@ use std::path::Path;
 
 const BLOCK: usize = 512;
 /// Together, and how many. Larger than any extension of ours.
-pub const MOST_BYTES: u64 = 200 << 20;
+pub const MOST_BYTES: u64 = 64 << 20;
 const MOST_ENTRIES: usize = 1000;
 const DEEPEST: usize = 8;
 

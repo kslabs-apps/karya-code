@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ks_code_browser::{HOST_NAME, host_manifest};
-use ks_code_cli::voice;
+use ks_code_cli::{space, voice};
 use ks_code_core::mcp::{self, Server, Wrong};
 use ks_code_voice::model::{DETECTOR, Model};
 use ks_utility::app_update::install::running_bundle;
@@ -20,6 +20,13 @@ use crate::unpack::{MOST_BYTES, unpack};
 use crate::updates::{self, Found, Net, Progress};
 
 const DEV: bool = cfg!(feature = "dev");
+/// Chrome on Windows finds a program by a key in the person's registry, one for all its folders. No build writes it
+/// before the owner has said yes; until then the card says that the browser helper does not work there yet.
+pub const REGISTRY: bool = false;
+/// The archive and what is in it, at most: there must be room for both.
+const ROOM: u64 = 2 * MOST_BYTES;
+/// What stays free after a speech model has come.
+const LEFT: u64 = 500 << 20;
 const EXE: &str = std::env::consts::EXE_SUFFIX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +53,11 @@ impl Kind {
         1
     }
 
+    /// Whether this app's release has it: the same as IN_A_RELEASE in `scripts/pack-archives.mjs`.
+    pub fn is_offered(self) -> bool {
+        DEV || self == Kind::Browser
+    }
+
     fn folder(self) -> String {
         format!("karya-{}", self.word())
     }
@@ -53,7 +65,7 @@ impl Kind {
     /// The app bundle that it is on the Mac, as the system gives its permissions to apps.
     pub fn bundle(self) -> Option<&'static str> {
         match self {
-            Kind::Computer => Some(if DEV { "Karya Computer DEV" } else { "Karya Computer" }),
+            Kind::Computer => Some(if DEV { "Karya Computer (DEV)" } else { "Karya Computer" }),
             Kind::Voice => Some(if DEV { "Karya Voice DEV" } else { "Karya Voice" }),
             Kind::Browser => None,
         }
@@ -77,6 +89,8 @@ pub enum Trouble {
     Fetch(updates::Trouble),
     /// The archive is not what it should be.
     Archive(String),
+    /// So many MB have to be free on the disk for it, and are not.
+    NoRoom(u64),
     /// It was put in place, did not answer as it should, and was taken away.
     DoesNotRun,
     /// `mcp.toml` has a mistake.
@@ -124,6 +138,11 @@ impl Chrome {
         }
     }
 
+    /// Whether this build may tell Chrome about the program.
+    pub fn may_be_told(&self) -> bool {
+        REGISTRY || matches!(self, Chrome::Folder(_))
+    }
+
     pub fn is_there(&self) -> bool {
         let (Chrome::Folder(folder) | Chrome::Registry { chrome: folder, .. }) = self;
         folder.is_absolute() && folder.is_dir()
@@ -136,6 +155,8 @@ pub struct Place {
     pub data: PathBuf,
     pub chrome: Chrome,
     pub look: fn(Kind, &Path) -> Result<(), Trouble>,
+    /// How many bytes are free where a folder is, when the system says it.
+    pub free: fn(&Path) -> Option<u64>,
 }
 
 /// Where archives come from: the release that this very app is of.
@@ -146,6 +167,20 @@ pub struct Origin {
     pub public_keys: Vec<String>,
     /// Only in a DEV build: a folder with archives of DEV builds and their checksums.
     pub folder: Option<PathBuf>,
+}
+
+/// What macOS says of karya-computer, and of each app that the person chose. None: a system that does not tell apps apart.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct Permission {
+    pub permission: bool,
+    pub apps: std::collections::BTreeMap<String, Option<bool>>,
+}
+
+impl Permission {
+    /// The apps that it may not use yet, or that the system asks about first. None when it has no permission at all.
+    pub fn missing(&self) -> Option<Vec<&str>> {
+        self.permission.then(|| self.apps.iter().filter(|(_, may)| **may == Some(false)).map(|(app, _)| app.as_str()).collect())
+    }
 }
 
 /// What the page shows of one extension.
@@ -230,7 +265,7 @@ fn about(kind: Kind, folder: &Path) -> Option<About> {
 
 impl Place {
     pub fn of_this_build(data: &Path) -> Place {
-        Place { data: data.into(), chrome: Chrome::of_this_build(data), look: look_at_new }
+        Place { data: data.into(), chrome: Chrome::of_this_build(data), look: look_at_new, free: space::free }
     }
 
     fn extensions(&self) -> PathBuf {
@@ -326,6 +361,13 @@ impl Place {
         state
     }
 
+    fn room(&self, bytes: u64) -> Result<(), Trouble> {
+        match (self.free)(&self.data) {
+            Some(free) if free < bytes => Err(Trouble::NoRoom(bytes.div_ceil(1_000_000))),
+            _ => Ok(()),
+        }
+    }
+
     // ---- Installing ----
 
     /// Fetches it, looks at it, puts it in place and writes its entry. Also for another version of one that is there:
@@ -333,6 +375,7 @@ impl Place {
     pub fn install(&self, kind: Kind, origin: &Origin, progress: &Progress) -> Result<(), Trouble> {
         // Before anything is fetched: a file with a mistake, or a name that is taken, would only show at the end.
         let there = self.server_for(kind)?;
+        self.room(ROOM)?;
         let extensions = self.extensions();
         if !is_folder(&extensions)? {
             std::fs::create_dir(&extensions)?;
@@ -393,8 +436,9 @@ impl Place {
 
     // ---- On and off ----
 
-    /// Turns it on or off in the file, where the file still says what the person saw.
-    pub fn switch(&self, kind: Kind, seen: &Server) -> Result<(), Trouble> {
+    /// Turns it on or off in the file, where the file still says what the person saw. karya-computer asks the person
+    /// itself on the Mac, so it is told the language (`en` or `hi`) when it is turned on.
+    pub fn switch(&self, kind: Kind, seen: &Server, language: &str) -> Result<(), Trouble> {
         if !seen.enabled {
             if kind == Kind::Computer && granted(&seen.args).is_empty() {
                 return Err(Trouble::NoApp);
@@ -404,7 +448,12 @@ impl Place {
                 self.tell_chrome()?;
             }
         }
-        self.change_seen(kind, seen, |text| mcp::switched(text, &seen.name))
+        self.change_seen(kind, seen, |text| {
+            if kind == Kind::Computer && !seen.enabled {
+                return mcp::switched(&mcp::with_args(text, &seen.name, &with_language(&seen.args, language))?, &seen.name);
+            }
+            mcp::switched(text, &seen.name)
+        })
     }
 
     // ---- The choices of karya-computer ----
@@ -422,6 +471,13 @@ impl Place {
             Said { app: Some(app), .. } => Ok(app),
             _ => Err(Trouble::NotAnApp),
         }
+    }
+
+    /// Asks the extension, which on the Mac is started by the system for it. It looks only: macOS asks the person nothing.
+    pub fn permission(&self, args: &[String]) -> Result<Permission, Trouble> {
+        let apps = granted(args).into_iter().flat_map(|app| ["--target-app", app]);
+        let all: Vec<&std::ffi::OsStr> = std::iter::once("--permission").chain(apps).map(AsRef::as_ref).collect();
+        run(&self.program(Kind::Computer), &all, "").and_then(|said| serde_json::from_str(&said).ok()).ok_or(Trouble::DoesNotRun)
     }
 
     /// Other arguments for karya-computer. Only while it is off.
@@ -445,6 +501,11 @@ impl Place {
             if !is_folder(&f)? {
                 std::fs::create_dir(&f)?;
             }
+        }
+        let size = |name: &str| std::fs::metadata(folder.join(name)).map_or(0, |m| m.len());
+        let missing: u64 = [DETECTOR, model.file()].iter().filter(|f| size(f.name) != f.bytes).map(|f| f.bytes.saturating_sub(size(&format!("{}.part", f.name)))).sum();
+        if missing > 0 {
+            self.room(missing + LEFT)?;
         }
         for file in [DETECTOR, model.file()] {
             let (to, part) = (folder.join(file.name), folder.join(format!("{}.part", file.name)));
@@ -517,7 +578,7 @@ impl Place {
         if DEV && let Chrome::Folder(own) = &self.chrome {
             std::fs::create_dir_all(own)?;
         }
-        if !self.chrome.is_there() {
+        if !self.chrome.is_there() || !self.chrome.may_be_told() {
             return Ok(());
         }
         let file = self.host_file();
@@ -536,6 +597,8 @@ impl Place {
     fn forget_chrome(&self) -> Result<(), Trouble> {
         match &self.chrome {
             Chrome::Folder(_) => remove(&self.host_file()),
+            // Nothing was written.
+            Chrome::Registry { .. } if !REGISTRY => Ok(()),
             Chrome::Registry { key, .. } => {
                 // It fails when there is no such key, which is what is wanted.
                 let _ = registry(&["delete", key, "/f"]);
@@ -569,6 +632,15 @@ pub fn without_app(args: &[String], app: &str) -> Vec<String> {
     while let Some(at) = all.windows(2).position(|w| w[0] == "--target-app" && w[1].eq_ignore_ascii_case(app)) {
         all.drain(at..at + 2);
     }
+    all
+}
+
+fn with_language(args: &[String], language: &str) -> Vec<String> {
+    let mut all = args.to_vec();
+    while let Some(at) = all.iter().position(|a| a == "--language") {
+        all.drain(at..(at + 2).min(all.len()));
+    }
+    all.extend(["--language".into(), language.into()]);
     all
 }
 
@@ -664,7 +736,10 @@ fn look_at_new(kind: Kind, folder: &Path) -> Result<(), Trouble> {
     let program = kind.program(folder);
     if cfg!(target_os = "macos") {
         let signed = kind.bundle().map_or_else(|| program.clone(), |app| folder.join(format!("{app}.app")));
-        let id = format!("com.ks.code.{}{}", kind.word(), if DEV { ".dev" } else { "" });
+        let id = match kind {
+            Kind::Browser => HOST_NAME.to_owned(),
+            _ => format!("com.ks.code.{}{}", kind.word(), if DEV { ".dev" } else { "" }),
+        };
         let of = own_certificate().map_or(String::new(), |leaf| format!(" and certificate leaf = H\"{leaf}\""));
         let wanted = format!("-R=identifier \"{id}\"{of}");
         let good = quiet("/usr/bin/codesign".as_ref()).args(["--verify", "--strict", "--deep", &wanted]).arg(&signed).stdin(Stdio::null()).output()?;
@@ -675,9 +750,10 @@ fn look_at_new(kind: Kind, folder: &Path) -> Result<(), Trouble> {
     let runs = match kind {
         // It ends with its input.
         Kind::Voice => run(&program, &[], "").is_some(),
-        _ => {
-            let args: &[&std::ffi::OsStr] = if kind == Kind::Browser { &["--mcp".as_ref()] } else { &[] };
-            let said = run(&program, args, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n");
+        // Anything else would make the system start Karya Computer as an app on the Mac.
+        Kind::Computer => run(&program, &["--look-at".as_ref(), folder.as_os_str()], "").is_some_and(|s| s.contains("\"never\"")),
+        Kind::Browser => {
+            let said = run(&program, &["--mcp".as_ref()], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n");
             said.is_some_and(|s| s.contains(&format!("\"name\":\"{}\"", kind.folder())))
         }
     };

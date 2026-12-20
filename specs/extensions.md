@@ -19,20 +19,24 @@ One thing at a time, with progress and Stop. An error leaves everything as it wa
 
 1. `mcp.toml` is read first. With a mistake in it, or a server of the person's own with the name, it ends there and says so.
 2. The list of checksums and its signature come from the release of **this app's version** (`v…`, else `mac-v…` or `windows-v…`), checked with the suite's keys by the same code as [updates](updates.md). If the release or the archive is not there, the card says that this version does not come with it yet.
-3. The archive, at most 200 MB, with the system's `curl`, then its SHA-256.
+3. There has to be room on the disk: twice the largest archive, 135 MB, and for a speech model what is missing of it and 500 MB more. Then the archive, at most 64 MB, with the system's `curl`, then its SHA-256.
 4. Unpacked beside the place (`src/unpack.rs`): a plain tar without compression, so no package is needed. Only files and folders with simple names; a link, a way out, a name twice, or anything else is refused, and nothing is written over.
-5. Looked at: `about.json` has the name and version; on the Mac the signature is whole, with the extension's own identifier and the certificate that signed the running app; then the program is started once and has to answer (30 seconds at most).
+5. Looked at: `about.json` has the name and version; on the Mac the signature is whole, with the extension's own identifier and the certificate that signed the running app; then the program is started once and has to answer (30 seconds at most). karya-computer is only asked about a file (`--look-at`): anything else would make macOS start Karya Computer.
 6. The old one is put aside, the new one renamed into its place, and then Chrome's file and the entry (off) are written. Only then the old one is deleted. If the app ends in the middle, the old one is put back when Settings open the next time.
 
 **Update:** the same, by a click, when the version is another than the app's. The switch and the choices stay. Not while an answer runs and it is on.
 
 **Uninstall:** not while an answer runs and it is on. The entry, Chrome's file (on Windows also its key), the log, `<data>/browser` or `<data>/voice`, and the program. Never through a link, and an entry of the person's own stays. If it is not clear in the file what belongs to the extension, nothing is done. The card then names what only the person can remove: the extension in Chrome, and the line in the Mac's Accessibility list.
 
+## The Mac's permission for karya-computer
+
+[The trial](karya-computer.md#the-trial) showed that what Karya Code has, every program has that it starts, and that an app of its own keeps its own permission. So `Karya Computer.app` is started by macOS, and its own small program passes the lines on and checks the other end; the app has no part in this relay. The card says where the person allows it (System & App Protection Override, only the chosen apps, each with Ask First), and never to choose Bypass System Protections or to add Karya Code. "Check the permission", and turning it on, ask the program (`--permission`), which only looks. karya-voice brings its own relay (`client.rs` in its crate) with its microphone.
+
 ## DEV builds
 
-A DEV build has its own data folder, names (`Karya Computer DEV.app`, `com.ks.code.browser.dev`) and Chrome extension ID. It never asks a release: it takes the archives in `<data>/archives`, with the `SHA256SUMS` beside them and no signature. That code is in no released app's way, as the feature `dev` decides it.
+A DEV build has its own data folder, names (`Karya Computer (DEV).app`, `com.ks.code.dev.browser`) and Chrome extension ID (`extensions/chrome/dev.json`). It never asks a release: it takes the archives in `<data>/archives`, with the `SHA256SUMS` beside them and no signature. That code is in no released app's way, as the feature `dev` decides it.
 
-On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome started with `--user-data-dir` there, never into the person's. On Windows Chrome has one key for all its folders: there the DEV build adds a key with the DEV name, which the released extension does not ask for, and uninstalling removes it.
+On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome started with `--user-data-dir` there, never into the person's. **On Windows Chrome finds a program by a key in the person's registry, one for all its folders. No build writes it yet,** DEV or released (`REGISTRY` in `extensions.rs`): the owner is asked first. Until then the card says that the browser helper does not work with Chrome there.
 
 ## Packing and releasing
 
@@ -44,14 +48,12 @@ node scripts/pack-archives.mjs dev macos <folder>
 | | |
 |---|---|
 | Name | `karya-<name>[-dev]-v<version>-macos-arm64.tar` or `-windows-x64.tar` |
-| In it | the program (on the Mac an app bundle for computer and voice), `about.json`, the licences of exactly its crates; for the browser `browser-extension/`, the folder that Chrome loads |
+| In it | the program (on the Mac an app bundle for computer and voice), `about.json`, the licences of exactly its crates; for the browser `browser-extension/`, the folder that Chrome loads, made by `scripts/pack-extension.mjs`. `Karya Computer.app` is made by `scripts/mac/make-computer-app.sh` |
 | Refused | a browser program of the other variant, a program that needs the Visual C++ runtime |
 
-`release.yml` builds and packs them after the app is signed and before the keychain goes, and hands their names to the shared publish step, which sums, signs and attests them with the installers. A DEV rehearsal packs all three. **A production release packs only what `IN_A_RELEASE` in the script names: today the browser helper.** Dictation has no engine, and karya-computer waits for the trial of whose permission it uses.
+`release.yml` builds and packs them after the app is signed and before the keychain goes, and hands their names to the shared publish step, which sums, signs and attests them with the installers. A DEV rehearsal packs all three. **A production release packs only what `IN_A_RELEASE` in the script names: today the browser helper,** until the owner decides on more. The cards of the others say that this version does not come with them, and have no Install (`Kind::is_offered`, which a test compares with the script).
 
 ## Not there yet
 
-- **Dictation:** the microphone button, its key, the dictionary's page and the connection to the program. A model can be fetched, and nothing uses it.
-- **karya-computer on the Mac** is started by Karya Code, so macOS may take Karya Code for the responsible program. The start through the system and the relay of its spec are not built.
-- Free space is not looked at before a download; a full disk ends it with an error.
-- **Never run:** a download from a real release, the signature check with the real certificate, the steps in a real Chrome, `reg.exe`, and anything of this on Windows.
+- **Dictation:** the microphone button, its key, the dictionary's page and the connection to the program. The archives have it without its engine, which needs CMake to build (feature `engine`).
+- **Never run:** a download from a real release, the signature check with the real certificate, the steps of the card in a real Chrome, `reg.exe`, and anything of this on Windows.

@@ -24,8 +24,9 @@ const ALL = ["browser", "computer", "voice"];
  */
 export const IN_A_RELEASE = { macos: ["browser"], windows: ["browser"] };
 const SYSTEMS = { macos: "macos-arm64", windows: "windows-x64" };
-/** On the Mac these two are apps of their own, as they need a permission of the system. */
-const BUNDLES = { computer: "Karya Computer", voice: "Karya Voice" };
+/** On the Mac this one is an app of its own, as it needs a permission of the system. So is karya-computer, which
+ *  scripts/mac/make-computer-app.sh makes and signs. */
+const BUNDLES = { voice: "Karya Voice" };
 
 export const archiveName = (name, dev, version, system) => `karya-${name}${dev ? "-dev" : ""}-v${version}-${SYSTEMS[system]}.tar`;
 
@@ -87,6 +88,7 @@ function layOut(name, { dev, system, version, sign, programs, folder }) {
   const id = name === "browser" && dev ? DEV.host : `com.ks.code.${name}${dev ? ".dev" : ""}`;
   const title = BUNDLES[name] && `${BUNDLES[name]}${dev ? " DEV" : ""}`;
   if (system === "windows") put(`${program}.exe`, built, true);
+  else if (name === "computer") run("sh", "scripts/mac/make-computer-app.sh", folder, dev ? "dev" : "release", sign);
   else if (title) {
     put(`${title}.app/Contents/MacOS/${program}`, built, true);
     put(`${title}.app/Contents/Info.plist`, plist(title, id, program, version));

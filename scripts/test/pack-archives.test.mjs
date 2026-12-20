@@ -27,5 +27,7 @@ test("the app asks for the names that are packed", () => {
   assert.equal(archiveName("voice", true, "1.2.3", "windows"), "karya-voice-dev-v1.2.3-windows-x64.tar");
   const app = read("src/extensions.rs");
   assert.ok(app.includes('"karya-{}{}-v{version}-{system}.tar"') && app.includes('"macos-arm64"') && app.includes('"windows-x64"'));
-  for (const names of Object.values(IN_A_RELEASE)) assert.ok(names.every((n) => ["browser", "computer", "voice"].includes(n)));
+  // What a release has, the app says too: the cards of the others have no Install.
+  assert.deepEqual(IN_A_RELEASE, { macos: ["browser"], windows: ["browser"] });
+  assert.ok(app.includes("DEV || self == Kind::Browser"));
 });
