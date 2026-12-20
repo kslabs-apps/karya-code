@@ -7,7 +7,7 @@ tags: [extension, voice, whisper, microphone, encryption, macos, windows]
 
 # karya-voice
 
-Dictation into the prompt field without a network, for Apple silicon and 64-bit Windows. **Design, with a first part built** (2026-12-20): messages, the program's work, cutting at pauses, dictionary and settings, tested with a made-up engine and microphone. No real engine, no real microphone and nothing in the window yet: the program refuses every model. No outside package was added, nothing downloaded. What is marked **?** was not tried or measured.
+Dictation into the prompt field without a network, for Apple silicon and 64-bit Windows. **Built, but not yet used by a person** (2026-12-20): the engine on both systems, both microphones, the link between app and program, the button, the key and the text in the field. The engine was measured with made voices from files. **No real microphone was opened by this program yet**, and it was not yet started by an installed Karya Code. What is marked **?** was not tried or measured.
 
 Decided by the owner (D71): a program of its own in `crates/ks-code-voice`, whisper.cpp with whisper-large-v3-turbo, Silero VAD, words of the workspace as the prompt, and an encrypted dictionary that learns from corrections, for English, Hindi and Hinglish. **Not in this version:** keeping recordings, and training (LoRA).
 
@@ -39,9 +39,11 @@ Text appears at the end of each spoken part (a pause found by the VAD), not word
 | the model files | `model.rs` | their addresses, sizes and checksums; built |
 | the person's choices, and the dictionary's file | `crates/ks-code-cli/src/voice.rs`, `[voice]` in `settings.toml` | built |
 | sealing | `ledger/seal.rs`, `close_words` and `open_words` | built |
-| download, page, button, key, inserting | app | open. The program starts at the first use and ends after 5 minutes without use, which frees its memory |
-| microphones | `mic_mac.rs`, `mic_windows.rs` | open. 16 kHz, one channel, 32-bit float |
-| engine | `engine.rs`, `engine/shim.cpp` | open. whisper.cpp behind about five C functions of our own |
+| button, key, level, inserting, learning | `src/voice_view.rs` | built. The program starts at the first use and ends after 5 minutes without use, which frees its memory |
+| the app's side of the link | `client.rs`; the check of signatures on the Mac, `peer.rs` | built |
+| microphones | `microphone/mac.rs`, `microphone/windows.rs` | built, not yet tried with a person |
+| engine | `whisper.rs`, `engine/shim.cpp`, feature `engine` | built. whisper.cpp behind five C functions of our own |
+| download and page | app | built with the page of the extensions, on its own branch |
 
 ### Messages
 
@@ -63,7 +65,14 @@ One JSON object in each line, at most 64 KB, over input and output; on the Mac o
 
 The app counts the number up with each dictation, so nothing of an earlier one is taken for the present. When the input ends, the program stops listening and ends.
 
-**Cutting:** a part ends after 0.7 s without speech, or after 28 s, since the engine works on 30 s at a time. 0.3 s from before the speech is kept. Listening ends after 30 s without speech and after 5 minutes in all.
+**Cutting:** a part ends after 0.7 s without speech; from 10 s on after 0.22 s, as between two sentences; and after 28 s at the latest, since the engine works on 30 s at a time. 0.3 s from before the speech is kept. Listening ends after 30 s without speech and after 5 minutes in all.
+
+**Two limits of Whisper that lose words without saying so** (both found by measuring):
+
+- It writes at most about 220 tokens at once and leaves out the rest. Hindi gets there in some 15 seconds: of 24 s of it, the last third was missing. So long parts end at shorter pauses, and a part that still has too much is cut in two at its quietest place and done again.
+- Told to look at less than its 30 s, it is faster, but below 15 s it says short sentences two to twenty times. At half (768 of 1500 steps) it made no more mistakes than with all of it, in half the time. So it looks at 15 s, or at the part and 2.5 s more.
+
+**Quiet speech:** the owner's trial gave -47.6 dB, which is low. What the detector gets is made louder, up to 30 times; the engine does that by itself. Files at -44 and -45 dB gave the same text as loud ones, and noise alone gave none. After 4 s with nothing louder than -48 dB the line at the field asks to speak up.
 
 ## Engine
 
@@ -73,10 +82,10 @@ The app counts the number up with each dictation, so nothing of an earlier one i
 | `whisper-rs` 0.16.0 with `whisper-rs-sys` 0.15.0 (both Unlicense) | ready-made | brings `bindgen` and the `cmake` crate and their trees, still needs CMake, follows whisper.cpp months later, one author |
 | whisper.cpp's own `whisper-server` or `whisper-cli` | no binding at all | the server opens a port on the computer for any program; the command loads the model for each sentence; neither has the microphone |
 
-- **CMake, not the `cc` crate.** On the Mac whisper.cpp prepares about 37 shader files and puts them into the program; its CMake files do that. Doing it again with `cc` (1.14.0, in the lock) would need no new tool, but means keeping the list of sources, flags and shader steps by hand with each version. It stays the way out if CMake is not wanted. `build.rs` starts `cmake` itself, so the `cmake` crate is not needed.
+- **CMake, not the `cc` crate.** On the Mac whisper.cpp prepares about 37 shader files and puts them into the program; its CMake files do that. `build.rs` starts `cmake` itself, so the `cmake` crate is not needed.
 - **Options:** static; no tests, examples or server; no OpenMP (its library would have to be shipped), no OpenBLAS, no Core ML (a second model of 1.17 GB), no KleidiAI (fetched while building). No build step may fetch anything.
-- **Mac:** Metal, with the shaders as text inside (`GGML_METAL_EMBED_LIBRARY`). They are compiled when the program first runs, so no full Xcode is needed, which this Mac does not have (Command Line Tools only). The first use is slower for it **?**.
-- **Windows:** the processor, with AVX2. A processor without it is told so, before any download. **Vulkan is not in the first version:** building it needs the Vulkan SDK, and drivers differ. It is the next step if the processor is too slow.
+- **Mac:** Metal, with the shaders as text inside (`GGML_METAL_EMBED_LIBRARY`). They are compiled when the program first runs, so no full Xcode is needed, which this Mac does not have (Command Line Tools only). The first load of a new build takes 6 to 9 s for it, so also after each update; later ones 0.3 s. Opened by the system as an app of its own, it is ready 0.3 s after the press.
+- **Windows:** the processor, with AVX2. A processor without it is told so, before any download. **Vulkan is not in the first version:** building it needs the Vulkan SDK, and drivers differ. After the measurements below it is the most useful next step.
 
 **Voice detection:** whisper.cpp's own, with a Silero model in its format. So no `onnxruntime`. It cuts off silence, which is also what stops Whisper from inventing sentences in it.
 
@@ -89,19 +98,43 @@ Never in the `.dmg` or `.msi`. Sizes and SHA-256 were read from Hugging Face's f
 | File | Bytes | SHA-256 | |
 |---|---|---|---|
 | `ggml-large-v3-turbo-q5_0.bin` | 574,041,195 | `394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2` | **default on the Mac** |
-| `ggml-large-v3-turbo-q8_0.bin` | 874,188,075 | `317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1` | perhaps the default on Windows: one published test on a processor has it over three times as fast as q5_0. To be measured **?** |
-| `ggml-small-q5_1.bin` | 190,085,487 | `ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb` | for a slow laptop; clearly weaker in Hindi **?** |
+| `ggml-large-v3-turbo-q8_0.bin` | 874,188,075 | `317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1` | **default on Windows:** as good, and a quarter faster on the processor |
+| `ggml-small-q5_1.bin` | 190,085,487 | `ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb` | for a slow laptop, and for English alone |
 | `ggml-large-v3-turbo.bin` | 1,624,555,275 | `1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69` | not offered: three times the size |
 
 `https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin`, 885,098 bytes, `2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987`.
 
 **Licences:** all MIT: Whisper's models (OpenAI), the converted files (ggerganov/whisper.cpp), Silero (Silero Team) and whisper.cpp with ggml. Their texts go with the program.
 
-**Download:** the system's `curl`, as for [updates](updates.md): https only, a limit on the size, into a `.part` file that can be continued, free space checked first, then the SHA-256, then renamed. The only connection karya-voice ever causes, and only after Install. Hugging Face sees the person's address; the page says so.
+**Download:** the system's `curl`, as for [updates](updates.md): https only, a limit on the size, into a `.part` file that can be continued, then the SHA-256, then renamed. The only connection karya-voice ever causes, and only after Install. Hugging Face sees the person's address; the page says so.
 
-**Which model on Windows:** after the install a short built-in test sentence is timed. If it takes longer than three times its length, the small model is offered, with what it costs in quality. The person decides.
+### Measured on 2026-12-20
 
-**Where:** `voice/` in the app's data folder (program, models, dictionary). Uninstalling stops the program and removes that folder and the setting. The microphone's permission on the Mac only the person can take away; the page says where.
+From files, with the Mac's voices for Indian English (Rishi, Aman, Tara) and Hindi (Lekha). **Made voices are easier than people.**
+
+Wrong words in 51 short sentences, differences in spelling counted as wrong. "Hinglish" is five sentences only:
+
+| Model | English (336 words) | Hindi (85) | Hinglish (34) |
+|---|---|---|---|
+| q5_0 | 1% | 18% | 12% |
+| q8_0 | 1% | 18% | 12% |
+| small | 3% | **51%** | **65%** |
+
+Time from the end of a part to its text, as it is now, on the owner's Windows laptop (Ryzen 5 7530U, 6 cores, **on battery**):
+
+| Model | Load | English 4.4 s | English 11.6 s | Hindi 3.6 s | Hindi 10.8 s | Hindi 24 s, 2 parts | Memory |
+|---|---|---|---|---|---|---|---|
+| q5_0 | 0.3 s | 8.6 s | 8.8 s | 8.3 s | 9.2 s | 19.6 s | 0.7 GB |
+| **q8_0** | 0.4 s | 6.0 s | 6.5 s | 6.6 s | 7.9 s | 17.5 s | 1.0 GB |
+| small | 0.1 s | 2.2 s | 2.5 s | 2.6 s | 3.7 s | 6.2 s | 0.35 GB |
+
+Before it looked at half, q5_0 took 15 to 19 s and q8_0 12 to 14 s for the same parts. The program that CI builds with Microsoft's compiler was no faster than the one from MinGW.
+
+On the Mac with Metal (battery, other work going on, all 30 s looked at): q5_0 0.6 to 1.1 s for a part, load 0.2 to 0.4 s, 0.8 GB; q8_0 0.7 to 1.2 s and 1.1 GB; small 0.2 to 1.1 s and 0.4 GB. At half, parts of 4 to 11 s took 0.3 to 0.8 s with q5_0 while other work ran.
+
+**What follows:** on the Mac the text is there about when the person looks up. **On this Windows laptop it comes 6 to 8 s after each part,** which is usable for dictating a whole question and slow for a word or two. The small model would be quick but is of no use for Hindi. So q8_0 is the default on Windows, and small is offered for English.
+
+**Where:** models and dictionary in `voice/` in the app's data folder. Uninstalling stops the program and removes that folder and the setting. The microphone's permission on the Mac only the person can take away; the page says where.
 
 ## Microphone
 
@@ -109,7 +142,7 @@ No crate: each system has a small C interface that converts to 16 kHz by itself.
 
 | | Mac | Windows |
 |---|---|---|
-| Interface | Audio Queue (AudioToolbox), about 150 lines by hand **?** | `waveIn` (`winmm`), about 120 lines by hand **?** |
+| Interface | Audio Queue (AudioToolbox), by hand | `waveIn` (`winmm`), by hand |
 | Instead | `objc2-avf-audio`, not in the lock | WASAPI with `windows` 0.62.2 (in the lock), through COM |
 | For both | `cpal` 0.18.2 (Apache-2.0): not in the lock, with its own audio crates, and converting to 16 kHz stays ours | |
 
@@ -120,15 +153,15 @@ macOS gives a permission to the *responsible* program, and a program started by 
 - the app itself would need `NSMicrophoneUsageDescription` and the entitlement `com.apple.security.device.audio-input`, also for everybody without dictation;
 - every program that the app starts, a model's commands included, could listen.
 
-Therefore an app bundle of its own, `Karya Voice.app` (`com.ks.code.voice`, for DEV `com.ks.code.voice.dev`), without a Dock icon, started through the system (`open`). It alone has both the text in its `Info.plist`, in English and Hindi, and the entitlement, with the hardened runtime. `scripts/mac/sign-app.sh` gives no entitlements today and needs an optional one. **Karya Code's own `Info.plist` and signature do not change.** To be proven by a trial first **?**.
+Therefore an app bundle of its own, `Karya Voice.app` (`com.ks.code.voice`, for DEV `com.ks.code.voice.dev`), without a Dock icon, started through the system (`open`). It alone has both the text in its `Info.plist`, in English and Hindi, and the entitlement, with the hardened runtime: both are in `crates/ks-code-voice/mac/`, and `scripts/mac/sign-app.sh` takes the entitlements as its third argument. **Karya Code's own `Info.plist` and signature do not change.** The owner's trial showed that a separate app gets the microphone.
 
-It connects to a socket that the app opened in a folder only the person can read. Before it listens it checks that the other side is Karya Code with the signature of the same certificate, so that no other program can use its permission. An ad hoc build cannot prove that; only a DEV build may skip the check.
+It connects to a socket that the app opened in a folder only the person can read. Before anything is said, **both ends look at each other's signature** (the system names the process at the other end; `LOCAL_PEERTOKEN`): the name has to be the right one and the certificate the one that signed this end. So no other program can listen through its permission. A program that was signed without a certificate has nothing to compare and skips the check; only builds for trying are, and no release can be.
 
 The person is asked at the first use, not at the install. After "Don't allow" macOS does not ask again: the button then says so and opens the right page of the system's settings. The grant is bound to the bundle id and the certificate, so it should outlive updates **?**; with an ad hoc signature it does not.
 
 ### Windows
 
-No question for each program. There is one switch for all desktop apps: Settings, Privacy & security, Microphone, "Let desktop apps access your microphone". When it is off, opening fails or gives silence **?**; either is told apart from "nothing was said", and the page opens `ms-settings:privacy-microphone`.
+No question for each program. There is one switch for all desktop apps: Settings, Privacy & security, Microphone, "Let desktop apps access your microphone". The program reads that switch before it listens, and when it is off the line at the field says so and opens `ms-settings:privacy-microphone`.
 
 ## Languages
 
@@ -138,21 +171,21 @@ Whisper decides for one language in each 30 s and knows no Hinglish.
 |---|---|
 | English | `en` |
 | Hindi | `hi`; gives Devanagari |
-| Hinglish | `hi`, with a prompt in mixed text. Whether English words come in Latin letters has to be measured **?** |
+| Hinglish | `hi`, with a prompt in mixed text. Common English words mostly come in Latin letters ("इस file को open करो"), some in Devanagari |
 | Automatic (default) | the more likely of English and Hindi only, so that Hindi is never taken for Urdu and written in its script |
 
 Always the task "transcribe", never "translate". Published tests of the larger large-v3 give about 30% wrong words for mixed Hindi and English speech. **Hinglish will be the weakest part,** and the dictionary repairs words, not sentences.
 
 ## Words
 
-**Prompt.** Whisper takes at most 224 tokens, and Devanagari needs many for a word. So in this order until it is full: the dictionary's words used last, the project's name, names of open and changed files, identifiers of the open file that a dictionary would not have, languages and libraries of the project. Made anew at each start of listening, on the app's side, in memory. Files that git ignores and everything that looks like a key are left out. It stays on the computer.
+**Prompt.** Whisper takes at most 224 tokens, and Devanagari needs many for a word. So in this order until it is full: the dictionary's words used last, then names as code has them (`loadThreads`, `cargo_toml`) from the last 20 messages of the thread, then the project's name. Made anew at each start of listening, on the app's side, in memory. Everything that looks like a key is left out. Names of files and of the code itself can come later. It stays on the computer.
 
 **Learning.** The app remembers what was put in, and compares it with what the person sends, word by word:
 
 - one to three words changed into one to three others are a correction when at most two in five letters differ ("cargo tommel" to "Cargo.toml"), or when one word became one of the other script ("गिटहब" to "GitHub"). A large letter at the start alone is none;
 - the right word goes into the prompt from the first time. The wrong one is **replaced by itself after the same correction twice**, never when it is one of about 60 very common words. The newest correction of a word counts;
 - who changes a replacement back removes it;
-- nothing is learnt that has four digits or more, an `@`, `//` or a backslash, is longer than 40 letters, or looks like a key. Nothing is to be learnt in a private thread, which the window has to see to;
+- nothing is learnt that has four digits or more, an `@`, `//` or a backslash, is longer than 40 letters, or looks like a key. Nothing is learnt in a private thread;
 - at most 500 entries; the one unused for longest goes first. The page in Settings shows the list: change, remove, add, remove all, learning off.
 
 **A limit:** a person who changes a word to another one that is written almost alike, and means it, twice, teaches a mistake. It shows in the list, and changing it back once removes it.
@@ -169,28 +202,27 @@ Always the task "transcribe", never "translate". Published tests of the larger l
 
 ## Dependencies
 
-**No outside package is added; the owner decides.** The program has `serde`, `serde_json` and `zeroize` (wipes sound from memory), all direct dependencies of the app before. `Cargo.lock` has only the new member itself.
+**No outside package is added; the owner decides.** The program has `serde`, `serde_json` and `zeroize` (wipes sound from memory), all direct dependencies of the app before. `Cargo.lock` has only the new member itself. Security, AudioToolbox and `winmm` belong to the systems.
 
 | Name | Version | Licence | In the lock | Size | Why | With none |
 |---|---|---|---|---|---|---|
-| whisper.cpp with ggml, as sources in `crates/ks-code-voice/engine/` | 1.9.6, commit `96ec4d9823e9d0211944172da35f9f29134af990` | MIT | no | only what is built; a few MB, unknown until it is here | the engine | none without a network that does Hindi on both systems |
-| `sha2` | 0.10.9 | MIT or Apache-2.0 | yes, shipped with the updates | 0 to download | checks the models | the systems' own (CommonCrypto, BCrypt), about 60 lines by hand |
+| whisper.cpp with ggml, as sources in `crates/ks-code-voice/engine/` | 1.9.6, commit `96ec4d9823e9d0211944172da35f9f29134af990` | MIT | no | 186 files, 6.6 MB in the tree | the engine | none without a network that does Hindi on both systems |
 | `serde`, `serde_json` | as in the lock | MIT or Apache-2.0 | yes, direct | 0 | messages | |
 
-`cc`, `cmake`, `bindgen`, `cpal`, `whisper-rs`, `ort`, `windows` and `objc2` are not needed as direct dependencies. `scripts/licences.mjs` sees crates only: whisper.cpp, ggml and the models have to be named in it by hand, and it must not put them into the app's own list.
+`cc`, `cmake`, `bindgen`, `cpal`, `whisper-rs`, `ort`, `windows` and `objc2` are not needed as direct dependencies. `sha2` is not needed either: `ks-utility` already has the sum of a file. `scripts/licences.mjs` sees crates only, but takes every licence file in a crate's folder: whisper.cpp, ggml and the models stand in `crates/ks-code-voice/LICENCES-engine.txt`.
 
 ## Building
 
 | Needed | This Mac | CI |
 |---|---|---|
 | C and C++ compiler | there (Command Line Tools) | there |
-| **CMake** | **missing** | part of GitHub's images as a rule; to be checked in the first run **?** |
+| **CMake** | 4.5.2, unpacked in a folder; `CMAKE` names it | there |
 | full Xcode, `metal` | missing, not needed | not needed |
 | Ninja, Vulkan SDK, libclang | not needed | not needed |
 
 CMake 4.5.2 (BSD-3-Clause), `cmake-4.5.2-macos-universal.tar.gz` from Kitware's releases on GitHub, with Kitware's own list of checksums. Unpacked into a folder, no installer and no administrator. It is a tool for building and never shipped.
 
-Size of the finished program: 3 to 8 MB **?**. Its own download with the suite's signed check; how it is released is open.
+The finished program has 7.4 MB on the Mac and 2.7 MB on Windows (CI). CI builds and tests the Windows program in a job of its own: `gh workflow run ci.yml --ref <branch> -f only-voice=true`. Its own download with the suite's signed check; how it is released is open.
 
 ## Tests
 
@@ -201,26 +233,19 @@ Size of the finished program: 3 to 8 MB **?**. Its own download with the suite's
 
 ## Steps
 
-1. Trial on the Mac with nothing new: `Karya Voice TRIAL.app` is built and waits for the person to open it. It shows whether an ad hoc app of its own gets the microphone. Whether the permission stays its own when Karya Code starts it is the next trial.
-2. **Done:** the parts without the engine, with tests.
-3. The engine, from WAV files, on the Mac; measure the models.
-4. Microphone, page, button; a DEV build.
-5. Windows: build in CI, measure on the laptop, choose its default model.
-6. Packaging and release, each with the owner's yes.
+1. **Done:** the trial on the Mac: an app of its own gets the microphone.
+2. **Done:** the parts without the engine; the engine on both systems, measured; the microphones; the link; button and key.
+3. Join it with the page of the extensions, which installs it and fetches the model, and pack `Karya Voice.app` with its texts and its entitlement.
+4. With the person: the permission when Karya Code starts it, refusing it, real voices in all three ways, another microphone, sleep, and whether the permission outlives an update.
+5. Packaging and release, each with the owner's yes.
 
 ## Open questions for the owner
 
+Approved on 2026-12-20: whisper.cpp in our tree, CMake, the four model files, trying on the laptop.
+
 | Question | Advised |
 |---|---|
-| whisper.cpp 1.9.6 as sources in our tree? | yes |
-| CMake to build it? | yes, as an unpacked folder |
-| `sha2` 0.10.9 as a direct dependency? | yes; it is shipped already |
-| q5_0 instead of the full model? | yes: 574 MB instead of 1.6 GB |
-| A small model as the choice for slow laptops? | yes, offered and never chosen silently |
-| Windows on the processor only, at first? | yes; Vulkan after measuring |
-| `Karya Voice.app` of its own on the Mac? | yes; otherwise Karya Code and all it starts could listen |
-| Dictionary with the ledger's key? | yes; no second question by the Keychain |
-| Page and button in the app although it should cost 0 KB? | yes, as for the log helper; the engine stays out |
+| 6 to 8 s after each part on the Windows laptop: good enough for a first version? | yes, as dictation is optional; then Vulkan for its graphics chip, which needs a new tool in CI |
 | Press to start and stop, or hold? | press; Hold can come later |
 | Which key? | Ctrl+Shift+Space on both, if nothing has it; can be changed |
 | Send by itself after speaking? | never |

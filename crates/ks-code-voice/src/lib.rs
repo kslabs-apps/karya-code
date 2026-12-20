@@ -4,8 +4,11 @@
 //!
 //! The app has this library for the messages, the models and the dictionary. The engine is in the program alone.
 
+pub mod client;
 mod cutter;
 pub mod model;
+#[cfg(target_os = "macos")]
+mod peer;
 pub mod program;
 pub mod protocol;
 pub mod words;

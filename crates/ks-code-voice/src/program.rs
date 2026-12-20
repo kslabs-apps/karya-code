@@ -5,13 +5,16 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
 pub use crate::cutter::{Cutter, FRAME, RATE, Sound};
 use crate::protocol::{Command, Language, Problem, Report, Why};
 
 /// No message is near this.
 const LONGEST: u64 = 64 << 10;
+/// A microphone that sends nothing for so long is not there any more.
+const GONE: Duration = Duration::from_secs(3);
 
 pub trait Engine {
     fn load(&mut self, model: &Path, detector: &Path) -> Result<(), Problem>;
@@ -70,7 +73,16 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
     let mut loaded = false;
     let mut now: Option<Dictation> = None;
     let done = (|| {
-        while let Ok(event) = next.recv() {
+        loop {
+            let event = match next.recv_timeout(GONE) {
+                Ok(event) => event,
+                // Microphones send something all the time, also in silence.
+                Err(RecvTimeoutError::Timeout) => match &now {
+                    Some(d) if !d.ending => Event::Heard(d.id, Err(Problem::NoMicrophone)),
+                    _ => continue,
+                },
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             match event {
                 Event::Gone => break,
                 Event::Nonsense => tell(Report::Problem { id: None, what: Problem::Message })?,
@@ -134,7 +146,7 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                     d.level.0 += sound.len();
                     d.level.1 = sound.iter().fold(d.level.1, |most, s| most.max(s.abs()));
                     if d.level.0 >= RATE / 10 {
-                        tell(Report::Level { id, percent: (d.level.1.min(1.0) * 100.0) as u8 })?;
+                        tell(Report::Level { id, percent: percent(d.level.1) })?;
                         d.level = (0, 0.0);
                     }
                     let (parts, end) = d.cutter.push(&sound, |frame| engine.speech(frame));
@@ -181,6 +193,11 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
     })();
     microphone.stop();
     done
+}
+
+/// From 0 at -60 dB and below to 100, as ears hear it: soft speech still shows.
+fn percent(loudest: f32) -> u8 {
+    ((20.0 * loudest.log10() + 60.0) / 0.6).clamp(0.0, 100.0) as u8
 }
 
 /// Gives the text of one part, unless the dictation was cancelled meanwhile.

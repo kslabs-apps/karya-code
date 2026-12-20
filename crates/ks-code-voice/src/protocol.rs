@@ -35,7 +35,7 @@ pub enum Command {
 pub enum Report {
     Ready,
     Listening { id: u64 },
-    /// How loud it is, from 0 to 100, about ten times a second.
+    /// How loud it is, from 0 to 100 as ears hear it, about ten times a second.
     Level { id: u64, percent: u8 },
     /// What was said up to a pause.
     Text { id: u64, text: String },

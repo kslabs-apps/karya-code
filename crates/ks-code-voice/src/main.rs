@@ -1,12 +1,16 @@
 //! `karya-voice`: commands on the input, reports on the output (`specs/karya-voice.md`).
 //!
+//! `karya-voice --socket <path>` does the same over a socket where Karya Code waits. The Mac needs that.
+//!
 //! `karya-voice --wav <file> <model> <detector> [auto|english|hindi|hinglish] [words]` writes down what is said in
 //! a file instead, and how long it took, without any microphone.
+
+mod microphone;
 
 use std::path::Path;
 use std::time::Instant;
 
-use ks_code_voice::program::{Cutter, Ear, Engine, Microphone, run};
+use ks_code_voice::program::{Cutter, Engine, run};
 use ks_code_voice::protocol::{Language, Problem};
 use ks_code_voice::wav;
 
@@ -31,20 +35,13 @@ impl Engine for Built {
     }
 }
 
-struct NoMicrophone;
-
-impl Microphone for NoMicrophone {
-    fn start(&mut self, _: Ear) -> Result<(), Problem> {
-        Err(Problem::NoMicrophone)
-    }
-    fn stop(&mut self) {}
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args[..] {
-        [] => run(std::io::BufReader::new(std::io::stdin()), std::io::stdout().lock(), &mut Built::default(), &mut NoMicrophone).map_err(|e| e.to_string()),
+        [] => run(std::io::BufReader::new(std::io::stdin()), std::io::stdout().lock(), &mut Built::default(), &mut microphone::System::default()).map_err(|e| e.to_string()),
+        #[cfg(target_os = "macos")]
+        ["--socket", path] => over(Path::new(path)).map_err(|e| e.to_string()),
         ["--wav", file, model, detector, ref more @ ..] => from_file(Path::new(file), Path::new(model), Path::new(detector), more),
         _ => Err("karya-voice is started by Karya Code".into()),
     };
@@ -52,6 +49,12 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn over(socket: &Path) -> std::io::Result<()> {
+    let stream = ks_code_voice::client::connect(socket)?;
+    run(std::io::BufReader::new(stream.try_clone()?), stream, &mut Built::default(), &mut microphone::System::default())
 }
 
 fn from_file(file: &Path, model: &Path, detector: &Path, more: &[&str]) -> Result<(), String> {
@@ -72,6 +75,12 @@ fn from_file(file: &Path, model: &Path, detector: &Path, more: &[&str]) -> Resul
     for part in &parts {
         println!("{}", engine.text(part, language, words, &|| false).map_err(said)?);
     }
-    eprintln!("load {} ms, cut {} ms, text {} ms, {} parts, {:.1} s of sound", loaded.as_millis(), cut.as_millis(), since.elapsed().as_millis(), parts.len(), sound.len() as f32 / 16000.0);
+    let first = since.elapsed();
+    // Once more, as in the middle of a day: the first time also prepares the graphics chip.
+    let since = Instant::now();
+    for part in &parts {
+        engine.text(part, language, words, &|| false).map_err(said)?;
+    }
+    eprintln!("load {} ms, cut {} ms, text {} ms, again {} ms, {} parts, {:.1} s of sound", loaded.as_millis(), cut.as_millis(), first.as_millis(), since.elapsed().as_millis(), parts.len(), sound.len() as f32 / 16000.0);
     Ok(())
 }

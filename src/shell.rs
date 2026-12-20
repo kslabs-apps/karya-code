@@ -22,6 +22,7 @@ use self::updates_view::{Updater, Updating};
 use files_view::Files;
 use logs_view::LogsPage;
 use models_view::OwnForm;
+use voice_view::Dictation;
 use crate::app::set_menus;
 use crate::field::{Field, FieldEvent};
 use crate::handoff;
@@ -30,7 +31,7 @@ use crate::settings::{APP_NAME, Settings};
 use crate::strings::{Language, LanguageChoice, Texts};
 use crate::theme::{BODY_LINE, COMPACT_LINE, Colors, code_font, ui_font};
 
-actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose]);
+actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose, Dictate]);
 
 pub fn bind_keys(cx: &mut App) {
     let shell = Some("Shell");
@@ -44,6 +45,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(main_key!("."), Stop, shell),
         KeyBinding::new("ctrl-tab", NextThread, shell),
         KeyBinding::new("ctrl-shift-tab", PreviousThread, shell),
+        KeyBinding::new("ctrl-shift-space", Dictate, shell),
         KeyBinding::new("tab", FocusNext, shell),
         KeyBinding::new("shift-tab", FocusPrevious, shell),
         KeyBinding::new("escape", Dismiss, shell),
@@ -178,6 +180,7 @@ pub struct Shell {
     hits: Option<Vec<Hit>>,
     settings_shown: bool,
     files: Files,
+    dictation: Dictation,
     logs_page: LogsPage,
     logs_filter: Entity<Field>,
     /// Where a log goes: file, line and name.
@@ -276,6 +279,7 @@ impl Shell {
             hits: None,
             settings_shown: false,
             files: Files::default(),
+            dictation: Dictation::default(),
             logs_page: LogsPage::default(),
             logs_filter,
             logs_place,
@@ -681,6 +685,7 @@ impl Shell {
             cx.notify();
             return false;
         };
+        self.learn_words(question);
         if let Next::Ask(..) = next {
             let task = self.ask(thread.clone(), next, cx);
             self.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: task });
@@ -960,6 +965,7 @@ impl Shell {
         if std::mem::replace(&mut self.ended, true) {
             return;
         }
+        self.end_dictation();
         for (_, mut running) in self.running.drain() {
             // If this cannot be written, the next start marks the turn as interrupted.
             let _ = running.turn.cancel(&mut self.ledger);
@@ -1011,7 +1017,7 @@ impl Shell {
             cx.notify();
         } else if self.files.preview.is_some() {
             self.close_preview(window, cx);
-        } else {
+        } else if !self.cancel_dictation(cx) {
             self.stop(&Stop, window, cx);
         }
     }
@@ -1543,7 +1549,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.decision(l, c, height, cx)).child(self.composer.clone()).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(self.composer.clone()).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -1559,7 +1565,7 @@ impl Shell {
                             .child(div().flex_none().w(px(1.)).h(px(18.)))
                             .child(div().flex_none().whitespace_nowrap().child(l.t("composer.hint"))),
                     )
-                    .child(div().ml_auto().flex().gap_2().children(terminal).children(review).child(act)),
+                    .child(div().ml_auto().flex().gap_2().children(self.dictate_button(l, c, cx)).children(terminal).children(review).child(act)),
             ),
         )
     }
@@ -1916,6 +1922,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::show_settings))
             .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::stop))
+            .on_action(cx.listener(Self::dictate))
             .on_action(cx.listener(|this, _: &Find, window, cx| window.focus(&this.search.focus_handle(cx), cx)))
             .on_action(cx.listener(|this, _: &NextThread, window, cx| this.step_thread(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousThread, window, cx| this.step_thread(-1, window, cx)))
@@ -1943,6 +1950,8 @@ mod models_view;
 mod servers_view;
 #[path = "updates_view.rs"]
 pub mod updates_view;
+#[path = "voice_view.rs"]
+mod voice_view;
 
 #[cfg(feature = "ks-selftest")]
 #[path = "selftest.rs"]

@@ -16,6 +16,10 @@ const fn frames(ms: usize) -> usize {
 
 const BEFORE: usize = frames(320);
 const PAUSE: usize = frames(700);
+/// A part that is this long already ends at a shorter pause, like that between two sentences: Whisper writes only so
+/// much at once, which is little in Hindi.
+const LONG: usize = frames(10_000);
+const SHORT_PAUSE: usize = frames(220);
 /// The engine works on 30 s at a time.
 const PART: usize = frames(28_000);
 const SILENCE: usize = frames(30_000);
@@ -24,6 +28,13 @@ const ALL: usize = frames(300_000);
 /// Speech begins above the first and goes on above the second.
 const BEGINS: f32 = 0.5;
 const STAYS: f32 = 0.35;
+
+/// How loud speech should be for the detector. It misses soft speech, which is usual with the microphone of a laptop
+/// that is some way off. The engine itself does not mind.
+const LOUD: f32 = 0.3;
+const MOST_GAIN: f32 = 30.0;
+/// The loudest is half forgotten after about four seconds.
+const FORGETS: f32 = 0.995;
 
 pub type Sound = Zeroizing<Vec<f32>>;
 
@@ -35,12 +46,13 @@ pub struct Cutter {
     /// Frames without speech, up to now.
     quiet: usize,
     all: usize,
+    loudest: f32,
 }
 
 impl Default for Cutter {
     fn default() -> Cutter {
         // Room for the longest part from the start: a vector that grows leaves copies behind.
-        Cutter { rest: Zeroizing::new(Vec::with_capacity(FRAME)), part: room(), speaking: false, quiet: 0, all: 0 }
+        Cutter { rest: Zeroizing::new(Vec::with_capacity(FRAME)), part: room(), speaking: false, quiet: 0, all: 0, loudest: 0.0 }
     }
 }
 
@@ -56,8 +68,11 @@ impl Cutter {
             if self.rest.len() < FRAME {
                 break;
             }
-            let likely = speech(&self.rest);
             self.part.extend_from_slice(&self.rest);
+            self.loudest = self.rest.iter().fold(self.loudest * FORGETS, |most, s| most.max(s.abs()));
+            let gain = (LOUD / self.loudest.max(f32::MIN_POSITIVE)).clamp(1.0, MOST_GAIN);
+            self.rest.iter_mut().for_each(|s| *s *= gain);
+            let likely = speech(&self.rest);
             self.rest.clear();
             self.all += 1;
             if likely >= if self.speaking { STAYS } else { BEGINS } {
@@ -69,7 +84,7 @@ impl Cutter {
                 // The beginning of a word is often too soft for the detector, so a little from before is kept.
                 let over = self.part.len().saturating_sub(BEFORE * FRAME);
                 self.part.drain(..over);
-            } else if self.quiet >= PAUSE || self.part.len() >= PART * FRAME {
+            } else if self.quiet >= if self.part.len() >= LONG * FRAME { SHORT_PAUSE } else { PAUSE } || self.part.len() >= PART * FRAME {
                 parts.extend(self.take());
             }
             if self.all >= ALL || self.quiet >= SILENCE {

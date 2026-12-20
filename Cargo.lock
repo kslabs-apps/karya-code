@@ -2789,6 +2789,7 @@ dependencies = [
  "ks-code-cli",
  "ks-code-core",
  "ks-code-logs",
+ "ks-code-voice",
  "ks-utility",
  "serde",
  "serde_json",
