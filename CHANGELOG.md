@@ -4,6 +4,8 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
 ### Added
 - Models can search the text of the project's files (`search_code`). What git ignores and files that may hold a password or key are left out.
 - Servers (MCP) of your own for every model, in one file, `mcp.toml`. There are none until you write it, and each is off until you turn it on in Settings. Every call asks, also with "Bypass".
