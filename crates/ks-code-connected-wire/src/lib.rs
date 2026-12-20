@@ -9,7 +9,8 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroize;
 
 /// Two computers with another number do not talk; both say which one needs an update.
@@ -223,9 +224,10 @@ pub enum Refusal {
 }
 
 /// What two apps say to each other over a connection whose both ends are known. The program carries it and
-/// looks only at its form and size.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "say", rename_all = "kebab-case", deny_unknown_fields)]
+/// looks only at its form and size. In JSON `say` comes first: so the rest is read as what it has to be, and
+/// nothing is kept that a large message has in it and may not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "say", rename_all = "kebab-case")]
 pub enum Message {
     /// Everything that is shared: sent after connecting and whenever something of it changes except the
     /// number of events. When it does not fit into one message, `more` is set on all but the last part.
@@ -251,6 +253,105 @@ pub enum Message {
     /// The asker has written down that it holds the thread.
     Taken { thread: Id, number: u64 },
     Refused { thread: Id, why: Refusal },
+}
+
+/// The first field of a [`Message`] and what stands there.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum First {
+    Say,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Word {
+    Offer,
+    Want,
+    Events,
+    Restart,
+    Live,
+    Quiet,
+    Stop,
+    Ask,
+    Given,
+    Taken,
+    Refused,
+}
+
+/// Reads no more entries than there may be.
+fn at_most<'de, const MOST: usize, T: Deserialize<'de>, D: Deserializer<'de>>(list: D) -> Result<Vec<T>, D::Error> {
+    struct List<const MOST: usize, T>(Vec<T>);
+    impl<'de, const MOST: usize, T: Deserialize<'de>> Visitor<'de> for List<MOST, T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a list of at most {MOST}")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(mut self, mut list: A) -> Result<Vec<T>, A::Error> {
+            while let Some(one) = list.next_element()? {
+                if self.0.len() == MOST {
+                    return Err(A::Error::custom("too many entries"));
+                }
+                self.0.push(one);
+            }
+            Ok(self.0)
+        }
+    }
+    list.deserialize_seq(List::<MOST, T>(Vec::new()))
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Message, D::Error> {
+        struct Body;
+        impl<'de> Visitor<'de> for Body {
+            type Value = Message;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a message that begins with `say`")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Message, A::Error> {
+                /// The other fields, each once and no more than these.
+                macro_rules! body {
+                    ($name:ident { $($(#[$how:meta])* $field:ident: $kind:ty),* }) => {{
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Fields { $($(#[$how])* $field: $kind),* }
+                        let Fields { $($field),* } = Fields::deserialize(MapAccessDeserializer::new(map))?;
+                        Message::$name { $($field),* }
+                    }};
+                }
+                let Some(First::Say) = map.next_key()? else { return Err(A::Error::missing_field("say")) };
+                Ok(match map.next_value()? {
+                    Word::Offer => body!(Offer {
+                        #[serde(deserialize_with = "at_most::<MOST_ENTRIES, _, _>")]
+                        projects: Vec<Project>,
+                        #[serde(deserialize_with = "at_most::<MOST_ENTRIES, _, _>")]
+                        threads: Vec<Offered>,
+                        more: bool
+                    }),
+                    Word::Want => body!(Want { thread: Id, known: Mark }),
+                    Word::Events => body!(Events {
+                        thread: Id,
+                        after: Mark,
+                        #[serde(deserialize_with = "at_most::<MOST_EVENTS, _, _>")]
+                        events: Vec<ThreadEvent>,
+                        end: Mark
+                    }),
+                    Word::Restart => body!(Restart { thread: Id }),
+                    Word::Live => body!(Live { thread: Id, turn: Id, from: u64, text: String }),
+                    Word::Quiet => body!(Quiet { thread: Id }),
+                    Word::Stop => body!(Stop { thread: Id }),
+                    Word::Ask => body!(Ask { thread: Id, number: u64, known: Mark }),
+                    Word::Given => body!(Given { thread: Id, lease: Lease, end: Mark }),
+                    Word::Taken => body!(Taken { thread: Id, number: u64 }),
+                    Word::Refused => body!(Refused { thread: Id, why: Refusal }),
+                })
+            }
+        }
+        from.deserialize_map(Body)
+    }
 }
 
 impl Message {
@@ -298,9 +399,16 @@ impl Message {
     }
 }
 
-/// Whether a name is short enough to be shown.
+/// Whether a project's name is short enough.
 pub fn is_name(name: &str) -> bool {
     name.chars().count() <= LONGEST_NAME
+}
+
+/// Whether a computer may call itself so: something to see, and no sign that ends the line or turns the
+/// direction of what stands around it, since the person decides by this name whom to let in.
+pub fn is_computer_name(name: &str) -> bool {
+    let turns = |c| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    is_name(name) && !name.trim().is_empty() && !name.chars().any(|c| c.is_control() || turns(c))
 }
 
 // ---- Between the app and its program ----
@@ -332,7 +440,7 @@ pub enum ToProgram {
     Start {
         /// [`PROTOCOL`] of the app.
         protocol: u32,
-        /// How this computer calls itself on the other one.
+        /// How this computer calls itself on the other one ([`is_computer_name`]).
         name: String,
         /// The private key as it was given in [`FromProgram::Ready`]; none at the very first start.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,11 +455,12 @@ pub enum ToProgram {
     /// The other computer shows a PIN: connects to it.
     JoinPairing { address: String, pin: Secret },
     /// The person's answer to [`FromProgram::Agree`].
-    Agreed { yes: bool },
+    Agreed { number: u64, yes: bool },
     ClosePairing,
     /// `number` comes back in [`FromProgram::Sent`].
     Send { to: Bytes32, number: u64, message: Message },
-    /// At once, without the other one: its connection ends and it does not get in again.
+    /// At once, without the other one: its connection ends, a pairing with it that runs ends too, and it does
+    /// not get in again. A [`FromProgram::Paired`] with this key that was on its way before is void.
     Revoke { key: Bytes32 },
 }
 
@@ -368,12 +477,14 @@ pub enum FromProgram {
         listens: Option<std::net::SocketAddr>,
     },
     PairingOpen { pin: Secret, seconds: u64 },
-    /// The PIN was right. The person has to agree on both computers: `signs` are the same on both.
-    Agree { name: String, signs: String },
+    /// The PIN was right. The person has to agree on both computers: `signs` are the same on both, and other
+    /// ones in each pairing. `number` comes back in [`ToProgram::Agreed`].
+    Agree { number: u64, name: String, signs: String },
     /// Both agreed; to be kept.
     Paired { computer: Computer },
-    /// `open`: the same PIN still counts.
-    PairingFailed { why: PairingTrouble, open: bool },
+    /// `open`: the same PIN still counts. `claimed`: both are only what the other side says, before it showed
+    /// that it knows the PIN, so anybody at that address may have said it.
+    PairingFailed { why: PairingTrouble, open: bool, claimed: bool },
     Connected { key: Bytes32, name: String },
     /// The program tries again by itself when it is the one that connects.
     Disconnected { key: Bytes32, why: Trouble },
@@ -392,7 +503,7 @@ pub enum PairingTrouble {
     WrongPin,
     /// Three wrong ones: this PIN is gone.
     TooManyTries,
-    /// Ten wrong ones within an hour.
+    /// Ten wrong ones within an hour, shown here or typed here.
     ClosedForAnHour,
     TimeOver,
     /// One of the two persons said no, or closed the window.

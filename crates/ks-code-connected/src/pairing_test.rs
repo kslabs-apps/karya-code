@@ -14,6 +14,11 @@ fn own() -> Own {
     Own::read(&Own::generate()).unwrap()
 }
 
+/// The PIN still counts in [`Book`], whatever happened.
+fn no(why: PairingTrouble) -> Ended {
+    Ended { open: true, ..why.into() }
+}
+
 /// What the listening side was told, in order.
 #[derive(Default)]
 struct Book(Mutex<Vec<&'static str>>);
@@ -33,13 +38,6 @@ impl Desk for Book {
         self.note("agree");
         Ok(())
     }
-}
-
-impl Guard for Book {
-    fn pin(&self) -> Result<Secret, PairingTrouble> {
-        self.note("pin");
-        Ok(Secret::new(PIN.into()))
-    }
     fn spend(&self) -> bool {
         self.note("spend");
         true
@@ -47,6 +45,16 @@ impl Guard for Book {
     fn right(&self) -> Result<(), PairingTrouble> {
         self.note("right");
         Ok(())
+    }
+}
+
+impl Guard for Book {
+    fn pin(&self) -> Result<Secret, PairingTrouble> {
+        self.note("pin");
+        Ok(Secret::new(PIN.into()))
+    }
+    fn open(&self) -> bool {
+        true
     }
     fn keep(&self, _: Bytes32, _: &str, _: Bytes32) -> Result<(), PairingTrouble> {
         self.note("keep");
@@ -135,7 +143,7 @@ fn a_confirmation_that_is_not_right_gets_nothing_back() {
             let answer = session.receive();
             assert!(matches!(answer, Ok(Word::No { why: PairingTrouble::WrongPin, open: true })));
         });
-        assert_eq!(ended, Err((PairingTrouble::WrongPin, true)));
+        assert_eq!(ended, Err(no(PairingTrouble::WrongPin)));
         assert_eq!(book, ["pin", "spend"]);
     }
 }
@@ -174,6 +182,18 @@ fn no_step_can_be_left_out() {
 }
 
 #[test]
+fn a_name_that_would_mislead_is_not_shown() {
+    let (ended, book) = against(|session, own| {
+        let code = until_second(session, own, PIN).mine;
+        session.send(&Word::Confirm { code }).unwrap();
+        let _: Word = session.receive().unwrap();
+        session.send(&Word::Name { name: "\u{202e}caM".into() }).unwrap();
+        let _ = session.receive::<Word>();
+    });
+    assert_eq!((ended, book.contains(&"agree")), (Err(no(PairingTrouble::Broken)), false));
+}
+
+#[test]
 fn who_does_not_keep_its_token_is_forgotten() {
     let (ended, book) = against(|session, own| {
         let code = until_second(session, own, PIN).mine;
@@ -196,7 +216,7 @@ fn another_version_is_told_so_before_any_try() {
         session.send(&Word::Begin { protocol: PROTOCOL + 1, round }).unwrap();
         assert!(matches!(session.receive(), Ok(Word::No { why: PairingTrouble::OtherVersion, .. })));
     });
-    assert_eq!((ended, book.len()), (Err((PairingTrouble::OtherVersion, false)), 0));
+    assert_eq!((ended, book.len()), (Err(no(PairingTrouble::OtherVersion)), 0));
 }
 
 #[test]
@@ -211,7 +231,7 @@ fn what_was_heard_in_one_session_is_worth_nothing_in_the_next() {
     thread::scope(|s| {
         let one = s.spawn(|| listen(&mut inside, &a.key, "Mac", &book));
         outside.send(&Word::Begin { protocol: PROTOCOL, round: heard }).unwrap();
-        assert_eq!(one.join().unwrap(), Err((PairingTrouble::Broken, false)));
+        assert_eq!(one.join().unwrap(), Err(no(PairingTrouble::Broken)));
     });
     assert!(!book.read().contains(&"spend"));
 }
@@ -229,7 +249,7 @@ fn somebody_in_between_who_passes_everything_on_gets_nothing() {
         to_mac.send(&begin).unwrap();
         let answer: Word = to_mac.receive().unwrap();
         to_windows.send(&answer).unwrap();
-        assert_eq!(one.join().unwrap(), Err((PairingTrouble::Broken, false)));
+        assert_eq!(one.join().unwrap(), Err(no(PairingTrouble::Broken)));
         assert!(two.join().unwrap().is_err());
     });
     assert!(!book.read().contains(&"spend"));
@@ -239,7 +259,7 @@ fn somebody_in_between_who_passes_everything_on_gets_nothing() {
 fn a_computer_does_not_pair_with_itself() {
     let a = own();
     let (mut inside, _outside) = session(&a, &a);
-    assert_eq!(listen(&mut inside, &a.key, "Mac", &Book::default()), Err((PairingTrouble::Broken, false)));
+    assert_eq!(listen(&mut inside, &a.key, "Mac", &Book::default()), Err(no(PairingTrouble::Broken)));
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! the message goes on in the next frame. A message of no bytes is a sign of life and is given to nobody.
 
 use ks_code_connected_wire::Invalid;
+use zeroize::Zeroize;
 
 /// The most bytes in one frame.
 pub const LARGEST_FRAME: usize = 1 << 20;
@@ -19,7 +20,7 @@ pub fn frames(message: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
     })
 }
 
-/// Puts messages together from bytes as they come.
+/// Puts messages together from bytes as they come. A token may be among them, so it wipes what it is done with.
 #[derive(Default)]
 pub struct Joiner {
     raw: Vec<u8>,
@@ -28,8 +29,19 @@ pub struct Joiner {
     message: Vec<u8>,
 }
 
+impl Drop for Joiner {
+    fn drop(&mut self) {
+        self.raw.zeroize();
+        self.message.zeroize();
+    }
+}
+
 impl Joiner {
     pub fn add(&mut self, bytes: &[u8]) {
+        if self.done == self.raw.len() {
+            self.raw.zeroize();
+            self.done = 0;
+        }
         self.raw.drain(..std::mem::take(&mut self.done));
         self.raw.extend_from_slice(bytes);
     }

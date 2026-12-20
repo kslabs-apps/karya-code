@@ -299,7 +299,9 @@ impl Session {
     }
 
     pub fn send<T: Serialize>(&mut self, message: &T) -> io::Result<()> {
-        let json = Zeroizing::new(serde_json::to_vec(message)?);
+        // Large enough from the beginning, so that no piece is left behind.
+        let mut json = Zeroizing::new(Vec::with_capacity(SMALL));
+        serde_json::to_writer(&mut *json, message)?;
         for frame in frames(&json) {
             self.connection.writer().write_all(&Zeroizing::new(frame))?;
         }
@@ -310,11 +312,14 @@ impl Session {
     }
 
     pub fn receive<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        read(&self.receive_bytes()?)
+    }
+
+    pub fn receive_bytes(&mut self) -> io::Result<Zeroizing<Vec<u8>>> {
         loop {
             let message = self.joiner.next(SMALL).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             if let Some(message) = message {
-                let message = Zeroizing::new(message);
-                return serde_json::from_slice(&message).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a message makes no sense"));
+                return Ok(Zeroizing::new(message));
             }
             let mut bytes = Zeroizing::new([0; SMALL]);
             match self.connection.reader().read(&mut *bytes) {
@@ -342,6 +347,10 @@ impl Session {
     pub(crate) fn into_parts(self) -> (Connection, TcpStream, Joiner) {
         (self.connection, self.socket.stream, self.joiner)
     }
+}
+
+pub fn read<T: DeserializeOwned>(json: &[u8]) -> io::Result<T> {
+    serde_json::from_slice(json).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a message makes no sense"))
 }
 
 /// A socket that is closed with something unread in it throws away what the other side has not read yet, and
