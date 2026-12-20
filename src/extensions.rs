@@ -14,14 +14,15 @@ use ks_code_core::mcp::{self, Server, Wrong};
 use ks_code_voice::model::{DETECTOR, Model};
 use ks_utility::app_update::install::running_bundle;
 use ks_utility::app_update::signature;
-use ks_utility::atomic::write_atomic;
+use ks_utility::atomic::{temp_path, write_atomic};
 
 use crate::unpack::{MOST_BYTES, unpack};
 use crate::updates::{self, Found, Net, Progress};
 
 const DEV: bool = cfg!(feature = "dev");
 /// Chrome on Windows finds a program by a key in the person's registry, one for all its folders. No build writes it
-/// before the owner has said yes (this is the one place to change then); until then the card says that the browser helper does not work there yet.
+/// before the owner has said yes. Until then a release for Windows has no browser helper and the app does not offer it.
+/// This is the one place to change then: `scripts/pack-archives.mjs` reads it here, and its test names the two texts.
 pub const REGISTRY: bool = false;
 /// The archive and what is in it, at most: there must be room for both.
 const ROOM: u64 = 2 * MOST_BYTES;
@@ -59,8 +60,9 @@ impl Kind {
     }
 
     /// Whether this app's release has it: the same as IN_A_RELEASE in `scripts/pack-archives.mjs`.
+    #[allow(clippy::nonminimal_bool, clippy::overly_complex_bool_expr)] // as long as REGISTRY is a fixed "no"
     pub fn is_offered(self) -> bool {
-        DEV || self == Kind::Browser
+        DEV || (self == Kind::Browser && (REGISTRY || !cfg!(windows)))
     }
 
     fn folder(self) -> String {
@@ -204,6 +206,8 @@ pub struct State {
     pub models: Vec<Model>,
     /// Chrome was found.
     pub chrome: bool,
+    /// It is not installed, and still something of it is there: an uninstalling that did not come to its end.
+    pub left: bool,
 }
 
 impl State {
@@ -249,6 +253,32 @@ fn is_folder(path: &Path) -> Result<bool, Trouble> {
 fn size_of(folder: &Path) -> u64 {
     let Ok(all) = std::fs::read_dir(folder) else { return 0 };
     all.flatten().filter_map(|e| Some((e.path(), e.metadata().ok()?))).map(|(path, m)| if m.is_dir() { size_of(&path) } else { m.len() }).sum()
+}
+
+/// Whether anything has this name, also a link that leads nowhere.
+fn is_there(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Writes the person's `mcp.toml`. It may be a link to where they keep such files, and closed to others: both stay.
+pub fn save_servers(data: &Path, text: &str) -> io::Result<()> {
+    let mut file = data.join(mcp::FILE);
+    if is_there(&file) {
+        file = std::fs::canonicalize(&file)?;
+        // The new one gets its mode before there is a word in it. What writes it keeps the file that it finds.
+        let new = temp_path(&file);
+        if is_there(&new) {
+            std::fs::remove_file(&new)?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&new)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&new, std::fs::metadata(&file)?.permissions())?;
+    }
+    write_atomic(&file, text.as_bytes())
 }
 
 /// A small file whole.
@@ -327,7 +357,19 @@ impl Place {
     /// Writes the file after a change that its text allows.
     fn change(&self, change: impl FnOnce(&str) -> Option<String>) -> Result<(), Trouble> {
         let text = mcp::text_of(&self.data).map_err(Trouble::File)?;
-        Ok(write_atomic(&self.data.join(mcp::FILE), change(&text).ok_or(Trouble::Changed)?.as_bytes())?)
+        Ok(save_servers(&self.data, &change(&text).ok_or(Trouble::Changed)?)?)
+    }
+
+    /// The file as it is, to put it back. None: there is none.
+    fn text(&self) -> Result<Option<String>, Trouble> {
+        if is_there(&self.data.join(mcp::FILE)) { mcp::text_of(&self.data).map(Some).map_err(Trouble::File) } else { Ok(None) }
+    }
+
+    fn put_back(&self, text: Option<String>) {
+        let _ = match text {
+            Some(text) => save_servers(&self.data, &text),
+            None => std::fs::remove_file(self.data.join(mcp::FILE)),
+        };
     }
 
     /// The same, when the file still says what the person saw.
@@ -343,8 +385,8 @@ impl Place {
     /// Read when the page is opened and after each change, never at the app's start. Not while something is done.
     pub fn state(&self, kind: Kind) -> State {
         let (here, old) = (self.of(kind), self.beside(kind, "old"));
-        // The app ended in the middle of an update: the old one counts.
-        if !here.exists() && old.exists() {
+        // The app ended in the middle of an update: the old one counts. Not in the middle of an uninstalling.
+        if !here.exists() && old.exists() && !is_there(&self.beside(kind, "gone")) {
             let _ = rename(&old, &here);
         }
         let mut state = State { chrome: self.chrome.is_there(), ..State::default() };
@@ -365,7 +407,18 @@ impl Place {
                 Err(trouble) => state.trouble = Some(trouble),
             },
         }
+        let beside = ["gone", "old", "new", "tar"].map(|what| self.beside(kind, what));
+        state.left = state.version.is_none() && (state.server.is_some() || is_there(&here) || beside.iter().chain(&self.made(kind)).any(|p| is_there(p)));
         state
+    }
+
+    /// What it has outside its own folder, but for its entry and the key for Chrome on Windows.
+    fn made(&self, kind: Kind) -> Vec<PathBuf> {
+        match kind {
+            Kind::Browser => vec![self.host_file(), self.data.join("browser")],
+            Kind::Computer => vec![self.log(), self.log().with_extension("old")],
+            Kind::Voice => vec![voice::folder(&self.data)],
+        }
     }
 
     fn room(&self, bytes: u64) -> Result<(), Trouble> {
@@ -378,49 +431,66 @@ impl Place {
     // ---- Installing ----
 
     /// Fetches it, looks at it, puts it in place and writes its entry. Also for another version of one that is there:
-    /// that one stays until the new one has shown that it runs, and its entry stays as it is. Blocks.
+    /// that one stays until the new one has shown that it runs, and its entry stays as it is. One that was not there
+    /// is off, whatever an earlier one left in the file. Blocks.
     pub fn install(&self, kind: Kind, origin: &Origin, progress: &Progress) -> Result<(), Trouble> {
         // Before anything is fetched: a file with a mistake, or a name that is taken, would only show at the end.
-        let there = self.server_for(kind)?;
+        self.server_for(kind)?;
         self.room(ROOM)?;
         let extensions = self.extensions();
         if !is_folder(&extensions)? {
             std::fs::create_dir(&extensions)?;
         }
         let [here, new, old, archive] = [self.of(kind), self.beside(kind, "new"), self.beside(kind, "old"), self.beside(kind, "tar")];
-        if !is_folder(&here)? && is_folder(&old)? {
+        let gone = self.beside(kind, "gone");
+        if !is_there(&gone) && !is_folder(&here)? && is_folder(&old)? {
             rename(&old, &here)?;
         }
         let clean = || [&new, &archive].into_iter().try_for_each(|p| remove(p));
         clean()?;
+        // In this order: while `gone` is there, the old one never comes back.
         remove(&old)?;
-        remove(&self.beside(kind, "gone"))?;
+        remove(&gone)?;
         let ready = origin.fetch(kind, &archive, progress).and_then(|()| {
             unpack(&archive, &new).map_err(|e| Trouble::Archive(e.to_string()))?;
             let about = about(kind, &new).ok_or_else(|| Trouble::Archive("it is not this extension".into()))?;
             if origin.folder.is_none() && about.version != origin.version {
                 return Err(Trouble::Archive("it is of another version".into()));
             }
-            (self.look)(kind, &new)
+            (self.look)(kind, &new)?;
+            // The entry comes before the program: so nothing is ever in its place that an old entry turns on.
+            let text = self.text()?;
+            Ok(self.enter_new(kind)?.then_some(text))
         });
-        if let Err(why) = ready {
-            let _ = clean();
-            return Err(why);
-        }
-        remove(&archive)?;
+        // The text of `mcp.toml` when it was changed.
+        let text = ready.inspect_err(|_| drop(clean()))?;
         let before = is_folder(&here)?;
-        if before {
-            rename(&here, &old)?;
-        }
         let back = |why: Trouble| {
             let _ = remove(&here);
             if before {
                 let _ = rename(&old, &here);
+            } else if kind == Kind::Browser {
+                let _ = self.forget_chrome();
             }
+            if let Some(text) = &text {
+                self.put_back(text.clone());
+            }
+            let _ = clean();
             why
         };
+        if before && let Err(e) = rename(&here, &old) {
+            // It is in its place still.
+            if let Some(text) = &text {
+                self.put_back(text.clone());
+            }
+            let _ = clean();
+            return Err(e.into());
+        }
         rename(&new, &here).map_err(|e| back(e.into()))?;
-        self.register(kind, there.is_some()).map_err(back)?;
+        if kind == Kind::Browser {
+            self.tell_chrome().map_err(back)?;
+        }
+        let _ = remove(&archive);
         // It is in place and works; what cannot be deleted now is deleted the next time.
         let _ = remove(&old);
         Ok(())
@@ -430,15 +500,25 @@ impl Place {
         if kind == Kind::Voice { Ok(None) } else { self.server(kind) }
     }
 
-    /// Where others find it.
-    fn register(&self, kind: Kind, listed: bool) -> Result<(), Trouble> {
-        if kind == Kind::Browser {
-            self.tell_chrome()?;
+    /// Writes its entry, off, before it is put in place. Not when it is there and has one. Whether the file was changed.
+    fn enter_new(&self, kind: Kind) -> Result<bool, Trouble> {
+        let Some(new) = self.entry(kind) else { return Ok(false) };
+        let listed = self.server(kind)?.is_some();
+        if listed && about(kind, &self.of(kind)).is_some() {
+            return Ok(false);
         }
-        match self.entry(kind) {
-            Some(server) if !listed => self.change(|text| mcp::added(text, &server)),
-            _ => Ok(()),
+        self.change(|text| if listed { mcp::added(&mcp::removed(text, &new.name)?, &new) } else { mcp::added(text, &new) })?;
+        Ok(true)
+    }
+
+    /// The entry of one that is installed. When the person took it out of the file, it is written again, off.
+    pub fn enter(&self, kind: Kind) -> Result<Server, Trouble> {
+        if let Some(server) = self.server(kind)? {
+            return Ok(server);
         }
+        let new = self.entry(kind).ok_or(Trouble::Changed)?;
+        self.change(|text| mcp::added(text, &new))?;
+        Ok(new)
     }
 
     // ---- On and off ----
@@ -546,28 +626,26 @@ impl Place {
         let (here, gone) = (self.of(kind), self.beside(kind, "gone"));
         is_folder(&self.extensions())?;
         let there = is_folder(&here)?;
-        remove(&gone)?;
-        // First of all: on Windows this says whether the program still runs.
-        if there {
-            rename(&here, &gone)?;
+        // An older version never comes back in its place.
+        remove(&self.beside(kind, "old"))?;
+        let text = self.text()?;
+        // Before the program goes: whatever stops this later, no entry is on for something that is half gone.
+        if let Some(server) = &server {
+            self.change_seen(kind, server, |text| mcp::removed(text, &server.name))?;
         }
-        if let Some(server) = &server
-            && let Err(why) = self.change_seen(kind, server, |text| mcp::removed(text, &server.name))
-        {
-            if there {
-                let _ = rename(&gone, &here);
+        // On Windows this says whether the program still runs. Then nothing was done.
+        if there && let Err(why) = remove(&gone).and_then(|()| Ok(rename(&here, &gone)?)) {
+            if server.is_some() {
+                self.put_back(text);
             }
             return Err(why);
         }
-        match kind {
-            Kind::Browser => {
-                self.forget_chrome()?;
-                remove(&self.data.join("browser"))?;
-            }
-            Kind::Computer => [self.log(), self.log().with_extension("old")].iter().try_for_each(|p| remove(p))?,
-            Kind::Voice => remove(&voice::folder(&self.data))?,
+        if kind == Kind::Browser {
+            self.forget_chrome()?;
         }
-        ["gone", "old", "new", "tar"].into_iter().try_for_each(|what| remove(&self.beside(kind, what)))
+        self.made(kind).iter().try_for_each(|p| remove(p))?;
+        // `gone` last: while it is there, this was not finished.
+        ["new", "tar", "gone"].into_iter().try_for_each(|what| remove(&self.beside(kind, what)))
     }
 
     // ---- Chrome ----
@@ -749,8 +827,7 @@ fn look_at_new(kind: Kind, folder: &Path) -> Result<(), Trouble> {
             Kind::Browser => HOST_NAME.to_owned(),
             _ => format!("com.ks.code.{}{}", kind.word(), if DEV { ".dev" } else { "" }),
         };
-        let of = own_certificate().map_or(String::new(), |leaf| format!(" and certificate leaf = H\"{leaf}\""));
-        let wanted = format!("-R=identifier \"{id}\"{of}");
+        let wanted = wanted(&id, own_certificate().as_deref(), DEV).ok_or(Trouble::Fetch(updates::Trouble::NotVerified))?;
         let good = quiet("/usr/bin/codesign".as_ref()).args(["--verify", "--strict", "--deep", &wanted]).arg(&signed).stdin(Stdio::null()).output()?;
         if !good.status.success() {
             return Err(Trouble::Fetch(updates::Trouble::NotVerified));
@@ -767,6 +844,15 @@ fn look_at_new(kind: Kind, folder: &Path) -> Result<(), Trouble> {
         }
     };
     if runs { Ok(()) } else { Err(Trouble::DoesNotRun) }
+}
+
+/// What its signature has to say. A released app that does not know its own certificate takes nothing: a name alone
+/// can be in anybody's signature. A DEV build may be signed with none.
+fn wanted(id: &str, leaf: Option<&str>, dev: bool) -> Option<String> {
+    match leaf {
+        Some(leaf) => Some(format!("-R=identifier \"{id}\" and certificate leaf = H\"{leaf}\"")),
+        None => dev.then(|| format!("-R=identifier \"{id}\"")),
+    }
 }
 
 /// The certificate that signed the running app. None for one that was not signed with any.

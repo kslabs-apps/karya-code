@@ -4,7 +4,6 @@
 use ks_code_core::ledger::Note;
 use ks_code_core::mcp::{self, Server, Wrong};
 use ks_code_core::memory::PROFILE;
-use ks_utility::atomic::write_atomic;
 
 use super::*;
 
@@ -52,7 +51,7 @@ impl Shell {
             return;
         }
         let Some(text) = mcp::text_of(&data).ok().and_then(|text| mcp::switched(&text, &seen.name)) else { return };
-        let saved = write_atomic(&data.join(mcp::FILE), text.as_bytes());
+        let saved = crate::extensions::save_servers(&data, &text);
         if let Err(e) = saved {
             self.error = Some(self.language().with("error.settings", "reason", &e.to_string()));
         }

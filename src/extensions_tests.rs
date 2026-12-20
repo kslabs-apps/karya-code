@@ -422,3 +422,152 @@ fn the_key_for_chrome_on_windows_comes_with_install_and_goes_with_uninstall() {
     assert!(said() == before && !file.exists());
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[cfg(unix)]
+fn closed(folder: &Path, closed: bool) {
+    std::fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(if closed { 0o500 } else { 0o700 })).unwrap();
+}
+
+/// An old version that an update could not delete, and a file that cannot go now: nothing comes back, nothing is on,
+/// and the rest goes the next time.
+#[cfg(unix)]
+#[test]
+fn an_uninstalling_that_stops_can_be_finished() {
+    let place = place("stops");
+    let origin = dev(&place);
+    let install = |version: &str| {
+        dev_archive(origin.folder.as_ref().unwrap(), Kind::Browser, version, b"runs");
+        place.install(Kind::Browser, &origin, &Progress::default())
+    };
+    install("2.0.0").unwrap();
+    let on = || place.switch(Kind::Browser, &place.state(Kind::Browser).server.unwrap(), "en").unwrap();
+    on();
+    let old = || {
+        let old = place.beside(Kind::Browser, "old");
+        std::fs::create_dir_all(old.join("x")).unwrap();
+        std::fs::write(Kind::Browser.program(&old), "runs").unwrap();
+        std::fs::write(old.join("about.json"), r#"{"name":"karya-browser","version":"1.0.0"}"#).unwrap();
+    };
+    old();
+    let held = |at: PathBuf| at.join("held");
+    std::fs::create_dir(held(place.of(Kind::Browser))).unwrap();
+    std::fs::write(held(place.of(Kind::Browser)).join("f"), "x").unwrap();
+    closed(&held(place.of(Kind::Browser)), true);
+    assert!(matches!(place.uninstall(Kind::Browser), Err(Trouble::Files(_))));
+    let state = place.state(Kind::Browser);
+    assert_eq!((state.version, state.server, state.left), (None, None, true));
+    closed(&held(place.beside(Kind::Browser, "gone")), false);
+    place.uninstall(Kind::Browser).unwrap();
+    assert!(!place.state(Kind::Browser).left && all(&place.data.join("extensions")).is_empty());
+
+    // The app ended in the middle, as an earlier version did it: the program is away, its entry is on.
+    for finish in [false, true] {
+        install("2.0.0").unwrap();
+        on();
+        std::fs::rename(place.of(Kind::Browser), place.beside(Kind::Browser, "gone")).unwrap();
+        old();
+        let state = place.state(Kind::Browser);
+        assert!(state.version.is_none() && state.left, "the old one stays away");
+        if finish {
+            place.uninstall(Kind::Browser).unwrap();
+            assert!(!place.state(Kind::Browser).left);
+        } else {
+            install("2.1.0").unwrap();
+            let state = place.state(Kind::Browser);
+            assert!(state.version.as_deref() == Some("2.1.0") && !state.is_on() && !state.left, "a new one is off");
+        }
+    }
+    away(&place);
+}
+
+/// The apps that were chosen for an earlier one are not chosen for a new one.
+#[test]
+fn a_new_one_takes_no_choices_from_one_that_is_gone() {
+    let place = place("choices");
+    let origin = dev(&place);
+    dev_archive(origin.folder.as_ref().unwrap(), Kind::Computer, "1.0.0", b"runs");
+    let seen = || place.state(Kind::Computer).server.unwrap();
+    place.install(Kind::Computer, &origin, &Progress::default()).unwrap();
+    place.choose(&seen(), &with_app(&seen().args, "com.example.notes")).unwrap();
+    place.switch(Kind::Computer, &seen(), "en").unwrap();
+    std::fs::remove_dir_all(place.of(Kind::Computer)).unwrap();
+    place.install(Kind::Computer, &origin, &Progress::default()).unwrap();
+    assert_eq!(Some(seen()), place.entry(Kind::Computer));
+    // And one whose entry the person took out gets it again, off.
+    std::fs::write(place.data.join(mcp::FILE), "# mine\n").unwrap();
+    assert!(place.state(Kind::Computer).server.is_none());
+    assert_eq!(place.enter(Kind::Computer).unwrap(), seen());
+    assert!(!seen().enabled && std::fs::read_to_string(place.data.join(mcp::FILE)).unwrap().starts_with("# mine\n"));
+    away(&place);
+}
+
+/// The person keeps it closed to others, and perhaps behind a link to where their other such files are.
+#[cfg(unix)]
+#[test]
+fn the_persons_file_keeps_its_mode_and_its_link() {
+    let place = place("mode");
+    let origin = dev(&place);
+    dev_archive(origin.folder.as_ref().unwrap(), Kind::Browser, "1.0.0", b"runs");
+    let (file, real) = (place.data.join(mcp::FILE), place.data.parent().unwrap().join("dotfiles.toml"));
+    let mode = || std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777;
+    for link in [false, true] {
+        let at = if link { &real } else { &file };
+        std::fs::write(at, "# mine\n").unwrap();
+        std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o640)).unwrap();
+        if link {
+            std::os::unix::fs::symlink(&real, &file).unwrap();
+        }
+        let kept = || assert!(mode() == 0o640 && std::fs::symlink_metadata(&file).unwrap().is_symlink() == link);
+        place.install(Kind::Browser, &origin, &Progress::default()).unwrap();
+        kept();
+        place.switch(Kind::Browser, &place.state(Kind::Browser).server.unwrap(), "en").unwrap();
+        kept();
+        place.uninstall(Kind::Browser).unwrap();
+        kept();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\n");
+        std::fs::remove_file(&file).unwrap();
+    }
+    // A link that leads nowhere is not turned into a file.
+    std::os::unix::fs::symlink(place.data.join("nowhere"), &file).unwrap();
+    assert!(place.install(Kind::Browser, &origin, &Progress::default()).is_err());
+    assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink() && place.state(Kind::Browser).version.is_none());
+    away(&place);
+}
+
+/// Chrome's file never names a program that is not there.
+#[cfg(unix)]
+#[test]
+fn a_first_install_that_fails_leaves_nothing() {
+    let made = place("first");
+    let origin = dev(&made);
+    dev_archive(origin.folder.as_ref().unwrap(), Kind::Browser, "1.0.0", b"runs");
+    let nothing = |place: &Place| {
+        assert!(!place.host_file().exists() && place.state(Kind::Browser).version.is_none() && !place.state(Kind::Browser).left);
+        assert!(all(&place.data.join("extensions")).is_empty());
+    };
+    std::fs::write(made.data.join(mcp::FILE), "server = []\n").unwrap();
+    assert_eq!(made.install(Kind::Browser, &origin, &Progress::default()), Err(Trouble::Changed));
+    nothing(&made);
+    // The last step fails: the key for Chrome on Windows. The person's file is as it was, or is not there.
+    let chrome = made.data.parent().unwrap().join("Chrome");
+    let place = Place { chrome: Chrome::Registry { chrome, key: "key".into(), reg: Some("/usr/bin/false".into()) }, ..made.clone() };
+    for text in [Some("# mine\n"), None] {
+        std::fs::remove_file(made.data.join(mcp::FILE)).unwrap();
+        if let Some(text) = text {
+            std::fs::write(made.data.join(mcp::FILE), text).unwrap();
+        }
+        assert!(place.install(Kind::Browser, &origin, &Progress::default()).is_err());
+        nothing(&place);
+        assert_eq!(std::fs::read_to_string(made.data.join(mcp::FILE)).ok().as_deref(), text);
+    }
+    away(&made);
+}
+
+#[test]
+fn a_released_app_that_does_not_know_its_certificate_takes_nothing() {
+    let leaf = "0123456789abcdef0123456789abcdef01234567";
+    for dev in [false, true] {
+        assert_eq!(wanted("a.b", Some(leaf), dev).unwrap(), format!("-R=identifier \"a.b\" and certificate leaf = H\"{leaf}\""));
+    }
+    assert_eq!((wanted("a.b", None, false), wanted("a.b", None, true).as_deref()), (None, Some("-R=identifier \"a.b\"")));
+}

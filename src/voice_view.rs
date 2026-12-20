@@ -38,6 +38,8 @@ struct Now {
     id: u64,
     /// Where the person began. The text goes there, also when another thread is open by then.
     thread: ThreadId,
+    /// The names that were used there by then.
+    names: Vec<String>,
     stage: Stage,
     /// How loud it is, and the loudest so far, in percent.
     level: (u8, u8),
@@ -139,7 +141,7 @@ impl Shell {
             return;
         }
         self.dictation.last += 1;
-        self.dictation.now = Some(Now { id: self.dictation.last, thread, stage: Stage::Starting, level: (0, 0), since: SystemTime::now() });
+        self.dictation.now = Some(Now { id: self.dictation.last, thread, names: self.words_here(), stage: Stage::Starting, level: (0, 0), since: SystemTime::now() });
         if self.dictation.tell.is_some() {
             return match self.dictation.model {
                 Some((loaded, true)) if loaded == model => self.listen(),
@@ -236,12 +238,12 @@ impl Shell {
     }
 
     fn listen(&mut self) {
-        let Some(id) = self.dictation.now.as_ref().filter(|n| n.stage == Stage::Starting).map(|n| n.id) else { return };
-        let words = self.data_folder().and_then(|data| voice::words(&self.ledger, &data).ok()).unwrap_or_default().prompt(&self.words_here());
+        let Some((id, names)) = self.dictation.now.as_ref().filter(|n| n.stage == Stage::Starting).map(|n| (n.id, n.names.clone())) else { return };
+        let words = self.data_folder().and_then(|data| voice::words(&self.ledger, &data).ok()).unwrap_or_default().prompt(&names);
         self.tell_voice(&Command::Start { id, language: self.settings.voice.language, words });
     }
 
-    /// The names that were used in this thread, the latest first, and the project's.
+    /// The names that were used in the open thread, the latest first, and the project's.
     fn words_here(&self) -> Vec<String> {
         let messages = self.entries.iter().rev().filter_map(|e| if let Body::Message { text, .. } = &e.body { Some(text) } else { None });
         let mut all: Vec<String> = messages.take(MESSAGES).flat_map(|text| names(text)).collect();

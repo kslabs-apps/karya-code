@@ -15,18 +15,20 @@ tags: [extension, settings, security, updates, release]
 
 ## Install
 
-One thing at a time, with progress and Stop. An error leaves everything as it was.
+One thing at a time, with progress and Stop. An error leaves everything as it was: also the text of `mcp.toml` and, after a first install, no file for Chrome.
 
 1. `mcp.toml` is read first. With a mistake in it, or a server of the person's own with the name, it ends there and says so.
 2. The list of checksums and its signature come from the release of **this app's version** (`v…`, else `mac-v…` or `windows-v…`), checked with the suite's keys by the same code as [updates](updates.md). If the release or the archive is not there, the card says that this version does not come with it yet.
 3. There has to be room on the disk: twice the largest archive, 135 MB, and for a speech model what is missing of it and 500 MB more. Then the archive, at most 64 MB, with the system's `curl`, then its SHA-256.
 4. Unpacked beside the place (`src/unpack.rs`): a plain tar without compression, so no package is needed. Only files and folders with simple names; a link, a way out, a name twice, or anything else is refused, and nothing is written over.
-5. Looked at: `about.json` has the name and version; on the Mac the signature is whole, with the extension's own identifier and the certificate that signed the running app; then the program is started once and has to answer (30 seconds at most). karya-computer is only asked about a file (`--look-at`): anything else would make macOS start Karya Computer.
-6. The old one is put aside, the new one renamed into its place, and then Chrome's file and the entry (off) are written. Only then the old one is deleted. If the app ends in the middle, the old one is put back when Settings open the next time.
+5. Looked at: `about.json` has the name and version; on the Mac the signature is whole, with the extension's own identifier and the certificate that signed the running app (a released app that cannot read its own certificate refuses); then the program is started once and has to answer (30 seconds at most). karya-computer is only asked about a file (`--look-at`): anything else would make macOS start Karya Computer.
+6. The entry is written, off, also in the place of one that an earlier install left; an update keeps the one that is there. Then the old one is put aside, the new one renamed into its place, and Chrome's file written. Only then the old one is deleted. If the app ends in the middle, the old one is put back when Settings open the next time.
+
+**The file `mcp.toml` is the person's.** Its mode stays, and when it is a link, the file behind it is written. If they take out the entry of an installed extension, its switch writes it again. For dictation the program on the disk decides whether it is installed, not `settings.toml`.
 
 **Update:** the same, by a click, when the version is another than the app's. The switch and the choices stay. Not while an answer runs and it is on.
 
-**Uninstall:** not while an answer runs and it is on. The entry, Chrome's file (on Windows also its key), the log, `<data>/browser` or `<data>/voice`, and the program. Never through a link, and an entry of the person's own stays. If it is not clear in the file what belongs to the extension, nothing is done. The card then names what only the person can remove: the extension in Chrome, and the line in the Mac's Accessibility list.
+**Uninstall:** not while an answer runs and it is on. The entry, Chrome's file (on Windows also its key), the log, `<data>/browser` or `<data>/voice`, and the program. First the entry goes, so nothing stays on for a program that is half gone. While `.karya-<name>.gone` is there it was not finished: an older version never comes back then, and the card says that something is left and offers Uninstall, as it does for any other part. Never through a link, and an entry of the person's own stays. If it is not clear in the file what belongs to the extension, nothing is done. The card then names what only the person can remove: the extension in Chrome, and the line in the Mac's Accessibility list.
 
 ## The Mac's permission for karya-computer
 
@@ -40,7 +42,7 @@ Its program is started by the button, not by an answer. So it is ended before it
 
 A DEV build has its own data folder, names (`Karya Computer (DEV).app`, `com.ks.code.dev.browser`) and Chrome extension ID (`extensions/chrome/dev.json`). It never asks a release: it takes the archives in `<data>/archives`, with the `SHA256SUMS` beside them and no signature. That code is in no released app's way, as the feature `dev` decides it.
 
-On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome started with `--user-data-dir` there, never into the person's. **On Windows Chrome finds a program by a key in the person's registry, one for all its folders. No build writes it yet,** DEV or released (`REGISTRY` in `extensions.rs`): the owner is asked first. The step is built, and tested with a script in place of `reg.exe`: the one place that Chrome documents, for this user only ([which](karya-browser.md)), written by Install and Update, never by turning on or at a start, and removed by Uninstall. Who installs Chrome later installs the helper once more. Until then the card says that the browser helper does not work with Chrome there.
+On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome started with `--user-data-dir` there, never into the person's. **On Windows Chrome finds a program by a key in the person's registry, one for all its folders. No build writes it yet,** DEV or released (`REGISTRY` in `extensions.rs`): the owner is asked first. The step is built, and tested with a script in place of `reg.exe`: the one place that Chrome documents, for this user only ([which](karya-browser.md)), written by Install and Update, never by turning on or at a start, and removed by Uninstall. Who installs Chrome later installs the helper once more. Until then a release for Windows does not offer it, and a DEV build says before Install that it does not work with Chrome there. The yes is that one constant: the script reads it, and a test names the two texts that have to follow (this page and the changelog).
 
 ## Packing and releasing
 
@@ -55,7 +57,7 @@ node scripts/pack-archives.mjs dev macos <folder>
 | In it | the program (on the Mac an app bundle for computer and voice), `about.json`, the licences of exactly its crates; for the browser `browser-extension/`, the folder that Chrome loads, made by `scripts/pack-extension.mjs`. `Karya Computer.app` is made by `scripts/mac/make-computer-app.sh` |
 | Refused | a browser program of the other variant, a program that needs the Visual C++ runtime |
 
-`release.yml` builds and packs them after the app is signed and before the keychain goes, and hands their names to the shared publish step, which sums, signs and attests them with the installers. A DEV rehearsal packs all three. **A production release packs only what `IN_A_RELEASE` in the script names: today the browser helper,** until the owner decides on more. The cards of the others say that this version does not come with them, and have no Install (`Kind::is_offered`, which a test compares with the script).
+`release.yml` builds them with the app, before the signing key is there, since a build script of any crate could use it. While it is there they are only signed and packed. It hands their names to the shared publish step, which sums, signs and attests them with the installers. A DEV rehearsal packs all three. **A production release packs only what `IN_A_RELEASE` in the script names: today the browser helper, for the Mac,** until the owner decides on more. The cards of the others say that this version does not come with them, and have no Install (`Kind::is_offered`, which a test compares with the script).
 
 ## Not there yet
 

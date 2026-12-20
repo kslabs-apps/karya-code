@@ -27,9 +27,36 @@ test("the app asks for the names that are packed", () => {
   assert.equal(archiveName("voice", true, "1.2.3", "windows"), "karya-voice-dev-v1.2.3-windows-x64.tar");
   const app = read("src/extensions.rs");
   assert.ok(app.includes('"karya-{}{}-v{version}-{system}.tar"') && app.includes('"macos-arm64"') && app.includes('"windows-x64"'));
-  // What a release has, the app says too: the cards of the others have no Install.
-  assert.deepEqual(IN_A_RELEASE, { macos: ["browser"], windows: ["browser"] });
-  assert.ok(app.includes("DEV || self == Kind::Browser"));
+});
+
+// The owner's yes is REGISTRY in src/extensions.rs. This says what else has to say the same.
+test("what a release has, the app, the changelog and the spec say alike", () => {
+  const app = read("src/extensions.rs");
+  const registry = /^pub const REGISTRY: bool = (true|false);$/m.exec(app)[1] === "true";
+  assert.deepEqual(IN_A_RELEASE, { macos: ["browser"], windows: registry ? ["browser"] : [] });
+  assert.ok(app.includes("DEV || (self == Kind::Browser && (REGISTRY || !cfg!(windows)))"));
+  const news = read("CHANGELOG.md").split(/^## /m)[1];
+  if (news.includes("browser helper")) assert.equal(news.includes("for now only on the Mac"), !registry, "CHANGELOG.md, Unreleased");
+  assert.equal(read("specs/extensions.md").includes("No build writes it yet"), !registry, "specs/extensions.md");
+});
+
+test("nothing is compiled while the signing key is there", () => {
+  const workflow = read(".github/workflows/release.yml");
+  const [from, to] = ["scripts/mac/import-cert.sh", "scripts/mac/remove-keychain.sh"].map((s) => workflow.indexOf(`run: sh ${s}`));
+  assert.ok(from > 0 && to > from);
+  assert.doesNotMatch(workflow.slice(from, to), /cargo (build|test|run|install)|make-app\.sh/);
+  // Packing runs there. It compiles nothing, and the script for Karya Computer gets a program that is built.
+  const pack = read("scripts/pack-archives.mjs");
+  assert.match(pack, /"scripts\/mac\/make-computer-app\.sh", folder, dev \? "dev" : "release", sign, join\(programs, program\)\)/);
+  assert.doesNotMatch(pack.replace(/^\s*(\/\/|\*).*$/gm, ""), /"cargo"/);
+  assert.match(read("scripts/mac/make-computer-app.sh"), /^\[ -n "\$BUILT" \] \|\| cargo build .*$/m);
+  assert.equal(read("scripts/mac/make-computer-app.sh").match(/^.*cargo build.*$/gm).length, 1);
+});
+
+test("a green run of ci.yml means that everything was tested", () => {
+  const ci = read(".github/workflows/ci.yml");
+  assert.doesNotMatch(ci, /inputs/);
+  assert.doesNotMatch(ci, /^    if:/m);
 });
 
 test("a browser program is packed only as the variant it is, and not at all when it names neither", () => {
