@@ -1,0 +1,227 @@
+//! The program's work: it reads commands, listens, and gives text. The engine and the microphone stand behind
+//! traits, so all of this is tested without either.
+
+use std::io::{self, BufRead, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
+
+pub use crate::cutter::{FRAME, RATE, Sound};
+use crate::cutter::Cutter;
+use crate::protocol::{Command, Language, Problem, Report, Why};
+
+/// No message is near this.
+const LONGEST: u64 = 64 << 10;
+
+pub trait Engine {
+    fn load(&mut self, model: &Path, detector: &Path) -> Result<(), Problem>;
+    /// How likely it is that somebody speaks in this frame, from 0 to 1.
+    fn speech(&mut self, frame: &[f32]) -> f32;
+    /// What was said. It looks at `stop` while it works and ends early when that says so.
+    fn text(&mut self, sound: &[f32], language: Language, words: &str, stop: &dyn Fn() -> bool) -> Result<String, Problem>;
+}
+
+/// Takes what is heard: one channel, [`RATE`] samples a second, from -1 to 1. An error ends it.
+pub type Ear = Box<dyn FnMut(Result<Sound, Problem>) + Send>;
+
+pub trait Microphone {
+    fn start(&mut self, ear: Ear) -> Result<(), Problem>;
+    /// After it the ear is not called any more. Without a start before it, nothing.
+    fn stop(&mut self);
+}
+
+enum Event {
+    Said(Command),
+    Nonsense,
+    Heard(u64, Result<Sound, Problem>),
+    /// All that was heard in this dictation has come before this.
+    End(u64, Why),
+    /// The app is gone.
+    Gone,
+}
+
+struct Dictation {
+    id: u64,
+    language: Language,
+    words: String,
+    cutter: Cutter,
+    /// The end is on its way.
+    ending: bool,
+    /// Samples and their loudest since the last level.
+    level: (usize, f32),
+}
+
+/// Works until the input ends.
+pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine: &mut impl Engine, microphone: &mut impl Microphone) -> io::Result<()> {
+    let (events, next) = channel();
+    // The highest number of a dictation that was cancelled. Read beside the queue, since the engine may be at work.
+    let cancelled = Arc::new(AtomicU64::new(0));
+    let (to, flag) = (events.clone(), cancelled.clone());
+    std::thread::spawn(move || read(input, &to, &flag));
+    let mut tell = |report: Report| -> io::Result<()> {
+        let mut line = serde_json::to_vec(&report)?;
+        line.push(b'\n');
+        output.write_all(&line)?;
+        output.flush()
+    };
+    let is_cancelled = |id: u64| cancelled.load(Ordering::SeqCst) >= id;
+    let mut loaded = false;
+    let mut now: Option<Dictation> = None;
+    let done = (|| {
+        while let Ok(event) = next.recv() {
+            match event {
+                Event::Gone => break,
+                Event::Nonsense => tell(Report::Problem { id: None, what: Problem::Message })?,
+                Event::Said(Command::Load { .. }) if now.is_some() => tell(Report::Problem { id: None, what: Problem::Busy })?,
+                Event::Said(Command::Load { model, detector }) => {
+                    let done = engine.load(&model, &detector);
+                    loaded = done.is_ok();
+                    tell(done.map_or_else(|what| Report::Problem { id: None, what }, |()| Report::Ready))?;
+                }
+                Event::Said(Command::Start { id, language, words }) => {
+                    let ready = if now.is_some() {
+                        Err(Problem::Busy)
+                    } else if !loaded {
+                        Err(Problem::NoModel)
+                    } else if is_cancelled(id) {
+                        tell(Report::Done { id, why: Why::Cancelled })?;
+                        continue;
+                    } else {
+                        let to = events.clone();
+                        microphone.start(Box::new(move |sound| {
+                            let _ = to.send(Event::Heard(id, sound));
+                        }))
+                    };
+                    match ready {
+                        Ok(()) => {
+                            now = Some(Dictation { id, language, words, cutter: Cutter::new(), ending: false, level: (0, 0.0) });
+                            tell(Report::Listening { id })?;
+                        }
+                        Err(what) => {
+                            tell(Report::Problem { id: Some(id), what })?;
+                            tell(Report::Done { id, why: Why::Failed })?;
+                        }
+                    }
+                }
+                Event::Said(Command::Stop { id }) => {
+                    if let Some(d) = now.as_mut().filter(|d| d.id == id && !d.ending) {
+                        d.ending = true;
+                        microphone.stop();
+                        // Behind what was heard up to now.
+                        let _ = events.send(Event::End(id, Why::Stopped));
+                    }
+                }
+                Event::Said(Command::Cancel { id }) => {
+                    // It counts for every earlier one too, as the flag does.
+                    if let Some(d) = now.take_if(|d| d.id <= id) {
+                        microphone.stop();
+                        tell(Report::Done { id: d.id, why: Why::Cancelled })?;
+                    }
+                }
+                // What an ended dictation left in the queue, or what a cancelled one will not need.
+                Event::Heard(id, _) if now.as_ref().is_none_or(|d| d.id != id) || is_cancelled(id) => {}
+                Event::Heard(id, Err(what)) => {
+                    microphone.stop();
+                    now = None;
+                    tell(Report::Problem { id: Some(id), what })?;
+                    tell(Report::Done { id, why: Why::Failed })?;
+                }
+                Event::Heard(id, Ok(sound)) => {
+                    let Some(d) = now.as_mut() else { continue };
+                    d.level.0 += sound.len();
+                    d.level.1 = sound.iter().fold(d.level.1, |most, s| most.max(s.abs()));
+                    if d.level.0 >= RATE / 10 {
+                        tell(Report::Level { id, percent: (d.level.1.min(1.0) * 100.0) as u8 })?;
+                        d.level = (0, 0.0);
+                    }
+                    let (parts, end) = d.cutter.push(&sound, |frame| engine.speech(frame));
+                    drop(sound);
+                    if end.is_some() {
+                        microphone.stop();
+                    }
+                    let mut failed = None;
+                    for part in parts {
+                        if let Err(what) = write(engine, d, &part, &is_cancelled, &mut tell)? {
+                            failed = Some(what);
+                            break;
+                        }
+                    }
+                    if let Some(what) = failed {
+                        microphone.stop();
+                        tell(Report::Problem { id: Some(id), what })?;
+                    }
+                    // A cancelled one is answered when its command comes.
+                    if let Some(why) = failed.map(|_| Why::Failed).or(end).filter(|_| !is_cancelled(id)) {
+                        now = None;
+                        tell(Report::Done { id, why })?;
+                    }
+                }
+                Event::End(id, why) => {
+                    let Some(mut d) = now.take_if(|d| d.id == id && !is_cancelled(id)) else { continue };
+                    let mut why = why;
+                    if let Some(part) = d.cutter.take()
+                        && let Err(what) = write(engine, &d, &part, &is_cancelled, &mut tell)?
+                    {
+                        tell(Report::Problem { id: Some(id), what })?;
+                        why = Why::Failed;
+                    }
+                    if is_cancelled(id) {
+                        // Its command still comes, and is answered there.
+                        now = Some(d);
+                    } else {
+                        tell(Report::Done { id, why })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    microphone.stop();
+    done
+}
+
+/// Gives the text of one part, unless the dictation was cancelled meanwhile.
+fn write(engine: &mut impl Engine, d: &Dictation, part: &[f32], is_cancelled: &dyn Fn(u64) -> bool, tell: &mut impl FnMut(Report) -> io::Result<()>) -> io::Result<Result<(), Problem>> {
+    let done = engine.text(part, d.language, &d.words, &|| is_cancelled(d.id));
+    if is_cancelled(d.id) {
+        return Ok(Ok(()));
+    }
+    Ok(match done {
+        Ok(text) => {
+            let text = text.trim();
+            if !text.is_empty() {
+                tell(Report::Text { id: d.id, text: text.into() })?;
+            }
+            Ok(())
+        }
+        Err(what) => Err(what),
+    })
+}
+
+fn read(mut input: impl BufRead, to: &Sender<Event>, cancelled: &AtomicU64) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let got = input.by_ref().take(LONGEST).read_until(b'\n', &mut line);
+        // A line that is longer is no message, and neither is what follows it.
+        if !matches!(got, Ok(1..)) || line.last() != Some(&b'\n') {
+            break;
+        }
+        let event = match serde_json::from_slice(&line) {
+            Ok(command) => {
+                if let Command::Cancel { id } = command {
+                    cancelled.fetch_max(id, Ordering::SeqCst);
+                }
+                Event::Said(command)
+            }
+            Err(_) => Event::Nonsense,
+        };
+        if to.send(event).is_err() {
+            return;
+        }
+    }
+    // Nobody waits for the text any more.
+    cancelled.store(u64::MAX, Ordering::SeqCst);
+    let _ = to.send(Event::Gone);
+}

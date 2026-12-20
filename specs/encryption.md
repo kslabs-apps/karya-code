@@ -71,6 +71,10 @@ The keys of [a person's own models](providers.md#models-of-ones-own) are in `mod
 
 DEV builds of 2026-12-19 had an entry for each model. A DEV build takes them over at its start, asks the system once for each address, and then removes them. No released version had any.
 
+### The dictionary of dictation
+
+`voice/words` beside the ledger, sealed in the same way with a mark of its own ([karya-voice](karya-voice.md#words)).
+
 ### Lost or refused
 
 | What happened | The app |

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/ks-code-browser", "crates/ks-code-cli", "crates/ks-code-computer", "crates/ks-code-core", "crates/ks-code-logs"]
+members = [".", "crates/ks-code-browser", "crates/ks-code-cli", "crates/ks-code-computer", "crates/ks-code-core", "crates/ks-code-logs", "crates/ks-code-voice"]
 # What a plain `cargo build` makes: the app, its command (the small one, for Windows), and the log helper beside them.
 # karya-computer is an extension of its own (specs/karya-computer.md) and in no build of the app.
 default-members = [".", "crates/ks-code-cli", "crates/ks-code-logs"]

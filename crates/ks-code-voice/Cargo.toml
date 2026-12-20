@@ -1,0 +1,17 @@
+[package]
+name = "ks-code-voice"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "karya-voice: an optional program that turns speech into text on this computer"
+
+[[bin]]
+name = "karya-voice"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Wipes the sound from memory.
+zeroize = "1.9"
