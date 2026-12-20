@@ -9,7 +9,7 @@ tags: [extension, logs, tree-sitter, cli]
 
 An extension that comes with the app and can be switched off or uninstalled in Settings, under Extensions. Our own design and code.
 
-`crates/ks-code-logs` builds `karya-logs`, a program beside the app. It reads one request as JSON, answers, and ends; nothing of it runs or is loaded otherwise. The app has only the types of what is said (`src/logs.rs`), the page (`src/logs_view.rs`) and the words. The grammars are in the helper alone: 5.5 MB on the Mac, and 10.6 MB for the app without them (2026-12-19, DEV).
+`crates/ks-code-logs` builds `karya-logs`, a program beside the app. It reads one request as JSON, answers, and ends; nothing of it runs or is loaded otherwise. The app has only the types of what is said (`src/logs.rs`), the page (`src/logs_view.rs`) and the words. The grammars are in the helper alone: 5.5 MB on the Mac, and 10.6 MB for the app without them (2026-12-19, DEV). Measured 2026-12-20, release profile of the Mac: `opt-level = "s"` or `"z"` for the helper (alone, or with the grammar crates) makes it larger, 5.50 MB to 5.57 to 5.73 MB, because its size is the grammars' tables and not code; so the profile stays as it is. Fat LTO with one code unit takes it to 5.43 MB (1.4% less), which only a tag build could use.
 
 Uninstalling takes away everything that shows or stores something of it. The program file itself stays in the app, because taking a file out of a signed Mac app breaks its signature; it is never started.
 
