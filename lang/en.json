@@ -155,7 +155,7 @@
   "servers.wrong_twice": "The name {server} is in the file twice. Until it is there once, no model gets a server from the file.",
   "servers.wrong_values": "The server {server} has env in the file. Values and keys must not be there: remove it, and write only the names of the variables in pass_env. Until then no model gets a server from the file.",
   "servers.wrong_pass": "pass_env of the server {server} may hold only names of variables, not values. Until then no model gets a server from the file.",
-  "servers.wrong_command": "The command of the server {server} must be the name of a program or its whole path, and no .cmd or .bat file. No ${...} can be in it or in args. Until then no model gets a server from the file.",
+  "servers.wrong_command": "The command of the server {server} must be the name of a program or its whole path, and no .cmd or .bat file. No variable (a name after a dollar sign) can be in it or in args. Until then no model gets a server from the file.",
   "memory.title": "About you",
   "memory.text": "What you write in this file, every model is told at the start of each answer, up to 1,400 characters in whole lines: {file}",
   "memory.pin": "Tell every model this note at the start: {note}",

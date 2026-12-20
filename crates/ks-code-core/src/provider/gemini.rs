@@ -419,8 +419,7 @@ impl Talk {
         // Bypass allows.
         let raw = Some(&params["toolCall"]["rawInput"]).filter(|r| !r.is_null()).or_else(|| Some(&self.calls.get(params["toolCall"]["toolCallId"].as_str()?)?["rawInput"]));
         let server = raw.and_then(of_server);
-        let given = self.connectors || raw.is_some_and(|r| self.shared.iter().any(|s| r["ServerName"] == s.as_str()));
-        if server.is_some() && !given || server.is_none() && !self.may_change {
+        if !may_ask(raw.unwrap_or(&Value::Null), self.may_change, self.connectors, &self.shared) {
             let _ = self.input.send(reply_line(number, &params["options"], false));
             return;
         }
@@ -461,6 +460,15 @@ impl Talk {
 fn of_server(input: &Value) -> Option<(String, String)> {
     let (server, tool) = (input["ServerName"].as_str()?, input["ToolName"].as_str()?);
     Some((format!("{server}: {tool}"), input["Arguments"].to_string()))
+}
+
+/// Whether the person is asked about this call at all. A tool of a server that was not given is refused: it must
+/// never come as a command.
+fn may_ask(input: &Value, may_change: bool, connectors: bool, shared: &[String]) -> bool {
+    if of_server(input).is_none() {
+        return may_change;
+    }
+    connectors || shared.iter().any(|s| input["ServerName"] == s.as_str())
 }
 
 /// The setting of what the program does without a question.

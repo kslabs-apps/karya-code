@@ -79,3 +79,15 @@ fn tools_of_servers_are_refused_in_every_way_of_working_unless_they_are_turned_o
         }
     }
 }
+
+// issue: CD-017
+#[test]
+fn a_tool_of_a_server_that_was_not_given_is_never_asked_about() {
+    let of = |server: &str| serde_json::json!({ "ServerName": server, "ToolName": "look", "Arguments": {} });
+    let shared = ["shared-tickets".to_owned()];
+    for may_change in [false, true] {
+        assert!(!may_ask(&of("x"), may_change, false, &shared) && !may_ask(&of("shared-tickets"), may_change, false, &[]));
+        assert!(may_ask(&of("shared-tickets"), may_change, false, &shared) && may_ask(&of("x"), may_change, true, &[]));
+        assert_eq!(may_ask(&serde_json::json!({ "command": "ls" }), may_change, true, &shared), may_change);
+    }
+}
