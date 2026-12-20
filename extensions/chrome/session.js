@@ -107,14 +107,8 @@ export function serve(chrome, rules, later = setTimeout) {
     if (!given || given.away) return { why: "no_tab" };
     // The tab as it is now, not as it was when the person was asked.
     if (given.site !== call.site || siteOf((await chrome.tabs.get(call.tab)).url) !== call.site) return { why: "moved" };
-    if (call.tool === "open") {
-      if (siteOf(call.url) !== call.site) return { why: "other_site" };
-      if (refusePage(rules, call.url)) return { why: "for_the_person" };
-      await chrome.tabs.update(call.tab, { url: call.url });
-      return settled(call.tab);
-    }
     const acts = call.tool === "click" || call.tool === "fill";
-    if (!acts && call.tool !== "read") return { why: "failed" };
+    if (!acts && !["read", "open"].includes(call.tool)) return { why: "failed" };
     const first = call.tree === true ? numbers + 1 : null;
     if (first) numbers += MOST_NUMBERS;
     const [{ result: page }] = await inPage(call.tab, look, [{ most: MOST_SIGNS, bar: BAR, first, target: acts ? call.target : null }]);
@@ -123,6 +117,12 @@ export function serve(chrome, rules, later = setTimeout) {
     const why = forPerson(rules, page);
     showBar(call.tab, why ?? "bar");
     if (why) return { why };
+    if (call.tool === "open") {
+      if (siteOf(call.url) !== call.site) return { why: "other_site" };
+      if (refusePage(rules, call.url)) return { why: "for_the_person" };
+      await chrome.tabs.update(call.tab, { url: call.url });
+      return settled(call.tab);
+    }
     if (!acts) return { result: textOf(rules, page, call.tree === true) };
     const no = refuseAct(rules, page.parts.find((p) => p.wanted), call, call.site);
     if (no) return { why: no };

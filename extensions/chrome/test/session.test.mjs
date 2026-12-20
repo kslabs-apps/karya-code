@@ -177,6 +177,8 @@ test("an act looks at the page again first, and hands it over as a read does", a
   now = page(`${A}/`, { parts: [button, { as: "field", type: "password", autocomplete: "", names: [], filled: false }] });
   assert.equal((await ask(send)).why, "person_sign_in");
   assert.equal(c.bar[1], "person_sign_in");
+  assert.equal((await ask({ tool: "open", url: `${A}/x` })).why, "person_sign_in", "a page that the person is busy with is not taken away");
+  now = page(`${A}/`, { parts: [button] });
   for (const [url, why] of [["https://b.example/", "other_site"], [`${A}/login`, "for_the_person"], ["javascript:1", "other_site"]]) assert.equal((await ask({ tool: "open", url })).why, why);
   assert.deepEqual([c.acted.length, c.went], [1, []]);
   assert.deepEqual((await ask({ tool: "open", url: `${A}/x` })).result, { away: false });
