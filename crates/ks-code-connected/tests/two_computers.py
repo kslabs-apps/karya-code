@@ -6,7 +6,7 @@ sent is made up. Nothing is stored: keys and tokens are in this script's memory 
 With `-` as the host both run here, over 127.0.0.1 or another address of this computer. The program there is
 only started and fed through SSH; it connects to this computer. It ends with its input.
 """
-import json, queue, subprocess, sys, threading, time
+import json, queue, signal, subprocess, sys, threading, time
 
 HERE, ADDRESS, HOST, THERE = sys.argv[1:5]
 
@@ -133,6 +133,14 @@ assert b.until("disconnected")["why"] == "lost"
 a = here(listen=address, key=secret, computers=[of_b])
 both_connected(a, b)
 passed("this one is killed, starts again, and the other one comes back by itself")
+
+a.process.send_signal(signal.SIGSTOP)
+begun = time.monotonic()
+assert b.until("disconnected", seconds=90)["why"] == "lost"
+gone = time.monotonic() - begun
+a.process.send_signal(signal.SIGCONT)
+both_connected(a, b)
+passed(f"this one falls silent as in sleep: noticed after {gone:.0f} s, connected again when it wakes")
 
 a.tell({"do": "revoke", "key": b.key})
 assert a.until("disconnected")["why"] == "revoked"

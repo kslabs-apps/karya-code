@@ -46,6 +46,17 @@ Scope: `crates/ks-code-connected` (the program) and `crates/ks-code-connected-wi
 - Two computers with the same private key, after a copy of a whole profile, would pass for each other. Pairing a key with itself is refused.
 - The program trusts the app completely, and what comes from its input.
 
+## Known advisories, looked up on 2026-12-20
+
+| Crate | Advisory | Us |
+|---|---|---|
+| `curve25519-dalek` 4.1.3 | RUSTSEC-2026-0620: wrong results with AVX-512 for points that an attacker chose. Fixed only in 5.1.0 | 4.1.3 is in the affected range, but only when built with a nightly compiler for x86-64. Never build the program with nightly. For the reviewer: go to 5.1.0, or force `curve25519_dalek_backend="serial"` |
+| `rustls` 0.23.46 | 2026-0285, 0346, 0349 | fixed in 0.23.45 and 0.23.46. 0.23.47 has one more fix of the same kind, for servers that take early data; ours does not |
+| `rustls-webpki` 0.103.17 | 2026-0382 | fixed in 0.103.16; certificates are not used |
+| `ring` 0.17.14 | 2025-0009 | fixed in 0.17.12 |
+
+Older advisories of these crates were seen in the list by title only. Look again before the release.
+
 ## How it was tested
 
 `cargo test -p ks-code-connected -p ks-code-connected-wire`, and with two real programs `tests/two_computers.py`. Results and what was not proven are in [the design](connected-computers.md#state).

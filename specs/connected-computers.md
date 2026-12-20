@@ -214,6 +214,30 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 - **Only with the person:** the first start of the finished app on both, since a run from a terminal does not show what the system asks an app.
 - **Off:** start time and memory as before, no port open (`lsof`, `netstat`).
 
+## State
+
+2026-12-20, parts 0, 1 and 2. Nothing of it is in the app yet.
+
+| Shown | How |
+|---|---|
+| Wrong PIN, replay, neutral and malformed elements, reflected messages, three wrong tries, closing the window at any moment | 50 tests of the program's library |
+| Foreign or missing key, key without its private half, missing purpose; limits of size, time and number | the same |
+| The program begins and ends with its input, and refuses nonsense with a reason | 2 tests of the program |
+| Mac and Windows 11 in one real network: wrong PIN, pairing, 300 messages each way at once, 7.5 MB in one message, 50 s without a word, new start of either side, revoking | `tests/two_computers.py`, run once |
+| Pairing with the Mac's `.local` name typed on Windows; a Mac that falls silent is noticed after 45 s and connected again 1.5 s after it wakes | by hand from the same script, once. Silent means that the process was stopped, not that the Mac slept |
+| No firewall rule and no administrator on Windows; the program listens at nothing there | the rules counted before and after, 603 both times |
+
+Measured once: 11.6 MB of memory on Windows and 7 MB on the Mac just after the 7.5 MB message; 7.5 MB in 2.3 s and 52 ms there and back, both with SSH's own time in them, so the link itself is faster by an unknown amount. Program: 1.9 MB for macOS, 2.5 MB for Windows.
+
+**Not shown:**
+
+- The security review has not happened.
+- What macOS asks when the app itself starts the program (a run from a terminal is exempt), and what it asks for an outgoing connection.
+- Real sleep, a change of the network, a guest network that keeps computers apart, IPv6 between two computers.
+- The released kind of Windows build (MSVC, signed): the one tested was built on the Mac with the GNU tools.
+- Windows listening, and a Mac with its firewall on. This Mac's is off.
+- Real threads. All that was sent was made up.
+
 ## For the owner to decide
 
 | | Question | Recommendation |
