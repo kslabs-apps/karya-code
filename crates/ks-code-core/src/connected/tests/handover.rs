@@ -375,6 +375,51 @@ fn a_branch_brings_the_beginning_of_its_thread() {
     assert!(w.a.log(&main) == w.b.log(&main) && writes(&mut w.a, &deep) && writes(&mut w.a, &main) && !writes(&mut w.b, &main));
 }
 
+/// The branch begins at something that was written after the thread itself was given away.
+#[test]
+fn a_branch_of_a_thread_that_was_given_away_brings_what_came_since() {
+    let (mut w, main, on_b) = ready("branch-of-given");
+    w.b.continue_here(&main, Some(&on_b)).unwrap();
+    w.run();
+    w.b.ask(&main, "written there", "ok");
+    let at = w.b.own().entries(&main).unwrap().last().unwrap().seq;
+    let side = w.b.own().branch(&main, at).unwrap();
+    w.b.ask(&side, "side", "ok");
+    w.run();
+    w.a.continue_here(&side, None).unwrap();
+    w.run();
+    assert!(w.a.noticed(&Notice::Here(side.clone())), "{:?}", w.a.notices);
+    assert!(w.a.log(&side) == w.b.log(&side) && w.a.log(&main) == w.b.log(&main));
+    assert!(writes(&mut w.a, &side) && !writes(&mut w.a, &main) && writes(&mut w.b, &main) && !writes(&mut w.b, &side));
+    w.run();
+    w.a.continue_here(&main, None).unwrap();
+    w.run();
+    assert!(w.a.noticed(&Notice::Here(main.clone())) && writes(&mut w.a, &main) && !writes(&mut w.b, &main));
+}
+
+/// What was on its way when the person ended the pairing finds nobody here.
+#[test]
+fn nothing_is_taken_from_a_computer_that_was_revoked() {
+    let (mut w, t, on_b) = ready("revoked");
+    w.b.continue_here(&t, Some(&on_b)).unwrap();
+    for m in w.b.poll(ROOM).unwrap() {
+        w.a.got(m).unwrap();
+    }
+    let late = w.a.poll(ROOM).unwrap();
+    assert!(matches!(late[..], [Message::Given { .. }]));
+    let before = w.b.own().last();
+    w.b.con().remove(A).unwrap();
+    for m in late {
+        assert!(matches!(w.b.got(m), Err(Trouble::Not(_))));
+    }
+    assert!(w.b.own().last() == before && !w.b.own().has_leases());
+    assert!(!w.b.folder.join("connected").join(A.to_string()).exists());
+    // The other side gives nothing away either, once it has ended it.
+    w.a.con().close(B);
+    let ask = Message::Ask { thread: wire_id(t.as_str()).unwrap(), number: 1, known: Mark::START };
+    assert!(matches!(w.a.got(ask), Err(Trouble::Not(_))));
+}
+
 /// An answer begins in the first thread after its branch was given and before that arrives.
 #[test]
 fn a_turn_that_is_open_in_the_beginning_is_not_taken_along() {
@@ -422,11 +467,13 @@ fn the_ledger_itself_takes_no_smaller_number_and_no_other_threads_events() {
     }
     refused(&mut l, LeaseEntry::Here { number: 2 }, &[name(&u)]);
     l.pass(&[(t.clone(), given(2))], &[]).unwrap();
-    for entry in [given(2), given(3), LeaseEntry::Here { number: 1 }, LeaseEntry::Here { number: 2 }, LeaseEntry::There { number: 9, holder: B }] {
+    for entry in [given(2), given(3), LeaseEntry::Here { number: 1 }, LeaseEntry::Here { number: 2 }, LeaseEntry::There { number: 1, holder: B }] {
         refused(&mut l, entry, &[]);
     }
     l.pass(&[(t.clone(), LeaseEntry::Here { number: 3 })], &[name(&t)]).unwrap();
-    refused(&mut l, LeaseEntry::Here { number: 3 }, &[]);
+    for entry in [LeaseEntry::Here { number: 3 }, LeaseEntry::There { number: 9, holder: B }] {
+        refused(&mut l, entry, &[]);
+    }
     assert!(l.holds(&t).unwrap() && l.holds(&u).unwrap());
     assert_eq!(l.leases().unwrap().get(&u), None);
 }

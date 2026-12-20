@@ -27,7 +27,7 @@ pub(crate) enum Entry {
     Here { number: u64 },
     /// It was this one, up to `end`. Whoever asks again gets this same answer.
     Given { number: u64, to: Bytes32, end: Mark },
-    /// Never this one: only the beginning is here, since a branch needs it.
+    /// Not this one: only the beginning is here, since a branch needs it.
     There { number: u64, holder: Bytes32 },
 }
 
@@ -114,9 +114,10 @@ impl Change<'_> {
                 }
                 for (thread, entry) in *new {
                     let before = leases.get(thread);
-                    // Numbers only grow, and what was this ledger's own never becomes a mere beginning.
+                    // Numbers only grow, and what this ledger may write in never becomes a mere beginning.
                     let fits = match (entry, before) {
-                        (Entry::There { number, .. }, Some(Entry::There { number: before, .. })) => *number >= before,
+                        // Also one that was given away: the other one went on, and a branch of that begins here.
+                        (Entry::There { number, .. }, Some(Entry::There { number: before, .. } | Entry::Given { number: before, .. })) => *number >= before,
                         (Entry::There { .. }, None) => !is_there(conn, thread)?,
                         (Entry::There { .. }, _) => false,
                         (Entry::Given { number, .. }, _) => leases.held(thread) && *number > before.map_or(FIRST, |b| b.number()),
