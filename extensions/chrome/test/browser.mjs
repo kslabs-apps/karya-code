@@ -1,27 +1,56 @@
 // A browser for tests: no window, a profile and a home folder of its own, spoken to over its debugging pipe. Only
 // with the path of one in KARYA_TEST_CHROME (Chrome for Testing); never the person's Chrome.
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { pack } from "../../../scripts/pack-extension.mjs";
 
 export const CHROME = process.env.KARYA_TEST_CHROME;
 if (CHROME?.startsWith("/Applications/")) throw new Error("not the person's own Chrome");
 
+const FLAGS = ["--headless=new", "--use-mock-keychain", "--password-store=basic", "--disable-breakpad", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio", "--lang=en", "--no-first-run", "--no-default-browser-check"];
+
+const program = fileURLToPath(new URL("../../../target/debug/karya-browser", import.meta.url));
+/** This computer. KARYA_TEST_PLACE may name a module for another one, with the same and `start` in place of `browser`. */
+const here = {
+  dev: false,
+  program,
+  skip: !CHROME ? "no test browser" : !existsSync(program) ? "the program is not built here" : false,
+  /** The packed extension where the browser can load it. */
+  extension(home) {
+    pack(join(home, "extension"));
+    return join(home, "extension");
+  },
+  karya: (home) => spawn(program, ["--mcp"], { env: { HOME: home }, stdio: ["pipe", "pipe", "inherit"] }),
+  /** Whether the program left something behind. */
+  left: (home) => ["host.json", "host.sock"].some((f) => existsSync(join(home, "Library/Application Support/com.ks.code/browser", f))),
+};
+export const place = process.env.KARYA_TEST_PLACE ? (await import(process.env.KARYA_TEST_PLACE)).default : here;
+
 /** `hosts`: host manifests by name, for this profile alone. */
-export async function browser(hosts = {}) {
+export async function browser(hosts = {}, port = 0) {
+  if (place.start) return spoken(await place.start(FLAGS, hosts, port), place.home, place.clean);
   const home = mkdtempSync("/tmp/kb-chrome-"); // short, for the program's socket
   const profile = join(home, "profile");
   mkdirSync(join(profile, "NativeMessagingHosts"), { recursive: true });
-  for (const [name, manifest] of Object.entries(hosts)) writeFileSync(join(profile, "NativeMessagingHosts", `${name}.json`), JSON.stringify(manifest));
-  const flags = ["--headless=new", "--use-mock-keychain", "--password-store=basic", "--disable-breakpad", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio", "--lang=en", "--no-first-run", "--no-default-browser-check"];
-  const child = spawn(CHROME, [...flags, `--user-data-dir=${profile}`, "--remote-debugging-pipe", "--enable-unsafe-extension-debugging", "about:blank"], {
+  // A copy: macOS asks the person before this browser may start a program in their Downloads or Documents folder.
+  const copy = join(home, "karya-browser");
+  copyFileSync(place.program, copy);
+  for (const [name, manifest] of Object.entries(hosts)) writeFileSync(join(profile, "NativeMessagingHosts", `${name}.json`), JSON.stringify({ ...manifest, path: copy }));
+  const child = spawn(CHROME, [...FLAGS, `--user-data-dir=${profile}`, "--remote-debugging-pipe", "--enable-unsafe-extension-debugging", "about:blank"], {
     env: { HOME: home, CFFIXED_USER_HOME: home, PATH: "/usr/bin:/bin", TMPDIR: home }, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
   });
+  return spoken([child, child.stdio[3], child.stdio[4]], home, () => rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+}
+
+/** A browser that is started: what is written to it, and what it says. */
+function spoken([child, to, from], home, clean) {
   const waiting = new Map();
   const heard = [];
   let [text, last] = ["", 0];
-  child.stdio[3].on("error", () => {});
-  child.stdio[4].setEncoding("utf8").on("data", (d) => {
+  to.on("error", () => {});
+  from.setEncoding("utf8").on("data", (d) => {
     text += d;
     for (let end = text.indexOf("\0"); end >= 0; end = text.indexOf("\0")) {
       const m = JSON.parse(text.slice(0, end));
@@ -35,7 +64,7 @@ export async function browser(hosts = {}) {
     new Promise((resolve, reject) => {
       const id = ++last;
       waiting.set(id, (m) => (waiting.delete(id), m.error ? reject(new Error(`${method}: ${m.error.message}`)) : resolve(m.result)));
-      child.stdio[3].write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
+      to.write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
     });
   /** Runs code in a target, in its own world. */
   const attach = async (targetId) => {
@@ -54,10 +83,11 @@ export async function browser(hosts = {}) {
     async close() {
       if (child.exitCode === null && child.signalCode === null) {
         const ended = new Promise((r) => child.once("exit", r));
-        child.kill("SIGKILL");
+        if (place.start) to.end();
+        else child.kill("SIGKILL");
         await ended;
       }
-      rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+      await clean();
     },
   };
 }
