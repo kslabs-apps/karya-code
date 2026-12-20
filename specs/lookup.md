@@ -7,7 +7,7 @@ tags: [tools, mcp, notes, privacy, tokens]
 
 # Looking things up, notes and private threads
 
-Code in `crates/ks-code-core/src`: `lookup.rs` (the tools), `ledger/mod.rs` ("What other chats may know"), `turn.rs` (`untold`). The tools are called the way [helpers](workers.md) are: inside the stream to the provider's program, with no port and no further program. Other MCP servers are not offered.
+Code in `crates/ks-code-core/src`: `lookup.rs` (the tools), `ledger/mod.rs` ("What other chats may know"), `turn.rs` (`untold`). The tools are called the way [helpers](workers.md) are: inside the stream to the provider's program, with no port and no further program. The person's own MCP servers are a thing apart: [servers](servers.md).
 
 | Tool | Returns |
 |---|---|
