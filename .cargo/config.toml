@@ -4,4 +4,9 @@ MACOSX_DEPLOYMENT_TARGET = "13.0"
 
 # A clean Windows has no Visual C++ runtime, and the app would not start: it is compiled in.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+# The second one: curve25519-dalek 4.1.3 can count wrong with AVX-512 (RUSTSEC-2026-0620), so it takes no
+# vector instructions. Only x86-64 has them; a nightly compiler would be needed too.
+rustflags = ["-C", "target-feature=+crt-static", "--cfg", "curve25519_dalek_backend=\"serial\""]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["--cfg", "curve25519_dalek_backend=\"serial\""]

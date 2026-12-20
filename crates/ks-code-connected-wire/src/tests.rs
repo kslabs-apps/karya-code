@@ -43,6 +43,9 @@ fn what_is_unknown_or_cannot_be_is_refused() {
         r#"{"say":"run","thread":"t"}"#.into(),
         r#"{"say":"stop"}"#.into(),
         r#"{"say":"stop","thread":"t","also":1}"#.into(),
+        r#"{"thread":"t","say":"stop"}"#.into(),
+        r#"{"say":"stop","say":"stop","thread":"t"}"#.into(),
+        r#"{"say":"stop","thread":"t","thread":"t"}"#.into(),
         r#"{"say":"stop","thread":"t"} {}"#.into(),
         r#"{"say":"stop","thread":""}"#.into(),
         r#"{"say":"stop","thread":"../a"}"#.into(),
@@ -75,6 +78,17 @@ fn numbers_and_sizes_have_limits() {
 }
 
 #[test]
+fn a_computer_is_called_something_that_can_be_shown() {
+    for good in ["Sumit's Mac", "मेरा कंप्यूटर", "क्\u{200d}ष", "مكتب", "💻"] {
+        assert!(is_computer_name(good), "{good}");
+    }
+    for bad in ["", " ", "a\nb", "a\u{0}", "a\u{7f}", "a\u{85}", "\u{202e}caM", "a\u{200f}", "a\u{2066}b", "a\u{2028}b", "a\u{61c}"] {
+        assert!(!is_computer_name(bad), "{bad:?}");
+    }
+    assert!(is_computer_name(&"a".repeat(LONGEST_NAME)) && !is_computer_name(&"a".repeat(LONGEST_NAME + 1)));
+}
+
+#[test]
 fn hex_has_one_way_to_be_written() {
     assert_eq!(unhex(&hex(&[0, 0x1f, 0xff])), Some(vec![0, 0x1f, 0xff]));
     for bad in ["0", "0g", "AB", " 0", "é"] {
@@ -95,7 +109,7 @@ fn the_app_and_the_program_read_each_other() {
     let key = Bytes32([3; 32]);
     let computer = Computer { key, name: "Mac".into(), way: Way::Waits { token_hash: key } };
     let start = ToProgram::Start { protocol: PROTOCOL, name: "Mac".into(), key: None, listen: Some("127.0.0.1:0".parse().unwrap()), computers: vec![computer.clone()] };
-    for said in [start, ToProgram::OpenPairing, ToProgram::Agreed { yes: true }, ToProgram::Send { to: key, number: 1, message: all().remove(0) }] {
+    for said in [start, ToProgram::OpenPairing, ToProgram::Agreed { number: 1, yes: true }, ToProgram::Send { to: key, number: 1, message: all().remove(0) }] {
         let line = serde_json::to_string(&said).unwrap();
         assert!(!line.contains('\n'));
         assert_eq!(serde_json::from_str::<ToProgram>(&line).unwrap(), said);

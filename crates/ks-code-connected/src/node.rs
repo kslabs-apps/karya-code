@@ -8,17 +8,18 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ks_code_connected_wire::{Bytes32, Computer, FromProgram, MOST_COMPUTERS, Message, PROTOCOL, PairingTrouble, Secret, ToProgram, Trouble, Way, is_name};
+use ks_code_connected_wire::{Bytes32, Computer, FromProgram, MOST_COMPUTERS, Message, PROTOCOL, PairingTrouble, Secret, ToProgram, Trouble, Way, is_computer_name};
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::link::{Beat, Hears, Link, Ready};
-use crate::pairing::{self, AGREE, Desk, Guard, token_hash};
-use crate::tls::{KeyTrouble, Own, Purpose, Session, is_private, key_trouble, random};
+use crate::pairing::{self, AGREE, Desk, Ended, Guard, token_hash};
+use crate::tls::{KeyTrouble, Own, Purpose, Session, is_private, key_trouble, random, read};
 
 /// Wrong PINs before it is gone.
 const TRIES: u32 = 3;
-/// Wrong ones within [`HOUR`] before there is no pairing for the rest of it.
+/// Wrong ones within [`HOUR`] before there is no pairing for the rest of it: as many typed on the other
+/// computer as typed here, whatever the address.
 const MOST_WRONG: usize = 10;
 const HOUR: Duration = Duration::from_secs(3600);
 /// Connections that nobody is known to be behind.
@@ -82,18 +83,37 @@ struct Shown {
     busy: bool,
 }
 
+/// A pairing that runs. Who pairs may go on only while it is still in [`State`].
+struct Talk {
+    number: u64,
+    /// The other computer and the connection, once there is one.
+    with: Option<(Bytes32, TcpStream)>,
+}
+
+/// What the person is asked.
+struct Question {
+    number: u64,
+    /// The number of its [`Talk`].
+    talk: u64,
+    answer: Sender<bool>,
+}
+
 #[derive(Default)]
 struct State {
     computers: BTreeMap<Bytes32, Computer>,
     live: HashMap<Bytes32, Live>,
-    /// Each link and each shown PIN has its own.
+    /// Each link, shown PIN, pairing and question has its own.
     numbers: u64,
     shown: Option<Shown>,
     wrong: VecDeque<Instant>,
-    /// The connection that pairs now, to end it when the person closes the window.
-    pairing: Option<(u64, TcpStream)>,
+    /// Wrong PINs that were typed here.
+    typed: VecDeque<Instant>,
+    /// The other computer types this one's PIN.
+    coming: Option<Talk>,
+    /// This one typed the other one's. `joining` ends later, with its thread.
+    going: Option<Talk>,
     joining: bool,
-    answer: Option<Sender<bool>>,
+    question: Option<Question>,
     unknown: usize,
     over: bool,
 }
@@ -103,6 +123,33 @@ impl State {
         self.numbers += 1;
         self.numbers
     }
+
+    /// The person wants no more of it. While they are asked this counts as a no, and the other side is told so.
+    /// Otherwise the two programs are talking, and the connection is cut.
+    fn cancel(&mut self, talk: Option<Talk>) {
+        let Some(talk) = talk else { return };
+        if self.question.take_if(|q| q.talk == talk.number).is_none()
+            && let Some((_, socket)) = talk.with
+        {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Whether the PIN `number` still counts; none: whichever is shown.
+    fn open(&self, number: Option<u64>) -> bool {
+        let shown = self.shown.as_ref().filter(|s| number.is_none_or(|n| n == s.number));
+        self.wrong.len() < MOST_WRONG && shown.is_some_and(|s| s.tries > 0 && s.until > Instant::now())
+    }
+}
+
+/// Forgets what is older than an hour.
+fn within_hour(wrong: &mut VecDeque<Instant>) {
+    let now = Instant::now();
+    wrong.retain(|at| now.duration_since(*at) < HOUR);
+}
+
+fn is_talk(talk: &Option<Talk>, number: u64) -> bool {
+    talk.as_ref().is_some_and(|t| t.number == number)
 }
 
 struct Inner {
@@ -128,7 +175,7 @@ impl Node {
         if protocol != PROTOCOL {
             return Err(Trouble::OtherVersion);
         }
-        if !is_name(&name) || computers.len() > MOST_COMPUTERS {
+        if !is_computer_name(&name) || computers.len() > MOST_COMPUTERS {
             return Err(Trouble::BadStart);
         }
         let new_key = key.is_none().then(Own::generate);
@@ -156,28 +203,35 @@ impl Node {
             ToProgram::Start { .. } => return Err(Trouble::BadStart),
             ToProgram::OpenPairing => inner.clone().show_pin(),
             ToProgram::JoinPairing { address, pin } => {
-                let busy = std::mem::replace(&mut inner.state().joining, true);
-                if busy {
-                    (inner.say)(FromProgram::PairingFailed { why: PairingTrouble::Busy, open: false });
-                } else {
-                    let inner = inner.clone();
-                    thread::spawn(move || inner.join(address, &pin));
-                }
+                let talk = {
+                    let mut state = inner.state();
+                    if state.joining {
+                        None
+                    } else {
+                        state.joining = true;
+                        let number = state.next();
+                        state.going = Some(Talk { number, with: None });
+                        Some(number)
+                    }
+                };
+                let Some(talk) = talk else {
+                    inner.failed(PairingTrouble::Busy.into());
+                    return Ok(());
+                };
+                let inner = inner.clone();
+                thread::spawn(move || inner.join(talk, address, &pin));
             }
-            ToProgram::Agreed { yes } => {
-                if let Some(answer) = inner.state().answer.take() {
-                    let _ = answer.send(yes);
+            ToProgram::Agreed { number, yes } => {
+                if let Some(question) = inner.state().question.take_if(|q| q.number == number) {
+                    let _ = question.answer.send(yes);
                 }
             }
             ToProgram::ClosePairing => {
                 let mut state = inner.state();
                 state.shown = None;
-                // While the person is asked this counts as a no, and the other side is told so. Otherwise the two
-                // programs are talking, and the connection is cut.
-                let asked = state.answer.take().is_some();
-                if let Some((_, socket)) = state.pairing.take().filter(|_| !asked) {
-                    let _ = socket.shutdown(Shutdown::Both);
-                }
+                let (coming, going) = (state.coming.take(), state.going.take());
+                state.cancel(coming);
+                state.cancel(going);
             }
             ToProgram::Send { to, number, message } => {
                 let link = inner.state().live.get(&to).map(|l| l.link.clone());
@@ -190,6 +244,11 @@ impl Node {
                 let link = {
                     let mut state = inner.state();
                     state.computers.remove(&key);
+                    // It must not come back by a pairing that runs.
+                    let with = |talk: &mut Talk| talk.with.as_ref().is_some_and(|(k, _)| *k == key);
+                    let (coming, going) = (state.coming.take_if(with), state.going.take_if(with));
+                    state.cancel(coming);
+                    state.cancel(going);
                     state.live.get(&key).map(|l| l.link.clone())
                 };
                 inner.changed.notify_all();
@@ -202,13 +261,15 @@ impl Node {
     }
 
     pub fn end(&self) {
-        let mut state = self.0.state();
-        state.over = true;
-        for live in state.live.values() {
-            live.link.end(Trouble::Lost);
+        let links: Vec<Link> = {
+            let mut state = self.0.state();
+            state.over = true;
+            state.live.values().map(|l| l.link.clone()).collect()
+        };
+        for link in links {
+            link.end(Trouble::Lost);
         }
         self.0.changed.notify_all();
-        drop(state);
         // Wakes the thread that waits for somebody to come.
         if let Some(at) = self.0.listens {
             let _ = TcpStream::connect_timeout(&at, Duration::from_millis(200));
@@ -219,6 +280,10 @@ impl Node {
 impl Inner {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
+    }
+
+    fn failed(&self, Ended { why, open, claimed }: Ended) {
+        (self.say)(FromProgram::PairingFailed { why, open, claimed });
     }
 
     // ---- Coming in ----
@@ -270,13 +335,17 @@ impl Inner {
 
     /// Looks at the token, and greets back.
     fn greet(&self, mut session: Session) -> Option<(Session, String)> {
-        let hello = session.receive::<serde_json::Value>().ok()?;
-        // The number first: another version may say hello in another way.
-        let why = if hello["protocol"] != PROTOCOL {
+        /// The number first: another version may say hello in another way.
+        #[derive(Deserialize)]
+        struct Version {
+            protocol: Option<u32>,
+        }
+        let hello = session.receive_bytes().ok()?;
+        let why = if !matches!(read(&hello), Ok(Version { protocol: Some(PROTOCOL) })) {
             Trouble::OtherVersion
         } else {
-            match serde_json::from_value(hello) {
-                Ok(Greeting::Hello { name, token: Some(token), .. }) if is_name(&name) => {
+            match read(&hello) {
+                Ok(Greeting::Hello { name, token: Some(token), .. }) if is_computer_name(&name) => {
                     let hash = token_hash(&token);
                     let known = matches!(self.state().computers.get(&session.other), Some(Computer { way: Way::Waits { token_hash }, .. }) if *token_hash == hash);
                     if known && session.send(&Greeting::Hello { protocol: PROTOCOL, name: self.name.clone(), token: None }).is_ok() {
@@ -350,7 +419,7 @@ impl Inner {
         let sent = session.send(&hello);
         let answer = session.receive::<serde_json::Value>().map_err(|e| trouble(match sent { Err(first) if key_trouble(&e).is_none() => first, _ => e }))?;
         match serde_json::from_value(answer) {
-            Ok(Greeting::Hello { protocol: PROTOCOL, name, token: None }) if is_name(&name) => Ok((session, name)),
+            Ok(Greeting::Hello { protocol: PROTOCOL, name, token: None }) if is_computer_name(&name) => Ok((session, name)),
             Ok(Greeting::Hello { .. }) => Err(Trouble::OtherVersion),
             Ok(Greeting::No { why }) => Err(why),
             Err(_) => Err(Trouble::Broken),
@@ -410,21 +479,19 @@ impl Inner {
     // ---- Pairing ----
 
     fn show_pin(self: Arc<Self>) {
-        let failed = |why| (self.say)(FromProgram::PairingFailed { why, open: false });
         let (pin, number) = {
             let mut state = self.state();
-            let now = Instant::now();
-            state.wrong.retain(|at| now.duration_since(*at) < HOUR);
+            within_hour(&mut state.wrong);
             if state.wrong.len() >= MOST_WRONG {
                 drop(state);
-                return failed(PairingTrouble::ClosedForAnHour);
+                return self.failed(PairingTrouble::ClosedForAnHour.into());
             }
             if state.computers.len() >= MOST_COMPUTERS {
                 drop(state);
-                return failed(PairingTrouble::TooManyComputers);
+                return self.failed(PairingTrouble::TooManyComputers.into());
             }
             let (pin, number) = (pairing::new_pin(), state.next());
-            state.shown = Some(Shown { number, pin: pin.clone(), until: now + self.pace.pin, tries: TRIES, busy: false });
+            state.shown = Some(Shown { number, pin: pin.clone(), until: Instant::now() + self.pace.pin, tries: TRIES, busy: false });
             (pin, number)
         };
         (self.say)(FromProgram::PairingOpen { pin, seconds: self.pace.pin.as_secs() });
@@ -435,7 +502,7 @@ impl Inner {
             if state.shown.as_ref().is_some_and(|s| s.number == number && !s.busy) {
                 state.shown = None;
                 drop(state);
-                (self.say)(FromProgram::PairingFailed { why: PairingTrouble::TimeOver, open: false });
+                self.failed(PairingTrouble::TimeOver.into());
             }
         });
     }
@@ -443,76 +510,79 @@ impl Inner {
     /// Somebody new came in.
     fn pair(self: &Arc<Self>, mut session: Session) {
         let Ok(socket) = session.socket() else { return };
-        let desk = Counter { inner: self, socket, spent: Mutex::default() };
+        let talk = self.state().next();
+        let desk = Counter { inner: self, talk, with: Mutex::new(Some((session.other, socket))), spent: Mutex::default() };
         let ended = pairing::listen(&mut session, &self.own.key, &self.name, &desk);
         session.close();
         let spent = desk.spent.into_inner().unwrap();
+        let mut state = self.state();
+        // Gone when the person ended it.
+        let ours = state.coming.take_if(|t| t.number == talk).is_some();
         // It never got the PIN's turn.
         let Some(number) = spent.number else { return };
-        let mut state = self.state();
-        state.pairing.take_if(|(n, _)| *n == number);
-        let few = state.wrong.len() < MOST_WRONG;
-        // None when it was right, or the person closed the window or opened another one.
-        let open = match state.shown.as_mut().filter(|s| s.number == number) {
-            Some(shown) => {
-                shown.busy = false;
-                let open = shown.tries > 0 && few && shown.until > Instant::now();
-                if !open {
-                    state.shown = None;
-                }
-                open
+        let open = state.open(Some(number));
+        if let Some(shown) = state.shown.as_mut().filter(|s| s.number == number) {
+            shown.busy = false;
+            if !open {
+                state.shown = None;
             }
-            None => false,
-        };
-        let computer = ended.ok().and_then(|key| state.computers.get(&key).cloned());
+        }
+        let paired = ended.and_then(|key| state.computers.get(&key).filter(|_| ours).cloned().ok_or(PairingTrouble::NotAgreed.into()));
         drop(state);
-        match (computer, ended) {
-            (Some(computer), _) => (self.say)(FromProgram::Paired { computer }),
+        match paired {
+            Ok(computer) => (self.say)(FromProgram::Paired { computer }),
             // A wrong one that was not even a try is nothing to show.
-            (None, Err(_)) if !spent.counted && open => {}
-            (None, ended) => {
-                let why = ended.err().map_or(PairingTrouble::Broken, |(why, _)| why);
-                (self.say)(FromProgram::PairingFailed { why, open });
-            }
+            Err(_) if !spent.counted && open => {}
+            Err(ended) => self.failed(Ended { open, ..ended }),
         }
     }
 
     /// The other computer shows a PIN.
-    fn join(self: Arc<Self>, address: String, pin: &Secret) {
-        let joined = self.try_join(address, pin);
+    fn join(self: Arc<Self>, talk: u64, address: String, pin: &Secret) {
+        let joined = self.try_join(talk, address, pin);
         {
             let mut state = self.state();
-            (state.joining, state.pairing) = (false, None);
+            state.joining = false;
+            state.going.take_if(|t| t.number == talk);
         }
         match joined {
             Ok(computer) => {
                 (self.say)(FromProgram::Paired { computer: computer.clone() });
                 self.keep_connected(computer);
             }
-            Err((why, open)) => (self.say)(FromProgram::PairingFailed { why, open }),
+            Err(ended) => self.failed(ended),
         }
     }
 
-    fn try_join(&self, address: String, pin: &Secret) -> Result<Computer, pairing::Ended> {
-        if self.state().computers.len() >= MOST_COMPUTERS {
-            return Err((PairingTrouble::TooManyComputers, false));
-        }
-        let stream = self.reach(&address).map_err(|why| (why, false))?;
-        // Any key: which one is the right one, the PIN shows.
-        let session = Session::connect(stream, &self.own, Purpose::Pairing, Arc::new(|_| true), self.pace.greeting);
-        let mut session = session.map_err(|_| (PairingTrouble::NotReached, false))?;
+    fn try_join(&self, talk: u64, address: String, pin: &Secret) -> Result<Computer, Ended> {
         {
             let mut state = self.state();
-            let number = state.next();
-            state.pairing = session.socket().ok().map(|socket| (number, socket));
+            within_hour(&mut state.typed);
+            if state.typed.len() >= MOST_WRONG {
+                return Err(PairingTrouble::ClosedForAnHour.into());
+            }
+            if state.computers.len() >= MOST_COMPUTERS {
+                return Err(PairingTrouble::TooManyComputers.into());
+            }
         }
-        let joined = pairing::join(&mut session, &self.own.key, &self.name, pin, &Asks(self));
-        let key = session.other;
+        let stream = self.reach(&address)?;
+        // Any key: which one is the right one, the PIN shows.
+        let session = Session::connect(stream, &self.own, Purpose::Pairing, Arc::new(|_| true), self.pace.greeting);
+        let mut session = session.map_err(|_| PairingTrouble::NotReached)?;
+        let (key, socket) = (session.other, session.socket().map_err(|_| PairingTrouble::NotReached)?);
+        match self.state().going.as_mut().filter(|t| t.number == talk) {
+            Some(talk) => talk.with = Some((key, socket)),
+            None => return Err(PairingTrouble::NotAgreed.into()),
+        }
+        let joined = pairing::join(&mut session, &self.own.key, &self.name, pin, &Types { inner: self, talk });
         session.close();
         let (name, token) = joined?;
         let computer = Computer { key, name, way: Way::Connects { address, token } };
         let old = {
             let mut state = self.state();
+            if !is_talk(&state.going, talk) {
+                return Err(PairingTrouble::NotAgreed.into());
+            }
             state.computers.insert(key, computer.clone());
             state.live.get(&key).map(|l| l.link.clone())
         };
@@ -521,6 +591,31 @@ impl Inner {
             old.end(Trouble::Lost);
         }
         Ok(computer)
+    }
+
+    /// Asks the person, and waits.
+    fn ask(&self, talk: u64, name: &str, signs: &str) -> Result<(), PairingTrouble> {
+        let (send, answer) = channel();
+        let number = {
+            let mut state = self.state();
+            if state.question.is_some() {
+                return Err(PairingTrouble::Busy); // the person is asked about another one
+            }
+            if !is_talk(&state.coming, talk) && !is_talk(&state.going, talk) {
+                return Err(PairingTrouble::NotAgreed);
+            }
+            let number = state.next();
+            state.question = Some(Question { number, talk, answer: send });
+            number
+        };
+        (self.say)(FromProgram::Agree { number, name: name.into(), signs: signs.into() });
+        let answer = answer.recv_timeout(self.pace.agree);
+        self.state().question.take_if(|q| q.number == number);
+        match answer {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(RecvTimeoutError::Disconnected) => Err(PairingTrouble::NotAgreed),
+            Err(RecvTimeoutError::Timeout) => Err(PairingTrouble::TimeOver),
+        }
     }
 }
 
@@ -540,26 +635,28 @@ impl Hears for Heard<'_> {
     }
 }
 
-struct Asks<'a>(&'a Inner);
+/// The side where the PIN was typed.
+struct Types<'a> {
+    inner: &'a Inner,
+    talk: u64,
+}
 
-impl Desk for Asks<'_> {
+impl Desk for Types<'_> {
     fn agree(&self, name: &str, signs: &str) -> Result<(), PairingTrouble> {
-        let (send, answer) = channel();
-        {
-            let mut state = self.0.state();
-            if state.answer.is_some() {
-                return Err(PairingTrouble::Busy); // the person is asked about another one
-            }
-            state.answer = Some(send);
-        }
-        (self.0.say)(FromProgram::Agree { name: name.into(), signs: signs.into() });
-        let answer = answer.recv_timeout(self.0.pace.agree);
-        self.0.state().answer = None;
-        match answer {
-            Ok(true) => Ok(()),
-            Ok(false) | Err(RecvTimeoutError::Disconnected) => Err(PairingTrouble::NotAgreed),
-            Err(RecvTimeoutError::Timeout) => Err(PairingTrouble::TimeOver),
-        }
+        self.inner.ask(self.talk, name, signs)
+    }
+
+    fn spend(&self) -> bool {
+        let mut state = self.inner.state();
+        let few = state.typed.len() < MOST_WRONG;
+        state.typed.push_back(Instant::now());
+        few
+    }
+
+    fn right(&self) -> Result<(), PairingTrouble> {
+        let mut state = self.inner.state();
+        state.typed.pop_back();
+        if is_talk(&state.going, self.talk) { Ok(()) } else { Err(PairingTrouble::NotAgreed) }
     }
 }
 
@@ -568,34 +665,21 @@ struct Spent {
     /// The PIN that was this connection's for a while.
     number: Option<u64>,
     counted: bool,
-    /// What was known of the computer before.
-    before: Option<Computer>,
+    /// What [`Guard::keep`] wrote, and what was known of the computer before.
+    kept: Option<(Computer, Option<Computer>)>,
 }
 
 /// The listening side's PIN and its tries.
 struct Counter<'a> {
     inner: &'a Inner,
-    socket: TcpStream,
+    talk: u64,
+    with: Mutex<Option<(Bytes32, TcpStream)>>,
     spent: Mutex<Spent>,
 }
 
 impl Desk for Counter<'_> {
     fn agree(&self, name: &str, signs: &str) -> Result<(), PairingTrouble> {
-        Asks(self.inner).agree(name, signs)
-    }
-}
-
-impl Guard for Counter<'_> {
-    fn pin(&self) -> Result<Secret, PairingTrouble> {
-        let mut state = self.inner.state();
-        let shown = state.shown.as_mut().filter(|s| s.until > Instant::now()).ok_or(PairingTrouble::NotOpen)?;
-        if std::mem::replace(&mut shown.busy, true) {
-            return Err(PairingTrouble::Busy);
-        }
-        let (number, pin) = (shown.number, shown.pin.clone());
-        self.spent.lock().unwrap().number = Some(number);
-        state.pairing = self.socket.try_clone().ok().map(|socket| (number, socket));
-        Ok(pin)
+        self.inner.ask(self.talk, name, signs)
     }
 
     fn spend(&self) -> bool {
@@ -619,20 +703,50 @@ impl Guard for Counter<'_> {
         state.wrong.pop_back();
         state.shown.take_if(|s| Some(s.number) == number).map(|_| ()).ok_or(PairingTrouble::NotOpen)
     }
+}
+
+impl Guard for Counter<'_> {
+    fn pin(&self) -> Result<Secret, PairingTrouble> {
+        let mut state = self.inner.state();
+        let shown = state.shown.as_mut().filter(|s| s.until > Instant::now()).ok_or(PairingTrouble::NotOpen)?;
+        if std::mem::replace(&mut shown.busy, true) {
+            return Err(PairingTrouble::Busy);
+        }
+        let (number, pin) = (shown.number, shown.pin.clone());
+        self.spent.lock().unwrap().number = Some(number);
+        // One with an older PIN may still be there; nobody could end it any more.
+        let before = state.coming.replace(Talk { number: self.talk, with: self.with.lock().unwrap().take() });
+        state.cancel(before);
+        Ok(pin)
+    }
+
+    fn open(&self) -> bool {
+        self.inner.state().open(self.spent.lock().unwrap().number)
+    }
 
     fn keep(&self, key: Bytes32, name: &str, token_hash: Bytes32) -> Result<(), PairingTrouble> {
         let mut state = self.inner.state();
         if state.computers.len() >= MOST_COMPUTERS && !state.computers.contains_key(&key) {
             return Err(PairingTrouble::TooManyComputers);
         }
-        let before = state.computers.insert(key, Computer { key, name: name.into(), way: Way::Waits { token_hash } });
-        self.spent.lock().unwrap().before = before;
+        // Revoked, or the window was closed.
+        if !is_talk(&state.coming, self.talk) {
+            return Err(PairingTrouble::NotAgreed);
+        }
+        let computer = Computer { key, name: name.into(), way: Way::Waits { token_hash } };
+        let before = state.computers.insert(key, computer.clone());
+        self.spent.lock().unwrap().kept = Some((computer, before));
         Ok(())
     }
 
     fn forget(&self, key: Bytes32) {
         let mut state = self.inner.state();
-        match self.spent.lock().unwrap().before.take() {
+        let Some((kept, before)) = self.spent.lock().unwrap().kept.take() else { return };
+        // Not when it was revoked since.
+        if state.computers.get(&key) != Some(&kept) {
+            return;
+        }
+        match before {
             Some(before) => state.computers.insert(key, before),
             None => state.computers.remove(&key),
         };

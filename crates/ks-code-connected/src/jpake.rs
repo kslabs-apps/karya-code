@@ -11,6 +11,9 @@
 //! - The confirmation (RFC 8236, 5, `KC_1_U`) also covers the second round and the session.
 //! - ristretto255 has prime order, and its decoding refuses everything that is no element, so there is no
 //!   cofactor to look at. The neutral element is refused wherever one comes from outside.
+//!
+//! What is secret is wiped after use. `ring` has no way to wipe its hashes and keys, so they are written over
+//! ([`over`]); copies that it or the compiler makes on the way stay until the stack is used again.
 
 use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT as G;
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
@@ -19,7 +22,7 @@ use curve25519_dalek::traits::IsIdentity;
 use ks_code_connected_wire::Bytes32;
 use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const LABEL: &[u8] = b"karya-connected jpake 1";
 
@@ -84,14 +87,17 @@ pub struct Second {
 /// What each side sends to show that it has the same key.
 pub struct Confirmations {
     pub mine: Bytes32,
-    key: hmac::Key,
+    key: Zeroizing<[u8; 32]>,
     theirs: Vec<u8>,
 }
 
 impl Confirmations {
     /// In constant time. `false`: another PIN, or somebody in between.
     pub fn is_theirs(&self, received: &Bytes32) -> bool {
-        hmac::verify(&self.key, &self.theirs, &received.0).is_ok()
+        let mut key = hmac::Key::new(hmac::HMAC_SHA256, &*self.key);
+        let right = hmac::verify(&key, &self.theirs, &received.0).is_ok();
+        over(&mut key, hmac::Key::new(hmac::HMAC_SHA256, &[]));
+        right
     }
 }
 
@@ -131,13 +137,9 @@ impl Second {
         let b = read(&theirs.a)?;
         verify(&not_neutral(g1 + g2 + g3)?, &b, &theirs.p, &self.place)?;
         let shared = not_neutral((b - g4 * *self.x2s) * *self.x2)?;
-        let mut bytes = shared.compress().to_bytes();
+        let bytes = Zeroizing::new(shared.compress().to_bytes());
         // HKDF (RFC 5869) with the label as salt and one block of output.
-        let mut prk = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, LABEL), &bytes).as_ref().to_vec();
-        bytes.zeroize();
-        let key = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &prk), b"JPAKE_KC\x01");
-        prk.zeroize();
-        let key = hmac::Key::new(hmac::HMAC_SHA256, key.as_ref());
+        let key = mac(&*mac(LABEL, &*bytes), b"JPAKE_KC\x01");
         let Place { me, other, session } = &self.place;
         let text = |from: &[u8], to: &[u8], own: [&RistrettoPoint; 2], their: [&RistrettoPoint; 2], second: [&RistrettoPoint; 2]| {
             let points: Vec<[u8; 32]> = own.into_iter().chain(their).chain(second).map(|p| p.compress().to_bytes()).collect();
@@ -148,7 +150,7 @@ impl Second {
         };
         let mine = text(me, other, [&g1, &g2], [&g3, &g4], [&a, &b]);
         let theirs = text(other, me, [&g3, &g4], [&g1, &g2], [&b, &a]);
-        let mine = Bytes32(hmac::sign(&key, &mine).as_ref().try_into().expect("SHA-256 has 32 bytes"));
+        let mine = Bytes32(*mac(&*key, &mine));
         Ok(Confirmations { mine, key, theirs })
     }
 }
@@ -190,8 +192,27 @@ fn joined(parts: &[&[u8]]) -> Vec<u8> {
 /// SHA-512 over the parts, as a number.
 fn number(parts: &[&[u8]]) -> Scalar {
     let text = Zeroizing::new(joined(parts));
-    let hash = digest::digest(&digest::SHA512, &text);
-    Scalar::from_bytes_mod_order_wide(hash.as_ref().try_into().expect("SHA-512 has 64 bytes"))
+    let mut hash = digest::digest(&digest::SHA512, &text);
+    let bytes = Zeroizing::new(<[u8; 64]>::try_from(hash.as_ref()).expect("SHA-512 has 64 bytes"));
+    over(&mut hash, digest::digest(&digest::SHA512, &[]));
+    Scalar::from_bytes_mod_order_wide(&bytes)
+}
+
+/// HMAC-SHA256.
+fn mac(key: &[u8], text: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mut tag = hmac::sign(&key, text);
+    let bytes = Zeroizing::new(tag.as_ref().try_into().expect("SHA-256 has 32 bytes"));
+    over(&mut key, hmac::Key::new(hmac::HMAC_SHA256, &[]));
+    let blank = hmac::sign(&key, &[]);
+    over(&mut tag, blank);
+    bytes
+}
+
+/// Puts something harmless in the place of a secret, also when nobody reads it afterwards.
+fn over<T>(secret: &mut T, harmless: T) {
+    *secret = harmless;
+    std::hint::black_box(secret);
 }
 
 fn challenge(base: &RistrettoPoint, v: &Bytes32, point: &RistrettoPoint, prover: &[u8], session: &[u8; 32]) -> Scalar {

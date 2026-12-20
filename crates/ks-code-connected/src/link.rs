@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -33,13 +33,14 @@ pub struct Link {
 struct End {
     socket: TcpStream,
     over: AtomicBool,
-    why: Mutex<Option<Trouble>>,
+    /// No lock, so that a link can be ended from anywhere.
+    why: OnceLock<Trouble>,
 }
 
 impl End {
     /// The first reason counts.
     fn end(&self, why: Trouble) {
-        self.why.lock().unwrap().get_or_insert(why);
+        let _ = self.why.set(why);
         self.over.store(true, Ordering::SeqCst);
         let _ = self.socket.shutdown(Shutdown::Both);
     }
@@ -87,7 +88,7 @@ pub struct Ready {
 impl Ready {
     pub fn new(session: Session) -> io::Result<Ready> {
         let (send, queue) = channel();
-        let end = Arc::new(End { socket: session.socket()?, over: AtomicBool::new(false), why: Mutex::new(None) });
+        let end = Arc::new(End { socket: session.socket()?, over: AtomicBool::new(false), why: OnceLock::new() });
         Ok(Ready { session, queue, link: Link { queue: send, waiting: Arc::default(), end } })
     }
 
@@ -120,7 +121,7 @@ impl Ready {
             let why = read_all(connection, socket, &mut joiner, beat, &flush, end, hears);
             end.end(why);
             drop(flush);
-            done(end.why.lock().unwrap().unwrap_or(why));
+            done(*end.why.get().unwrap_or(&why));
         });
     }
 }
@@ -179,8 +180,13 @@ fn read_all(connection: &Mutex<Connection>, mut socket: TcpStream, joiner: &mut 
         let mut over = false;
         loop {
             let mut connection = connection.lock().unwrap();
-            if !rest.is_empty() && connection.read_tls(&mut rest).is_err() {
-                return Trouble::Broken;
+            if !rest.is_empty() {
+                match connection.read_tls(&mut rest) {
+                    // It said goodbye: TLS takes nothing more, whatever comes.
+                    Ok(0) => over = true,
+                    Ok(_) => {}
+                    Err(_) => return Trouble::Broken,
+                }
             }
             let Ok(state) = connection.process_new_packets() else { return Trouble::Broken };
             while state.plaintext_bytes_to_read() > 0 {
@@ -193,7 +199,7 @@ fn read_all(connection: &Mutex<Connection>, mut socket: TcpStream, joiner: &mut 
             if connection.wants_write() {
                 let _ = flush.send(Item::Flush);
             }
-            if rest.is_empty() {
+            if over || rest.is_empty() {
                 break;
             }
         }
@@ -219,3 +225,7 @@ fn read_all(connection: &Mutex<Connection>, mut socket: TcpStream, joiner: &mut 
         };
     }
 }
+
+#[cfg(test)]
+#[path = "link_test.rs"]
+mod tests;

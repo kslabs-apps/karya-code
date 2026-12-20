@@ -83,7 +83,7 @@ b.tell({"do": "join-pairing", "address": a.at, "pin": pin})
 one, two = a.until("agree"), b.until("agree")
 assert one["signs"] == two["signs"] and (one["name"], two["name"]) == ("There", "Here"), (one, two)
 for side in (a, b):
-    side.tell({"do": "agreed", "yes": True})
+    side.tell({"do": "agreed", "number": (one if side is a else two)["number"], "yes": True})
 of_b, of_a = a.until("paired")["computer"], b.until("paired")["computer"]
 both_connected(a, b)
 passed("paired with the right PIN, the same signs on both, connected")

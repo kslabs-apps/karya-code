@@ -2,12 +2,13 @@
 //! with keys that nobody knows yet, then a yes of the person on both, then a token.
 //!
 //! The listening side counts a try **before** it sends its second round: from then on the other side can
-//! find out whether its one guess was right, also if it never answers.
+//! find out whether its one guess was right, also if it never answers. The same holds for whoever answers at
+//! the address where the PIN was typed, so the joining side counts too.
 
 use std::io;
 use std::time::Duration;
 
-use ks_code_connected_wire::{Bytes32, PROTOCOL, PairingTrouble, Secret, hex, is_name};
+use ks_code_connected_wire::{Bytes32, PROTOCOL, PairingTrouble, Secret, hex, is_computer_name};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 
@@ -33,24 +34,38 @@ enum Word {
     No { why: PairingTrouble, open: bool },
 }
 
-/// Why it ended, and whether the same PIN still counts.
-pub type Ended = (PairingTrouble, bool);
+/// Why it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ended {
+    pub why: PairingTrouble,
+    /// The same PIN still counts. The joining side knows it only from the other one.
+    pub open: bool,
+    /// Only the other side says so, and it had not shown yet that it knows the PIN.
+    pub claimed: bool,
+}
+
+impl From<PairingTrouble> for Ended {
+    fn from(why: PairingTrouble) -> Ended {
+        Ended { why, open: false, claimed: false }
+    }
+}
 
 /// What the two sides need of the rest of the program.
 pub trait Desk {
     /// Shows the other side's name to the person and waits for the answer.
     fn agree(&self, name: &str, signs: &str) -> Result<(), PairingTrouble>;
+    /// The other side can find out from now on whether one guess was right. `false`: not again for a while.
+    fn spend(&self) -> bool;
+    /// The PIN was right, so the try was none. An error when the pairing was ended meanwhile.
+    fn right(&self) -> Result<(), PairingTrouble>;
 }
 
 /// What only the listening side does.
 pub trait Guard: Desk {
     /// The PIN, when one is shown and nobody else tries it now.
     fn pin(&self) -> Result<Secret, PairingTrouble>;
-    /// One try less, whatever happens now. Whether the PIN still counts after it.
-    fn spend(&self) -> bool;
-    /// The PIN was right: it counts no more, and the try was none. An error when the person closed the window
-    /// meanwhile.
-    fn right(&self) -> Result<(), PairingTrouble>;
+    /// Whether the PIN that is shown still counts.
+    fn open(&self) -> bool;
     /// Lets the computer in from now on.
     fn keep(&self, key: Bytes32, name: &str, token_hash: Bytes32) -> Result<(), PairingTrouble>;
     /// It did not get its token after all: everything as before [`Guard::keep`].
@@ -67,21 +82,22 @@ fn io_trouble(error: &io::Error) -> PairingTrouble {
 }
 
 fn gone(error: io::Error) -> Ended {
-    (io_trouble(&error), false)
+    // Only TLS's word that the key is not taken comes from the other side.
+    Ended { claimed: key_trouble(&error) == Some(KeyTrouble::NotTaken), ..io_trouble(&error).into() }
 }
 
 fn cheated(_: Cheated) -> Ended {
-    (PairingTrouble::Broken, false)
+    PairingTrouble::Broken.into()
 }
 
 fn strange<T>() -> Result<T, Ended> {
-    Err((PairingTrouble::Broken, false))
+    Err(PairingTrouble::Broken.into())
 }
 
-/// The next word, or the other side's reason for ending it.
-fn hear(session: &mut Session) -> Result<Word, Ended> {
+/// The next word, or the other side's reason for ending it. `known`: it has shown that it knows the PIN.
+fn hear(session: &mut Session, known: bool) -> Result<Word, Ended> {
     match session.receive().map_err(gone)? {
-        Word::No { why, open } => Err((why, open)),
+        Word::No { why, open } => Err(Ended { why, open, claimed: !known }),
         word => Ok(word),
     }
 }
@@ -102,9 +118,11 @@ fn place(session: &Session, own: &Bytes32, listens: bool) -> Result<Place, Ended
     Ok(Place { me: identity(listens, own), other: identity(!listens, &session.other), session: session.binding().map_err(gone)? })
 }
 
-/// The same 8 signs on both computers.
-pub fn signs(listens: &Bytes32, connects: &Bytes32) -> String {
-    hex(&digest(&SHA256, &[&listens.0[..], &connects.0].concat()).as_ref()[..4])
+/// The same 20 hex digits on both computers, in groups of 4. The session is in them: somebody in between, who
+/// has one with each side, would have to find 80 fitting bits while both wait, and not at home before.
+fn signs(listens: &Bytes32, connects: &Bytes32, session: &[u8; 32]) -> String {
+    let hash = digest(&SHA256, &[b"karya-connected signs 1".as_slice(), &listens.0, &connects.0, session].concat());
+    hash.as_ref()[..10].chunks(2).map(hex).collect::<Vec<_>>().join(" ")
 }
 
 pub fn token_hash(token: &Secret) -> Bytes32 {
@@ -127,8 +145,8 @@ pub fn new_pin() -> Secret {
 
 /// The side that shows the PIN. `Ok`: the other computer is kept.
 pub fn listen(session: &mut Session, own: &Bytes32, name: &str, desk: &dyn Guard) -> Result<Bytes32, Ended> {
-    let ended = listening(session, own, name, desk);
-    if let Err((why, open)) = ended {
+    let ended = listening(session, own, name, desk).map_err(|ended| Ended { open: desk.open(), ..ended });
+    if let Err(Ended { why, open, .. }) = ended {
         let _ = session.send(&Word::No { why, open });
     }
     ended
@@ -136,31 +154,32 @@ pub fn listen(session: &mut Session, own: &Bytes32, name: &str, desk: &dyn Guard
 
 fn listening(session: &mut Session, own: &Bytes32, name: &str, desk: &dyn Guard) -> Result<Bytes32, Ended> {
     let place = place(session, own, true)?;
-    let Word::Begin { protocol, round } = hear(session)? else { return strange() };
+    let binding = place.session;
+    let Word::Begin { protocol, round } = hear(session, false)? else { return strange() };
     if protocol != PROTOCOL {
-        return Err((PairingTrouble::OtherVersion, false));
+        return Err(PairingTrouble::OtherVersion.into());
     }
-    let pin = desk.pin().map_err(|why| (why, false))?;
+    let pin = desk.pin()?;
     let (first, mine) = First::new(pin.reveal(), place, &mut numbers).map_err(cheated)?;
     let (second, round2) = first.hear(&round, &mut numbers).map_err(cheated)?;
     say(session, &Word::Round1 { round: mine })?;
-    let Word::Round2 { round } = hear(session)? else { return strange() };
+    let Word::Round2 { round } = hear(session, false)? else { return strange() };
     let confirmations = second.hear(&round).map_err(cheated)?;
     let open = desk.spend();
     say(session, &Word::Round2 { round: round2 })?;
-    let Word::Confirm { code } = hear(session)? else { return strange() };
+    let Word::Confirm { code } = hear(session, false)? else { return strange() };
     if !confirmations.is_theirs(&code) {
-        return Err((if open { PairingTrouble::WrongPin } else { PairingTrouble::TooManyTries }, open));
+        return Err(if open { PairingTrouble::WrongPin } else { PairingTrouble::TooManyTries }.into());
     }
-    desk.right().map_err(|why| (why, false))?;
+    desk.right()?;
     say(session, &Word::Confirm { code: confirmations.mine })?;
 
     let other = session.other;
-    let their_name = both_agree(session, name, &signs(own, &other), desk)?;
+    let their_name = both_agree(session, name, &signs(own, &other, &binding), desk)?;
     let token = Secret::new(hex(&*random::<32>()));
     // First: the other one may come back at once.
-    desk.keep(other, &their_name, token_hash(&token)).map_err(|why| (why, false))?;
-    let kept = say(session, &Word::Token { token }).and_then(|()| hear(session));
+    desk.keep(other, &their_name, token_hash(&token))?;
+    let kept = say(session, &Word::Token { token }).and_then(|()| hear(session, true));
     if !matches!(kept, Ok(Word::Kept)) {
         desk.forget(other);
         return kept.and_then(|_| strange());
@@ -171,7 +190,7 @@ fn listening(session: &mut Session, own: &Bytes32, name: &str, desk: &dyn Guard)
 /// The side where the PIN is typed. `Ok`: the other computer's name, and the token to show it.
 pub fn join(session: &mut Session, own: &Bytes32, name: &str, pin: &Secret, desk: &dyn Desk) -> Result<(String, Secret), Ended> {
     let ended = joining(session, own, name, pin, desk);
-    if let Err((why, open)) = ended {
+    if let Err(Ended { why, open, .. }) = ended {
         let _ = session.send(&Word::No { why, open });
     }
     ended
@@ -179,21 +198,26 @@ pub fn join(session: &mut Session, own: &Bytes32, name: &str, pin: &Secret, desk
 
 fn joining(session: &mut Session, own: &Bytes32, name: &str, pin: &Secret, desk: &dyn Desk) -> Result<(String, Secret), Ended> {
     let place = place(session, own, false)?;
+    let binding = place.session;
     let (first, mine) = First::new(pin.reveal(), place, &mut numbers).map_err(cheated)?;
     say(session, &Word::Begin { protocol: PROTOCOL, round: mine })?;
-    let Word::Round1 { round } = hear(session)? else { return strange() };
+    let Word::Round1 { round } = hear(session, false)? else { return strange() };
     let (second, mine) = first.hear(&round, &mut numbers).map_err(cheated)?;
+    if !desk.spend() {
+        return Err(PairingTrouble::ClosedForAnHour.into());
+    }
     say(session, &Word::Round2 { round: mine })?;
-    let Word::Round2 { round } = hear(session)? else { return strange() };
+    let Word::Round2 { round } = hear(session, false)? else { return strange() };
     let confirmations = second.hear(&round).map_err(cheated)?;
     say(session, &Word::Confirm { code: confirmations.mine })?;
-    let Word::Confirm { code } = hear(session)? else { return strange() };
+    let Word::Confirm { code } = hear(session, false)? else { return strange() };
     if !confirmations.is_theirs(&code) {
-        return Err((PairingTrouble::WrongPin, false));
+        return Err(PairingTrouble::WrongPin.into());
     }
-    let signs = signs(&session.other, own);
+    desk.right()?;
+    let signs = signs(&session.other, own, &binding);
     let their_name = both_agree(session, name, &signs, desk)?;
-    let Word::Token { token } = hear(session)? else { return strange() };
+    let Word::Token { token } = hear(session, true)? else { return strange() };
     if token.reveal().len() != 64 {
         return strange();
     }
@@ -205,17 +229,17 @@ fn joining(session: &mut Session, own: &Bytes32, name: &str, pin: &Secret, desk:
 fn both_agree(session: &mut Session, name: &str, signs: &str, desk: &dyn Desk) -> Result<String, Ended> {
     session.extend(STEP);
     say(session, &Word::Name { name: name.into() })?;
-    let Word::Name { name } = hear(session)? else { return strange() };
-    if !is_name(&name) {
+    let Word::Name { name } = hear(session, true)? else { return strange() };
+    if !is_computer_name(&name) {
         return strange();
     }
-    desk.agree(&name, signs).map_err(|why| (why, false))?;
+    desk.agree(&name, signs)?;
     // The other person may take as long as this one was allowed to.
     session.extend(AGREE + STEP);
     say(session, &Word::Agree { yes: true })?;
-    match hear(session)? {
+    match hear(session, true)? {
         Word::Agree { yes: true } => {}
-        Word::Agree { yes: false } => return Err((PairingTrouble::NotAgreed, false)),
+        Word::Agree { yes: false } => return Err(PairingTrouble::NotAgreed.into()),
         _ => return strange(),
     }
     session.extend(STEP);

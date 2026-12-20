@@ -2,7 +2,7 @@
 
 use std::sync::mpsc::Receiver;
 
-use ks_code_connected_wire::Id;
+use ks_code_connected_wire::{Id, hex};
 
 use super::*;
 
@@ -64,7 +64,7 @@ impl Side {
     }
 
     fn failed(&self) -> (PairingTrouble, bool) {
-        self.until(|s| if let FromProgram::PairingFailed { why, open } = s { Some((why, open)) } else { None })
+        self.until(|s| if let FromProgram::PairingFailed { why, open, .. } = s { Some((why, open)) } else { None })
     }
 
     fn paired(&self) -> Computer {
@@ -80,9 +80,9 @@ impl Side {
     }
 
     fn agree(&self, yes: bool) -> (String, String) {
-        let shown = self.until(|s| if let FromProgram::Agree { name, signs } = s { Some((name, signs)) } else { None });
-        self.node.hear(ToProgram::Agreed { yes }).unwrap();
-        shown
+        let shown = self.until(|s| if let FromProgram::Agree { number, name, signs } = s { Some((number, name, signs)) } else { None });
+        self.node.hear(ToProgram::Agreed { number: shown.0, yes }).unwrap();
+        (shown.1, shown.2)
     }
 }
 
@@ -263,7 +263,7 @@ fn closing_the_window_after_ones_own_yes_still_counts() {
     let pin = mac.pin();
     windows.join(mac.at.unwrap(), pin.reveal());
     mac.agree(true);
-    while mac.node.0.state().answer.is_some() {
+    while mac.node.0.state().question.is_some() {
         thread::sleep(Duration::from_millis(1));
     }
     mac.node.hear(ToProgram::ClosePairing).unwrap();
@@ -429,4 +429,251 @@ fn an_address_outside_is_not_even_tried() {
         windows.node.hear(ToProgram::JoinPairing { address: address.into(), pin: Secret::new("1".into()) }).unwrap();
         assert_eq!(windows.failed(), (why, false), "{address}");
     }
+}
+
+// ---- What the review of 2026-12-20 found ----
+
+/// A computer that `mac` knows, without a program behind it.
+struct Peer {
+    own: Own,
+    token: Secret,
+}
+
+impl Peer {
+    fn known() -> (Peer, Computer) {
+        let peer = Peer { own: Own::read(&Own::generate()).unwrap(), token: Secret::new(hex(&*random::<32>())) };
+        let computer = Computer { key: peer.own.key, name: "peer".into(), way: Way::Waits { token_hash: token_hash(&peer.token) } };
+        (peer, computer)
+    }
+
+    fn reach(&self, at: SocketAddr, purpose: Purpose) -> Option<Session> {
+        Session::connect(TcpStream::connect(at).ok()?, &self.own, purpose, Arc::new(|_| true), SOON).ok()
+    }
+
+    /// With the token it had first.
+    fn enter(&self, at: SocketAddr) -> Option<Session> {
+        let mut session = self.reach(at, Purpose::Link)?;
+        session.send(&Greeting::Hello { protocol: PROTOCOL, name: "peer".into(), token: Some(self.token.clone()) }).ok()?;
+        matches!(session.receive(), Ok(Greeting::Hello { .. })).then_some(session)
+    }
+
+    /// Pairs with `mac` until it has a new token, which it does not say.
+    fn pair_until_token(&self, mac: &Side) -> Session {
+        use crate::jpake::{First, Place};
+        use serde_json::{Value, json};
+        let pin = mac.pin();
+        let mut session = self.reach(mac.at.unwrap(), Purpose::Pairing).unwrap();
+        let mut numbers = |bytes: &mut [u8; 64]| *bytes = *random();
+        let who = |role: &[u8], key: &Bytes32| [role, &key.0].concat();
+        let place = Place { me: who(b"connects", &self.own.key), other: who(b"listens", &mac.key), session: session.binding().unwrap() };
+        let mut ask = |word: Value, answer: &str| {
+            session.send(&word).unwrap();
+            let heard: Value = session.receive().unwrap();
+            assert_eq!(heard["say"], answer);
+            heard
+        };
+        let (first, round) = First::new(pin.reveal(), place, &mut numbers).unwrap();
+        let heard = ask(json!({"say": "begin", "protocol": PROTOCOL, "round": round}), "round1");
+        let (second, round) = first.hear(&serde_json::from_value(heard["round"].clone()).unwrap(), &mut numbers).unwrap();
+        let heard = ask(json!({"say": "round2", "round": round}), "round2");
+        let code = second.hear(&serde_json::from_value(heard["round"].clone()).unwrap()).unwrap().mine;
+        ask(json!({"say": "confirm", "code": code}), "confirm");
+        ask(json!({"say": "name", "name": "peer"}), "name");
+        mac.agree(true);
+        ask(json!({"say": "agree", "yes": true}), "agree");
+        let token: Value = session.receive().unwrap();
+        assert_eq!(token["say"], "token");
+        session
+    }
+}
+
+#[test]
+fn revoking_holds_while_the_same_computer_pairs_anew() {
+    let (peer, computer) = Peer::known();
+    let mac = Side::with("Mac", quick(), None, Some("127.0.0.1:0"), vec![computer.clone()]);
+    let at = mac.at.unwrap();
+    // It goes away instead of saying that it has the token: what was known before counts on.
+    drop(peer.pair_until_token(&mac));
+    mac.failed();
+    assert_eq!(mac.node.0.state().computers.get(&peer.own.key), Some(&computer));
+    // The same, but the person takes it out before that.
+    let session = peer.pair_until_token(&mac);
+    mac.node.hear(ToProgram::Revoke { key: peer.own.key }).unwrap();
+    assert!(peer.enter(at).is_none());
+    drop(session);
+    mac.failed();
+    assert!(mac.node.0.state().computers.is_empty(), "the old one is not put back");
+    assert!(peer.enter(at).is_none());
+}
+
+#[test]
+fn revoking_ends_a_pairing_that_runs_on_either_side() {
+    // Who revokes, and whether that person has agreed to the new pairing before.
+    for (mac_revokes, agreed) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (mac, windows, ..) = pair();
+        let pin = mac.pin();
+        windows.join(mac.at.unwrap(), pin.reveal());
+        let (one, two) = if mac_revokes { (&mac, &windows) } else { (&windows, &mac) };
+        if agreed {
+            one.agree(true);
+            while one.node.0.state().question.is_some() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        } else {
+            one.until(|s| matches!(s, FromProgram::Agree { .. }).then_some(()));
+        }
+        one.node.hear(ToProgram::Revoke { key: two.key }).unwrap();
+        two.agree(true);
+        one.failed();
+        two.failed();
+        assert!(one.node.0.state().computers.is_empty(), "{mac_revokes} {agreed}");
+    }
+}
+
+#[test]
+fn a_slow_app_stops_nothing_for_ever() {
+    for replace in [false, true] {
+        let ((p, of_p), (q, of_q)) = (Peer::known(), Peer::known());
+        let (send, says) = channel();
+        let slow = of_q.key;
+        let start = ToProgram::Start { protocol: PROTOCOL, name: "Mac".into(), key: None, listen: Some("127.0.0.1:0".parse().unwrap()), computers: vec![of_p, of_q] };
+        let say = move |said: FromProgram| {
+            let wait = matches!(&said, FromProgram::Connected { key, .. } if *key == slow);
+            let _ = send.send(said);
+            if wait {
+                thread::sleep(Duration::from_millis(600));
+            }
+        };
+        let node = Node::start(start, quick(), Box::new(say)).unwrap();
+        let connected = |key: Bytes32| {
+            let until = Instant::now() + SOON;
+            while let Ok(said) = says.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                match said {
+                    FromProgram::Connected { key: k, .. } if k == key => return true,
+                    _ => {}
+                }
+            }
+            false
+        };
+        let at = node.0.listens.unwrap();
+        let first = p.enter(at).unwrap();
+        assert!(connected(p.own.key));
+        // The app is busy with q while p's connection ends, and while another one of p comes or all ends.
+        let _q = q.enter(at).unwrap();
+        assert!(connected(q.own.key));
+        if replace {
+            let _second = p.enter(at).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            drop(first);
+            assert!(connected(p.own.key));
+            let _third = p.enter(at).unwrap();
+            assert!(connected(p.own.key), "later ones are still told");
+        } else {
+            drop(first);
+            thread::sleep(Duration::from_millis(50));
+        }
+        let (done, ended) = channel();
+        thread::spawn(move || {
+            node.end();
+            let _ = done.send(());
+        });
+        assert!(ended.recv_timeout(SOON).is_ok(), "the end comes: {replace}");
+    }
+}
+
+#[test]
+fn a_join_that_fails_leaves_the_pairing_of_the_listening_side_alone() {
+    let (mac, windows) = (Side::mac(), Side::windows());
+    let pin = mac.pin();
+    windows.join(mac.at.unwrap(), pin.reveal());
+    mac.agree(true);
+    while mac.node.0.state().question.is_some() {
+        thread::sleep(Duration::from_millis(1));
+    }
+    mac.join("127.0.0.1:1".parse().unwrap(), "000000");
+    assert_eq!(mac.failed().0, PairingTrouble::NotReached);
+    let begun = Instant::now();
+    mac.node.hear(ToProgram::ClosePairing).unwrap();
+    mac.failed();
+    assert!(begun.elapsed() < quick().agree / 2, "at once, and not when the other person was asked for too long");
+}
+
+#[test]
+fn a_pin_is_not_typed_at_strange_computers_for_ever() {
+    let (mac, windows) = (Side::mac(), Side::windows());
+    for n in 0..10 {
+        let pin = mac.pin();
+        windows.join(mac.at.unwrap(), &another(&pin));
+        assert_eq!((mac.failed().0, windows.failed().0), (PairingTrouble::WrongPin, PairingTrouble::WrongPin), "{n}");
+        mac.node.0.state().wrong.clear();
+    }
+    let pin = mac.pin();
+    windows.join(mac.at.unwrap(), pin.reveal());
+    assert_eq!(windows.failed(), (PairingTrouble::ClosedForAnHour, false), "also the right one: each is a guess for whoever answers");
+}
+
+#[test]
+fn who_breaks_the_rules_before_a_guess_is_told_that_the_pin_still_counts() {
+    let mac = Side::mac();
+    mac.pin();
+    let (peer, _) = Peer::known();
+    let mut session = peer.reach(mac.at.unwrap(), Purpose::Pairing).unwrap();
+    let place = crate::jpake::Place { me: vec![1], other: vec![2], session: [0; 32] };
+    let (_, round) = crate::jpake::First::new("1", place, &mut |bytes| *bytes = *random()).unwrap();
+    session.send(&serde_json::json!({"say": "begin", "protocol": PROTOCOL, "round": round})).unwrap();
+    let answer: serde_json::Value = session.receive().unwrap();
+    assert_eq!((&answer["why"], &answer["open"]), (&"broken".into(), &true.into()));
+}
+
+#[test]
+fn the_signs_are_too_many_to_be_made_to_fit() {
+    let (mac, windows) = (Side::mac(), Side::windows());
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let pin = mac.pin();
+        windows.join(mac.at.unwrap(), pin.reveal());
+        let (one, two) = (mac.agree(false).1, windows.agree(false).1);
+        assert_eq!(one, two);
+        assert!(one.bytes().filter(u8::is_ascii_hexdigit).count() >= 20, "{one}");
+        mac.failed();
+        windows.failed();
+        seen.push(one);
+    }
+    assert_ne!(seen[0], seen[1], "made from the session too, so nobody can look for fitting keys before");
+}
+
+#[test]
+fn a_late_yes_does_not_answer_the_next_question() {
+    let (mac, windows) = (Side::mac(), Side::windows());
+    let ask = || {
+        let pin = mac.pin();
+        windows.join(mac.at.unwrap(), pin.reveal());
+        mac.until(|s| if let FromProgram::Agree { number, .. } = s { Some(number) } else { None })
+    };
+    let old = ask();
+    mac.node.hear(ToProgram::ClosePairing).unwrap();
+    windows.agree(true);
+    mac.failed();
+    windows.failed();
+    let new = ask();
+    mac.node.hear(ToProgram::Agreed { number: old, yes: true }).unwrap();
+    assert!(mac.node.0.state().question.is_some());
+    mac.node.hear(ToProgram::Agreed { number: new, yes: true }).unwrap();
+    windows.agree(true);
+    assert_eq!(mac.paired().key, windows.key);
+}
+
+#[test]
+fn what_a_stranger_claims_is_marked() {
+    let claimed = |side: &Side| side.until(|s| if let FromProgram::PairingFailed { claimed, .. } = s { Some(claimed) } else { None });
+    let (mac, windows) = (Side::mac(), Side::windows());
+    windows.join(mac.at.unwrap(), "000000");
+    assert!(claimed(&windows), "that no PIN is shown there");
+    let pin = mac.pin();
+    windows.join(mac.at.unwrap(), &another(&pin));
+    assert_eq!((claimed(&mac), claimed(&windows)), (false, true), "who counts the PIN knows; the other one is told");
+    windows.join(mac.at.unwrap(), pin.reveal());
+    mac.agree(false);
+    windows.agree(true);
+    assert_eq!((claimed(&mac), claimed(&windows)), (false, false), "it has shown that it knows the PIN");
 }
