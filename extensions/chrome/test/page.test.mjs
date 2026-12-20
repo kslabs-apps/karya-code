@@ -23,16 +23,17 @@ function inPage(func, globals, ...args) {
   const names = Object.keys(globals);
   return new Function(...names, `return (${func})(...arguments[${names.length}])`)(...Object.values(globals), args);
 }
-const seen = (body, { url = "https://a.example/", answers = [], most = 60_000, chrome, first = null } = {}) =>
-  inPage(look, { document: { body, querySelectorAll: () => answers }, location: { href: url }, getComputedStyle: (e) => ({ display: e.display }), chrome, globalThis: { chrome } }, { most, bar: BAR, first, target: null });
+const seen = (body, { url = "https://a.example/", answers = [], most = 60_000, chrome, first = null, karyaBar } = {}) =>
+  inPage(look, { document: { body, documentElement: el("HTML", {}, body), querySelectorAll: () => answers }, location: { href: url }, getComputedStyle: (e) => ({ display: e.display }), chrome, globalThis: { chrome, karyaBar } }, { most, first, target: null });
 const read = (body, tree = false, more) => textOf(rules, seen(body, more), tree).text;
 const reason = (body, more) => forPerson(rules, seen(body, more));
 
 test("what is visible is read, in its order, and nothing else", () => {
+  const ours = el("div", {}, "our own bar");
   const body = el("BODY", {},
     el("H1", {}, "  Title\n here "), el("P", {}, "One ", el("B", {}, "two"), " three"), el("DIV", { hidden: true }, "not this"), el("DIV", { faint: true }, "nor this", el("BUTTON", {}, "nor that")), el("DIV", { display: "contents" }, el("P", {}, "but this")),
-    el("SCRIPT", {}, "let x"), el("div", { id: BAR }, "our own bar"), el("PRE", {}, "a\n  b"), el("X-PART", { shadow: [text("inside")] }, "outside"), el("IMG", { alt: "A cat" }), el("TR", {}, el("TD", {}, "1"), el("TD", {}, "2")));
-  assert.equal(read(body), "Title here\n\nOne two three\n\nbut this\n\na\n  b\n\ninside\n[image: A cat]\n1 2");
+    el("SCRIPT", {}, "let x"), ours, el("PRE", {}, "a\n  b"), el("X-PART", { shadow: [text("inside")] }, "outside"), el("IMG", { alt: "A cat" }), el("TR", {}, el("TD", {}, "1"), el("TD", {}, "2")));
+  assert.equal(read(body, false, { karyaBar: ours }), "Title here\n\nOne two three\n\nbut this\n\na\n  b\n\ninside\n[image: A cat]\n1 2");
   const links = el("BODY", {}, el("A", { href: "/x" }, "Docs"), " ", el("BUTTON", { "aria-label": "Close" }, "×"), " ", el("A", {}, "no link"), el("H2", {}, "Part"));
   assert.equal(read(links, true), "[link \"Docs\"] [button \"× (Close)\"] no link\n[heading: Part]");
   assert.equal(read(links), "Docs × no link\nPart");
@@ -59,7 +60,9 @@ test("pages for the person are found by their fields, frames and addresses", () 
     [el("BODY", {}, el("X-FORM", { shadow: [el("INPUT", { type: "password" })] })), "person_sign_in"],
     [el("BODY", {}, "4 7 1 1", el("INPUT", { autocomplete: "one-time-code", faint: true })), "person_code"],
     [field({ "aria-label": "Enter the 6-digit code" }), "person_code"], [el("BODY", {}, ...[1, 2, 3, 4].map((i) => el("INPUT", { "aria-label": `Digit ${i}` }))), "person_code"], [el("BODY", {}, ...[1, 2, 3, 4].map(() => el("INPUT", { maxlength: "1" }))), "person_code"],
-    ...["2FA code", "Authenticator code", "Código de verificación", "Bestätigungscode", "Security code"].map((name) => [field({ "aria-label": name }), "person_code"]), [field({ name: "code", inputmode: "numeric", maxlength: "6" }), "person_code"], [field({ inputmode: "numeric", maxlength: "6" }), "person_code"],
+    ...["2FA code", "Authenticator code", "Código de verificación", "Bestätigungscode", "Security code"].map((name) => [field({ "aria-label": name }), "person_code"]), [field({ name: "code", inputmode: "numeric", maxlength: "6" }), "person_code"],
+    ...[{ "aria-label": "SMS code" }, { "aria-label": "Enter code", maxlength: "6" }, { "aria-label": "Code", inputmode: "numeric" }, { "aria-label": "Enter the 6-digit number we sent" }, { placeholder: "6 अंकों का कोड" }].map((f) => [field(f), "person_code"]),
+    ...[{ "aria-label": "Code" }, { "aria-label": "Promo code", maxlength: "6" }, { "aria-label": "HSN code", inputmode: "numeric" }, { "aria-label": "10-digit mobile number" }, { "aria-label": "6-digit PIN code" }, { "aria-label": "Source code", maxlength: "5000" }].map((f) => [field(f), null]), [field({ inputmode: "numeric", maxlength: "6" }), "person_code"],
     ...["Kartennummer", "Numéro de carte"].map((name) => [field({ "aria-label": name }), "person_payment"]), [field({ "aria-label": "Enter the captcha" }), "person_captcha"], [el("BODY", {}, el("DIV", { contenteditable: "true" }, el("INPUT", { type: "password" }))), "person_sign_in"],
     ...["pincode", "Postal code", "Discount code", "Country code"].map((name) => [field({ name, inputmode: "numeric", maxlength: "6" }), null]), [field({ name: "year", inputmode: "numeric", maxlength: "4" }), null], [field({ name: "qty", type: "number", maxlength: "2" }), null],
     [field({ type: "password", hidden: true }), null], [frame("https://js.stripe.com/v3/controller", { size: 1 }), null], [frame("https://www.google.com/recaptcha/api2/anchor?size=invisible"), null],
@@ -100,7 +103,7 @@ test("only what the person said yes to is clicked or filled, and never what is t
     ["person_payment", no({ ...button, name: "Pay now" }, "Pay now")], ["person_sign_in", no({ ...link, to: [`${A}/login`] }, "Docs")],
     ["other_site", no({ ...link, to: ["https://b.example/"] }, "Docs")], ["other_site", no({ ...link, to: ["mailto:a@b.example"] }, "Docs")], ["other_site", no({ ...link, file: true }, "Docs")], ["other_site", no({ ...link, to: [`${A}/a.zip?x`] }, "Docs")],
     ["other_site", no({ ...button, to: [`${A}/x`, "https://b.example/"] }, "Send")], ["other_site", no({ ...button, near: ["https://b.example/"] }, "Send")], ["person_payment", no({ ...button, also: ["Pay now"] }, "Send")],
-    ["changed", no({ ...button, row: "Mail A" }, "Send")], [null, no({ ...button, row: "Mail A" }, "Send (in: Mail A)")], ["changed", no({ ...button, changed: true }, "Send")], ["other_site", no({ ...button, to: ["https://b.example/form"] }, "Send")],
+    ["changed", no({ ...button, row: "Mail A" }, "Send")], [null, no({ ...button, row: "Mail A" }, "Send (in: Mail A)")], ["changed", no({ ...button, which: "1 of 2" }, "Send")], ["changed", no({ ...button, changed: true }, "Send")], ["other_site", no({ ...button, to: ["https://b.example/form"] }, "Send")],
     ["for_the_person", no({ ...field, names: ["Email", "upi"] }, "Email", "fill")], ["for_the_person", no(field, "Email", "fill", "4111 1111 1111 1111")], ["not_taken", no({ ...field, type: "radio" }, "Email", "fill")], ["not_taken", no(button, "Send", "fill")],
   ]) assert.equal(found, why);
 });
@@ -120,7 +123,7 @@ test("the bar takes only real clicks, replaces itself and goes", () => {
     made.push(e);
     return e;
   };
-  const document = { createElement: element, getElementById: (id) => there[id] ?? null, querySelectorAll: () => [], documentElement: { append: (e) => (there[e.id] = e) } };
+  const document = { createElement: element, getElementById: (id) => there[id] ?? null, querySelectorAll: () => [], querySelector: () => document.documentElement, documentElement: { append: (e) => (there[e.id] = e) } };
   const sent = [];
   const chrome = { runtime: { sendMessage: async (m) => sent.push(m) } };
   inPage(bar, { document, chrome }, BAR, { text: "one", stop: "Stop" });

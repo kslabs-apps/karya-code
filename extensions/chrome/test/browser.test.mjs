@@ -21,6 +21,7 @@ const form = `<!doctype html><title>The form</title><style>.faint{opacity:0}.off
 <a href="/next">Next page</a> <button>Send</button><pre>a
   b</pre><iframe src="http://localhost:PORT/frame" width=200 height=80></iframe><x-part></x-part>
 <script>document.querySelector("x-part").attachShadow({mode:"closed"}).innerHTML="<p>CLOSED-PART</p>"; var count = 0; document.querySelector("button").onclick = () => count++</script>`;
+const draw = `<p id=o></p><script>let rows = ["A", "B"]; const draw = () => document.querySelectorAll(".r").forEach((l, i) => { l.querySelector(".m").textContent = "Mail " + rows[i]; l.querySelector(".d").onclick = () => { document.getElementById("o").textContent = "deleted " + rows[i]; }; }); draw(); var arrive = () => { rows = ["NEW", "A"]; draw(); };</script>`;
 const pages = {
   "/form": form, "/frame": "FRAME-WORDS", "/next": "<title>Next</title><p>The next page",
   "/password": "<title>P</title><p>PAGE-WORDS<input type=password value=x>",
@@ -43,6 +44,17 @@ for (const e of document.querySelectorAll("form *")) e.addEventListener("change"
   "/clobber": `<p>PAGE-WORDS<form><input name=childNodes><input name=nodeType><input name=tagName><input name=getAttribute><input type=password></form>`,
   "/unseen": `<p>SEEN</p><p style="position:absolute;left:-9999px">OFF-LEFT</p><p style="position:absolute;top:-9999px">OFF-TOP</p><p style="position:absolute;clip-path:inset(50%)">CLIPPED</p><p style="position:absolute;clip:rect(0 0 0 0)">CLIP-OLD</p><p style="font-size:0">FONT-ZERO</p><div style="height:0;overflow:hidden">HEIGHT-ZERO</div><p style="transform:scale(0)">SCALE-ZERO</p><div style="height:0">FLOWS-OUT</div>`,
   "/rows": `<ul><li>Mail A <button>Delete</button><li>Mail B <button>Delete</button></ul><div><b>One</b><button>Copy</button></div><div><b>Two</b><button>Copy</button></div><p id=o></p><script>let rows = ["A", "B"]; const draw = () => document.querySelectorAll("li").forEach((l, i) => { l.firstChild.data = "Mail " + rows[i] + " "; l.querySelector("button").onclick = () => { document.getElementById("o").textContent = "deleted " + rows[i]; }; }); draw(); var arrive = () => { rows = ["NEW", "A"]; draw(); };</script>`,
+  "/rowbuttons": `<ul><li class=r><button class=m></button><button class=d>Delete</button><li class=r><button class=m></button><button class=d>Delete</button></ul>${draw}`,
+  "/rowtimes": `<ul><li class=r>12:30 <button class=m></button><button class=d>Delete</button><li class=r>12:30 <button class=m></button><button class=d>Delete</button></ul>${draw}`,
+  "/rowdiv": `<div class=r><span class=m></span><button class=d>Delete</button></div>${draw}`, "/rowflat": `<span class=r><span class=m></span><button class=d>Delete</button></span>${draw}`,
+  "/rowlink": `<ul><li class=r><span class=m></span> <a class=d href="#x">Delete</a></ul>${draw}`, "/rowlinkdiv": `<div class=r><span class=m></span> <a class=d href="#x">Delete</a></div>${draw}`,
+  "/rowsame": `<ul>${["1", "2"].map((n) => `<li>${"Weekly newsletter of the housing society, issue number one hundred and "}${n}<button onclick="document.getElementById('o').textContent = ${n}">Delete</button>`).join("")}<li>Mail A<button>Delete (1 of 2)</button></ul><p id=o></p>`,
+  "/rowform": `<ul><li>Mail A<form action="/next"><input name=contains><input name=parentNode><input name=assignedSlot><input name=querySelector><button>Act</button></form><li>Mail B<button>Act</button></ul>`,
+  "/hang": `<p>PAGE-WORDS<button>Near</button><iframe src="/never" width=300 height=100></iframe>`,
+  "/shown": `<p>PAGE-WORDS</p><div style="visibility:hidden">UNSEEN<div style="visibility:visible">Sign in <input type=password></div></div>`, "/beside": `<p>PAGE-WORDS</p><script>const i = document.createElement("input"); i.type = "password"; document.documentElement.append(i)</script>`,
+  "/ourbar": `<p>PAGE-WORDS</p><div id=karya-code-bar><input type=password></div>`,
+  "/away-inside": `<p>SEEN</p><div style="visibility:hidden">UNSEEN<input type=password><button>UNSEEN</button><span style="visibility:visible">SHOWN</span></div>`,
+  "/editorname": `<div contenteditable><p id=y>TYPED-BY-REF</p></div><button aria-labelledby=y>Send</button>`, "/allediting": `<p>TYPED-ALL</p><script>document.documentElement.setAttribute("contenteditable", "true")</script>`, "/design": `<p>TYPED-ALL</p><script>document.designMode = "on"</script>`,
   "/swap": `<a id=a href="/next">Next</a><script>var armed = false; new MutationObserver((m) => { if (armed && m.some((x) => [...x.addedNodes].some((n) => n.id === "karya-code-bar"))) document.getElementById("a").href = "OTHER/evil"; }).observe(document, { childList: true, subtree: true });</script>`,
   "/slow": `<button onclick="clicked++">Send mail</button><script>var clicked = 0; var hang = (ms) => setTimeout(() => { for (const end = Date.now() + ms; Date.now() < end;); });</script>`,
   "/long": `<p>${"क्षत्रिय ".repeat(4000)}`,
@@ -91,6 +103,7 @@ before(async () => {
   if (skip) return;
   server = createServer((q, r) => {
     const path = new URL(q.url, "http://x").pathname;
+    if (path === "/never") return r.writeHead(200, { "content-type": "text/html" }).write("<p>x");
     if (path === "/away") return r.writeHead(302, { location: `${other}/frame` }).end();
     r.writeHead(pages[path] ? 200 : 404, { "content-type": "text/html; charset=utf-8", ...(path === "/cover" && { "content-security-policy": "default-src 'unsafe-inline'" }) }).end((pages[path] ?? "").replaceAll("OTHER", other).replaceAll("PORT", server.address().port));
     hits.push(`${q.headers.host.split(":")[0]} ${path}`);
@@ -204,6 +217,8 @@ it("what the person allowed is clicked, filled and opened, and nothing else", as
   await done(act("Save"));
   assert.equal(await said(), "saved");
   await refused(act("Later"), /another name/); // it is called "Delete all" since then
+  await refused(act("Off"), /another name/); // and what stands beside it is not the same any more
+  tree = (await read({ tree: true })).text;
   await refused(act("Off"), /cannot be used/);
   await refused(act("Pay now"), /money|paying/);
   await refused(act("Elsewhere"), /another site/);
@@ -236,9 +251,9 @@ const marked = async () => {
   const id = await tab();
   const { text, good } = await read({ tree: true });
   const words = text.slice(text.indexOf("\n\n") + 2);
-  const all = [...words.matchAll(/\[(link|button|field) (\d+) ("(?:[^"\\]|\\.)*")/g)].map(([, kind, target, label]) => ({ kind, target: Number(target), label: JSON.parse(label) }));
+  const all = [...words.matchAll(/\[(link|button|field) (\d+) ("(?:[^"\\]|\\.)*")(?:, (\d+ of \d+))?/g)].map(([, kind, target, label, which]) => ({ kind, target: Number(target), label: JSON.parse(label), ...(which && { which }) }));
   const find = (name) => all.find((x) => x.label === name || x.label.startsWith(`${name} (`)) ?? assert.fail(`${name} in ${words}`);
-  return { good, words, all, click: ({ target, label }) => call("click", { tab: id, site: base, target, label }), find };
+  return { good, words, all, click: ({ kind, ...what }) => call("click", { tab: id, site: base, ...what }), find };
 };
 
 it("names hold nothing that was typed, nothing to choose from, and nothing unseen", async () => {
@@ -296,6 +311,70 @@ it("a button of a row is named with its row, and is not clicked when the row is 
   const then = await marked();
   assert.match((await then.click(then.find("Delete (in: Mail A)"))).text, /^Done/);
   assert.equal(await page.run(`document.getElementById("o").textContent`), "deleted A");
+});
+
+it("the wrong mail is not deleted, however the page shows its rows", async () => {
+  const deleted = () => page.run(`document.getElementById("o").textContent`);
+  for (const [path, label] of [["/rowbuttons", "Delete (in: Mail A)"], ["/rowtimes", "Delete (in: 12:30)"], ["/rowdiv", "Delete"], ["/rowflat", "Delete"], ["/rowlink", "Delete"], ["/rowlinkdiv", "Delete"]]) {
+    await go(base + path);
+    const now = await marked();
+    const first = now.all.find((x) => x.label.startsWith("Delete"));
+    assert.equal(first.label, label, path);
+    await page.run("arrive()");
+    assert.match((await now.click(first)).text, /another name/, path);
+    assert.equal(await deleted(), "", path);
+    const then = await marked();
+    assert.match((await then.click(then.all.find((x) => x.label.startsWith("Delete")))).text, /^Done/, path);
+    assert.equal(await deleted(), "deleted NEW", path);
+  }
+});
+
+it("rows that begin alike are told apart by a number that is not the page's", async () => {
+  await go(`${base}/rowsame`);
+  const now = await marked();
+  const row = "Delete (in: Weekly newsletter of the housing society, issue number one h)";
+  assert.deepEqual(now.all.map(({ label, which }) => [label, which]), [[row, "1 of 2"], [row, "2 of 2"], ["Delete (1 of 2) (in: Mail A)", undefined]]);
+  const { which, ...second } = now.all[1];
+  for (const other of [second, { ...second, which: "1 of 2" }, { ...now.all[2], which: "1 of 1" }]) assert.match((await now.click(other)).text, /another name/);
+  assert.match((await now.click({ ...second, which: "Mail A" })).text, /did not work/);
+  assert.equal(await page.run(`document.getElementById("o").textContent`), "");
+  assert.match((await now.click(now.all[1])).text, /^Done/);
+  assert.equal(await page.run(`document.getElementById("o").textContent`), "2");
+});
+
+it("fields with the names of what we ask a form for do not stop the reading", async () => {
+  await go(`${base}/rowform`);
+  const now = await marked();
+  assert.ok(now.good, now.words);
+  assert.match((await now.click(now.find("Act (in: Mail A)"))).text, /^Done/);
+});
+
+it("a frame that never ends is not waited for, and the page is the person's", async () => {
+  await page.send("Page.navigate", { url: `${base}/hang` });
+  await until("the button", () => page.run("document.querySelector('button')?.textContent"), "Near");
+  await until("ON", badge, "ON");
+  const began = Date.now();
+  const { text, good } = await read();
+  assert.ok(!good && /has not finished loading/.test(text) && Date.now() - began < 10_000, `${text} after ${Date.now() - began}`);
+});
+
+it("password fields in unseen parts that show them, and beside the body, are found", async () => {
+  for (const path of ["/shown", "/beside", "/ourbar"]) {
+    await go(base + path);
+    const { text, good } = await read();
+    assert.ok(!good && /signing in/.test(text), `${path}: ${text}`);
+  }
+  await go(`${base}/away-inside`);
+  const { text } = await read({ tree: true });
+  assert.equal(text.slice(text.indexOf("\n\n") + 2).replace(/\s+/g, " "), "SEEN SHOWN");
+});
+
+it("what is typed is not read by a name that points to it, nor when the whole page is an editor", async () => {
+  for (const path of ["/editorname", "/allediting", "/design"]) {
+    await go(base + path);
+    const { text, good } = await read({ tree: true });
+    assert.ok(good && !text.includes("TYPED"), `${path}: ${text}`);
+  }
 });
 
 it("a script that uses the program without Karya Code's window gets nothing", async () => {

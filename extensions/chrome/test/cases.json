@@ -424,7 +424,20 @@
     "Acheter",
     "Transfer",
     "Withdraw",
-    "Zahlungspflichtig bestellen"
+    "Zahlungspflichtig bestellen",
+    "Make payment",
+    "Proceed to payment",
+    "Continue to payment",
+    "Check out",
+    "Repay",
+    "Transferir",
+    "ख़रीदें",
+    "ख़रीदें",
+    "खरीदें",
+    "Be\u00adzahlen",
+    "Überweisen",
+    "Add money",
+    "Place bid"
   ],
   "other_clicks": [
     "Send",
@@ -437,7 +450,9 @@
     "Phone ₹4,999",
     "Send 5 messages",
     "Transferred files",
-    "Sort order"
+    "Sort order",
+    "Paymaster",
+    "Book a room"
   ],
   "cards": [
     "4111111111111111",

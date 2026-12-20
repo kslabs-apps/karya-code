@@ -72,7 +72,7 @@ fn tools() -> Value {
             "site": { "type": "string", "description": "The site from \"tabs\"; refused when the tab is elsewhere by now" },
         });
         properties.as_object_mut().into_iter().for_each(|p| p.extend(more.as_object().cloned().unwrap_or_default()));
-        let required: Vec<&String> = properties.as_object().into_iter().flat_map(Map::keys).collect();
+        let required: Vec<&String> = properties.as_object().into_iter().flat_map(Map::keys).filter(|k| *k != "which").collect();
         json!({
             "name": name, "description": about, "annotations": { "readOnlyHint": false, "destructiveHint": true },
             "inputSchema": { "type": "object", "required": required, "properties": properties, "additionalProperties": false },
@@ -80,6 +80,7 @@ fn tools() -> Value {
     };
     let target = json!({ "type": "integer", "minimum": 1, "description": "Its number in the last \"read\" with tree" });
     let label = json!({ "type": "string", "description": "Its name there, exactly: the person decides by it" });
+    let which = json!({ "type": "string", "description": "Only when \"read\" shows it behind the name, as \"1 of 2\": the same text" });
     json!([
         {
             "name": "tabs",
@@ -102,8 +103,8 @@ fn tools() -> Value {
             },
             "annotations": { "readOnlyHint": true },
         },
-        acting("click", "Click a button or link, or change a checkbox. Not for anything that pays or buys.", json!({ "target": target, "label": label })),
-        acting("fill", "Put a text in the place of what is in a field, or choose the option with this text. Enter is not pressed.", json!({ "target": target, "label": label, "text": { "type": "string" } })),
+        acting("click", "Click a button or link, or change a checkbox. Not for anything that pays or buys.", json!({ "target": target, "label": label, "which": which })),
+        acting("fill", "Put a text in the place of what is in a field, or choose the option with this text. Enter is not pressed.", json!({ "target": target, "label": label, "which": which, "text": { "type": "string" } })),
         acting("open", "Go to another page of the same site in this tab.", json!({ "url": { "type": "string", "description": "The whole address" } })),
     ])
 }
@@ -144,8 +145,9 @@ fn sentence(why: &str) -> &'static str {
         "person_payment" => "This page is for paying: the person does that. Tell them, and end your answer; they write when they are done.",
         "for_the_person" => "Pages and fields for money and passwords are for the person alone.",
         "too_large" => "This page is too large to look through, so nobody knows whether it is for the person. Tell them.",
+        "not_loaded" => "A part of this page has not finished loading, so nobody knows whether it is for the person. Use \"read\" again in a moment. If it stays so, tell them.",
         "gone" => "That number is not on the page any more. Use \"read\" with tree again.",
-        "changed" => "It has another name now than the one you gave, stands in another row, or leads elsewhere. Use \"read\" with tree again.",
+        "changed" => "It has another name now than the one you gave, or \"which\" is missing or another, or it stands in another row or leads elsewhere. Use \"read\" with tree again.",
         "disabled" => "It cannot be used at the moment.",
         "not_taken" => "The field did not take this text.",
         "other_site" => "It leads to another site, to a file or to another program. Tell the person, who can open it.",

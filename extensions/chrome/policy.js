@@ -55,9 +55,12 @@ export function refusePage(rules, url) {
 /** What the browser would put on the disk, by the end of its address. A server may send any other address so too. */
 export const isFile = (rules, url) => rules.files.includes(/\.([a-z0-9]+)$/i.exec(url.split(/[?#]/)[0].split("/").slice(3).join("/"))?.[1].toLowerCase());
 
+/** In one spelling: without the dot below a Hindi letter, which many leave out, and without signs that nobody sees. */
+const plain = (text) => text.normalize("NFD").replace(/[\u093c\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g, "").normalize("NFC");
+
 /** `words` as whole words, `parts` anywhere when all between the words is left out. */
 export function says(text, words, parts) {
-  const split = text.replace(/([a-z])(?=[A-Z])/g, "$1 ").toLowerCase();
+  const split = plain(text).replace(/([a-z])(?=[A-Z])/g, "$1 ").toLowerCase();
   const joined = split.replace(/[\s._-]/g, "");
   return split.split(/[^\p{Alphabetic}\p{N}]/u).some((w) => words.includes(w)) || parts.some((p) => joined.includes(p));
 }

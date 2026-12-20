@@ -12,6 +12,8 @@ const MOST_SIGNS = 60_000;
 const MOST_NUMBERS = 2_000; // of one page, as in `look`
 /** A click or text that the page did not take by then is not made any more, however long the page was busy. */
 export const IN_TIME = 2_000;
+/** How long the frames of a page are waited for. Chrome says nothing of one before it has loaded. */
+export const FRAMES_IN_TIME = 3_000;
 /** How long a tab may be at another site, as when the person signs in there, and still be given when it is back. */
 export const AWAY = 15 * 60_000;
 
@@ -31,12 +33,19 @@ export function serve(chrome, rules, later = setTimeout) {
   const titleOf = (tab) => [...(tab.title ?? "")].slice(0, LONGEST_TITLE).join("");
   const inPage = (tabId, func, args) => chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func, args });
 
-  /** Also in the frames that the extension may see: the page's own, and those of sites that the person allowed before. */
+  /**
+   * Also in the frames that the extension may see: the page's own, and those of sites that the person allowed before.
+   * `frames` is null when one of these did not answer: nobody knows what it asks for.
+   */
   async function lookAt(tabId, job) {
-    const found = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: look, args: [{ most: MOST_SIGNS, bar: BAR, first: null, target: null, go: null, ...job }] });
-    const page = found.find((f) => f.frameId === 0)?.result;
+    const args = { most: MOST_SIGNS, first: null, target: null, go: null, inner: false };
+    const inner = chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: look, args: [{ ...args, inner: true }] });
+    quiet(inner); // it may end long after nobody waits for it
+    const [{ result: page } = {}] = await inPage(tabId, look, [{ ...args, ...job }]);
     if (!page) throw new Error("no page");
-    return { page, frames: found.filter((f) => f.frameId !== 0 && f.result).map((f) => f.result) };
+    const late = new Promise((r) => later(() => r(null), FRAMES_IN_TIME));
+    const frames = await Promise.race([inner, late]);
+    return { page, frames: frames?.filter((f) => f.frameId !== 0 && f.result).map((f) => f.result) ?? null };
   }
 
   const show = (tabId, text, title) => {
@@ -133,7 +142,7 @@ export function serve(chrome, rules, later = setTimeout) {
     // The page may have changed on the way, and Stop may have been pressed, or the caller has left.
     const over = () => wanted.off || tabs.get(call.tab) !== given || given.away;
     if (over() || siteOf(page.url) !== call.site) return { why: "moved" };
-    const why = [page, ...frames].map((p) => forPerson(rules, p)).find(Boolean);
+    const why = [page, ...(frames ?? [])].map((p) => forPerson(rules, p)).find(Boolean) ?? (frames ? undefined : "not_loaded");
     showBar(call.tab, why?.startsWith("person_") ? why : "bar");
     if (why) return { why };
     if (call.tool === "open") {
@@ -147,7 +156,7 @@ export function serve(chrome, rules, later = setTimeout) {
     const part = page.parts.find((p) => p.wanted);
     const no = refuseAct(rules, part, call, call.site);
     if (no) return { why: no };
-    const [{ result: end }] = await inPage(call.tab, look, [{ bar: BAR, target: call.target, go: { text: call.tool === "fill" ? call.text : null, is: part.is, until: Date.now() + IN_TIME } }]);
+    const [{ result: end }] = await inPage(call.tab, look, [{ target: call.target, go: { text: call.tool === "fill" ? call.text : null, is: part.is, until: Date.now() + IN_TIME } }]);
     // Nothing is what Chrome says when it went wrong in the page.
     return end === "done" ? settled(call.tab) : { why: end ?? "failed" };
   }

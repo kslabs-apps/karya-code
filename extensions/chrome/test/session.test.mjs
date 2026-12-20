@@ -28,11 +28,13 @@ function fake({ yes = true, open = {}, pages = {}, clock } = {}) {
         if (func === bar) return (seen.bar[target.tabId] = args[1]?.text ?? null), [{}];
         assert.equal(func, look);
         if (args[0].go) return assert.deepEqual(target.frameIds, [0]), seen.acted.push([args[0].target, args[0].go.text]), seen.until.push(args[0].go.until), [{ result: "done" }];
-        assert.equal(target.allFrames, true);
+        const all = () => Promise.resolve(pages[target.tabId]()).then((p) => [p].flat());
+        // The page and its frames are looked at together.
+        if (target.allFrames) return [{ frameId: 0, result: null }, ...(await (seen.both = all())).slice(1).map((result, i) => ({ frameId: i + 7, result }))];
+        assert.deepEqual(target.frameIds, [0]);
         seen.job = args[0];
         seen.looked++;
-        const [page, ...frames] = [await pages[target.tabId]()].flat();
-        return [...frames.map((result, i) => ({ frameId: i + 7, result })), { frameId: 0, result: page }];
+        return [{ frameId: 0, result: (await (seen.both ?? all()))[0] }];
       },
     },
     permissions: { onRemoved: on("taken"), request: async ({ origins }) => (seen.asked.push(...origins), yes) },

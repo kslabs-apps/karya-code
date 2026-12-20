@@ -52,9 +52,10 @@ pub enum Call {
     Tabs {},
     /// The page's text, or with `tree` its parts with their names and the numbers that click and fill take.
     Read { tab: u32, site: String, #[serde(default)] tree: bool },
-    Click { tab: u32, site: String, target: u32, label: String },
+    /// `which`: "1 of 2" when several are called the same. It is no part of the label, where a page could write it.
+    Click { tab: u32, site: String, target: u32, label: String, #[serde(default, skip_serializing_if = "Option::is_none")] which: Option<String> },
     /// Puts `text` in the place of what is in the field.
-    Fill { tab: u32, site: String, target: u32, label: String, text: String },
+    Fill { tab: u32, site: String, target: u32, label: String, #[serde(default, skip_serializing_if = "Option::is_none")] which: Option<String>, text: String },
     /// Goes to another page of the same site.
     Open { tab: u32, site: String, url: String },
 }
@@ -120,7 +121,7 @@ mod tests {
 
     #[test]
     fn a_call_is_said_as_the_extension_reads_it() {
-        let call = ToChrome::Call { id: 3, call: Call::Click { tab: 7, site: "https://a.example".into(), target: 12, label: "Send".into() } };
+        let call = ToChrome::Call { id: 3, call: Call::Click { tab: 7, site: "https://a.example".into(), target: 12, label: "Send".into(), which: None } };
         assert_eq!(serde_json::to_string(&call).unwrap(), r#"{"type":"call","id":3,"call":{"tool":"click","tab":7,"site":"https://a.example","target":12,"label":"Send"}}"#);
         assert!(serde_json::from_str::<Call>(r#"{"tool":"cookies","tab":7}"#).is_err());
         assert!(serde_json::from_str::<Call>(r#"{"tool":"read","tab":7,"site":"https://a.example","selector":"*"}"#).is_err());

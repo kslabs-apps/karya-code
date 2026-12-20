@@ -102,11 +102,31 @@ fn folders(url: &str) -> Vec<String> {
     folders
 }
 
+/// In one spelling: without the dot below a Hindi letter, which many leave out, and without signs that nobody sees.
+/// Accents that are written as signs of their own are put together by the extension alone, which has the page.
+fn plain(c: char) -> Option<char> {
+    Some(match c {
+        '\u{93c}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}' => return None,
+        '\u{929}' => 'न',
+        '\u{931}' => 'र',
+        '\u{934}' => 'ळ',
+        '\u{958}' => 'क',
+        '\u{959}' => 'ख',
+        '\u{95a}' => 'ग',
+        '\u{95b}' => 'ज',
+        '\u{95c}' => 'ड',
+        '\u{95d}' => 'ढ',
+        '\u{95e}' => 'फ',
+        '\u{95f}' => 'य',
+        c => c,
+    })
+}
+
 /// `words` as whole words, `parts` anywhere when all between the words is left out.
 fn says(text: &str, words: &[String], parts: &[String]) -> bool {
     let mut split = String::with_capacity(text.len());
     let mut before = ' ';
-    for c in text.chars() {
+    for c in text.chars().filter_map(plain) {
         if before.is_ascii_lowercase() && c.is_ascii_uppercase() {
             split.push(' ');
         }
@@ -276,11 +296,11 @@ impl Policy {
         }
         match call {
             // The words of its row are no name of the button: there may well be "paid" in them.
-            Call::Click { label, .. } => {
-                self.named(label).and_then(|()| if self.rules.refuse_click(label.split(" (in: ").next().unwrap_or_default()) { Err(No::Person) } else { Ok(()) })
+            Call::Click { label, which, .. } => {
+                self.named(label, which).and_then(|()| if self.rules.refuse_click(label.split(" (in: ").next().unwrap_or_default()) { Err(No::Person) } else { Ok(()) })
             }
-            Call::Fill { label, text, .. } => {
-                self.named(label)?;
+            Call::Fill { label, which, text, .. } => {
+                self.named(label, which)?;
                 if text.len() > LONGEST_TEXT || text.chars().any(|c| c.is_control() && c != '\n') {
                     return Err(No::Bad);
                 }
@@ -301,9 +321,11 @@ impl Policy {
         }
     }
 
-    /// The person decides by the label, so there has to be one.
-    fn named(&self, label: &str) -> Result<(), No> {
-        if label.trim().is_empty() || label.len() > LONGEST_LABEL { Err(No::Bad) } else { Ok(()) }
+    /// The person decides by the label, so there has to be one, and by `which`, so it is "1 of 2" and nothing else.
+    fn named(&self, label: &str, which: &Option<String>) -> Result<(), No> {
+        let number = |n: &str| (1..=5).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+        let good = which.as_ref().is_none_or(|w| w.split_once(" of ").is_some_and(|(n, all)| number(n) && number(all)));
+        if label.trim().is_empty() || label.len() > LONGEST_LABEL || !good { Err(No::Bad) } else { Ok(()) }
     }
 }
 
@@ -400,10 +422,15 @@ mod tests {
     #[test]
     fn what_is_for_the_person_is_never_passed_on() {
         let policy = given();
-        let click = |label: &str| policy.check(&Call::Click { tab: 1, site: A.into(), target: 1, label: label.into() });
+        let click = |label: &str| policy.check(&Call::Click { tab: 1, site: A.into(), target: 1, label: label.into(), which: None });
         assert_eq!((click("Send"), click("Pay now"), click(" ")), (Ok(()), Err(No::Person), Err(No::Bad)));
         assert_eq!((click("Delete (in: How to pay)"), click("Pay (in: Invoice 7)")), (Ok(()), Err(No::Person)));
-        let write = |label: &str, text: &str| policy.check(&Call::Fill { tab: 1, site: A.into(), target: 1, label: label.into(), text: text.into() });
+        let of = |which: &str| policy.check(&Call::Click { tab: 1, site: A.into(), target: 1, label: "Delete".into(), which: Some(which.into()) });
+        assert_eq!(of("1 of 2"), Ok(()));
+        for bad in ["", "1", "1 of ", "the one of them", "1 of 2, yes", "1 of 200000"] {
+            assert_eq!(of(bad), Err(No::Bad), "{bad}");
+        }
+        let write = |label: &str, text: &str| policy.check(&Call::Fill { tab: 1, site: A.into(), target: 1, label: label.into(), which: None, text: text.into() });
         assert_eq!(write("Comment", "two\nlines"), Ok(()));
         assert_eq!(write("Password", "x"), Err(No::Person));
         assert_eq!(write("Comment", "4111 1111 1111 1111"), Err(No::Person));

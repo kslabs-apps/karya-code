@@ -17,7 +17,7 @@ export default {
   "field_parts": ["password", "passwd", "passcode", "passphrase", "cardnumber", "cardno", "creditcard", "debitcard", "securitycode", "verificationcode", "authenticationcode", "authenticatorcode", "onetimecode", "digitcode", "2facode",
     "códigodeverificación", "codigodeverificacion", "códigodeseguridad", "bestätigungscode", "bestatigungscode", "sicherheitscode", "codedevérification", "codedeverification", "सत्यापनकोड",
     "kartennummer", "numérodecarte", "numerodecarte", "númerodetarjeta", "numerodetarjeta", "passwort", "kennwort", "contraseña", "contrasena", "motdepasse", "accountnumber", "routingnumber", "sortcode", "apikey", "pincode", "पासवर्ड", "ओटीपी", "सीवीवी", "कार्डनंबर", "कार्डनम्बर", "आधार"],
-  "click_words": ["pay", "buy", "purchase", "donate", "subscribe", "checkout", "transfer", "withdraw", "bezahlen", "kaufen", "bestellen", "comprar", "pagar", "acheter", "payer"],
-  "click_parts": ["placeorder", "placeyourorder", "confirmorder", "completeorder", "completeyourorder", "submitorder", "ordernow", "orderandpay", "zahlungspflichtig", "sendmoney", "transfermoney", "भुगतान", "खरीदें"],
+  "click_words": ["pay", "payment", "payments", "repay", "repayment", "buy", "purchase", "donate", "subscribe", "checkout", "transfer", "withdraw", "bezahlen", "kaufen", "bestellen", "comprar", "pagar", "acheter", "payer", "transferir", "überweisen", "ueberweisen"],
+  "click_parts": ["placeorder", "placeyourorder", "confirmorder", "completeorder", "completeyourorder", "submitorder", "ordernow", "orderandpay", "zahlungspflichtig", "sendmoney", "transfermoney", "addmoney", "checkout", "placebid", "भुगतान", "खरीदें"],
   "amount_words": ["send", "confirm", "continue", "complete", "approve", "authorize", "authorise", "accept", "submit", "bid", "tip", "add", "भेजें"]
 };

@@ -9,10 +9,14 @@ const LONGEST = 18_000;
 // `rules.js`; this list is here because only the extension sees fields.
 const CARD = [["cvv", "cvv2", "cvc", "csc", "सीवीवी"], ["cardnumber", "cardno", "creditcard", "debitcard", "कार्डनंबर", "कार्डनम्बर", "kartennummer", "kreditkarte", "numérodecarte", "numerodecarte", "númerodetarjeta", "numerodetarjeta"]];
 const CODE = [["otp", "totp", "2fa", "mfa", "tan", "ओटीपी"], [
-  "onetimecode", "onetimepassword", "verificationcode", "authenticationcode", "authenticatorcode", "confirmationcode", "securitycode", "logincode", "digitcode", "2facode", "ओटीपी", "सत्यापनकोड",
+  "onetimecode", "onetimepassword", "smscode", "textcode", "numberwesent", "codewesent", "numberwetexted", "verificationcode", "authenticationcode", "authenticatorcode", "confirmationcode", "securitycode", "logincode", "digitcode", "2facode", "ओटीपी", "सत्यापनकोड",
   "códigodeverificación", "codigodeverificacion", "códigodeseguridad", "bestätigungscode", "bestatigungscode", "sicherheitscode", "codedevérification", "codedeverification",
 ]];
-/** A short field for digits is one for a code when it calls itself so, and not one of these. */
+/** "Enter the 6-digit number", "6 अंकों का कोड". */
+const DIGITS = /(^|[^\p{N}])[4-8][\s-]*(digit|अंक)/iu;
+/** Called a code and nothing else. */
+const BARE_CODE = /^\P{L}*((please|enter|type|your|the|a|code|código|codigo|कोड|डालें)\P{L}*)*$/iu;
+/** A short field is one for a code when it calls itself so, and not one of these. */
 const SOME_CODE = [["code", "código", "codigo", "कोड"], []];
 const OTHER_CODE = [["pin", "zip", "std"], ["postal", "postcode", "zipcode", "pincode", "countrycode", "areacode", "dialcode", "diallingcode", "discount", "coupon", "promo", "voucher", "gift", "productcode", "पिनकोड"]];
 const ROBOT = [[], ["captcha", "notarobot", "charactersyousee", "charactersabove", "lettersyousee", "textfromtheimage", "कैप्चा"]];
@@ -26,7 +30,9 @@ export function forPerson(rules, { url, parts, frames, solved, lost }) {
   const auto = (f) => f.autocomplete.toLowerCase().split(/\s+/);
   const called = (f, [words, pieces]) => f.names.some((n) => says(n, words, pieces));
   const typed = (f) => !["checkbox", "radio", "range", "color", "select", "hidden", "file"].includes(f.type);
-  const digits = (f) => f.numeric && f.longest >= 4 && f.longest <= 8 && (!f.names.length || called(f, SOME_CODE)) && !called(f, OTHER_CODE);
+  const fits = (f) => f.longest >= 4 && f.longest <= 8;
+  const bare = (f) => f.names.some((n) => says(n, ...SOME_CODE) && BARE_CODE.test(n));
+  const digits = (f) => !called(f, OTHER_CODE) && ((f.numeric && fits(f) && (!f.names.length || called(f, SOME_CODE))) || (bare(f) && (fits(f) || (f.numeric && f.longest === null))) || f.names.some((n) => DIGITS.test(n)));
   const boxes = fields.filter((f) => typed(f) && f.longest === 1).length >= 4 || fields.filter((f) => typed(f) && f.names.some((n) => /^\W*(enter |otp |code )?(digit|character)\W*\d/i.test(n))).length > 1;
   if (frames.some((f) => PAYING.test(f)) || fields.some((f) => auto(f).some((a) => a.startsWith("cc-")) || called(f, CARD))) return "person_payment";
   if (boxes || fields.some((f) => auto(f).includes("one-time-code") || (typed(f) && (called(f, CODE) || digits(f))))) return "person_code";
@@ -50,8 +56,8 @@ export function textOf(rules, { parts, cut }, tree) {
   let out = "";
   const open = [];
   let named = 0; // inside of something whose name stands there already
-  const put = (text) => (out += `${/\S$/.test(out) ? " " : ""}${text} `);
-  const mark = (p, kind, name) => `${kind}${p.number ? ` ${p.number}` : ""} ${JSON.stringify(name)}`;
+  const put = (text) => (out += `${/\S/.test(out.slice(-1)) ? " " : ""}${text} `);
+  const mark = (p, kind, name) => `${kind}${p.number ? ` ${p.number}` : ""} ${JSON.stringify(name)}${p.number && p.which ? `, ${p.which}` : ""}`;
   for (const p of parts) {
     if (p.as === "open") {
       const whole = tree && p.name !== undefined;
@@ -85,7 +91,7 @@ export function textOf(rules, { parts, cut }, tree) {
 export function refuseAct(rules, part, call, site) {
   if (!part) return "gone";
   const field = part.as === "field";
-  if (labelOf(part) !== call.label || part.changed) return "changed";
+  if (labelOf(part) !== call.label || (part.which ?? null) !== (call.which ?? null) || part.changed) return "changed";
   if (field && refuseField(rules, part)) return "for_the_person";
   if (part.disabled) return "disabled";
   const tick = field && (part.type === "checkbox" || part.type === "radio");

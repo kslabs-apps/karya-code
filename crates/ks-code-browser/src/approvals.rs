@@ -57,7 +57,7 @@ mod tests {
     #[test]
     fn it_holds_once_for_this_call_of_this_answer_and_for_a_moment() {
         let all = Approvals::default();
-        let click = |label: &str| Call::Click { tab: 1, site: "https://a.example".into(), target: 2, label: label.into() };
+        let click = |label: &str| Call::Click { tab: 1, site: "https://a.example".into(), target: 2, label: label.into(), which: None };
         let later = Instant::now() + Duration::from_secs(60);
         let number = all.add("a".into(), click("Save"), later).unwrap();
         assert!(!all.take("b", &click("Save")) && !all.take("", &click("Save")) && !all.take("a", &click("Send")) && !all.take("a", &Call::Tabs {}));

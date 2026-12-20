@@ -9,9 +9,11 @@ export const BAR = "karya-code-bar";
  *
  * `most`: signs of text. `first`: gives links, buttons and fields numbers from there on, and keeps them for later.
  * `target`: the number of one that is to be clicked or filled; its part is marked, if it is still to be seen.
+ * `inner`: only frames answer, and the page itself gives null.
  * `go`: clicks it, or fills it with `text`, if it still is what `is` says and `until` is not over. "done", or why not.
  */
-export function look({ most, bar, first, target, go }) {
+export function look({ most, first, target, go, inner: framesOnly }) {
+  if (framesOnly && globalThis.top === globalThis.self) return null;
   const silent = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "CANVAS", "VIDEO", "AUDIO", "HEAD"]);
   const mute = new Set(["SVG", "OBJECT"]); // no words, but there may be fields in them
   const inline = new Set(["A", "ABBR", "B", "BDI", "BDO", "BUTTON", "CITE", "CODE", "DEL", "DFN", "EM", "FONT", "I", "INS", "KBD", "LABEL", "MARK", "Q", "S", "SAMP", "SLOT", "SMALL", "SPAN", "STRONG", "SUB", "SUP", "TD", "TH", "TIME", "U", "VAR", "WBR"]);
@@ -20,7 +22,7 @@ export function look({ most, bar, first, target, go }) {
   const rows = new Set(["LI", "TR", "ARTICLE", "row", "listitem", "option", "article"]);
 
   // Fields of a form can be named like the form's own properties and then hide them: `<input name=childNodes>`. The
-  // same holds for the document. So these two are asked through what they inherit.
+  // same holds for the document. So these two are asked through what they inherit, for everything.
   const inherited = (e, name) => {
     for (let p = Object.getPrototypeOf(e); p; p = Object.getPrototypeOf(p)) {
       const own = Object.getOwnPropertyDescriptor(p, name);
@@ -34,7 +36,7 @@ export function look({ most, bar, first, target, go }) {
   const tagOf = (e) => ours(e).tagName.toUpperCase();
   const get = (e, name) => ours(e).getAttribute(name);
   const short = (t, most = 200) => (t ?? "").replace(/\s+/g, " ").trim().slice(0, most).toWellFormed();
-  const isEditor = (e) => get(e, "role") === "textbox" || ![null, "false"].includes(get(e, "contenteditable"));
+  const isEditor = (e) => get(e, "role") === "textbox" || ![null, "false"].includes(get(e, "contenteditable")) || (e === doc.documentElement && doc.designMode === "on");
   const isField = (e, tag) => ["INPUT", "TEXTAREA", "SELECT"].includes(tag) || isEditor(e);
   const kindOf = (e, tag) => {
     const said = kinds[get(e, "role")];
@@ -42,7 +44,7 @@ export function look({ most, bar, first, target, go }) {
     return tag === "A" && get(e, "href") !== null ? "link" : tag === "BUTTON" ? "button" : (said ?? (/^H[1-6]$/.test(tag) ? "heading" : null));
   };
   // Chrome takes only elements of HTML here.
-  const inside = (e) => (/svg|MathML/i.test(e.namespaceURI ?? "") ? null : globalThis.chrome?.dom?.openOrClosedShadowRoot?.(e) ?? e.shadowRoot);
+  const inside = (e) => (/svg|MathML/i.test(ours(e).namespaceURI ?? "") ? null : globalThis.chrome?.dom?.openOrClosedShadowRoot?.(e) ?? ours(e).shadowRoot);
   // A closed part of the page is open to extensions: a password field in it has to be found.
   const childrenOf = (e, tag) => {
     const put = tag === "SLOT" ? e.assignedNodes() : [];
@@ -52,12 +54,14 @@ export function look({ most, bar, first, target, go }) {
   /**
    * How an element is seen, after what holds it: null when not at all. `faint`: nobody sees it or what is in it, but
    * its fields count, since one for a code often lies so over drawn digits. `off`: its own words are not seen.
+   * `unseen`: neither it nor its fields are, but there may be something in it that is.
    */
   function stateOf(e, was) {
-    const visible = (opacityProperty) => ours(e).checkVisibility({ visibilityProperty: true, opacityProperty });
+    const visible = (opacityProperty) => ours(e).checkVisibility({ opacityProperty });
     const style = getComputedStyle(e);
+    const unseen = ["hidden", "collapse"].includes(style.visibility);
     // An element without a box of its own may have children with one.
-    if (!visible(false)) return style.display === "contents" ? was : null;
+    if (!visible(false)) return style.display === "contents" ? { ...was, unseen } : null;
     const box = ours(e).getBoundingClientRect();
     const round = /^inset\(([^)]*?)( round .*)?\)$/.exec(style.clipPath ?? "")?.[1].split(" ").map((s) => (s.endsWith("%") ? parseFloat(s) : 0));
     const [top, right = top, bottom = top, left = right] = round ?? [0];
@@ -65,29 +69,33 @@ export function look({ most, bar, first, target, go }) {
     const nothing =
       top + bottom >= 100 || right + left >= 100 || /^circle\(0(px|%)?[ )]/.test(style.clipPath ?? "") ||
       (old && ["absolute", "fixed"].includes(style.position) && (old[2] - old[0] <= 1 || old[1] - old[3] <= 1)) ||
-      (tagOf(e) !== "BODY" && ((style.overflowX !== "visible" && box.width <= 1) || (style.overflowY !== "visible" && box.height <= 1)) && style.overflowX !== undefined && style.display !== "inline") ||
-      (e.offsetWidth > 0 && e.offsetHeight > 0 && (box.width === 0 || box.height === 0));
+      (!["BODY", "HTML"].includes(tagOf(e)) && ((style.overflowX !== "visible" && box.width <= 1) || (style.overflowY !== "visible" && box.height <= 1)) && style.overflowX !== undefined && style.display !== "inline") ||
+      (ours(e).offsetWidth > 0 && ours(e).offsetHeight > 0 && (box.width === 0 || box.height === 0));
     // Where nobody can scroll to. What was scrolled away in a part of the page is not gone.
     const away = box.bottom + was.down <= 0 || (style.direction !== "rtl" && box.right + was.over <= 0);
+    // How far the page itself was scrolled is known from the start.
+    const own = style.position === "fixed" || e === doc.scrollingElement ? {} : ours(e);
     return {
-      faint: was.faint || !visible(true) || Boolean(nothing), off: away || parseFloat(style.fontSize) === 0 || parseFloat(style.textIndent) < -900,
-      over: was.over + (style.position === "fixed" ? 0 : e.scrollLeft || 0), down: was.down + (style.position === "fixed" ? 0 : e.scrollTop || 0),
+      unseen, faint: was.faint || !visible(true) || Boolean(nothing), off: away || parseFloat(style.fontSize) === 0 || parseFloat(style.textIndent) < -900,
+      over: was.over + (own.scrollLeft || 0), down: was.down + (own.scrollTop || 0),
     };
   }
-  const start = { faint: false, off: false, over: 0, down: 0 };
+  const start = { unseen: false, faint: false, off: false, over: 0, down: 0 };
 
-  /** The words of an element as they are seen, and those that only a reading aid finds. Never from a field. */
-  function wordsOf(root, not = () => false) {
+  /** The words of an element as they are seen, and those that only a reading aid finds. Never from a field. `instead`: a text that takes the place of something in it, or null. */
+  function wordsOf(root, instead) {
     let [said, aside, nodes] = ["", "", 0];
-    const add = (t, s) => void (s.faint || s.off ? (aside += t) : (said += t));
+    const add = (t, s) => void (s.unseen || (s.faint || s.off ? (aside += t) : (said += t)));
     const walk = (node, s) => {
       if (++nodes > 5_000 || said.length + aside.length > 2_000) return;
-      if (typeOf(node) === 3) return add(node.data, s);
-      if (typeOf(node) !== 1 || (node !== root && not(node))) return;
+      if (typeOf(node) === 3) return add(instead ? node.data.replace(/[\u0001\u0002]/g, "") : node.data, s);
+      if (typeOf(node) !== 1) return;
       const tag = tagOf(node);
-      if (silent.has(tag) || mute.has(tag) || isField(node, tag)) return;
+      const other = node === root ? null : (instead?.(node, tag) ?? null);
+      if (other === null && (silent.has(tag) || mute.has(tag) || isField(node, tag))) return;
       const now = stateOf(node, s);
       if (!now) return;
+      if (other !== null) return add(other, now);
       if (!inline.has(tag) || tag === "TD" || tag === "TH") add(" ", now);
       for (const child of childrenOf(node, tag)) walk(child, now);
       if (!inline.has(tag) || tag === "TD" || tag === "TH") add(" ", now);
@@ -96,12 +104,14 @@ export function look({ most, bar, first, target, go }) {
     walk(root, { ...start, over: 1e7, down: 1e7 });
     return { said: short(said, 2_000), aside: short(aside, 2_000) };
   }
-  const labelled = (e) => (get(e, "aria-labelledby") ?? "").split(/\s+/).filter(Boolean).slice(0, 5).map((id) => e.getRootNode?.().querySelector(`#${CSS.escape(id)}`)).filter(Boolean).map((l) => wordsOf(l).said || wordsOf(l).aside).join(" ");
+  /** What a part says beside its own words. What it points to may lie in an editor: that was typed. */
+  const typed = (e) => around(e, []).some((x) => isField(x, tagOf(x)));
+  const labelled = (e) => (get(e, "aria-labelledby") ?? "").split(/\s+/).filter(Boolean).slice(0, 5).map((id) => ours(ours(e).getRootNode?.() ?? document).querySelector(`#${CSS.escape(id)}`)).filter((l) => l && !typed(l)).map((l) => wordsOf(l).said || wordsOf(l).aside).join(" ");
 
   /** What is seen of it, and beside it what it calls itself, when that is something else. `all`: every name it has. */
   function nameOf(e, tag) {
     const { said, aside } = tag === "INPUT" ? { said: short(e.value, 2_000), aside: "" } : wordsOf(e);
-    const more = [get(e, "aria-label"), labelled(e), get(e, "title"), tag === "INPUT" ? e.alt : e.querySelector("img[alt]")?.alt].map((t) => short(t, 2_000));
+    const more = [get(e, "aria-label"), labelled(e), get(e, "title"), tag === "INPUT" ? e.alt : ours(e).querySelector("img[alt]")?.alt].map((t) => short(t, 2_000));
     const own = short(more.find(Boolean) || (said ? "" : aside));
     const seen = short(said);
     return { name: (seen && own && !seen.toLowerCase().includes(own.toLowerCase()) ? short(`${seen} (${own})`) : seen || own) || (tag === "INPUT" ? e.type : ""), all: [said, aside, ...more].filter(Boolean) };
@@ -110,7 +120,7 @@ export function look({ most, bar, first, target, go }) {
   /** All that holds an element, the nearest first. `known`: as the walk came to it; a closed part does not tell that. */
   function around(e, known) {
     const all = new Set([e, ...known]);
-    for (let p = e; p; p = p.assignedSlot ?? ours(p).parentNode ?? p.host) if (typeOf(p) === 1) all.add(p);
+    for (let p = e; p; p = ours(p).assignedSlot ?? ours(p).parentNode ?? ours(p).host) if (typeOf(p) === 1) all.add(p);
     return [...all];
   }
   /** Every name and target that a click on it has: the browser takes the nearest link, button or label around it. */
@@ -138,48 +148,83 @@ export function look({ most, bar, first, target, go }) {
   }
   function fieldOf(e, tag) {
     const type = tag === "INPUT" ? e.type : tag.toLowerCase();
-    const labels = [...(e.labels ?? [e.closest?.("label")])].filter(Boolean).map((l) => wordsOf(l));
+    const labels = [...(ours(e).labels ?? [ours(e).closest?.("label")])].filter((l) => l && !typed(l)).map((l) => wordsOf(l));
     const label = short(labels.map((l) => l.said || l.aside).join(" "));
     const names = [label, labelled(e), get(e, "aria-label"), get(e, "placeholder"), get(e, "title"), get(e, "name"), e.id].map((t) => short(t)).filter(Boolean);
     const numeric = type === "tel" || type === "number" || ["numeric", "decimal", "tel"].includes(get(e, "inputmode")) || /^(\^?)(\\d|\[0-9\])/.test(get(e, "pattern") ?? "");
     const longest = Number(get(e, "maxlength") ?? NaN);
     return { type, autocomplete: get(e, "autocomplete") ?? "", names, numeric, longest: Number.isFinite(longest) ? longest : null };
   }
-  /** The words beside it in its row. Without one, and if `wide`, in what holds it and not `others`. */
-  function rowOf(e, known, wide, others = []) {
-    const holds = around(e, known).slice(1).filter((x) => tagOf(x) !== "BODY" && tagOf(x) !== "HTML");
-    const not = (x) => x === e || kindOf(x, tagOf(x)) === "button";
-    const words = (x) => ((w) => w.said || w.aside)(wordsOf(x, not));
-    const row = holds.find((x) => rows.has(tagOf(x)) || rows.has(get(x, "role")));
-    const there = row ? words(row) : "";
-    if (there || !wide) return there;
-    for (const x of holds.slice(0, 8)) {
-      if (others.some((o) => x.contains?.(o))) return "";
-      const found = words(x);
-      if (found) return found;
+  const isButton = (e, tag) => kindOf(e, tag) === "button" || (tag === "INPUT" && buttons.has(e.type));
+  const pieces = new Map();
+  /** What is in `x` beside `e`: the words, and these with the names of the buttons. Read once for all in it. */
+  function beside(x, e) {
+    if (!pieces.has(x)) {
+      const all = [];
+      const instead = (n, tag) => {
+        const button = isButton(n, tag);
+        if (!button && kindOf(n, tag) !== "link") return null;
+        return `\u0001${all.push({ n, button, text: nameOf(n, tag).name }) - 1}\u0002`;
+      };
+      const { said, aside } = wordsOf(x, instead);
+      pieces.set(x, { text: said || aside, all });
     }
-    return "";
+    const { text, all } = pieces.get(x);
+    const fill = (take) => short(text.replace(/\u0001(\d*)\u0002?/g, (_, i) => (all[i] && all[i].n !== e && take(all[i]) ? ` ${all[i].text} ` : " ")), 2_000);
+    return { plain: fill((p) => !p.button), whole: fill(() => true) };
+  }
+  /**
+   * What stands around it. `shown`: the words of its row, or of what holds it and not `others` of its name; those of
+   * buttons when there are no others. `whole`: all of it, which has to be the same when it is clicked.
+   */
+  function placeOf(e, known, others) {
+    const holds = around(e, known).slice(1).filter((x) => tagOf(x) !== "BODY" && tagOf(x) !== "HTML");
+    const row = holds.find((x) => rows.has(tagOf(x)) || rows.has(get(x, "role")));
+    const alone = (x) => !others.some((o) => ours(x).contains?.(o));
+    if (row && alone(row)) {
+      const { plain, whole } = beside(row, e);
+      if (whole || !others.length) return { shown: plain || whole, whole };
+    }
+    for (const x of holds.slice(0, 8)) {
+      if (!alone(x)) break;
+      const { plain, whole } = beside(x, e);
+      if (whole) return { shown: others.length ? plain || whole : "", whole };
+    }
+    if (row) {
+      const { plain, whole } = beside(row, e);
+      return { shown: plain || whole, whole };
+    }
+    // Directly in the page, between others.
+    const near = ["previousSibling", "nextSibling"].map((way) => {
+      let x = ours(holds.at(-1) ?? e)[way];
+      for (let i = 0; x && i < 5; i++, x = ours(x)[way]) {
+        const there = typeOf(x) === 3 ? short(x.data) : typeOf(x) === 1 ? beside(x, e).whole : "";
+        if (there) return there;
+      }
+      return "";
+    });
+    return { shown: "", whole: near.join(" | ") };
   }
   /** All that must be the same when it is clicked as when it was read. */
-  const isOf = (e, known, row) => {
+  const isOf = (e, known, place) => {
     const tag = tagOf(e);
     const field = isField(e, tag) && !(tag === "INPUT" && buttons.has(e.type));
     const { to, near, file, also } = leads(e, known);
-    return JSON.stringify([field ? fieldOf(e, tag) : nameOf(e, tag).all, also, to, near, file, row]);
+    return JSON.stringify([field ? fieldOf(e, tag) : nameOf(e, tag).all, also, to, near, file, place]);
   };
 
   if (go) {
-    const { e, known, wide, others } = globalThis.karyaTargets?.get(target) ?? {};
+    const { e, known, others } = globalThis.karyaTargets?.get(target) ?? {};
     // The page may have been busy for long: by now nobody waits for it, or the person has stopped it.
     if (Date.now() > go.until) return "slow";
-    if (!e?.isConnected) return "gone";
-    if (isOf(e, known, wide === null ? null : rowOf(e, known, wide, others)) !== go.is) return "changed";
+    if (!e || !ours(e).isConnected) return "gone";
+    if (isOf(e, known, placeOf(e, known, others).whole) !== go.is) return "changed";
     if (leads(e, known).disabled) return "disabled";
-    e.scrollIntoView({ block: "center" });
+    ours(e).scrollIntoView({ block: "center" });
     // Chrome leaves out what is null.
-    if (go.text == null) return e.click(), "done";
+    if (go.text == null) return ours(e).click(), "done";
     const { text } = go;
-    e.focus();
+    ours(e).focus();
     if (e.tagName === "SELECT") {
       const option = [...e.options].find((o) => o.text.trim() === text.trim() && !o.disabled);
       if (!option) return "not_taken";
@@ -215,6 +260,7 @@ export function look({ most, bar, first, target, go }) {
   const can = (part, e) => ((!cut || e === wanted?.e) && found.push({ part, e, known: path.toReversed() }), part);
 
   function field(e, tag, s, held) {
+    if (s.unseen) return;
     const hidden = s.faint || s.off;
     if (tag === "INPUT" && buttons.has(e.type)) {
       if (hidden || held) return;
@@ -234,15 +280,16 @@ export function look({ most, bar, first, target, go }) {
   function walk(node, plain, was, held) {
     if (lost) return;
     if (++nodes > 200_000 || path.length > 500) return void (lost = true);
-    if (typeOf(node) === 3) return void (was.faint || was.off || text(plain ? node.data : node.data.replace(/\s+/g, " "), plain));
-    if (typeOf(node) !== 1 || get(node, "id") === bar) return;
+    if (typeOf(node) === 3) return void (was.unseen || was.faint || was.off || text(plain ? node.data : node.data.replace(/\s+/g, " "), plain));
+    if (typeOf(node) !== 1 || node === globalThis.karyaBar) return;
     const tag = tagOf(node);
     if (silent.has(tag)) return;
     let s = stateOf(node, was);
     if (!s) return;
     if (mute.has(tag)) s = { ...s, faint: true };
     if (tag === "BR") return add({ as: "line" });
-    if (["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(tag)) {
+    if (["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(tag) && (!s.unseen || tag !== "OBJECT")) {
+      if (s.unseen) return;
       const { width, height } = node.getBoundingClientRect();
       if (width > 2 && height > 2) frames.push(String((tag === "OBJECT" ? node.data : node.src) ?? ""));
       if (tag !== "OBJECT") return;
@@ -256,7 +303,7 @@ export function look({ most, bar, first, target, go }) {
       field(node, tag, s, held);
       return isEditor(node) ? inner({ ...s, faint: true }, true) : undefined;
     }
-    const hidden = s.faint || s.off;
+    const hidden = s.unseen || s.faint || s.off;
     if (tag === "IMG") return void (node.alt && !hidden && add({ as: "open", kind: "image" }, { as: "text", text: short(node.alt) }, { as: "close" }));
 
     const block = !inline.has(tag);
@@ -278,28 +325,42 @@ export function look({ most, bar, first, target, go }) {
 
   if (frame && !(innerWidth > 2 && innerHeight > 2 && (globalThis.frameElement?.checkVisibility({ visibilityProperty: true }) ?? true))) return null;
   const root = doc.scrollingElement;
-  if (doc.body) walk(doc.body, false, { ...start, over: root?.scrollLeft || 0, down: root?.scrollTop || 0 }, false);
+  const all = doc.documentElement;
+  // All of it: a script can put a field beside the body too.
+  if (all) walk(all, false, { ...start, over: root?.scrollLeft || 0, down: root?.scrollTop || 0 }, false);
   if (frame) return { url: location.href, parts: parts.filter((p) => p.as === "field"), frames, solved: false, cut, lost };
 
   // Two with the same name are told apart by what stands beside them, and buttons and fields in a row always have it
-  // with them: a page that shows its rows anew uses the old button for another row.
+  // with them. Whether it is shown or not, it has to be the same at the click: a page that shows its rows anew uses
+  // the old button for another row.
   const nameIn = ({ part }) => (part.as === "field" ? (part.names[0] ?? part.type) : part.name);
-  const same = new Map();
-  for (const f of found) same.set(nameIn(f), [...(same.get(nameIn(f)) ?? []), f.e]);
-  found.forEach(({ part, e, known }, i) => {
-    const others = same.get(nameIn({ part })).filter((o) => o !== e).slice(0, 50);
-    const wide = others.length > 0;
-    const asked = wide || part.kind !== "link" ? rowOf(e, known, wide, others) : "";
-    const shown = asked && !nameIn({ part }).includes(asked) ? asked : "";
-    if (shown) part.row = short(shown, 60);
-    const is = isOf(e, known, shown ? asked : null);
+  const alike = (key) => {
+    const all = new Map();
+    for (const f of found) all.set(key(f), [...(all.get(key(f)) ?? []), f]);
+    return all;
+  };
+  const same = alike(nameIn);
+  const places = new Map();
+  for (const f of found) {
+    const others = same.get(nameIn(f)).filter((o) => o !== f).slice(0, 50).map((o) => o.e);
+    const { shown, whole } = placeOf(f.e, f.known, others);
+    if (shown && (others.length || f.part.kind !== "link") && !nameIn(f).includes(shown)) f.part.row = short(shown, 60);
+    places.set(f, { others, whole });
+  }
+  // What is still the same gets a number, which stands apart from all that the page can write.
+  for (const twins of alike((f) => JSON.stringify([nameIn(f), f.part.row])).values()) if (twins.length > 1) twins.forEach((f, i) => (f.part.which = `${i + 1} of ${twins.length}`));
+  found.forEach((f, i) => {
+    const { part, e, known } = f;
+    const { others, whole } = places.get(f);
+    if (!(first && i < 2_000) && e !== wanted?.e) return;
+    const is = isOf(e, known, whole);
     if (first && i < 2_000) {
       kept.set(first + i, { e, is });
       part.number = first + i;
     }
     if (e !== wanted?.e) return;
     Object.assign(part, { wanted: true, is, changed: is !== wanted.is });
-    Object.assign(wanted, { known, wide: shown ? wide : null, others });
+    Object.assign(wanted, { known, others });
   });
   const solved = [...doc.querySelectorAll("[name=g-recaptcha-response],[name=h-captcha-response],[name=cf-turnstile-response]")].some((e) => e.value);
   return { url: location.href, parts, frames, solved, cut, lost };
@@ -310,9 +371,15 @@ export function look({ most, bar, first, target, go }) {
  * and then it is back with the next page or call.
  */
 export function bar(id, words) {
-  document.getElementById(id)?.remove();
+  // A page can name something like these, and then it is in their place: `<img name=createElement>`.
+  const page = (name) => (globalThis.Document?.prototype[name] ?? document[name]).bind(document);
+  globalThis.karyaBar?.remove();
+  // One that this extension left before it was loaded anew. What the page itself calls so stays, with what is in it.
+  const old = page("getElementById")(id);
+  const its = old && !old.childElementCount && globalThis.chrome?.dom?.openOrClosedShadowRoot?.(old);
+  if (its && its.childElementCount === 2 && !its.querySelector("input, iframe")) old.remove();
   if (!words) return;
-  const host = document.createElement("div");
+  const host = (globalThis.karyaBar = page("createElement")("div"));
   host.id = id;
   // `important`, so that the page's own rules do not hide it.
   const set = (e, style) => Object.entries(style).forEach(([name, value]) => e.style.setProperty(name, value, "important"));
@@ -321,17 +388,17 @@ export function bar(id, words) {
     padding: "8px 8px 8px 16px", "border-radius": "8px", background: "#1f2328", color: "#ffffff", font: "14px/20px system-ui, sans-serif", "z-index": "2147483647",
   });
   const root = host.attachShadow({ mode: "closed" });
-  const said = document.createElement("span");
+  const said = page("createElement")("span");
   said.textContent = words.text;
   said.setAttribute("role", "status");
-  const stop = document.createElement("button");
+  const stop = page("createElement")("button");
   stop.textContent = words.stop;
   set(stop, { padding: "8px 16px", border: "0", "border-radius": "4px", background: "#ffffff", color: "#1f2328", font: "inherit", "font-weight": "600", cursor: "pointer" });
   // A click that the page makes itself does not count.
   stop.addEventListener("click", (e) => e.isTrusted && chrome.runtime.sendMessage({ type: "stop" }).catch(() => {}));
   root.append(said, stop);
   // Above everything else of the page. While a dialog holds the page, only what is in it can be clicked.
-  ([...document.querySelectorAll("dialog:modal")].at(-1) ?? document.documentElement).append(host);
+  ([...page("querySelectorAll")("dialog:modal")].at(-1) ?? page("querySelector")(":root")).append(host);
   host.popover = "manual";
   host.showPopover();
 }
