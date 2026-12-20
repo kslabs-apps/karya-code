@@ -122,9 +122,10 @@ jobs:
       - run: node scripts/set-version.mjs "$KSC_TAG"
       # make-app.sh refuses a program that is not the variant the app is named after: a production app
       # with a self-test stops here.
-      - name: Build the app
+      - name: Build the app and the extensions
         run: |
           cargo build --locked --release $KSC_FEATURES
+          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-voice $KSC_EXTENSION_FEATURES
           sh desktop/mac/make-app.sh "${{ needs.version.outputs.variant }}" target/app
       # The only steps that see the signing secrets. No pull request ever runs this workflow, and
       # import-cert.sh refuses a pull request event that has them. Without them (a fork, a DEV
@@ -143,10 +144,10 @@ jobs:
           sh scripts/mac/verify-signed.sh "$KSC_APP" "$KS_MAC_IDENTITY"
           echo "Mac signing: $KS_MAC_MODE" >> "$GITHUB_STEP_SUMMARY"
       # The optional programs (specs/extensions.md): archives beside the disk image, never in it.
-      - name: Build, sign and pack the extensions
+      # Nothing is compiled while the key is there: a build script of any crate could use it.
+      - name: Sign and pack the extensions
         id: extensions
         run: |
-          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-voice $KSC_EXTENSION_FEATURES
           archives=$(node scripts/pack-archives.mjs "${{ needs.version.outputs.variant }}" macos release --sign "$KS_MAC_IDENTITY")
           echo "archives=$archives" >> "$GITHUB_OUTPUT"
       - name: Remove the temporary keychain
@@ -232,18 +233,18 @@ jobs:
       - run: node scripts/set-version.mjs "$KSC_TAG"
       # Not signed for Windows. make-msi.sh refuses a program that is not the variant the installer is
       # named after: a production installer with a self-test stops here.
-      - name: Build the installer
+      - name: Build the installer and the extensions
         run: |
           cargo build --locked --release $KSC_FEATURES
+          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-voice $KSC_EXTENSION_FEATURES
           sh desktop/windows/make-msi.sh "${{ needs.version.outputs.variant }}" "release/$KSC_MSI"
-      # What verify-installer does not look at: the Start menu entry, and that nothing is left behind.
       # The optional programs (specs/extensions.md): archives beside the installer, never in it.
-      - name: Build and pack the extensions
+      - name: Pack the extensions
         id: extensions
         run: |
-          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-voice $KSC_EXTENSION_FEATURES
           archives=$(node scripts/pack-archives.mjs "${{ needs.version.outputs.variant }}" windows release)
           echo "archives=$archives" >> "$GITHUB_OUTPUT"
+      # What verify-installer does not look at: the Start menu entry, and that nothing is left behind.
       - name: Install, look, uninstall
         run: sh desktop/windows/test-installer.sh "release/$KSC_MSI" "$KSC_NAME"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
