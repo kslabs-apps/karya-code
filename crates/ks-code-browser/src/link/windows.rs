@@ -254,7 +254,10 @@ impl Door {
 
     /// The helper's side: what the installed app has to say, and nobody else.
     pub fn told(app: &mut Stream, _: &str) -> Option<Vec<u8>> {
-        if app.is_app() { super::read_line(app, super::LONGEST_CALL, super::TO_SAY_IT).ok() } else { None }
+        let ours = app.is_app();
+        // Read in any case: what is left in the pipe would end the line before the other one has our answer.
+        let line = super::read_line(app, super::LONGEST_CALL, super::TO_SAY_IT).ok();
+        line.filter(|_| ours)
     }
 }
 
