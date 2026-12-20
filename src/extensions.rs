@@ -1,0 +1,698 @@
+//! The optional programs (`specs/extensions.md`): installing, turning on and off, and uninstalling them, without a
+//! window. Nothing here happens by itself: the page in Settings asks, and the person presses. What an extension
+//! needs is in `<data>/extensions/<its name>`; whether a model gets it stands in the person's `mcp.toml`.
+
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ks_code_browser::{HOST_NAME, host_manifest};
+use ks_code_cli::voice;
+use ks_code_core::mcp::{self, Server, Wrong};
+use ks_code_voice::model::{DETECTOR, Model};
+use ks_utility::app_update::install::running_bundle;
+use ks_utility::app_update::signature;
+use ks_utility::atomic::write_atomic;
+
+use crate::unpack::{MOST_BYTES, unpack};
+use crate::updates::{self, Found, Net, Progress};
+
+const DEV: bool = cfg!(feature = "dev");
+const EXE: &str = std::env::consts::EXE_SUFFIX;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Computer,
+    Browser,
+    Voice,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 3] = [Kind::Browser, Kind::Computer, Kind::Voice];
+
+    /// Also the name of its server in `mcp.toml`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Computer => "computer",
+            Kind::Browser => "browser",
+            Kind::Voice => "voice",
+        }
+    }
+
+    /// What is fetched for it, about, in MB. Without the speech model. Nothing is asked before the person presses.
+    pub fn about_mb(self) -> u32 {
+        1
+    }
+
+    fn folder(self) -> String {
+        format!("karya-{}", self.word())
+    }
+
+    /// The app bundle that it is on the Mac, as the system gives its permissions to apps.
+    pub fn bundle(self) -> Option<&'static str> {
+        match self {
+            Kind::Computer => Some(if DEV { "Karya Computer DEV" } else { "Karya Computer" }),
+            Kind::Voice => Some(if DEV { "Karya Voice DEV" } else { "Karya Voice" }),
+            Kind::Browser => None,
+        }
+    }
+
+    /// The program in the extension's folder.
+    fn program(self, folder: &Path) -> PathBuf {
+        let name = format!("{}{EXE}", self.folder());
+        match self.bundle() {
+            Some(app) if cfg!(target_os = "macos") => folder.join(format!("{app}.app")).join("Contents").join("MacOS").join(name),
+            _ => folder.join(name),
+        }
+    }
+}
+
+/// Why something was not done. But for `Files` in the middle of uninstalling, nothing was changed then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trouble {
+    /// The release of this app has no archive of it, or there is no release.
+    NotThere,
+    Fetch(updates::Trouble),
+    /// The archive is not what it should be.
+    Archive(String),
+    /// It was put in place, did not answer as it should, and was taken away.
+    DoesNotRun,
+    /// `mcp.toml` has a mistake.
+    File(Wrong),
+    /// A server of the person's own has the name.
+    Taken,
+    /// The file says something else by now than what the person saw, or it is not clear what belongs to the server.
+    Changed,
+    /// Something that should be a folder of ours leads elsewhere.
+    Link(String),
+    Files(String),
+    /// No app was chosen yet.
+    NoApp,
+    /// What was chosen is no app, or one that is never operated.
+    NotAnApp,
+    Never,
+}
+
+impl From<io::Error> for Trouble {
+    fn from(e: io::Error) -> Trouble {
+        Trouble::Files(e.to_string())
+    }
+}
+
+/// Where Chrome looks for the programs that its extensions may start.
+#[derive(Debug, Clone)]
+pub enum Chrome {
+    /// Chrome's folder of the person, where it is there.
+    Folder(PathBuf),
+    /// On Windows a key of the person's registry, where Chrome's folder is there.
+    Registry { chrome: PathBuf, key: String },
+}
+
+impl Chrome {
+    /// A DEV build never touches the person's Chrome on the Mac: it has a folder for one that is started with it. On
+    /// Windows Chrome has one key for every folder, so there only the name of the program is another.
+    fn of_this_build(data: &Path) -> Chrome {
+        let base = |var: &str| std::env::var_os(var).map(PathBuf::from).unwrap_or_default();
+        if cfg!(windows) {
+            Chrome::Registry { chrome: base("LOCALAPPDATA").join("Google").join("Chrome"), key: format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}") }
+        } else if DEV {
+            Chrome::Folder(data.join("chrome-for-tests"))
+        } else {
+            Chrome::Folder(base("HOME").join("Library/Application Support/Google/Chrome"))
+        }
+    }
+
+    pub fn is_there(&self) -> bool {
+        let (Chrome::Folder(folder) | Chrome::Registry { chrome: folder, .. }) = self;
+        folder.is_absolute() && folder.is_dir()
+    }
+}
+
+/// Where everything is, and how a new program is looked at. The tests have their own.
+#[derive(Clone)]
+pub struct Place {
+    pub data: PathBuf,
+    pub chrome: Chrome,
+    pub look: fn(Kind, &Path) -> Result<(), Trouble>,
+}
+
+/// Where archives come from: the release that this very app is of.
+#[derive(Clone)]
+pub struct Origin {
+    pub net: Arc<dyn Net>,
+    pub version: &'static str,
+    pub public_keys: Vec<String>,
+    /// Only in a DEV build: a folder with archives of DEV builds and their checksums.
+    pub folder: Option<PathBuf>,
+}
+
+/// What the page shows of one extension.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct State {
+    /// The version of what is installed.
+    pub version: Option<String>,
+    pub bytes: u64,
+    /// Its entry in `mcp.toml`.
+    pub server: Option<Server>,
+    /// What is wrong with the file or the entry.
+    pub trouble: Option<Trouble>,
+    /// The speech models that are there.
+    pub models: Vec<Model>,
+    /// Chrome was found.
+    pub chrome: bool,
+}
+
+impl State {
+    pub fn is_on(&self) -> bool {
+        self.server.as_ref().is_some_and(|s| s.enabled)
+    }
+}
+
+// ---- Files ----
+
+/// Takes a folder or file away, never what a link leads to.
+fn remove(path: &Path) -> Result<(), Trouble> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(m) if m.is_symlink() => Err(Trouble::Link(path.display().to_string())),
+        Ok(m) if m.is_dir() => Ok(std::fs::remove_dir_all(path)?),
+        Ok(_) => Ok(std::fs::remove_file(path)?),
+    }
+}
+
+/// On Windows a program that just ended, or a scanner, may hold a folder for a moment.
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = if cfg!(windows) { 20 } else { 1 };
+    loop {
+        tries -= 1;
+        match std::fs::rename(from, to) {
+            Err(_) if tries > 0 => std::thread::sleep(Duration::from_millis(100)),
+            done => return done,
+        }
+    }
+}
+
+fn is_folder(path: &Path) -> Result<bool, Trouble> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => Err(Trouble::Link(path.display().to_string())),
+    }
+}
+
+fn size_of(folder: &Path) -> u64 {
+    let Ok(all) = std::fs::read_dir(folder) else { return 0 };
+    all.flatten().filter_map(|e| Some((e.path(), e.metadata().ok()?))).map(|(path, m)| if m.is_dir() { size_of(&path) } else { m.len() }).sum()
+}
+
+/// A small file whole.
+fn small(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    std::fs::File::open(path).ok()?.take(64 << 10).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// What an extension says of itself.
+#[derive(serde::Deserialize)]
+struct About {
+    name: String,
+    version: String,
+}
+
+fn about(kind: Kind, folder: &Path) -> Option<About> {
+    let about: About = serde_json::from_str(&small(&folder.join("about.json"))?).ok()?;
+    (about.name == kind.folder() && kind.program(folder).is_file()).then_some(about)
+}
+
+impl Place {
+    pub fn of_this_build(data: &Path) -> Place {
+        Place { data: data.into(), chrome: Chrome::of_this_build(data), look: look_at_new }
+    }
+
+    fn extensions(&self) -> PathBuf {
+        self.data.join("extensions")
+    }
+
+    pub fn of(&self, kind: Kind) -> PathBuf {
+        self.extensions().join(kind.folder())
+    }
+
+    fn beside(&self, kind: Kind, what: &str) -> PathBuf {
+        self.extensions().join(format!(".{}.{what}", kind.folder()))
+    }
+
+    /// The folder that the person gives to Chrome.
+    pub fn for_chrome(&self) -> PathBuf {
+        self.of(Kind::Browser).join("browser-extension")
+    }
+
+    pub fn log(&self) -> PathBuf {
+        self.data.join("karya-computer.log")
+    }
+
+    pub fn program(&self, kind: Kind) -> PathBuf {
+        kind.program(&self.of(kind))
+    }
+
+    /// Whether a server in the file is one of these, which have their cards on the page.
+    pub fn is_ours(&self, server: &Server) -> bool {
+        Kind::ALL.iter().any(|k| server.name == k.word()) && Path::new(&server.command).starts_with(self.extensions())
+    }
+
+    /// The entry for a model, off. The dictation is for the person, so it has none.
+    fn entry(&self, kind: Kind) -> Option<Server> {
+        let args = match kind {
+            Kind::Computer => vec!["--log".into(), self.log().to_str()?.into()],
+            Kind::Browser => vec!["--mcp".into()],
+            Kind::Voice => return None,
+        };
+        Some(Server { name: kind.word().into(), command: self.program(kind).to_str()?.into(), args, pass_env: Vec::new(), enabled: false })
+    }
+
+    /// The entry that is in the file.
+    fn server(&self, kind: Kind) -> Result<Option<Server>, Trouble> {
+        let found = mcp::load(&self.data).map_err(Trouble::File)?.into_iter().find(|s| s.name == kind.word());
+        match found {
+            Some(server) if !self.is_ours(&server) => Err(Trouble::Taken),
+            found => Ok(found),
+        }
+    }
+
+    /// Writes the file after a change that its text allows.
+    fn change(&self, change: impl FnOnce(&str) -> Option<String>) -> Result<(), Trouble> {
+        let text = mcp::text_of(&self.data).map_err(Trouble::File)?;
+        Ok(write_atomic(&self.data.join(mcp::FILE), change(&text).ok_or(Trouble::Changed)?.as_bytes())?)
+    }
+
+    /// The same, when the file still says what the person saw.
+    fn change_seen(&self, kind: Kind, seen: &Server, change: impl FnOnce(&str) -> Option<String>) -> Result<(), Trouble> {
+        if self.server(kind)?.as_ref() != Some(seen) {
+            return Err(Trouble::Changed);
+        }
+        self.change(change)
+    }
+
+    // ---- What there is ----
+
+    /// Read when the page is opened and after each change, never at the app's start. Not while something is done.
+    pub fn state(&self, kind: Kind) -> State {
+        let (here, old) = (self.of(kind), self.beside(kind, "old"));
+        // The app ended in the middle of an update: the old one counts.
+        if !here.exists() && old.exists() {
+            let _ = rename(&old, &here);
+        }
+        let mut state = State { chrome: self.chrome.is_there(), ..State::default() };
+        if let Some(about) = about(kind, &here) {
+            state.version = Some(about.version);
+            state.bytes = size_of(&here);
+        }
+        match kind {
+            Kind::Voice => {
+                let there = |f: &ks_code_voice::model::File| std::fs::metadata(self.models().join(f.name)).is_ok_and(|m| m.len() == f.bytes);
+                if there(&DETECTOR) {
+                    state.models = Model::ALL.into_iter().filter(|m| there(&m.file())).collect();
+                }
+                state.bytes += size_of(&self.models());
+            }
+            _ => match self.server(kind) {
+                Ok(server) => state.server = server,
+                Err(trouble) => state.trouble = Some(trouble),
+            },
+        }
+        state
+    }
+
+    // ---- Installing ----
+
+    /// Fetches it, looks at it, puts it in place and writes its entry. Also for another version of one that is there:
+    /// that one stays until the new one has shown that it runs, and its entry stays as it is. Blocks.
+    pub fn install(&self, kind: Kind, origin: &Origin, progress: &Progress) -> Result<(), Trouble> {
+        // Before anything is fetched: a file with a mistake, or a name that is taken, would only show at the end.
+        let there = self.server_for(kind)?;
+        let extensions = self.extensions();
+        if !is_folder(&extensions)? {
+            std::fs::create_dir(&extensions)?;
+        }
+        let [here, new, old, archive] = [self.of(kind), self.beside(kind, "new"), self.beside(kind, "old"), self.beside(kind, "tar")];
+        if !is_folder(&here)? && is_folder(&old)? {
+            rename(&old, &here)?;
+        }
+        let clean = || [&new, &archive].into_iter().try_for_each(|p| remove(p));
+        clean()?;
+        remove(&old)?;
+        remove(&self.beside(kind, "gone"))?;
+        let ready = origin.fetch(kind, &archive, progress).and_then(|()| {
+            unpack(&archive, &new).map_err(|e| Trouble::Archive(e.to_string()))?;
+            let about = about(kind, &new).ok_or_else(|| Trouble::Archive("it is not this extension".into()))?;
+            if origin.folder.is_none() && about.version != origin.version {
+                return Err(Trouble::Archive("it is of another version".into()));
+            }
+            (self.look)(kind, &new)
+        });
+        if let Err(why) = ready {
+            let _ = clean();
+            return Err(why);
+        }
+        remove(&archive)?;
+        let before = is_folder(&here)?;
+        if before {
+            rename(&here, &old)?;
+        }
+        let back = |why: Trouble| {
+            let _ = remove(&here);
+            if before {
+                let _ = rename(&old, &here);
+            }
+            why
+        };
+        rename(&new, &here).map_err(|e| back(e.into()))?;
+        self.register(kind, there.is_some()).map_err(back)?;
+        // It is in place and works; what cannot be deleted now is deleted the next time.
+        let _ = remove(&old);
+        Ok(())
+    }
+
+    fn server_for(&self, kind: Kind) -> Result<Option<Server>, Trouble> {
+        if kind == Kind::Voice { Ok(None) } else { self.server(kind) }
+    }
+
+    /// Where others find it.
+    fn register(&self, kind: Kind, listed: bool) -> Result<(), Trouble> {
+        if kind == Kind::Browser {
+            self.tell_chrome()?;
+        }
+        match self.entry(kind) {
+            Some(server) if !listed => self.change(|text| mcp::added(text, &server)),
+            _ => Ok(()),
+        }
+    }
+
+    // ---- On and off ----
+
+    /// Turns it on or off in the file, where the file still says what the person saw.
+    pub fn switch(&self, kind: Kind, seen: &Server) -> Result<(), Trouble> {
+        if !seen.enabled {
+            if kind == Kind::Computer && granted(&seen.args).is_empty() {
+                return Err(Trouble::NoApp);
+            }
+            if kind == Kind::Browser {
+                // The app may have been moved, or Chrome installed, since the extension was.
+                self.tell_chrome()?;
+            }
+        }
+        self.change_seen(kind, seen, |text| mcp::switched(text, &seen.name))
+    }
+
+    // ---- The choices of karya-computer ----
+
+    /// The id by which an app is granted, when it is one that may be. Asks the extension's own program, which knows.
+    pub fn app_at(&self, path: &Path) -> Result<String, Trouble> {
+        #[derive(serde::Deserialize)]
+        struct Said {
+            app: Option<String>,
+            never: Option<String>,
+        }
+        let said = run(&self.program(Kind::Computer), &["--look-at".as_ref(), path.as_os_str()], "").ok_or(Trouble::DoesNotRun)?;
+        match serde_json::from_str(&said).map_err(|_| Trouble::DoesNotRun)? {
+            Said { never: Some(_), .. } => Err(Trouble::Never),
+            Said { app: Some(app), .. } => Ok(app),
+            _ => Err(Trouble::NotAnApp),
+        }
+    }
+
+    /// Other arguments for karya-computer. Only while it is off.
+    pub fn choose(&self, seen: &Server, args: &[String]) -> Result<(), Trouble> {
+        if seen.enabled {
+            return Err(Trouble::Changed);
+        }
+        self.change_seen(Kind::Computer, seen, |text| mcp::with_args(text, &seen.name, args))
+    }
+
+    // ---- The speech models ----
+
+    fn models(&self) -> PathBuf {
+        voice::folder(&self.data).join("models")
+    }
+
+    /// Fetches the model and what finds speech, where they are not there. Another model goes when the new one is there.
+    pub fn fetch_model(&self, net: &dyn Net, model: Model, progress: &Progress) -> Result<(), Trouble> {
+        let folder = self.models();
+        for f in [voice::folder(&self.data), folder.clone()] {
+            if !is_folder(&f)? {
+                std::fs::create_dir(&f)?;
+            }
+        }
+        for file in [DETECTOR, model.file()] {
+            let (to, part) = (folder.join(file.name), folder.join(format!("{}.part", file.name)));
+            if std::fs::metadata(&to).is_ok_and(|m| m.len() == file.bytes) {
+                continue;
+            }
+            remove(&to)?;
+            if std::fs::symlink_metadata(&part).is_ok_and(|m| !m.is_file() || m.len() >= file.bytes) {
+                remove(&part)?;
+            }
+            updates::fetch(net, file.url, &part, file.bytes, file.sha256, progress).map_err(Trouble::Fetch)?;
+            rename(&part, &to)?;
+        }
+        for other in Model::ALL.into_iter().filter(|m| *m != model) {
+            remove(&folder.join(other.file().name))?;
+            remove(&folder.join(format!("{}.part", other.file().name)))?;
+        }
+        Ok(())
+    }
+
+    // ---- Uninstalling ----
+
+    /// Takes away everything that it made. What it is not sure of in `mcp.toml` stops it before anything is done.
+    pub fn uninstall(&self, kind: Kind) -> Result<(), Trouble> {
+        let server = match self.server_for(kind) {
+            // That one is the person's.
+            Err(Trouble::Taken) => None,
+            found => found?,
+        };
+        let (here, gone) = (self.of(kind), self.beside(kind, "gone"));
+        is_folder(&self.extensions())?;
+        let there = is_folder(&here)?;
+        remove(&gone)?;
+        // First of all: on Windows this says whether the program still runs.
+        if there {
+            rename(&here, &gone)?;
+        }
+        if let Some(server) = &server
+            && let Err(why) = self.change_seen(kind, server, |text| mcp::removed(text, &server.name))
+        {
+            if there {
+                let _ = rename(&gone, &here);
+            }
+            return Err(why);
+        }
+        match kind {
+            Kind::Browser => {
+                self.forget_chrome()?;
+                remove(&self.data.join("browser"))?;
+            }
+            Kind::Computer => [self.log(), self.log().with_extension("old")].iter().try_for_each(|p| remove(p))?,
+            Kind::Voice => remove(&voice::folder(&self.data))?,
+        }
+        ["gone", "old", "new", "tar"].into_iter().try_for_each(|what| remove(&self.beside(kind, what)))
+    }
+
+    // ---- Chrome ----
+
+    /// The file that tells Chrome which program it may start, and for which extension.
+    fn host_file(&self) -> PathBuf {
+        let folder = match &self.chrome {
+            Chrome::Folder(chrome) => chrome.join("NativeMessagingHosts"),
+            Chrome::Registry { .. } => self.data.join("browser-extension-host"),
+        };
+        folder.join(format!("{HOST_NAME}.json"))
+    }
+
+    /// Writes it when it is not there or is another one. Without Chrome nothing is written, and the page says so.
+    fn tell_chrome(&self) -> Result<(), Trouble> {
+        if DEV && let Chrome::Folder(own) = &self.chrome {
+            std::fs::create_dir_all(own)?;
+        }
+        if !self.chrome.is_there() {
+            return Ok(());
+        }
+        let file = self.host_file();
+        let program = self.program(Kind::Browser);
+        let text = serde_json::to_string_pretty(&host_manifest(&program.to_string_lossy())).map_err(io::Error::other)?;
+        if small(&file).as_deref() != Some(&text) {
+            std::fs::create_dir_all(file.parent().expect("it is in a folder"))?;
+            write_atomic(&file, text.as_bytes())?;
+        }
+        if let Chrome::Registry { key, .. } = &self.chrome {
+            registry(&["add", key, "/ve", "/t", "REG_SZ", "/d", &file.to_string_lossy(), "/f"])?;
+        }
+        Ok(())
+    }
+
+    fn forget_chrome(&self) -> Result<(), Trouble> {
+        match &self.chrome {
+            Chrome::Folder(_) => remove(&self.host_file()),
+            Chrome::Registry { key, .. } => {
+                // It fails when there is no such key, which is what is wanted.
+                let _ = registry(&["delete", key, "/f"]);
+                remove(&self.data.join("browser-extension-host"))
+            }
+        }
+    }
+}
+
+fn registry(args: &[&str]) -> Result<(), Trouble> {
+    let windows = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound).map_err(io::Error::from)?;
+    let done = quiet(Path::new(&windows).join(r"System32\reg.exe").as_ref()).args(args).stdin(Stdio::null()).output()?;
+    if done.status.success() { Ok(()) } else { Err(Trouble::Files(String::from_utf8_lossy(&done.stderr).trim().to_owned())) }
+}
+
+// ---- What the arguments of karya-computer say ----
+
+/// The apps that the person granted.
+pub fn granted(args: &[String]) -> Vec<&str> {
+    args.windows(2).filter(|w| w[0] == "--target-app").map(|w| w[1].as_str()).collect()
+}
+
+pub fn with_app(args: &[String], app: &str) -> Vec<String> {
+    let mut all = without_app(args, app);
+    all.extend(["--target-app".into(), app.into()]);
+    all
+}
+
+pub fn without_app(args: &[String], app: &str) -> Vec<String> {
+    let mut all = args.to_vec();
+    while let Some(at) = all.windows(2).position(|w| w[0] == "--target-app" && w[1].eq_ignore_ascii_case(app)) {
+        all.drain(at..at + 2);
+    }
+    all
+}
+
+pub const ACTIONS: &str = "--allow-actions";
+
+pub fn with_actions(args: &[String], on: bool) -> Vec<String> {
+    args.iter().filter(|a| *a != ACTIONS).cloned().chain(on.then(|| ACTIONS.into())).collect()
+}
+
+// ---- Fetching ----
+
+impl Origin {
+    /// The archive, checked. `to` is not there yet.
+    fn fetch(&self, kind: Kind, to: &Path, progress: &Progress) -> Result<(), Trouble> {
+        let system = if cfg!(windows) { "windows-x64" } else { "macos-arm64" };
+        let name = |dev: &str, version: &str| format!("karya-{}{}-v{version}-{system}.tar", kind.word(), dev);
+        if let Some(folder) = &self.folder {
+            // Whoever made a DEV build has its archives. There is no signature, and no release has the DEV code.
+            let sums = small(&folder.join("SHA256SUMS")).ok_or(Trouble::NotThere)?;
+            let (begin, end) = (format!("karya-{}-dev-v", kind.word()), format!("-{system}.tar"));
+            let file = sums.lines().filter_map(|l| l.split_once("  ")).map(|(_, f)| f).rfind(|f| f.starts_with(&begin) && f.ends_with(&end)).ok_or(Trouble::NotThere)?;
+            let version = file.strip_prefix(&begin).and_then(|f| f.strip_suffix(&end)).filter(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.')).ok_or(Trouble::NotThere)?;
+            let file = name("-dev", version);
+            std::fs::copy(folder.join(&file), to).map_err(|_| Trouble::NotThere)?;
+            let good = signature::checksum(sums.as_bytes(), &file).is_some_and(|sum| ks_utility::sha256::sha256_file(to).is_ok_and(|is| is == sum));
+            return if good { Ok(()) } else { Err(Trouble::Fetch(updates::Trouble::Damaged)) };
+        }
+        if updates::is_dev_build(self.version) {
+            return Err(Trouble::NotThere);
+        }
+        // A release of one system has that in its tag; which of the two this app came from it does not know.
+        let one = if cfg!(windows) { "windows-v" } else { "mac-v" };
+        let failed = |e: &io::Error| if progress.is_stopped() { updates::Trouble::Stopped } else { updates::Trouble::Download(e.to_string()) };
+        for before in ["v", one] {
+            let found = Found { version: self.version.into(), tag: format!("{before}{}", self.version), asset: name("", self.version), ..Found::default() };
+            let offer = found.offer();
+            let (sums, _) = match updates::signed_sums(&*self.net, &offer, &self.public_keys) {
+                Ok(Some(signed)) => signed,
+                Ok(None) => return Err(Trouble::Fetch(updates::Trouble::NotVerified)),
+                Err(e) if is_missing(&e) => continue,
+                Err(e) => return Err(Trouble::Fetch(failed(&e))),
+            };
+            if let Some(sum) = signature::checksum(&sums, &offer.asset) {
+                return updates::fetch(&*self.net, &offer.asset_url(&updates::repo()), to, MOST_BYTES, &sum, progress).map_err(Trouble::Fetch);
+            }
+        }
+        Err(Trouble::NotThere)
+    }
+}
+
+/// What curl says of a page that is not there.
+fn is_missing(e: &io::Error) -> bool {
+    e.to_string().trim_end().ends_with("404")
+}
+
+// ---- Looking at a new program ----
+
+fn quiet(program: &std::ffi::OsStr) -> Command {
+    let mut command = Command::new(program);
+    command.current_dir(std::env::temp_dir());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // no window
+    command
+}
+
+/// What a program says to one input, when it then ends well. It gets half a minute: a system may look at a new program
+/// before it lets it run.
+fn run(program: &Path, args: &[&std::ffi::OsStr], said: &str) -> Option<String> {
+    let mut child = quiet(program.as_os_str()).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    // Both are short enough that nobody waits for the other.
+    let _ = child.stdin.take()?.write_all(said.as_bytes());
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut text = String::new();
+                child.stdout.take()?.take(64 << 10).read_to_string(&mut text).ok()?;
+                return status.success().then_some(text);
+            }
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Whether the new program is ours and runs. On the Mac its signature is looked at too: it has to be whole, with its own
+/// name, and of the certificate that signed this app.
+fn look_at_new(kind: Kind, folder: &Path) -> Result<(), Trouble> {
+    let program = kind.program(folder);
+    if cfg!(target_os = "macos") {
+        let signed = kind.bundle().map_or_else(|| program.clone(), |app| folder.join(format!("{app}.app")));
+        let id = format!("com.ks.code.{}{}", kind.word(), if DEV { ".dev" } else { "" });
+        let of = own_certificate().map_or(String::new(), |leaf| format!(" and certificate leaf = H\"{leaf}\""));
+        let wanted = format!("-R=identifier \"{id}\"{of}");
+        let good = quiet("/usr/bin/codesign".as_ref()).args(["--verify", "--strict", "--deep", &wanted]).arg(&signed).stdin(Stdio::null()).output()?;
+        if !good.status.success() {
+            return Err(Trouble::Fetch(updates::Trouble::NotVerified));
+        }
+    }
+    let runs = match kind {
+        // It ends with its input.
+        Kind::Voice => run(&program, &[], "").is_some(),
+        _ => {
+            let args: &[&std::ffi::OsStr] = if kind == Kind::Browser { &["--mcp".as_ref()] } else { &[] };
+            let said = run(&program, args, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n");
+            said.is_some_and(|s| s.contains(&format!("\"name\":\"{}\"", kind.folder())))
+        }
+    };
+    if runs { Ok(()) } else { Err(Trouble::DoesNotRun) }
+}
+
+/// The certificate that signed the running app. None for one that was not signed with any.
+fn own_certificate() -> Option<String> {
+    let app = running_bundle(&std::env::current_exe().ok()?)?;
+    let said = quiet("/usr/bin/codesign".as_ref()).args(["--display", "--requirements", "-"]).arg(app).stdin(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&said.stdout).into_owned();
+    let leaf = text.split_once("certificate leaf = H\"")?.1.split_once('"')?.0;
+    (leaf.len() == 40 && leaf.bytes().all(|b| b.is_ascii_hexdigit())).then(|| leaf.to_owned())
+}
+
+#[cfg(test)]
+#[path = "extensions_tests.rs"]
+pub(crate) mod tests;

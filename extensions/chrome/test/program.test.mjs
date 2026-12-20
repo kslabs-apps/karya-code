@@ -2,16 +2,19 @@
 // been built (`cargo build -p ks-code-browser`) and on macOS: on Windows it would use the person's own folder.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { DEV_ID } from "../../../scripts/pack-extensions.mjs";
 import { look } from "../page.js";
 import rules from "../rules.js";
 import { serve } from "../session.js";
 import cases from "./cases.json" with { type: "json" };
 
 const program = fileURLToPath(new URL("../../../target/debug/karya-browser", import.meta.url));
+// A test of the DEV variant leaves the DEV program here, which knows only its own extension.
+const extension = existsSync(program) && readFileSync(program).includes(DEV_ID) ? DEV_ID : cases.extension_id;
 const skip = process.platform === "win32" || !existsSync(program) ? "the program is not built here" : false;
 
 test("a page goes from the worker through the program to the model's side", { skip, timeout: 20_000 }, async () => {
@@ -33,7 +36,7 @@ test("a page goes from the worker through the program to the model's side", { sk
       onMessage: listen("message"),
       // Chrome's side of Native Messaging.
       connectNative() {
-        host = run(`chrome-extension://${cases.extension_id}/`);
+        host = run(`chrome-extension://${extension}/`);
         let got = Buffer.alloc(0);
         const port = { onMessage: { addListener: (f) => (port.hear = f) }, onDisconnect: { addListener: (f) => host.on("exit", f) }, disconnect: () => host.stdin.end() };
         port.postMessage = (m) => {

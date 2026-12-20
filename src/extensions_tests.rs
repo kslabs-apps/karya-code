@@ -1,0 +1,343 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use super::*;
+use crate::unpack::tests::archive;
+use crate::updates::{Page, Trouble as Update};
+
+/// A key made for this test; its private half was thrown away.
+const KEY: &str = "MCowBQYDK2VwAyEArOI5dUHiHAbxsHdv/qJJ7O5+Y1dP9Zx8FbrV+psNFLI=";
+const SUMS: &str = "353d099b53161209b9d4bf11e16db03dbed8b0940a40fb31bfc6f9189d6b2d3f  karya-browser-v2.0.0-macos-arm64.tar\n353d099b53161209b9d4bf11e16db03dbed8b0940a40fb31bfc6f9189d6b2d3f  karya-browser-v2.0.0-windows-x64.tar\n";
+const SIGNATURE: &str = "TsgXzGJXullo9oWh+qPpF7ium+1jKxI3HJ2UOm4/3YNO8AMc0XFXqo5MQCCDJvYVawdbNRcPgIoKAYDECmAhDA==";
+const RELEASES: &str = "https://github.com/kslabs-apps/karya-code/releases/download/";
+
+/// What GitHub has; everything else is "404", as curl says it.
+#[derive(Default)]
+struct Shelf {
+    pages: Mutex<HashMap<String, Vec<u8>>>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Shelf {
+    fn put(&self, page: &str, body: impl Into<Vec<u8>>) {
+        self.pages.lock().unwrap().insert(page.into(), body.into());
+    }
+
+    fn release(tag: &str) -> Shelf {
+        let shelf = Shelf::default();
+        shelf.put(&format!("{RELEASES}{tag}/SHA256SUMS"), SUMS);
+        shelf.put(&format!("{RELEASES}{tag}/SHA256SUMS.sig"), SIGNATURE);
+        for system in ["macos-arm64", "windows-x64"] {
+            shelf.put(&format!("{RELEASES}{tag}/karya-browser-v2.0.0-{system}.tar"), browser("2.0.0"));
+        }
+        shelf
+    }
+}
+
+impl Net for Shelf {
+    fn page(&self, url: &str, _: &[(&str, String)], most: usize) -> io::Result<Page> {
+        self.asked.lock().unwrap().push(url.into());
+        let body = self.pages.lock().unwrap().get(url).cloned().ok_or_else(|| io::Error::other("(22) The requested URL returned error: 404"))?;
+        assert!(body.len() <= most);
+        Ok(Page { body, ..Page::default() })
+    }
+
+    /// Goes on where a file ends, as curl does.
+    fn download(&self, url: &str, to: &Path, most: u64, _: &Progress) -> io::Result<()> {
+        let body = self.get(url, &[], most as usize)?;
+        let there = std::fs::read(to).unwrap_or_default();
+        std::fs::write(to, [&there[..], &body[there.len()..]].concat())
+    }
+}
+
+fn about_json(kind: Kind, version: &str) -> String {
+    format!("{{\"name\":\"{}\",\"version\":\"{version}\"}}\n", kind.folder())
+}
+
+/// The same bytes on every system, as their checksum is signed.
+fn browser(version: &str) -> Vec<u8> {
+    let about = about_json(Kind::Browser, version);
+    archive(&[("about.json", b'0', 0o644, about.as_bytes()), ("browser-extension/", b'5', 0o755, b""), ("browser-extension/manifest.json", b'0', 0o644, b"{}"), ("karya-browser", b'0', 0o755, b"runs"), ("karya-browser.exe", b'0', 0o755, b"runs")])
+}
+
+/// Puts the archive of a DEV build into a folder for them.
+pub(crate) fn dev_archive(folder: &Path, kind: Kind, version: &str, program: &[u8]) {
+    let about = about_json(kind, version);
+    let way = kind.program(Path::new("")).to_str().unwrap().replace('\\', "/");
+    let mut entries: Vec<(&str, u8, u32, &[u8])> = way.match_indices('/').map(|(at, _)| (&way[..at], b'5', 0o755, &b""[..])).collect();
+    entries.extend([(&way[..], b'0', 0o755, program), ("about.json", b'0', 0o644, about.as_bytes())]);
+    if kind == Kind::Browser {
+        entries.extend([("browser-extension", b'5', 0o755, &b""[..]), ("browser-extension/manifest.json", b'0', 0o644, b"{}")]);
+    }
+    let bytes = archive(&entries);
+    let name = format!("karya-{}-dev-v{version}-{}.tar", kind.word(), if cfg!(windows) { "windows-x64" } else { "macos-arm64" });
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::write(folder.join(&name), &bytes).unwrap();
+    let mut sums = std::fs::read_to_string(folder.join("SHA256SUMS")).unwrap_or_default();
+    sums += &format!("{}  {name}\n", ks_utility::sha256::sha256_hex(&bytes));
+    std::fs::write(folder.join("SHA256SUMS"), sums).unwrap();
+}
+
+pub(crate) fn place(name: &str) -> Place {
+    let base = std::env::temp_dir().join(format!("ks-code-ext-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (data, chrome) = (base.join("data"), base.join("Chrome"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&chrome).unwrap();
+    // A program of the tests "runs" when it says so.
+    let look = |kind: Kind, folder: &Path| if std::fs::read(kind.program(folder)).unwrap() == b"runs" { Ok(()) } else { Err(Trouble::DoesNotRun) };
+    Place { data, chrome: Chrome::Folder(chrome), look }
+}
+
+fn away(place: &Place) {
+    std::fs::remove_dir_all(place.data.parent().unwrap()).unwrap();
+}
+
+fn from(net: Shelf) -> Origin {
+    Origin { net: Arc::new(net), version: "2.0.0", public_keys: vec![KEY.into()], folder: None }
+}
+
+fn dev(place: &Place) -> Origin {
+    Origin { folder: Some(place.data.join("archives")), version: "0.0.0", ..from(Shelf::default()) }
+}
+
+/// Everything that lies in the app's folder, by its name.
+fn all(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder).map(|d| d.flatten().map(|e| e.file_name().into_string().unwrap()).collect()).unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn it_comes_from_the_release_of_this_app_and_only_signed() {
+    let place = place("release");
+    let sum = ks_utility::sha256::sha256_hex(&browser("2.0.0"));
+    assert!(SUMS.starts_with(&sum), "the archive of this test is {sum}");
+    let install = |origin: &Origin| place.install(Kind::Browser, origin, &Progress::default());
+    let nothing = || assert!(all(&place.data.join("extensions")).is_empty() && !place.data.join(mcp::FILE).exists() && place.state(Kind::Browser).version.is_none());
+    let address = |tag: &str, file: &str| format!("{RELEASES}{tag}/{file}");
+
+    // No release of this version, or one without this extension.
+    assert_eq!(install(&from(Shelf::default())), Err(Trouble::NotThere));
+    assert_eq!(place.install(Kind::Computer, &from(Shelf::release("v2.0.0")), &Progress::default()), Err(Trouble::NotThere));
+    nothing();
+    // A build from source asks nobody.
+    let source = Origin { version: "0.0.0", ..from(Shelf::release("v0.0.0")) };
+    assert_eq!(install(&source), Err(Trouble::NotThere));
+    // The list is changed, the suite did not sign it, the archive is another, or there is no network.
+    let net = Shelf::release("v2.0.0");
+    net.put(&address("v2.0.0", "SHA256SUMS"), SUMS.replace("  karya", "  Karya"));
+    assert_eq!(install(&from(net)), Err(Trouble::Fetch(Update::NotVerified)));
+    assert_eq!(install(&Origin { public_keys: updates::trust().public_keys, ..from(Shelf::release("v2.0.0")) }), Err(Trouble::Fetch(Update::NotVerified)));
+    let net = Shelf::release("v2.0.0");
+    for system in ["macos-arm64", "windows-x64"] {
+        net.put(&address("v2.0.0", &format!("karya-browser-v2.0.0-{system}.tar")), browser("2.0.1"));
+    }
+    assert_eq!(install(&from(net)), Err(Trouble::Fetch(Update::Damaged)));
+    nothing();
+
+    let origin = from(Shelf::release("v2.0.0"));
+    install(&origin).unwrap();
+    assert_eq!(place.state(Kind::Browser).version.as_deref(), Some("2.0.0"));
+    assert_eq!(all(&place.data.join("extensions")), ["karya-browser"], "nothing is left of the way there");
+    place.uninstall(Kind::Browser).unwrap();
+    // A release for one system alone.
+    install(&from(Shelf::release(if cfg!(windows) { "windows-v2.0.0" } else { "mac-v2.0.0" }))).unwrap();
+    away(&place);
+}
+
+#[test]
+fn installing_turning_on_and_off_and_uninstalling_leaves_the_persons_file_as_it_was() {
+    let place = place("whole");
+    let origin = dev(&place);
+    let file = place.data.join(mcp::FILE);
+    let own = "# mine\n[[server]]\nname = \"tickets\"\ncommand = \"tickets\"\n";
+    std::fs::write(&file, own).unwrap();
+    for kind in Kind::ALL {
+        dev_archive(origin.folder.as_ref().unwrap(), kind, "1.0.0", b"runs");
+        place.install(kind, &origin, &Progress::default()).unwrap();
+        assert!(place.state(kind).bytes > 0 && !place.state(kind).is_on(), "off until the person turns it on");
+    }
+    let hosts = place.host_file();
+    let host: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&hosts).unwrap()).unwrap();
+    assert_eq!((host["path"].as_str(), host["name"].as_str()), (place.program(Kind::Browser).to_str(), Some(HOST_NAME)));
+    assert!(mcp::enabled(&place.data).is_empty());
+    let servers = mcp::load(&place.data).unwrap();
+    assert_eq!(servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["tickets", "browser", "computer"]);
+    assert!(!place.is_ours(&servers[0]) && place.is_ours(&servers[1]) && servers[1].args == ["--mcp"] && servers[2].program().is_some());
+
+    let seen = |kind| place.state(kind).server.unwrap();
+    // karya-computer: first an app, and nothing changes while it is on.
+    assert_eq!(place.switch(Kind::Computer, &seen(Kind::Computer)), Err(Trouble::NoApp));
+    place.choose(&seen(Kind::Computer), &with_app(&seen(Kind::Computer).args, "com.example.notes")).unwrap();
+    place.choose(&seen(Kind::Computer), &with_actions(&seen(Kind::Computer).args, true)).unwrap();
+    place.switch(Kind::Computer, &seen(Kind::Computer)).unwrap();
+    assert!(place.state(Kind::Computer).is_on());
+    assert_eq!(place.choose(&seen(Kind::Computer), &[]), Err(Trouble::Changed));
+    assert_eq!(seen(Kind::Computer).args, ["--log", place.log().to_str().unwrap(), "--target-app", "com.example.notes", ACTIONS]);
+    // The browser: Chrome is told again when its file is gone or changed.
+    std::fs::write(&hosts, "{}").unwrap();
+    let old = seen(Kind::Browser);
+    place.switch(Kind::Browser, &old).unwrap();
+    assert!(std::fs::read_to_string(&hosts).unwrap().contains("karya-browser") && place.state(Kind::Browser).is_on());
+    assert_eq!(place.switch(Kind::Browser, &old), Err(Trouble::Changed), "the page showed something old");
+
+    // Another version: the switch and the apps stay.
+    dev_archive(origin.folder.as_ref().unwrap(), Kind::Computer, "1.1.0", b"runs");
+    let before = seen(Kind::Computer);
+    place.install(Kind::Computer, &origin, &Progress::default()).unwrap();
+    assert_eq!((place.state(Kind::Computer).version.as_deref(), seen(Kind::Computer)), (Some("1.1.0"), before));
+    // One that does not run: the one that was there stays.
+    dev_archive(origin.folder.as_ref().unwrap(), Kind::Computer, "1.2.0", b"broken");
+    assert_eq!(place.install(Kind::Computer, &origin, &Progress::default()), Err(Trouble::DoesNotRun));
+    assert_eq!(place.state(Kind::Computer).version.as_deref(), Some("1.1.0"));
+    assert_eq!(all(&place.data.join("extensions")), ["karya-browser", "karya-computer", "karya-voice"]);
+
+    for made in [place.log(), place.log().with_extension("old")] {
+        std::fs::write(made, "x").unwrap();
+    }
+    std::fs::create_dir_all(place.data.join("browser")).unwrap();
+    std::fs::create_dir_all(place.models()).unwrap();
+    for kind in Kind::ALL {
+        place.uninstall(kind).unwrap();
+        place.uninstall(kind).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), own);
+    assert_eq!(all(&place.data), ["archives", "extensions", "mcp.toml"]);
+    assert!(all(&place.data.join("extensions")).is_empty() && !hosts.exists());
+    away(&place);
+}
+
+#[test]
+fn a_file_that_is_not_clear_stops_it_before_anything_is_fetched_or_removed() {
+    let place = place("unclear");
+    let origin = dev(&place);
+    let file = place.data.join(mcp::FILE);
+    dev_archive(origin.folder.as_ref().unwrap(), Kind::Browser, "1.0.0", b"runs");
+    let install = || place.install(Kind::Browser, &origin, &Progress::default());
+    std::fs::write(&file, "[[server]]\nname = 1\n").unwrap();
+    assert!(matches!(install(), Err(Trouble::File(Wrong::Line(2)))));
+    let theirs = "[[server]]\nname = \"browser\"\ncommand = \"my-browser\"\n";
+    std::fs::write(&file, theirs).unwrap();
+    assert_eq!((install(), place.state(Kind::Browser).trouble), (Err(Trouble::Taken), Some(Trouble::Taken)));
+    place.uninstall(Kind::Browser).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs, "what is the person's stays");
+    // The entry cannot be written: all is as before.
+    std::fs::write(&file, "server = []\n").unwrap();
+    assert_eq!(install(), Err(Trouble::Changed));
+    assert!(place.state(Kind::Browser).version.is_none() && all(&place.data.join("extensions")).is_empty());
+    // Written by the person in a way in which it is not clear what belongs to it.
+    std::fs::remove_file(&file).unwrap();
+    install().unwrap();
+    let command = toml::Value::String(place.program(Kind::Browser).to_str().unwrap().into());
+    std::fs::write(&file, format!("server = [{{ name = \"browser\", command = {command} }}]\n")).unwrap();
+    assert_eq!(place.uninstall(Kind::Browser), Err(Trouble::Changed));
+    assert!(place.state(Kind::Browser).version.is_some());
+    std::fs::write(&file, "x").unwrap();
+    assert!(matches!(place.uninstall(Kind::Browser), Err(Trouble::File(_))) && place.state(Kind::Browser).version.is_some());
+    away(&place);
+}
+
+#[test]
+fn an_update_that_was_cut_off_leaves_the_old_one() {
+    let place = place("cut");
+    let origin = dev(&place);
+    dev_archive(origin.folder.as_ref().unwrap(), Kind::Voice, "1.0.0", b"runs");
+    place.install(Kind::Voice, &origin, &Progress::default()).unwrap();
+    std::fs::rename(place.of(Kind::Voice), place.beside(Kind::Voice, "old")).unwrap();
+    std::fs::create_dir(place.beside(Kind::Voice, "new")).unwrap();
+    assert_eq!(place.state(Kind::Voice).version.as_deref(), Some("1.0.0"));
+    place.install(Kind::Voice, &origin, &Progress::default()).unwrap();
+    assert_eq!(all(&place.data.join("extensions")), ["karya-voice"]);
+    away(&place);
+}
+
+/// A folder of ours that leads elsewhere is not followed, neither to write nor to delete.
+#[cfg(unix)]
+#[test]
+fn no_link_is_followed() {
+    let place = place("links");
+    let origin = dev(&place);
+    let other = place.data.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("keep"), "x").unwrap();
+    dev_archive(origin.folder.as_ref().unwrap(), Kind::Browser, "1.0.0", b"runs");
+    let link = |at: PathBuf| std::os::unix::fs::symlink(&other, at).unwrap();
+    let install = || place.install(Kind::Browser, &origin, &Progress::default());
+    link(place.data.join("extensions"));
+    assert!(matches!(install(), Err(Trouble::Link(_))) && matches!(place.uninstall(Kind::Browser), Err(Trouble::Link(_))));
+    std::fs::remove_file(place.data.join("extensions")).unwrap();
+    std::fs::create_dir(place.data.join("extensions")).unwrap();
+    for at in [place.of(Kind::Browser), place.beside(Kind::Browser, "new"), place.beside(Kind::Browser, "tar")] {
+        link(at.clone());
+        assert!(matches!(install(), Err(Trouble::Link(_))), "{at:?}");
+        assert!(matches!(place.uninstall(Kind::Browser), Err(Trouble::Link(_))), "{at:?}");
+        std::fs::remove_file(at).unwrap();
+    }
+    link(place.data.join("browser"));
+    assert!(matches!(place.uninstall(Kind::Browser), Err(Trouble::Link(_))));
+    assert_eq!(std::fs::read_to_string(other.join("keep")).unwrap(), "x");
+    away(&place);
+}
+
+/// Made-up bytes are no model: what came is thrown away, and nothing of a model that is there goes before.
+#[test]
+fn a_model_that_is_not_the_one_is_thrown_away() {
+    let place = place("model");
+    let net = Shelf::default();
+    net.put(DETECTOR.url, "no model");
+    let fetch = || place.fetch_model(&net, Model::Small, &Progress::default());
+    assert_eq!((fetch(), all(&place.models())), (Err(Trouble::Fetch(Update::Damaged)), Vec::new()));
+    let there = |m: &ks_code_voice::model::File| std::fs::File::create(place.models().join(m.name)).unwrap().set_len(m.bytes).unwrap();
+    there(&DETECTOR);
+    there(&Model::Turbo.file());
+    assert!(matches!(fetch(), Err(Trouble::Fetch(Update::Download(_)))));
+    assert_eq!(place.state(Kind::Voice).models, [Model::Turbo]);
+    // As if it had come whole.
+    there(&Model::Small.file());
+    fetch().unwrap();
+    assert_eq!(place.state(Kind::Voice).models, [Model::Small], "another one makes room");
+    away(&place);
+}
+
+#[test]
+fn the_arguments_of_karya_computer() {
+    let args: Vec<String> = ["--log", "x", "--target-app", "a", "--target-app", "B"].map(String::from).into();
+    assert_eq!(granted(&args), ["a", "B"]);
+    assert_eq!(with_app(&args, "b"), ["--log", "x", "--target-app", "a", "--target-app", "b"], "once");
+    assert_eq!(without_app(&args, "a"), ["--log", "x", "--target-app", "B"]);
+    let on = with_actions(&args, true);
+    assert_eq!((with_actions(&on, true), with_actions(&on, false)), (on.clone(), args));
+}
+
+/// The archives that `scripts/pack-extensions.mjs dev` made, with their real programs, in a folder of their own:
+/// `KS_CODE_ARCHIVES=<folder> cargo test --features ks-selftest --lib -- --ignored the_real_archives`.
+#[cfg(feature = "dev")]
+#[test]
+#[ignore = "needs packed archives"]
+fn the_real_archives_are_installed_started_and_removed() {
+    let place = Place { look: look_at_new, ..place("real") };
+    let origin = Origin { folder: Some(std::env::var_os("KS_CODE_ARCHIVES").unwrap().into()), ..dev(&place) };
+    for kind in Kind::ALL {
+        let begun = Instant::now();
+        place.install(kind, &origin, &Progress::default()).unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
+        eprintln!("{}: {} bytes, {} ms", kind.folder(), place.state(kind).bytes, begun.elapsed().as_millis());
+    }
+    if cfg!(target_os = "macos") {
+        let look = |path: &str| place.app_at(Path::new(path));
+        assert_eq!(look("/System/Applications/TextEdit.app").unwrap(), "com.apple.TextEdit");
+        assert_eq!((look("/System/Library/CoreServices/Finder.app"), look("/System")), (Err(Trouble::Never), Err(Trouble::NotAnApp)));
+        // One byte of a program is another: its signature does not hold.
+        let program = place.program(Kind::Browser);
+        let mut bytes = std::fs::read(&program).unwrap();
+        let at = bytes.len() / 2;
+        bytes[at] ^= 1;
+        std::fs::write(&program, bytes).unwrap();
+        assert_eq!(look_at_new(Kind::Browser, &place.of(Kind::Browser)), Err(Trouble::Fetch(Update::NotVerified)));
+    }
+    for kind in Kind::ALL {
+        place.uninstall(kind).unwrap();
+    }
+    assert!(all(&place.data.join("extensions")).is_empty() && mcp::load(&place.data).unwrap().is_empty());
+    away(&place);
+}

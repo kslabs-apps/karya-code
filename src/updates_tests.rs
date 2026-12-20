@@ -43,8 +43,8 @@ impl Net for Answers {
         Ok(Page { body, etag, unchanged: false })
     }
 
-    fn download(&self, url: &str, to: &Path, progress: &Progress) -> io::Result<()> {
-        let body = self.get(url, &[], usize::MAX)?;
+    fn download(&self, url: &str, to: &Path, most: u64, progress: &Progress) -> io::Result<()> {
+        let body = self.get(url, &[], most as usize)?;
         progress.percent.store(100, Ordering::Relaxed);
         std::fs::write(to, body)
     }
@@ -209,7 +209,7 @@ fn the_real_network_answers() {
     assert!(again.unchanged && again.body.is_empty());
     // A small page of ours stands for the installer.
     let (file, progress) = (dir.join("page.html"), Progress::default());
-    Curl.download("https://kslabs-apps.github.io/", &file, &progress).unwrap();
+    Curl.download("https://kslabs-apps.github.io/", &file, 1 << 20, &progress).unwrap();
     assert!(std::fs::read_to_string(&file).unwrap().contains("KS Labs"));
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the headers are gone");
     assert!(Curl.get(&format!("{base}SHA256SUMS"), &[], 10).is_err());

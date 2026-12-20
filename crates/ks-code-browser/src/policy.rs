@@ -297,7 +297,10 @@ mod tests {
     fn the_cases_that_the_extension_is_tested_with_too() {
         let cases: Cases = serde_json::from_str(include_str!("../../../extensions/chrome/test/cases.json")).unwrap();
         let rules = Rules::ours();
-        assert_eq!(cases.extension_id, crate::EXTENSION_ID);
+        // The DEV variant has an ID of its own, which the test of `scripts/pack-extensions.mjs` compares.
+        if cfg!(not(feature = "dev")) {
+            assert_eq!(cases.extension_id, crate::EXTENSION_ID);
+        }
         for (url, site) in &cases.sites {
             assert_eq!(Site::of(url).as_ref().map(Site::as_str), site.as_deref(), "{url}");
         }

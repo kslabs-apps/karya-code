@@ -10,6 +10,7 @@ macro_rules! main_key {
 
 pub mod app;
 pub mod cli;
+pub mod extensions;
 pub mod field;
 pub use ks_code_cli::handoff;
 mod keys;
@@ -19,4 +20,5 @@ pub mod settings;
 pub mod shell;
 pub mod strings;
 pub mod theme;
+mod unpack;
 pub mod updates;

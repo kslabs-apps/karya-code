@@ -39,3 +39,22 @@ fn arguments_that_are_wrong_start_nothing_and_are_not_repeated() {
         assert!(out.status.code() == Some(2) && out.stdout.is_empty() && !said.contains("hunter2"), "{args:?}: {said}");
     }
 }
+
+/// For the page in Settings. Nothing is started for it.
+#[test]
+fn an_app_is_looked_at_before_it_can_be_granted() {
+    let look = |path: &str| serde_json::from_slice::<serde_json::Value>(&ask(&["--look-at", path], "").stdout).unwrap();
+    assert!(look("/no/such/thing")["app"].is_null());
+    #[cfg(target_os = "macos")]
+    {
+        let (text, finder) = (look("/System/Applications/TextEdit.app"), look("/System/Library/CoreServices/Finder.app"));
+        assert!(text["app"] == "com.apple.TextEdit" && text["never"].is_null(), "{text}");
+        assert!(finder["app"] == "com.apple.finder" && finder["never"].is_string(), "{finder}");
+    }
+    #[cfg(windows)]
+    {
+        let here = std::env::current_exe().unwrap();
+        assert_eq!(look(here.to_str().unwrap())["app"], here.to_str().unwrap());
+        assert!(look(r"C:\Windows\explorer.exe")["never"].is_string() && look(r"C:\Windows\win.ini")["app"].is_null());
+    }
+}

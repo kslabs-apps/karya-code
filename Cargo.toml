@@ -27,7 +27,7 @@ name = "ks_code"
 [features]
 default = []
 # The DEV variant: its own name and data folder, and the test provider. Never in a release.
-dev = ["ks-code-core/fake-provider", "ks-code-core/codex", "ks-code-cli/dev"]
+dev = ["ks-code-core/fake-provider", "ks-code-core/codex", "ks-code-cli/dev", "ks-code-browser/dev"]
 # The built-in self-test (specs/self-test.md). Only in a DEV build.
 ks-selftest = ["dev", "ks-utility/ks-selftest"]
 
@@ -39,6 +39,9 @@ ks-code-core = { path = "crates/ks-code-core", features = ["gemini"] }
 ks-code-cli = { path = "crates/ks-code-cli" }
 # Only what is said between the app and the log helper, which is a program of its own.
 ks-code-logs = { path = "crates/ks-code-logs" }
+# Only what the browser helper and the dictation are called and where their parts belong. They are programs of their own.
+ks-code-browser = { path = "crates/ks-code-browser" }
+ks-code-voice = { path = "crates/ks-code-voice" }
 # First-party shared helpers (KS-Suite), pinned to a tag: atomic file writing and the theme choice.
 ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.33.1", features = ["signed-update"] }
 serde = { version = "1", features = ["derive"] }

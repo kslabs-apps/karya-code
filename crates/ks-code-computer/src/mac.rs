@@ -250,7 +250,7 @@ fn app_of(pid: i32, program: &Path) -> Option<App> {
 }
 
 /// The bundle id, and whether the app says that it opens web addresses, as every browser does.
-fn about(folder: &Path) -> Option<(String, bool)> {
+pub fn about(folder: &Path) -> Option<(String, bool)> {
     let path = folder.as_os_str().as_bytes();
     // SAFETY: the bytes are copied, and are as many as said.
     let url = Held::made(unsafe { CFURLCreateFromFileSystemRepresentation(null(), path.as_ptr(), path.len() as isize, 1) })?;

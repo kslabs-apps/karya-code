@@ -2,14 +2,16 @@
 //
 //   node scripts/licences.mjs check                    shipped, build-only and test-only crates, each
 //                                                      group on its own; one that is not allowed fails
-//   node scripts/licences.mjs notices macos|windows    the texts that go with the app on that system
+//   node scripts/licences.mjs notices macos|windows [package]...
+//                                                      the texts that go with the app on that system, or
+//                                                      with these packages of the workspace
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const TARGETS = { macos: "aarch64-apple-darwin", windows: "x86_64-pc-windows-msvc" };
+export const TARGETS = { macos: "aarch64-apple-darwin", windows: "x86_64-pc-windows-msvc" };
 const ALLOWED = new Set(["0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Unlicense", "Zlib"]);
 /** MPL-2.0 asks only that its own files stay open; both crates are used unchanged. */
 const ALLOWED_FOR = { "option-ext": "MPL-2.0", cbindgen: "MPL-2.0" };
@@ -32,13 +34,13 @@ export function allowed(expression, extra = null) {
 
 const cargo = (...args) => execFileSync("cargo", args, { cwd: root, encoding: "utf8", maxBuffer: 256 << 20 });
 
-function crates(edges, target, ...features) {
-  const lines = cargo("tree", "--locked", "--workspace", "--edges", edges, "--target", target, "--prefix", "none", "--format", "{p}", ...features).split("\n");
+function crates(edges, target, features = [], of = ["--workspace"]) {
+  const lines = cargo("tree", "--locked", ...of, "--edges", edges, "--target", target, "--prefix", "none", "--format", "{p}", ...features).split("\n");
   return new Set(lines.map((l) => /^(\S+) v(\S+)/.exec(l)).filter(Boolean).map((m) => `${m[1]} ${m[2]}`));
 }
 
 const packages = () => new Map(JSON.parse(cargo("metadata", "--locked", "--format-version", "1")).packages.map((p) => [`${p.name} ${p.version}`, p]));
-const both = (edges, ...features) => new Set(Object.values(TARGETS).flatMap((t) => [...crates(edges, t, ...features)]));
+const both = (edges, ...features) => new Set(Object.values(TARGETS).flatMap((t) => [...crates(edges, t, features)]));
 const without = (set, ...others) => [...set].filter((k) => !others.some((o) => o.has(k)));
 
 function check() {
@@ -62,11 +64,11 @@ function check() {
 }
 
 /** The texts to give along with the app: each crate, its licence and its own licence files. */
-function notices(target) {
+export function notices(target, names = []) {
   const known = packages();
   const texts = new Map();
   const list = [];
-  for (const key of [...crates("normal", target)].sort()) {
+  for (const key of [...crates("normal", target, [], names.length ? names.flatMap((n) => ["--package", n]) : undefined)].sort()) {
     const p = known.get(key);
     const folder = dirname(p.manifest_path);
     list.push(`${key}\n    Licence: ${p.license}\n    Source: ${p.repository ?? `https://crates.io/crates/${p.name}`}`);
@@ -77,8 +79,7 @@ function notices(target) {
     }
   }
   const parts = [...texts].map(([text, of]) => `${"=".repeat(80)}\n${of.join(", ")}\n\n${text}\n`);
-  return `Karya Code is made with the open source software listed here. SQLite, also in it, is in the public
-domain. Crates without a licence text of their own state their licence in the list; the texts of
+  return `${names.length ? "This extension of Karya Code" : "Karya Code"} is made with the open source software listed here. ${names.length ? "" : "SQLite, also in it, is in the public\ndomain. "}Crates without a licence text of their own state their licence in the list; the texts of
 these licences are below, with other crates.
 
 ${list.join("\n")}
@@ -87,11 +88,11 @@ ${parts.join("\n")}`;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
-  const [what, system] = process.argv.slice(2);
+  const [what, system, ...names] = process.argv.slice(2);
   if (what === "check") process.exitCode = check();
-  else if (what === "notices" && TARGETS[system]) process.stdout.write(notices(TARGETS[system]));
+  else if (what === "notices" && TARGETS[system]) process.stdout.write(notices(TARGETS[system], names));
   else {
-    console.error("usage: node scripts/licences.mjs check | notices macos|windows");
+    console.error("usage: node scripts/licences.mjs check | notices macos|windows [package]...");
     process.exitCode = 2;
   }
 }

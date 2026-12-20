@@ -93,6 +93,11 @@ impl Policy {
     }
 }
 
+/// Why this app is never operated, whatever the person grants.
+pub fn refused(id: &str, browser: bool) -> Option<&'static str> {
+    never(&id.trim().to_lowercase()).or(browser.then_some(BROWSER))
+}
+
 fn never(id: &str) -> Option<&'static str> {
     let file = id.rsplit(['/', '\\']).next().unwrap_or(id);
     let file = file.strip_suffix(".exe").unwrap_or(file);

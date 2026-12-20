@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::APP_ID;
 use crate::message::Call;
 
 #[cfg(unix)]
@@ -21,8 +22,6 @@ mod system;
 
 pub use system::{Listener, Stream};
 
-/// The app's own folder, as `settings.rs` of the app names it.
-const APP_ID: &str = "com.ks.code";
 const FILE: &str = "host.json";
 /// The longest call: a text of 20,000 bytes may take six times that as JSON.
 const LONGEST_CALL: usize = 256 << 10;
