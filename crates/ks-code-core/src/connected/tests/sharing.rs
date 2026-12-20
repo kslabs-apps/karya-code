@@ -251,6 +251,37 @@ fn a_version_a_hash_and_a_note_of_another_thread_are_checked() {
     assert!((0..MOST_ANSWERS + 1).any(|_| matches!(w.b.got(ask.clone()), Err(Trouble::Peer(_)))), "and so have questions");
 }
 
+/// The events fit to the mark before them, but that mark is not the one of the copy.
+#[test]
+fn events_after_another_history_are_not_added() {
+    let name = |n: &str| format!(r#"{{"event":"thread-renamed","thread":"t","title":"{n}"}}"#);
+    let t = ThreadId("t".into());
+    let mark = |payloads: &[&str]| payloads.iter().fold(Mark::START, |m, p| share::step(m, &event(p)));
+    for after in [mark(&[START, &name("other")]), Mark { count: 1, ..mark(&[START, &name("other")]) }] {
+        let (mut w, ..) = two("other-history");
+        w.connect();
+        w.b.got(offer(&[("t", None)])).unwrap();
+        w.b.poll(ROOM).unwrap();
+        w.b.got(events("t", Mark::START, &[START, &name("mine")])).unwrap();
+        assert_eq!(w.b.copied(&t).len(), 2);
+        w.b.got(events("t", after, &[&name("next"), &name("last")])).unwrap();
+        assert!(w.b.copied(&t).is_empty(), "the copy is made anew");
+        assert!(matches!(w.b.poll(ROOM).unwrap()[..], [Message::Want { known: Mark::START, .. }]));
+    }
+    // One that overlaps and is the same adds only what is new.
+    let (mut w, ..) = two("overlap");
+    w.connect();
+    w.b.got(offer(&[("t", None)])).unwrap();
+    w.b.got(events("t", Mark::START, &[START, &name("a")])).unwrap();
+    w.b.got(events("t", mark(&[START]), &[&name("a"), &name("b")])).unwrap();
+    w.b.got(events("t", mark(&[START]), &[&name("a")])).unwrap();
+    assert_eq!(w.b.copied(&t).len(), 3);
+    // One that begins too far on is asked for again.
+    w.b.poll(ROOM).unwrap();
+    w.b.got(events("t", Mark { count: 9, hash: Bytes32([1; 32]) }, &[&name("z")])).unwrap();
+    assert!(matches!(w.b.poll(ROOM).unwrap()[..], [Message::Want { known: Mark { count: 3, .. }, .. }]));
+}
+
 #[test]
 fn another_history_replaces_the_copy() {
     let (mut w, on_a, _) = two("history");
@@ -421,6 +452,11 @@ fn a_running_answer_is_seen_and_can_be_stopped() {
         w.b.got(m).unwrap();
         assert_eq!(w.b.con().live_of(A, &t), Some(after));
     }
+    // However many threads there are, what is in memory has one limit.
+    let other = w.a.own().start_thread(&on_a, None).unwrap();
+    w.run();
+    w.b.got(Message::Live { thread: id(other.as_str()), turn: id("r"), from: 0, text: "x".repeat(LARGEST_MESSAGE - 1) }).unwrap();
+    assert_eq!(w.b.con().live_of(A, &other), None);
     w.b.con().stop(A, &t).unwrap();
     w.run();
     assert!(w.a.noticed(&Notice::StopAsked(t.clone())));

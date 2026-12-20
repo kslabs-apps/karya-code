@@ -61,9 +61,16 @@ impl Side {
 
     fn start(&mut self) {
         self.on = None; // the old one first lets go of the files
-        let own = Ledger::open(&self.folder, &self.key).unwrap();
+        let mut own = Ledger::open(&self.folder, &self.key).unwrap();
+        // Other tests of this process start programs. Such a one holds every open lock for a moment, until it has
+        // begun, so that one which was let go of just now still looks taken.
+        own.take_over().unwrap();
         let mut connected = Connected::new(&self.folder, self.me);
-        connected.add(&own, self.peer, self.shared.clone()).unwrap();
+        let patience = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while let Err(e) = connected.add(&own, self.peer, self.shared.clone()) {
+            assert!(matches!(e, Trouble::Ledger(LedgerError::InUse)) && std::time::Instant::now() < patience, "{e:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         self.on = Some((own, connected));
     }
 

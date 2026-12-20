@@ -59,6 +59,34 @@ fn a_thread_goes_there_and_back() {
 }
 
 #[test]
+fn a_spec_of_a_thread_that_was_given_away_touches_no_file() {
+    let (mut w, _, on_b) = ready("spec");
+    let folder = w.a.folder.join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let l = w.a.own();
+    let project = l.add_project("files", folder.to_str()).unwrap();
+    let t = l.start_thread(&project, None).unwrap();
+    let draft = |l: &mut Ledger, text: &str| {
+        let turn = l.begin_turn(&t, "q", &model(), Mode::Spec).unwrap();
+        l.end_turn(&t, &turn, &model(), text, TurnOutcome::Done, "").unwrap();
+    };
+    draft(l, "# A");
+    let file = folder.join(l.lock_spec(&t).unwrap().unwrap());
+    draft(l, "# A\n\nmore");
+    let change = l.spec_change(&t).unwrap().unwrap();
+    w.a.share(&[&project]);
+    w.run();
+    w.b.continue_here(&t, Some(&on_b)).unwrap();
+    w.run();
+    assert!(w.b.noticed(&Notice::Here(t.clone())));
+    let before = (std::fs::read(&file).unwrap(), std::fs::metadata(&file).unwrap().modified().unwrap());
+    assert!(matches!(w.a.own().update_spec(&t, &change), Err(LedgerError::HeldElsewhere)));
+    assert!(matches!(w.a.own().lock_spec(&t), Err(LedgerError::HeldElsewhere)));
+    assert_eq!((std::fs::read(&file).unwrap(), std::fs::metadata(&file).unwrap().modified().unwrap()), before);
+    assert_eq!(std::fs::read_dir(folder.join("specs")).unwrap().count(), 1);
+}
+
+#[test]
 fn a_running_answer_is_not_given_away() {
     let (mut w, t, on_b) = ready("running");
     let turn = w.a.own().begin_turn(&t, "q", &model(), Mode::Quick).unwrap();
@@ -345,6 +373,78 @@ fn a_branch_brings_the_beginning_of_its_thread() {
     w.a.continue_here(&main, None).unwrap();
     w.run();
     assert!(w.a.log(&main) == w.b.log(&main) && writes(&mut w.a, &deep) && writes(&mut w.a, &main) && !writes(&mut w.b, &main));
+}
+
+/// An answer begins in the first thread after its branch was given and before that arrives.
+#[test]
+fn a_turn_that_is_open_in_the_beginning_is_not_taken_along() {
+    let (mut w, main, on_b) = ready("open-beginning");
+    let at = w.a.own().entries(&main).unwrap()[1].seq;
+    let side = w.a.own().branch(&main, at).unwrap();
+    w.run();
+    let quiet = w.a.log(&main);
+    w.b.continue_here(&side, Some(&on_b)).unwrap();
+    for m in w.b.poll(ROOM).unwrap() {
+        w.a.got(m).unwrap();
+    }
+    let turn = w.a.own().begin_turn(&main, "runs on", &model(), Mode::Quick).unwrap();
+    w.run();
+    assert!(w.b.noticed(&Notice::Here(side.clone())));
+    // The question is written just before its turn, so it may come along. The turn may not.
+    let (here, there) = (w.b.log(&main), w.a.log(&main));
+    assert!(w.b.copied(&main) == there && here.len() == quiet.len() + 1 && there.len() == quiet.len() + 2 && here == there[..here.len()]);
+    w.b.start();
+    assert_eq!(w.b.own().recovered(), 0);
+    assert!(w.b.own().take_over_if_idle().unwrap() && !w.b.own().busy_elsewhere().unwrap());
+    w.a.own().end_turn(&main, &turn, &model(), "done", TurnOutcome::Done, "").unwrap();
+    w.meet();
+    w.b.continue_here(&main, None).unwrap();
+    w.run();
+    assert!(w.b.noticed(&Notice::Here(main.clone())) && w.b.log(&main) == w.a.log(&main));
+}
+
+/// The ledger's own look at what it is told, whoever tells it.
+#[test]
+fn the_ledger_itself_takes_no_smaller_number_and_no_other_threads_events() {
+    let mut l = Ledger::in_memory().unwrap();
+    let p = l.add_project("p", None).unwrap();
+    let (t, u) = (l.start_thread(&p, None).unwrap(), l.start_thread(&p, None).unwrap());
+    let refused = |l: &mut Ledger, entry: LeaseEntry, events: &[(i64, Event)]| {
+        let before = (l.last(), l.leases().unwrap());
+        assert!(matches!(l.pass(&[(t.clone(), entry)], events), Err(LedgerError::Refused(_))), "{entry:?}");
+        assert_eq!((l.last(), l.leases().unwrap()), before, "{entry:?}");
+    };
+    let given = |number| LeaseEntry::Given { number, to: B, end: Mark::START };
+    let name = |thread: &ThreadId| (1, Event::ThreadRenamed { thread: thread.clone(), title: "x".into() });
+    // It was started here and has the number 1, also without an entry.
+    for entry in [LeaseEntry::Here { number: 1 }, given(1), LeaseEntry::There { number: 9, holder: B }] {
+        refused(&mut l, entry, &[]);
+    }
+    refused(&mut l, LeaseEntry::Here { number: 2 }, &[name(&u)]);
+    l.pass(&[(t.clone(), given(2))], &[]).unwrap();
+    for entry in [given(2), given(3), LeaseEntry::Here { number: 1 }, LeaseEntry::Here { number: 2 }, LeaseEntry::There { number: 9, holder: B }] {
+        refused(&mut l, entry, &[]);
+    }
+    l.pass(&[(t.clone(), LeaseEntry::Here { number: 3 })], &[name(&t)]).unwrap();
+    refused(&mut l, LeaseEntry::Here { number: 3 }, &[]);
+    assert!(l.holds(&t).unwrap() && l.holds(&u).unwrap());
+    assert_eq!(l.leases().unwrap().get(&u), None);
+}
+
+/// A grant for a thread that this one got in a newer way since.
+#[test]
+fn an_old_grant_takes_nothing() {
+    let (mut w, t, on_b) = ready("old-grant");
+    w.b.continue_here(&t, Some(&on_b)).unwrap();
+    w.run();
+    let before = w.b.own().last();
+    let (own, con) = w.b.on.as_mut().unwrap();
+    let end = con.links[&A].replica.book.mark(&t);
+    for number in [1, 2] {
+        let lease = |_: &ThreadId| Lease { number: 1, holder: A };
+        assert_eq!(lease::take(own, &mut con.book, &con.links[&A].replica, &t, (number, end), Some(&on_b), lease).unwrap(), Taking::Old);
+    }
+    assert_eq!(own.last(), before);
 }
 
 #[test]

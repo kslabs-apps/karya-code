@@ -634,9 +634,7 @@ impl Ledger {
     /// folder, if there is one: the result says where.
     pub fn lock_spec(&mut self, thread: &ThreadId) -> Result<Option<String>> {
         let text = self.standing(thread)?.draft.ok_or(LedgerError::Refused("no spec to lock"))?;
-        if self.number.is_none() {
-            return Err(LedgerError::NotOwner);
-        }
+        self.may_write(thread)?;
         let written = match self.place_of(thread)? {
             Some((folder, title)) => {
                 Some(spec_file::write(&folder, &text, &title, &self.today()?).map_err(LedgerError::File)?)
@@ -652,6 +650,14 @@ impl Ledger {
             return Err(e);
         }
         Ok(path)
+    }
+
+    /// Before a file is touched; [`Self::append`] looks again.
+    fn may_write(&self, thread: &ThreadId) -> Result<()> {
+        if self.number.is_none() {
+            return Err(LedgerError::NotOwner);
+        }
+        if self.holds(thread)? { Ok(()) } else { Err(LedgerError::HeldElsewhere) }
     }
 
     /// The present day here, as `YYYY-MM-DD`.
@@ -670,9 +676,7 @@ impl Ledger {
     /// The spec that [`Standing::draft`] shows takes the place of the locked one, also in its file. `seen` is what
     /// the person agreed to: when the file is another one by now, nothing is written.
     pub fn update_spec(&mut self, thread: &ThreadId, seen: &SpecChange) -> Result<()> {
-        if self.number.is_none() {
-            return Err(LedgerError::NotOwner);
-        }
+        self.may_write(thread)?;
         let now = self.spec_change(thread)?;
         let Some((folder, _)) = self.place_of(thread)?.filter(|_| now.as_ref() == Some(seen)) else {
             return Err(LedgerError::File(std::io::Error::other(format!("{} has changed since it was shown", seen.file))));

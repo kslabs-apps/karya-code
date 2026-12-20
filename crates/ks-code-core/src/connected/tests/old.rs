@@ -64,7 +64,9 @@ fn passes_on_until_it_is_killed() {
     let places = [&w.a, &w.b].map(|s| s.shared.iter().next().unwrap().clone());
     let thread = w.a.own().threads(&places[0], false).unwrap().pop().unwrap().id;
     w.meet();
-    for n in 0.. {
+    let mut n = 0;
+    loop {
+        n += 1;
         let b_has = w.b.own().thread(&thread).unwrap().is_some() && w.b.own().holds(&thread).unwrap();
         // To the other one. After a start it may be on its way back: then only the one that has it not yet gets it.
         for to_a in [b_has, !b_has] {

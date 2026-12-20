@@ -643,13 +643,18 @@ impl Link {
 
     fn live(&mut self, thread: &ThreadId, turn: TurnId, from: u64, text: &str) -> bool {
         let Ok(from) = usize::try_from(from) else { return false };
+        // All of it together is in memory only, however many threads there are.
+        let others: usize = self.live.iter().filter(|(t, _)| *t != thread).map(|(_, (_, text))| text.len()).sum();
+        if others.saturating_add(from).saturating_add(text.len()) > LARGEST_MESSAGE {
+            return false;
+        }
         if from == 0 {
             self.live.insert(thread.clone(), (turn, text.into()));
             return true;
         }
         match self.live.get_mut(thread) {
             // Anything else is a piece after one that is not here.
-            Some((t, before)) if *t == turn && before.is_char_boundary(from) && from + text.len() <= LARGEST_MESSAGE => {
+            Some((t, before)) if *t == turn && before.is_char_boundary(from) => {
                 before.truncate(from);
                 before.push_str(text);
                 true
