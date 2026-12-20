@@ -56,12 +56,13 @@ impl Guard for Book {
     fn open(&self) -> bool {
         true
     }
+    fn room(&self, _: Bytes32) -> Result<(), PairingTrouble> {
+        self.note("room");
+        Ok(())
+    }
     fn keep(&self, _: Bytes32, _: &str, _: Bytes32) -> Result<(), PairingTrouble> {
         self.note("keep");
         Ok(())
-    }
-    fn forget(&self, _: Bytes32) {
-        self.note("forget");
     }
 }
 
@@ -115,7 +116,7 @@ fn an_honest_pair_gets_through() {
     assert_eq!(one, Ok(b.key));
     let (name, token) = two.unwrap();
     assert_eq!((name.as_str(), token.reveal().len()), ("Mac", 64));
-    assert_eq!(book.read(), ["pin", "spend", "right", "agree", "keep"]);
+    assert_eq!(book.read(), ["pin", "spend", "right", "agree", "room", "keep"]);
 }
 
 #[test]
@@ -194,7 +195,13 @@ fn a_name_that_would_mislead_is_not_shown() {
 }
 
 #[test]
-fn who_does_not_keep_its_token_is_forgotten() {
+fn a_reason_is_a_word_and_nothing_else() {
+    assert!(serde_json::from_str::<Word>(r#"{"say":"no","why":"busy","open":true}"#).is_ok());
+    assert!(serde_json::from_str::<Word>(r#"{"say":"no","why":{"busy":null},"open":true}"#).is_err());
+}
+
+#[test]
+fn who_does_not_keep_its_token_is_not_let_in() {
     let (ended, book) = against(|session, own| {
         let code = until_second(session, own, PIN).mine;
         session.send(&Word::Confirm { code }).unwrap();
@@ -206,7 +213,7 @@ fn who_does_not_keep_its_token_is_forgotten() {
         assert!(matches!(session.receive(), Ok(Word::Token { .. })));
     });
     assert!(ended.is_err());
-    assert_eq!(book.last(), Some(&"forget"));
+    assert_eq!(book.last(), Some(&"room"));
 }
 
 #[test]

@@ -8,7 +8,7 @@
 use std::io;
 use std::time::Duration;
 
-use ks_code_connected_wire::{Bytes32, PROTOCOL, PairingTrouble, Secret, hex, is_computer_name};
+use ks_code_connected_wire::{Bytes32, PROTOCOL, PairingTrouble, Secret, hex, is_computer_name, word};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +31,11 @@ enum Word {
     Token { token: Secret },
     Kept,
     /// The last word of a side that goes no further.
-    No { why: PairingTrouble, open: bool },
+    No {
+        #[serde(deserialize_with = "word")]
+        why: PairingTrouble,
+        open: bool,
+    },
 }
 
 /// Why it ended.
@@ -66,10 +70,10 @@ pub trait Guard: Desk {
     fn pin(&self) -> Result<Secret, PairingTrouble>;
     /// Whether the PIN that is shown still counts.
     fn open(&self) -> bool;
-    /// Lets the computer in from now on.
+    /// Whether the computer may be let in. Nothing of it counts yet.
+    fn room(&self, key: Bytes32) -> Result<(), PairingTrouble>;
+    /// The last word on the pairing: lets the computer in from now on, or not, and what it says holds.
     fn keep(&self, key: Bytes32, name: &str, token_hash: Bytes32) -> Result<(), PairingTrouble>;
-    /// It did not get its token after all: everything as before [`Guard::keep`].
-    fn forget(&self, key: Bytes32);
 }
 
 fn io_trouble(error: &io::Error) -> PairingTrouble {
@@ -177,13 +181,12 @@ fn listening(session: &mut Session, own: &Bytes32, name: &str, desk: &dyn Guard)
     let other = session.other;
     let their_name = both_agree(session, name, &signs(own, &other, &binding), desk)?;
     let token = Secret::new(hex(&*random::<32>()));
-    // First: the other one may come back at once.
-    desk.keep(other, &their_name, token_hash(&token))?;
-    let kept = say(session, &Word::Token { token }).and_then(|()| hear(session, true));
-    if !matches!(kept, Ok(Word::Kept)) {
-        desk.forget(other);
-        return kept.and_then(|_| strange());
-    }
+    let hash = token_hash(&token);
+    desk.room(other)?;
+    say(session, &Word::Token { token })?;
+    // Until then the token is worth nothing. The other side comes back when this connection has ended.
+    let Word::Kept = hear(session, true)? else { return strange() };
+    desk.keep(other, &their_name, hash)?;
     Ok(other)
 }
 

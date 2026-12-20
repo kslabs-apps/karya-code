@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ks_code_connected_wire::{Bytes32, Computer, FromProgram, MOST_COMPUTERS, Message, PROTOCOL, PairingTrouble, Secret, ToProgram, Trouble, Way, is_computer_name};
+use ks_code_connected_wire::{Bytes32, Computer, FromProgram, MOST_COMPUTERS, Message, PROTOCOL, PairingTrouble, Secret, ToProgram, Trouble, Way, is_computer_name, word};
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 
@@ -65,7 +65,10 @@ enum Greeting {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<Secret>,
     },
-    No { why: Trouble },
+    No {
+        #[serde(deserialize_with = "word")]
+        why: Trouble,
+    },
 }
 
 struct Live {
@@ -513,11 +516,16 @@ impl Inner {
         let talk = self.state().next();
         let desk = Counter { inner: self, talk, with: Mutex::new(Some((session.other, socket))), spent: Mutex::default() };
         let ended = pairing::listen(&mut session, &self.own.key, &self.name, &desk);
+        self.paired(ended, desk);
         session.close();
+    }
+
+    /// Tells how it went, unless [`Guard::keep`] has.
+    fn paired(&self, ended: Result<Bytes32, Ended>, desk: Counter<'_>) {
+        let talk = desk.talk;
         let spent = desk.spent.into_inner().unwrap();
         let mut state = self.state();
-        // Gone when the person ended it.
-        let ours = state.coming.take_if(|t| t.number == talk).is_some();
+        state.coming.take_if(|t| t.number == talk);
         // It never got the PIN's turn.
         let Some(number) = spent.number else { return };
         let open = state.open(Some(number));
@@ -527,10 +535,9 @@ impl Inner {
                 state.shown = None;
             }
         }
-        let paired = ended.and_then(|key| state.computers.get(&key).filter(|_| ours).cloned().ok_or(PairingTrouble::NotAgreed.into()));
         drop(state);
-        match paired {
-            Ok(computer) => (self.say)(FromProgram::Paired { computer }),
+        match ended {
+            Ok(_) => {}
             // A wrong one that was not even a try is nothing to show.
             Err(_) if !spent.counted && open => {}
             Err(ended) => self.failed(Ended { open, ..ended }),
@@ -665,8 +672,6 @@ struct Spent {
     /// The PIN that was this connection's for a while.
     number: Option<u64>,
     counted: bool,
-    /// What [`Guard::keep`] wrote, and what was known of the computer before.
-    kept: Option<(Computer, Option<Computer>)>,
 }
 
 /// The listening side's PIN and its tries.
@@ -724,32 +729,35 @@ impl Guard for Counter<'_> {
         self.inner.state().open(self.spent.lock().unwrap().number)
     }
 
+    fn room(&self, key: Bytes32) -> Result<(), PairingTrouble> {
+        self.may_keep(&self.inner.state(), key)
+    }
+
     fn keep(&self, key: Bytes32, name: &str, token_hash: Bytes32) -> Result<(), PairingTrouble> {
-        let mut state = self.inner.state();
-        if state.computers.len() >= MOST_COMPUTERS && !state.computers.contains_key(&key) {
-            return Err(PairingTrouble::TooManyComputers);
+        let computer = Computer { key, name: name.into(), way: Way::Waits { token_hash } };
+        // So that the app hears of no link before this.
+        let _order = self.inner.order.lock().unwrap();
+        {
+            let mut state = self.inner.state();
+            self.may_keep(&state, key)?;
+            state.coming = None;
+            state.computers.insert(key, computer.clone());
         }
+        (self.inner.say)(FromProgram::Paired { computer });
+        Ok(())
+    }
+}
+
+impl Counter<'_> {
+    fn may_keep(&self, state: &State, key: Bytes32) -> Result<(), PairingTrouble> {
         // Revoked, or the window was closed.
         if !is_talk(&state.coming, self.talk) {
             return Err(PairingTrouble::NotAgreed);
         }
-        let computer = Computer { key, name: name.into(), way: Way::Waits { token_hash } };
-        let before = state.computers.insert(key, computer.clone());
-        self.spent.lock().unwrap().kept = Some((computer, before));
-        Ok(())
-    }
-
-    fn forget(&self, key: Bytes32) {
-        let mut state = self.inner.state();
-        let Some((kept, before)) = self.spent.lock().unwrap().kept.take() else { return };
-        // Not when it was revoked since.
-        if state.computers.get(&key) != Some(&kept) {
-            return;
+        if state.computers.len() >= MOST_COMPUTERS && !state.computers.contains_key(&key) {
+            return Err(PairingTrouble::TooManyComputers);
         }
-        match before {
-            Some(before) => state.computers.insert(key, before),
-            None => state.computers.remove(&key),
-        };
+        Ok(())
     }
 }
 

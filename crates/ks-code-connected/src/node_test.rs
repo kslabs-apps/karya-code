@@ -458,7 +458,7 @@ impl Peer {
     }
 
     /// Pairs with `mac` until it has a new token, which it does not say.
-    fn pair_until_token(&self, mac: &Side) -> Session {
+    fn pair_until_token(&self, mac: &Side) -> (Session, Secret) {
         use crate::jpake::{First, Place};
         use serde_json::{Value, json};
         let pin = mac.pin();
@@ -483,7 +483,7 @@ impl Peer {
         ask(json!({"say": "agree", "yes": true}), "agree");
         let token: Value = session.receive().unwrap();
         assert_eq!(token["say"], "token");
-        session
+        (session, Secret::new(token["token"].as_str().unwrap().into()))
     }
 }
 
@@ -497,7 +497,7 @@ fn revoking_holds_while_the_same_computer_pairs_anew() {
     mac.failed();
     assert_eq!(mac.node.0.state().computers.get(&peer.own.key), Some(&computer));
     // The same, but the person takes it out before that.
-    let session = peer.pair_until_token(&mac);
+    let (session, _) = peer.pair_until_token(&mac);
     mac.node.hear(ToProgram::Revoke { key: peer.own.key }).unwrap();
     assert!(peer.enter(at).is_none());
     drop(session);
@@ -676,4 +676,65 @@ fn what_a_stranger_claims_is_marked() {
     mac.agree(false);
     windows.agree(true);
     assert_eq!((claimed(&mac), claimed(&windows)), (false, false), "it has shown that it knows the PIN");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    Leaves,
+    PersonCloses,
+    PersonRevokes,
+    /// It has said that it has the token, but holds the connection; then the person closes the window.
+    KeptThenPersonCloses,
+}
+
+/// After the app heard that pairing failed, there is no link with that computer and none can be opened, unless
+/// it was paired before; then only as before.
+#[test]
+fn a_pairing_that_failed_lets_nobody_in() {
+    for known in [false, true] {
+        for end in [End::Leaves, End::PersonCloses, End::PersonRevokes, End::KeptThenPersonCloses] {
+            let (mut peer, computer) = Peer::known();
+            let mac = Side::with("Mac", quick(), None, Some("127.0.0.1:0"), if known { vec![computer] } else { vec![] });
+            let (at, key) = (mac.at.unwrap(), peer.own.key);
+            let (mut session, token) = peer.pair_until_token(&mac);
+            let old = std::mem::replace(&mut peer.token, token);
+            // It tries its token before it says that it has it.
+            let early = peer.enter(at);
+            match end {
+                End::Leaves => drop(session),
+                End::PersonCloses => mac.node.hear(ToProgram::ClosePairing).unwrap(),
+                End::PersonRevokes => mac.node.hear(ToProgram::Revoke { key }).unwrap(),
+                End::KeptThenPersonCloses => {
+                    session.send(&serde_json::json!({"say": "kept"})).unwrap();
+                    thread::sleep(Duration::from_millis(200));
+                    mac.node.hear(ToProgram::ClosePairing).unwrap();
+                }
+            }
+            let paired = mac.until(|s| match s {
+                FromProgram::Paired { .. } => Some(true),
+                FromProgram::PairingFailed { .. } => Some(false),
+                _ => None,
+            });
+            assert_eq!(paired, end == End::KeptThenPersonCloses, "{known} {end:?}");
+            assert_eq!(peer.enter(at).is_some(), paired, "{known} {end:?}: with the new token");
+            if !paired {
+                assert!(early.is_none() && mac.node.0.state().live.is_empty(), "{known} {end:?}: a link from before");
+            }
+            peer.token = old;
+            assert_eq!(peer.enter(at).is_some(), known && !paired && end != End::PersonRevokes, "{known} {end:?}: with the old token");
+        }
+    }
+}
+
+#[test]
+fn the_app_hears_of_the_pairing_before_the_first_link() {
+    let (mut peer, _) = Peer::known();
+    let mac = Side::mac();
+    let (mut session, token) = peer.pair_until_token(&mac);
+    peer.token = token;
+    session.send(&serde_json::json!({"say": "kept"})).unwrap();
+    let until = Instant::now() + SOON;
+    let _link = std::iter::repeat_with(|| peer.enter(mac.at.unwrap())).take_while(|_| Instant::now() < until).flatten().next().expect("it gets in");
+    assert!(matches!(mac.next(), FromProgram::Paired { .. }));
+    assert!(matches!(mac.next(), FromProgram::Connected { .. }));
 }

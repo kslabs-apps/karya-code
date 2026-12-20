@@ -51,7 +51,7 @@ An unknown field, kind or number ends the connection. It is never guessed.
 1. On the listening computer the person presses "Connect a computer". It shows its address and a PIN of 6 digits, for 2 minutes, for one computer.
 2. On the other one they type both.
 3. J-PAKE (RFC 8236) over this TLS connection. The two identities in its proofs are role and public key. The confirmation covers the whole exchange and TLS's exported keying material. Someone in between has two TLS sessions, so the confirmation fails.
-4. Both show the other's name and the same 20 hex digits, made from both keys and the TLS session, and the person agrees on both. Only now both keys are pinned and the listener gives a random 256-bit token. It keeps only the token's SHA-256.
+4. Both show the other's name and the same 20 hex digits, made from both keys and the TLS session, and the person agrees on both. Only now the listener gives a random 256-bit token. When the other side has said that it has it, both keys are pinned and the token counts, not before. The listener keeps only its SHA-256.
 
 **Guesses:** one for each run, on both sides. On the side that shows the PIN: after 3 wrong ones it is gone, after 10 in an hour pairing is closed for an hour. The side that types it gives a guess too, to whoever answers at the address: each time the PIN is typed, and at most 10 times an hour for all addresses together. So an attacker who answers in place of the other computer has 3 guesses in a million for a PIN and one more for each time it is typed to them; in an hour at most 20 with both computers, 1 in 50 000.
 
@@ -196,6 +196,8 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 
 **A is acceptable to build and try, not to release unseen.** Before a release: a review by somebody who did not write it, every check of the RFC with a test that fails without it (proofs, identities, own proof sent back, the zero point), and agreement with a second small implementation written from the RFC. The tests and the second implementation are there. A first review was made on 2026-12-20; its fixes still need one ([handover](connected-computers-review.md)). D is the way out if that review does not come.
 
+**Building for Windows:** `curve25519-dalek` has to take its `serial` backend (RUSTSEC-2026-0620). `.cargo/config.toml` says so, but a `RUSTFLAGS` in the environment replaces that file's flags. The program then does not compile and says what is missing: `--cfg curve25519_dalek_backend="serial"`.
+
 ## Parts
 
 | | Files, all its own | Needs |
@@ -222,7 +224,7 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 
 | Shown | How |
 |---|---|
-| Wrong PIN, replay, neutral and malformed elements, reflected messages, three wrong tries, closing the window at any moment | 62 tests of the program's library |
+| Wrong PIN, replay, neutral and malformed elements, reflected messages, three wrong tries, closing the window at any moment | 65 tests of the program's library |
 | Foreign or missing key, key without its private half, missing purpose; limits of size, time and number | the same |
 | The program begins and ends with its input, and refuses nonsense with a reason | 2 tests of the program |
 | Mac and Windows 11 in one real network: wrong PIN, pairing, 300 messages each way at once, 7.5 MB in one message, 50 s without a word, new start of either side, revoking | `tests/two_computers.py`, run before and after the fixes |

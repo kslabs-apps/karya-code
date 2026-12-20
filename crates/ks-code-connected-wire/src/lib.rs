@@ -8,8 +8,10 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::marker::PhantomData;
 
-use serde::de::{Error, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer};
+use serde::de::value::{MapAccessDeserializer, StrDeserializer};
+use serde::de::{Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroize;
 
@@ -278,6 +280,28 @@ enum Word {
     Refused,
 }
 
+/// One of the words that a `T` can be, written as a text. `serde_json` alone also takes `{"word":null}`.
+pub fn word<'de, T: Deserialize<'de>, D: Deserializer<'de>>(from: D) -> Result<T, D::Error> {
+    struct Text<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Text<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a word")
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> Result<T, E> {
+            T::deserialize(StrDeserializer::new(text))
+        }
+    }
+    from.deserialize_str(Text(PhantomData))
+}
+
+/// The word after `say`.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Said(#[serde(deserialize_with = "word")] Word);
+
 /// Reads no more entries than there may be.
 fn at_most<'de, const MOST: usize, T: Deserialize<'de>, D: Deserializer<'de>>(list: D) -> Result<Vec<T>, D::Error> {
     struct List<const MOST: usize, T>(Vec<T>);
@@ -323,7 +347,7 @@ impl<'de> Deserialize<'de> for Message {
                     }};
                 }
                 let Some(First::Say) = map.next_key()? else { return Err(A::Error::missing_field("say")) };
-                Ok(match map.next_value()? {
+                Ok(match map.next_value::<Said>()?.0 {
                     Word::Offer => body!(Offer {
                         #[serde(deserialize_with = "at_most::<MOST_ENTRIES, _, _>")]
                         projects: Vec<Project>,
@@ -346,7 +370,11 @@ impl<'de> Deserialize<'de> for Message {
                     Word::Ask => body!(Ask { thread: Id, number: u64, known: Mark }),
                     Word::Given => body!(Given { thread: Id, lease: Lease, end: Mark }),
                     Word::Taken => body!(Taken { thread: Id, number: u64 }),
-                    Word::Refused => body!(Refused { thread: Id, why: Refusal }),
+                    Word::Refused => body!(Refused {
+                        thread: Id,
+                        #[serde(deserialize_with = "word")]
+                        why: Refusal
+                    }),
                 })
             }
         }

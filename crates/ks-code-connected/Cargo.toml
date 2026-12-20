@@ -21,3 +21,7 @@ ring = "=0.17.14"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
 # Only to hold it at the approved version; rustls uses it.
 rustls-webpki = { version = "=0.103.17", default-features = false }
+
+# Looked at in src/lib.rs.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(curve25519_dalek_backend, values("serial"))'] }
