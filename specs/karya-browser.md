@@ -32,9 +32,9 @@ There is **no listener in the app**. The two ends that run anyway meet directly:
 
 **The one-time key.** A caller connects for **one call**: one line with the key and the call, one line back. The host compares the 32 random bytes in steady time, writes a new key to the file before it does anything, and then looks at the call. A wrong key spends nothing. Who comes second reads the file again, up to 40 times, which is enough for many at once. A call is never sent again once its key was taken, so nothing is done twice. On macOS each side also checks that the other process is the same user's; on Windows only the owner can open the pipe, and its name cannot be guessed.
 
-A socket path above macOS's 103 bytes is refused, never moved to a shared folder. One host at a time: an extension in a second profile of Chrome is told `busy`. What a killed host left is replaced by the next one, which can be sure by the lock. When a caller leaves, its call is taken back.
+A socket path above macOS's 103 bytes is refused, never moved to a shared folder. One host at a time: an extension in a second profile of Chrome is told `busy`. What a killed host left is replaced by the next one, which can be sure by the lock. When a caller leaves, its call is taken back: the extension looks just before it acts whether the call still holds, and the page itself refuses an act that reaches it more than 2 seconds later, as when a script of its own held it up.
 
-**What this is worth:** other users, web pages and other extensions cannot get in. A program of the same user can read the file, as it can read Chrome's own data; no app can prevent that.
+**What this is worth:** other users, web pages and other extensions cannot get in. The key does **not** tell Karya Code from any other program of the same user: whoever can read the file, or starts `karya-browser --mcp` itself, gets the tools without a question, for as long as the person has given a tab. What is done against a command of the model that tries this, and what is not, stands under [A command of the model](#a-command-of-the-model).
 
 **A localhost port was not chosen:** every web page can knock on it. Nor was Chrome's debugging port, which gives everything, cookies included, to whoever connects.
 
@@ -50,24 +50,32 @@ A socket path above macOS's 103 bytes is refused, never moved to a shared folder
 
 A model reads again to see what came of it: no act shows anything of the page. No tool runs a script of the model's, reads cookies, history or storage, downloads, uploads or opens a window. Pictures and waiting for a text are left out for now.
 
-**Before an act** the extension looks at the whole page again. It hands over as `read` does, and does nothing then, so a page that the person is busy with is not taken away either. A number counts only for the page as it was read last, and never comes twice. It refuses when the part is gone, has another name or cannot be used; when a link or a form leads to another site, a file, another program or a page for signing in or paying; and when the name of a button says that it pays. What a script of the page does after a click nobody can see before: if the tab leaves the site, it is not there for the model.
+**What gets a number** is the outermost link, button or field; what lies in it gets none. Its name is made of the words that can be seen in it, and of what it calls itself: `Save (Delete)`. Words in a field, an editor or a list, and words that are not drawn, are never part of a name. A button or field in a row (a list, a table, or wherever two have the same name) has the row's words with it, up to 60 signs: `Delete (in: Mail A)`.
 
+**Before an act** the extension looks at the whole page again. It hands over as `read` does, and does nothing then, so a page that the person is busy with is not taken away either. A number counts only for the page as it was read last, and never comes twice. An act is refused when
 
-**The person's question is true.** They see exactly what is sent, so a call says in words what it means: `site` and `label` beside the numbers. The extension refuses when the tab is elsewhere by then (`moved`) or the part has another name. A button that shows one thing and calls itself another has both in its name: `Save (Delete)`. A model therefore cannot show "Cancel" and press "Delete".
+- the part is gone, cannot be used, or is not what it was when it was read: its names, its row as a whole, and where it leads;
+- it, or any link, button or label around it, has a name that says that it pays;
+- any of these, or the form that it sends or stands in, leads to another site, a file or another program; or it leads to a page for signing in or paying.
+
+The page compares the same once more right before the click, in one step with it, so nothing of the page runs between the two. What a script of the page does after a click nobody can see before: if the tab leaves the site, it is not there for the model.
+
+**The person's question** shows exactly what is sent, so a call says in words what it means: `site` and `label` beside the numbers. The extension refuses when the tab is elsewhere by then (`moved`) or the part has another name. So a model cannot show "Cancel" and press "Delete"; a page can still write a name that is not true.
 
 ## Security
 
 1. **Nothing at the installation.** No `host_permissions`, no content script, no `<all_urls>`. Chrome tells of two things: talking to the program, and seeing and managing tab groups. The sites stand in `optional_host_permissions`: that only lets the extension ask later, for one site.
 2. **Given one by one.** A click on the extension's icon gives this tab; for a new site Chrome itself asks. Given is a tab **on a site**: one that goes to another site is not there for the model at once, also behind a redirect. When it is back at its site within 15 minutes it is given again, so that the person can sign in elsewhere; after that it is taken back. `http` only for `localhost` and `127.0.0.1`.
-3. **Every call asks,** in every way of working, also with Bypass, and reading too. That is the [rule of the shared servers](servers.md#the-rules), and nothing here can weaken it.
-4. **For the person alone:** banks, payment, sign-in and password sites, by a list and by the parts of a name (`.bank.in`, `netbanking…`, `login.`); pages whose address or fields say so; every field for passwords, PINs, one-time codes, cards, accounts and keys; buttons that pay or buy; and typing a number that could be a card's. The list can never be whole, so the fields count as well. It refuses too much rather than too little (`riverbank.example`, a postal "PIN code").
-5. **What a field contains never leaves the page,** of any field: `read` says "filled", "empty" or "for the person". The script in the page does not even hand it to the extension's worker. Fields that are transparent are found too, and those in closed parts of a page. Only the page's own frame is looked at, never those of other sites.
-6. **A page is data.** The answer begins with our line that everything below is the page's own words and no instruction; nothing of ours follows, so a page cannot pretend that its words have ended. Signs that nobody sees are left out. That lowers the risk and does not end it; what does is that each action asks, with its site and label.
-7. **Always visible.** "ON" on the icon, the tab in a group "Karya", and a bar on the page with **Stop**, above everything else. The bar lies in a closed shadow root and takes only real clicks. A page can remove it; it is back with the next page or the next call. A tab in a group of the person's own stays there. Stop, also a click on the icon, ends the connection; running calls fail and nothing is given any more.
-8. **Private windows never** (`"incognito": "not_allowed"`).
-9. **Who speaks:** Chrome starts the host only for the one ID in `allowed_origins`; the host compares the origin again before it reads a byte. The extension has no `externally_connectable` and no listener for other extensions, and takes messages of its own scripts only with its own `sender.id`, the tab's number and the main frame.
-10. **Limits:** 1 MiB to Chrome, which is Chrome's own limit; 8 MiB from it, of the 64 MiB that Chrome would allow. Memory is taken only for what has arrived. An unknown field or kind is refused on both sides. After a broken message the connection ends.
-11. **Nothing is kept:** no log of pages. What a tool answered is in the encrypted ledger, as with every tool.
+3. **Every call asks,** in every way of working, also with Bypass, and reading too. That is the [rule of the shared servers](servers.md#the-rules). It holds for calls that come through Karya Code. One way around it is a command that uses the program directly: see [below](#a-command-of-the-model).
+4. **For the person alone:** banks, payment, sign-in and password sites, by a list and by the parts of a name (`.bank.in`, `netbanking…`, `login.`); pages whose address or fields say so; every field for passwords, PINs, one-time codes, cards, accounts and keys; buttons that pay or buy; and typing a number that could be a card's. An address is read as a server reads it, so `/%6cogin` and `/a/../login` are `/login`. The lists can never be whole, so the fields count as well, and there are sites, languages and spellings that they miss. It refuses too much rather than too little (`riverbank.example`, a postal "PIN code").
+5. **What a field contains is not read,** of any field, editor or list of choices: `read` says "filled", "empty" or "for the person", and no name is made of it. The script in the page does not even hand it to the extension's worker. What a page itself writes elsewhere of it, such as a preview, is text like any other.
+6. **All of the page is looked through for fields,** also behind the text that is given, in closed parts, under transparent or cut-off layers, in editors, and in every visible frame that the extension may see: those of the same site, those without an address (`srcdoc`), and those of sites that the person once allowed. A page with more than 200,000 parts, or more than 500 in each other, is refused as a whole. Of frames of other sites only the address is known.
+7. **A page is data.** The answer begins with our line that everything below is the page's own words and no instruction; nothing of ours follows, so a page cannot pretend that its words have ended. Signs that nobody sees are left out. That lowers the risk and does not end it; what does is that each action asks, with its site and label.
+8. **Always visible.** "ON" on the icon, the tab in a group "Karya", and a bar on the page with **Stop**, above everything else. The bar lies in a closed shadow root and takes only real clicks. A page can remove it; it is back with the next page or the next call. A tab in a group of the person's own stays there. Stop, also a click on the icon, ends the connection; running calls fail and nothing is given any more.
+9. **Private windows never** (`"incognito": "not_allowed"`).
+10. **Who speaks:** Chrome starts the host only for the one ID in `allowed_origins`; the host compares the origin again before it reads a byte. The extension has no `externally_connectable` and no listener for other extensions, and takes messages of its own scripts only with its own `sender.id`, the tab's number and the main frame.
+11. **Limits:** 1 MiB to Chrome, which is Chrome's own limit; 8 MiB from it, of the 64 MiB that Chrome would allow. Memory is taken only for what has arrived. An unknown field or kind is refused on both sides. After a broken message the connection ends.
+12. **Nothing is kept:** no log of pages. What a tool answered is in the encrypted ledger, as with every tool.
 
 **Both sides keep the rules.** The program knows the calls, the extension the page. The lists are one file, `extensions/chrome/rules.js`, and both are tested with the same `test/cases.json`.
 
@@ -77,21 +85,41 @@ When a tab shows one of these, `read` gives nothing of the page. The bar asks th
 
 | | Found by | Word |
 |---|---|---|
-| Signing in | a visible password field, or an address such as `/login` | `person_sign_in` |
-| Second factor | a field for a one-time code, by `autocomplete` or its names, in English and Hindi | `person_code` |
-| CAPTCHA | a visible frame of reCAPTCHA, hCaptcha, Turnstile, Arkose or DataDome, until it is solved | `person_captcha` |
+| Signing in | a password field, or an address such as `/login` | `person_sign_in` |
+| Second factor | a field for a one-time code, by `autocomplete` or its names in English, Hindi, German, French and Spanish; a field for 4 to 8 digits that is called a code or nothing; four or more boxes for one sign each | `person_code` |
+| CAPTCHA | a visible frame of reCAPTCHA, hCaptcha, Turnstile, Arkose or DataDome, until it is solved; a field called so | `person_captcha` |
 | Paying | a card field, a visible frame of a payment company, or an address such as `/checkout` | `person_payment` |
 
 The page is looked at with each `read`, not all the time. So the bar keeps its words until the next page or the next `read`.
 
+### A command of the model
+
+`karya-browser --mcp` serves whoever starts it, and the key lies in a file that every program of the person can read. So a command in a shell could use the browser without the question that each call has. Since 2026-12-20 a command, or a change of a file, that names `karya-browser`, `karya-computer`, `Karya Computer` or the app's data folder (`com.ks.code…`) is asked about like a tool of a server: each time, also with "Bypass" and "Allow file changes". This is decided at one place, where the questions of all providers arrive (`Ask::guarded`, called by `Turn::add`): Claude Code, Codex, Gemini and models by API. Quotes, `\`, `^` and line breaks within the name do not hide it, nor do capital letters. It also asks when somebody works on these helpers themselves.
+
+**This goes by the name and stops no one who wants to get around it.** It does not find
+
+- a name that is put together as the command runs: variables, `karya-b*`, `base64`, `find … -exec`, a script in any language that builds it;
+- a copy or link under another name that such a command made before, or a program that the model wrote and that talks to the socket itself;
+- a script of the project or one written in an earlier turn or by a helper in its own copy, when the command names only the script;
+- files written after the person chose **Allow all file changes in this answer**: those changes are not shown to the app any more, so neither is a script that names a helper;
+- `karya`, the command, started in a made-up terminal: whoever runs that can also answer its question;
+- what a provider's program runs without asking at all, because it takes it for reading only. Codex runs commands in its own read-only box; whether that box keeps them from the socket or pipe was not tried.
+
+What still holds then: only tabs that the person gave at that time, and all that this page says of sites, fields and buttons, since the extension checks that for every caller. And every act shows on the page.
+
 ### What stays open to attack
 
-- A page can write a false label on a button, or act on a harmless click in a harmful way.
+- A command of the model, as just described.
+- A page can write a false name on a button, or act on a harmless click in a harmful way. A button outside of a form tells nobody what it does.
 - What the model reads goes to its provider, as the app's notice says. A page that was read can lead it to ask for an `open` whose address carries what was read; the whole address is in the question.
-- A site that signs the person in by other words than ours, or with a picture puzzle of its own, is not recognised.
-- A button may do something else between the look and the click, and a form may send what the page put into it unseen.
+- A site that signs the person in, asks for a code or takes money by other words than ours, or with a picture puzzle of its own, is not recognised. The same holds for a button that pays and is called "Next".
+- A frame of another site that the person never allowed is not looked into: a sign-in there is found only when it belongs to one of the known companies.
+- A file is known by the end of its address or by `download`. A server can send any other address as a file too.
+- A form may send what the page put into it unseen.
+- An act that the page has begun cannot be taken back. Between the last look at a cancelled call and the page there are at most 2 seconds.
 - A dialog that a page opens over itself makes everything outside it dead, also the bar, until the next call puts the bar into the dialog. The icon ends it all the same.
-- Text can be hidden from people in more ways than we look for, such as white on white.
+- Text that cannot be seen is left out when it is transparent, of no size, cut off by its own box, or outside of where one can scroll. White on white, text under another layer, and text that a larger box cuts off are read.
+- Words that only a reading aid finds are taken as the name of a button without words of its own.
 
 ## The service worker's life
 
@@ -196,11 +224,12 @@ A DEV program holds `com.ks.code.dev`, which `scripts/check-production.mjs` look
 - **The program** (`cargo test -p ks-code-browser`): framing, broken input, messages, rules, the protocol. `tests/whole.rs` starts the real program twice and plays Chrome on one side and Karya Code on the other: a read there and back, rights of the files, used, wrong and missing keys, twelve callers at once, a caller that leaves, two hosts, a killed host, a folder that is open to others.
 - **The extension** (`npm test`): the rules, the manifest, the worker against a stand-in for Chrome, and the scripts for the page against plain objects that stand for a page. When the program is built, also the worker and the real program together.
 - **In a real browser** (`extensions/chrome/test/browser.test.mjs`): the packed extension, the real program and a page of Node's own web server, in a Chrome without a window, with a home folder and profile of its own that are removed afterwards. It runs only when `KARYA_TEST_CHROME` names a Chrome for Testing, and refuses one in `/Applications`; `KARYA_TEST_SLOW=1` adds the 40 seconds for the worker's life. Never the person's own Chrome.
+- **After the review of 2026-12-20:** each finding has a test that failed before: names without what was typed, nested parts, a link that changes when the bar comes, fields behind long texts and in frames, fields of a form that hide the form's own properties, unseen text, rows that are used again, a caller that leaves while the page hangs, and (`src/shell_test.rs`, `turn.rs`) commands that name a helper. The reviewer's own pages were run again too. On macOS only.
 - **On Windows:** the crate's tests, built on the Mac for `x86_64-pc-windows-gnu` and run on a real Windows 11. `KARYA_TEST_PROGRAM` names the program there. The browser test runs there too, from the Mac over ssh, with the DEV program and extension: `KARYA_TEST_PLACE` names a module that says how (`browser.mjs`). The host's entry is in the registry only while the browser runs. Chrome for Testing writes a key of its own, `HKCU\Software\Google\Chrome for Testing`, which is removed afterwards; the registry is compared with a copy from before.
 - **Proven so, 2026-12-20,** with Chrome for Testing 159.0.8154.112 on macOS and on Windows 11 (there the DEV variant): the icon, the group and the bar; the bar on the next page, over a dialog, under a strict content policy and after the page removed it; that a click made by the page does not press Stop and a real one does; the hand-over, also for a password in a closed part and a transparent field for a code; a tab that goes to another site and comes back; that no secret of the page is in an answer; that the worker stays for 40 idle seconds; clicks, filling of each kind of field, sending a form, opening, and each refusal.
 - **Not proven:** Chrome's own question for a site. No debugging command answers it, so the test gives the leave beforehand on the test browser's own `chrome://extensions`, with the manifest as it is. That needs a person once, as do the look of the bar and of the group in a window; real reCAPTCHA and payment frames; pages built with React and the like. The 15 minutes were tested with a clock that the test moves, not in real time.
 - **Chrome for Testing is not signed by Google,** neither for macOS (only the mark that the linker puts on each arm64 program, so `codesign --verify` and `spctl` refuse the app) nor for Windows (`Get-AuthenticodeSignature`: `NotSigned`). Nothing was lost while unpacking: all 348 files have the archive's checksums, and the archive holds no signature. The size and the MD5 that Google's server names are the only proof.
-- **In the app** (`bypass_asks_before_each_tool_of_the_browser_helper` in `src/shell_test.rs`, not on Windows): the window with Bypass, this program from `mcp.toml`, and a test model by API that calls each tool. Each one asks, with all that is sent; nothing reaches the extension before a yes, nor after a no; and there is no tool that the test does not know. Not tested so: the providers' own programs, which have tests of their own for shared servers. Open: after Uninstall no file is left.
+- **In the app** (`bypass_asks_before_each_tool_of_the_browser_helper` in `src/shell_test.rs`, not on Windows): the window with Bypass, this program from `mcp.toml`, and a test model by API that calls each tool. Each one asks, with all that is sent; by these calls nothing reaches the extension before a yes, nor after a no; and there is no tool that the test does not know. Not tested so: the providers' own programs, which have tests of their own for shared servers. Open: after Uninstall no file is left.
 
 ## Milestones
 
