@@ -9,7 +9,7 @@ tags: [security, review, pairing, tls, cryptography]
 
 For somebody who did not write it. [The design](connected-computers.md) has the threats. **Nothing here may be released before this review**, above all `jpake.rs`: it is hand-written, and tests show that it does what was meant, not that what was meant is safe.
 
-Scope: `crates/ks-code-connected` (the program) and `crates/ks-code-connected-wire` (what is said). Not in it yet: the app's side (copies of threads, the lease), which is in `ks-code-core/src/connected/`. Commands on the other computer do not exist.
+Scope: `crates/ks-code-connected` (the program) and `crates/ks-code-connected-wire` (what is said). The app's side (copies of threads, the right to write) is built too, in `ks-code-core/src/connected/` and `ledger/leases.rs`, and has had **no independent review**; its risks are [below](#the-apps-side-sharing-and-the-right-to-write). No screen uses it yet. Commands on the other computer do not exist.
 
 ## What was chosen
 
@@ -40,6 +40,8 @@ Scope: `crates/ks-code-connected` (the program) and `crates/ks-code-connected-wi
 
 - Somebody in the network can use up the three tries while a PIN is shown, or keep pairing busy. The person sees it failing and cannot pair; nothing is let in.
 - Four silent connections keep others out for 10 seconds at a time. A link that runs is not touched.
+- **Pairing again can leave the side that typed the PIN refused.** It believes that it is paired once it sent `kept`. When the window is closed there, or the connection is lost, in that moment, the other side keeps nothing. The new token has already taken the old one's place, so this also happens to a computer that was paired before. It is refused, never let in wrongly; pairing once more helps.
+- **A short, false `Revoked` right after pairing.** The computer is let in and the app is told in one step, and that step waits for a slow app. Meanwhile the other side may connect and hear `Revoked`. Its program tries again by itself. The app must not take `Revoked` as final: not forget the computer, and not show it as removed before it has lasted a while.
 - Both counts of ten wrong PINs in an hour are in memory: a new start of the program begins again. Only the person at the computer can start it and open a PIN.
 - Who listens tells everybody on the network that Karya Code is there (the purpose `karya-link` in the handshake).
 - Two computers with the same private key, after a copy of a whole profile, would pass for each other. Pairing a key with itself is refused.
@@ -61,7 +63,7 @@ Of commit `5317de7`, on 2026-12-20, with attack programs. It found the J-PAKE co
 
 ### The second look
 
-Of commit `24a3e6e`, again with attack programs. The fixes of these four have not been looked at by somebody else.
+Of commit `24a3e6e`, again with attack programs. The fixes were looked at once more (below).
 
 | | Found | Done | Test |
 |---|---|---|---|
@@ -71,6 +73,31 @@ Of commit `24a3e6e`, again with attack programs. The fixes of these four have no
 | D | A `RUSTFLAGS` in the environment takes the `serial` backend away without a word | On x86-64 the program does not compile without it | compiled for Windows with such a `RUSTFLAGS`: refused |
 
 **The rule that holds now:** after the app heard `PairingFailed` for a computer, no link with it exists and none can be opened, unless it was paired before, and then only with its old token. The test goes through four ends of a pairing, each with a computer that was known before and one that was not.
+
+### After the second look
+
+`56496b9` was looked at again and found fit for an outside review. Since then one thing in `pairing.rs` changed:
+
+- **The reason for an end could get lost.** The side that ends a pairing waits a second for the other one to go. A person who said yes later than that made their program write into a closed connection, and sometimes it then said "not reached" instead of "not agreed" (8 of 160 runs). Now what has already come is read first (`Session::receive_now`): 0 of 160. Test: `who_answers_late…`. Nothing about who is let in changed.
+
+## The app's side: sharing and the right to write
+
+Not reviewed by somebody else. Known, from its code and tests:
+
+| Risk | What happens, and what is left |
+|---|---|
+| **Given, then unshared.** The first computer gives a thread and stops sharing its project, or a thread that it comes from becomes private, before the other one has taken it | Nobody can write in it: the first gave it away, the second never had it. Nothing is lost; the first still has all of it. Share it again and press "Continue here" there once more, or "Continue a copy here" on the first. The screen has to say so |
+| **Given, and the other computer is gone for good** | The same. Only a copy helps; there is no "take it anyway", since the other one may have written already |
+| **A backup put back** on the computer that has the right, or an older app that writes | Two histories. The hash finds it at the next connection (`Overtaken`, `Different`), not before: what was written in between is in both, and goes on as a copy |
+| **An older app obeys nothing.** It does not know the row `leases` | It can write in a thread that was given away. Nothing is lost, but the thread can then only be copied |
+| **The row `leases` cannot be read** (damaged, or from a newer app) | The ledger refuses to write in any thread, rather than guess |
+| **What is taken stays.** Events of a thread that was continued here are in this computer's own ledger for good | Every event was checked as at any start. Revoking does not take them out |
+| **A paired computer can lie about its own threads:** times, models, who said what | The ledger checks the form and order, not the truth. It cannot change a thread that is held here |
+| **It can fill the disk and the memory** up to `MOST_KEPT`, 256 MB of events for each computer, and up to 100 000 projects and threads in an offer | Beyond that a thread is refused and shown, and asked for again at the next connection. The texts of a copy are in memory too while it is open; how much 256 MB take there was not measured |
+| **The app has to call** `poll` at the time that `next_look` says | Otherwise a lost question waits until the next connection. Who may write never depends on time |
+| **The copy of the ledger before the first "Continue here"** needs as much room on the disk again | Without it nothing is given or taken |
+
+What a reviewer should try: to make two computers believe that they hold a thread; to get an event into `conversations.db` that was not asked for; to be sent something of a private or unshared thread; to leave a thread where no copy can be made.
 
 ## Known advisories, looked up on 2026-12-20
 
@@ -85,6 +112,6 @@ Older advisories of these crates were seen in the list by title only. Look again
 
 ## How it was tested
 
-`cargo test -p ks-code-connected -p ks-code-connected-wire`, and with two real programs `tests/two_computers.py`. Results and what was not proven are in [the design](connected-computers.md#state).
+`cargo test -p ks-code-connected -p ks-code-connected-wire`, for the app's side `cargo test -p ks-code-core connected`, and with two real programs `tests/two_computers.py`. Results and what was not proven are in [the design](connected-computers.md#state).
 
 **No published test vectors fit.** RFC 8235 and 8236 have none for any group. Instead: the first multiples of the generator from RFC 9496, and `tests/jpake_second.py`, a second implementation with its own arithmetic. It has the same author, so it finds slips in writing, not mistakes in understanding.

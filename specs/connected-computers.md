@@ -84,6 +84,8 @@ Each computer writes **only its own** `conversations.db`. What comes from the ot
 - **Hash:** each thread has a running SHA-256 over its events in the form they are sent in. It is worked out when the connection starts, not stored, and not when off.
 - **Going on:** the receiver says how far it is and its hash. If the sender has the same, it sends the rest. Sending twice changes nothing.
 - **Another hash,** because a backup was put back, or a thread became private or is shared no longer: that replica is written anew without it.
+- **Form:** written down at `ThreadEvent::payload` in `ks-code-connected-wire`. The first event of a thread names no project, that of a branch says thread and number instead of a `seq`, and a title longer than 400 signs is cut.
+- **Size:** at most 256 MB of events for each computer are kept. A thread that does not fit any more is not synced, and is shown.
 - **Every event is checked** as at any start (`views::apply`). A bad one stops that thread and is shown. A peer can never put anything into `conversations.db` by syncing.
 
 ### Live view
@@ -97,7 +99,8 @@ A lease says which computer may write in a thread. It is stored encrypted in `le
 - **It does not expire, and no clock is in it.** A lease that ends by itself lets two write when a computer sleeps or its clock is wrong. Each passing on adds 1 to its number; a smaller number is refused.
 - **At first** the computer that started the thread has it.
 - **Continue here:** a running answer is stopped first, after a question. The holder sends the rest, writes "given to B, number n, hash h" durably, and only then says so. From then on it refuses to write. B checks the hash, copies the thread into its own `conversations.db` with the same ids and writes that it holds it. On the way back only the new events are added.
-- **The answer is lost:** B asks again and gets the same answer. In between nobody writes, which is safe.
+- **Not now:** another app on A is in the middle of an answer. A says `busy`, which is neither "an answer runs in this thread" nor a no for good.
+- **The answer is lost:** B asks again and gets the same answer, at once after a new connection, otherwise after 20 s in which nothing of the thread came. This time decides only when to ask, never who may write. In between nobody writes, which is safe.
 - **The other computer is off or gone:** "Continue a copy here" makes a **new thread** with new ids. Both stay; nothing is merged and nothing lost. There is no "take it anyway".
 - **Crash, sleep:** the lease is on the disk and stays as it was. A cut-off turn is marked interrupted by its own computer, as today.
 - **Not the same beginning** (a backup was put back, an older app wrote): refused, and offered as a copy.
@@ -205,8 +208,8 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 | 0 | `crates/ks-code-connected-wire` (a crate of its own, so that the app never has the program's crates), `Cargo.toml`s, empty modules | first, alone. Done |
 | 1 | `crates/ks-code-connected/src/jpake.rs`, `pairing.rs` | 0. Built |
 | 2 | `…/tls.rs`, `frame.rs`, `link.rs`, `node.rs`, `main.rs` | 0. Built |
-| 3 | `crates/ks-code-core/src/connected/{share,replica}.rs`, `ledger/*` (nobody else touches it) | 0 |
-| 4 | `…/connected/lease.rs`, tested on a made-up ledger; joins with 3 at the end | 0 |
+| 3 | `crates/ks-code-core/src/connected/{share,replica}.rs`, `ledger/*` (nobody else touches it). Built | 0 |
+| 4 | `…/connected/lease.rs`, `mod.rs`. Built, with 3 | 0 |
 | 5 | `…/connected/commands.rs`, `provider/web_work.rs` | 0, last |
 | 6 | `src/connected.rs`, `src/connected_view.rs`, `lang/*`; small hooks in `shell.rs` | 0; hooks after 3 and 4 |
 
@@ -220,12 +223,13 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 
 ## State
 
-2026-12-20, parts 0, 1 and 2, after the fixes of the [first review](connected-computers-review.md#the-first-independent-review). Nothing of it is in the app yet.
+2026-12-20, parts 0 to 4. 0, 1 and 2 after the fixes of [two looks](connected-computers-review.md#the-first-independent-review) at them; 3 and 4 not reviewed. The app does not use any of it yet.
 
 | Shown | How |
 |---|---|
-| Wrong PIN, replay, neutral and malformed elements, reflected messages, three wrong tries, closing the window at any moment | 65 tests of the program's library |
+| Wrong PIN, replay, neutral and malformed elements, reflected messages, three wrong tries, closing the window at any moment | 66 tests of the program's library |
 | Foreign or missing key, key without its private half, missing purpose; limits of size, time and number | the same |
+| What is shared and what never is, branches, damaged copies, one writer whatever is lost, doubled, in another order or killed, "Continue here" there and back, copies | 41 tests with two computers in one process and made-up threads, also with random order from fixed seeds. The program and the app's side have not been run together |
 | The program begins and ends with its input, and refuses nonsense with a reason | 2 tests of the program |
 | Mac and Windows 11 in one real network: wrong PIN, pairing, 300 messages each way at once, 7.5 MB in one message, 50 s without a word, new start of either side, revoking | `tests/two_computers.py`, run before and after the fixes |
 | Pairing with the Mac's `.local` name typed on Windows; a Mac that falls silent is noticed after 45 s and connected again when it wakes | the name by hand, once, before the fixes; the silence in the script. Silent means that the process was stopped, not that the Mac slept |
@@ -235,7 +239,7 @@ Measured twice, the memory once before the fixes: 11.6 MB of memory on Windows a
 
 **Not shown:**
 
-- The fixes have not been reviewed by somebody else.
+- The app's side has not been reviewed by somebody else, nor run over the real network.
 - What macOS asks when the app itself starts the program (a run from a terminal is exempt), and what it asks for an outgoing connection.
 - Real sleep, a change of the network, a guest network that keeps computers apart, IPv6 between two computers.
 - The released kind of Windows build (MSVC, signed): the one tested was built on the Mac with the GNU tools.
