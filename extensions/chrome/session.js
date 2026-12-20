@@ -1,14 +1,15 @@
 // What the person has given and the connection to Karya Code's program. Both are only in this worker's memory:
 // Chrome keeps the worker while the connection is open, and when either ends, nothing is given any more.
 
-import { BAR, bar, look } from "./page.js";
-import { patternOf, refuseSite, siteOf } from "./policy.js";
-import { forPerson, textOf } from "./reading.js";
+import { BAR, act, bar, look } from "./page.js";
+import { patternOf, refusePage, refuseSite, siteOf } from "./policy.js";
+import { forPerson, refuseAct, textOf } from "./reading.js";
 
 export const HOST = "com.ks.code.browser";
 export const VERSION = 1;
 const LONGEST_TITLE = 70; // in signs, of up to four bytes: the program takes 300 bytes
 const MOST_SIGNS = 60_000;
+const MOST_NUMBERS = 2_000; // of one page, as in `look`
 /** How long a tab may be at another site, as when the person signs in there, and still be given when it is back. */
 export const AWAY = 15 * 60_000;
 
@@ -17,6 +18,8 @@ export function serve(chrome, rules, later = setTimeout) {
   /** id -> { site, title, away }. `away` is null, or a mark of its own for each time that the tab left. */
   const tabs = new Map();
   let port = null;
+  /** The last number that something on a page got: never the same twice, so an old one is never taken for a new one. */
+  let numbers = 0;
 
   // A tab may be gone by now, or Chrome may not touch it while the person drags it.
   const quiet = (done) => Promise.resolve(done).catch(() => {});
@@ -104,13 +107,37 @@ export function serve(chrome, rules, later = setTimeout) {
     if (!given || given.away) return { why: "no_tab" };
     // The tab as it is now, not as it was when the person was asked.
     if (given.site !== call.site || siteOf((await chrome.tabs.get(call.tab)).url) !== call.site) return { why: "moved" };
-    if (call.tool !== "read") return { why: "not_yet" };
-    const [{ result: page }] = await inPage(call.tab, look, [MOST_SIGNS, BAR]);
+    if (call.tool === "open") {
+      if (siteOf(call.url) !== call.site) return { why: "other_site" };
+      if (refusePage(rules, call.url)) return { why: "for_the_person" };
+      await chrome.tabs.update(call.tab, { url: call.url });
+      return settled(call.tab);
+    }
+    const acts = call.tool === "click" || call.tool === "fill";
+    if (!acts && call.tool !== "read") return { why: "failed" };
+    const first = call.tree === true ? numbers + 1 : null;
+    if (first) numbers += MOST_NUMBERS;
+    const [{ result: page }] = await inPage(call.tab, look, [{ most: MOST_SIGNS, bar: BAR, first, target: acts ? call.target : null }]);
     // The page may have changed on the way, and Stop may have been pressed.
     if (tabs.get(call.tab) !== given || given.away || siteOf(page.url) !== call.site) return { why: "moved" };
     const why = forPerson(rules, page);
     showBar(call.tab, why ?? "bar");
-    return why ? { why } : { result: textOf(rules, page, call.tree === true) };
+    if (why) return { why };
+    if (!acts) return { result: textOf(rules, page, call.tree === true) };
+    const no = refuseAct(rules, page.parts.find((p) => p.wanted), call, call.site);
+    if (no) return { why: no };
+    const [{ result: failed }] = await inPage(call.tab, act, [call.target, call.tool === "fill" ? call.text : null]);
+    return failed ? { why: failed } : settled(call.tab);
+  }
+
+  /** Waits for the page that an act may have led to. */
+  async function settled(id) {
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => later(r, 250));
+      const tab = await chrome.tabs.get(id).catch(() => null);
+      if (!tab || (tab.status === "complete" && !tab.pendingUrl)) break;
+    }
+    return { result: { away: tabs.get(id)?.away !== null } };
   }
 
   // The icon is the only way in. The click is what Chrome needs to ask for the site, so nothing waits before that.

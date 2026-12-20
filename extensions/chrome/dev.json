@@ -1,0 +1,6 @@
+{
+  "about": "The DEV extension (scripts/pack-extension.mjs --dev): its own key and so its own ID, the DEV program, and DEV in its name. Only the public half of the key was kept.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApOAHsXAcO3VhvbpGezVzFqKuRZtCIlCKTOFN4dAkKI8HxJ0i2YEeg1aqZ1zRHoU5e5D6Z2txAO4QcmT+kYhZg6Y+/7ZAYVlB0d/DOOy4TI2xgEd2F01AczZmkw7c4vM0KBNhxjQ1kX6t0EjEVQw6gfq8yNTixz7ANsGf903RS2qX8CH6QE3CzmKw5gJJMxMTnBBWhxeOOfK1aOhNPt78QWUzdJg0fWgb/zVaC7cfZ4090XQsCaGPQb7gMtkea7ddMcg3HCIm8vQHst91M6ENfOh+zDBWfnocmqDp6h4XoDabdveTxta2mWrDzkpPT2khTee4W6o7ATlGaDOxhQOcNwIDAQAB",
+  "id": "mclcnfhpodjbidgcnahcnoefhjogijkc",
+  "host": "com.ks.code.dev.browser"
+}

@@ -33,7 +33,7 @@ test("the manifest asks for no site, and has the ID that the program knows", () 
   const id = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex").slice(0, 32).replace(/./g, (c) => String.fromCharCode(97 + parseInt(c, 16)));
   assert.equal(id, cases.extension_id);
   const program = read("../../../crates/ks-code-browser/src/lib.rs");
-  assert.ok(program.includes(`HOST_NAME: &str = "${HOST}"`));
+  assert.ok(/HOST_NAME: &str = .*/.exec(program)[0].includes(`else { "${HOST}" }`));
 });
 
 test("the site pattern has no port, as Chrome's permission has none", () => assert.equal(patternOf("http://localhost:3000"), "http://localhost/*"));

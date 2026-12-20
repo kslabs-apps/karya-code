@@ -50,14 +50,13 @@ pub enum ToChrome {
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Call {
     Tabs {},
-    /// The page's text, or with `tree` its parts with their names and the numbers that click and type take.
+    /// The page's text, or with `tree` its parts with their names and the numbers that click and fill take.
     Read { tab: u32, site: String, #[serde(default)] tree: bool },
-    Screenshot { tab: u32, site: String },
     Click { tab: u32, site: String, target: u32, label: String },
-    Type { tab: u32, site: String, target: u32, label: String, text: String },
-    Navigate { tab: u32, site: String, url: String },
-    /// Until `text` is on the page, or only the time.
-    Wait { tab: u32, site: String, #[serde(default, skip_serializing_if = "Option::is_none")] text: Option<String>, ms: u32 },
+    /// Puts `text` in the place of what is in the field.
+    Fill { tab: u32, site: String, target: u32, label: String, text: String },
+    /// Goes to another page of the same site.
+    Open { tab: u32, site: String, url: String },
 }
 
 impl Call {
@@ -65,7 +64,7 @@ impl Call {
     pub fn place(&self) -> Option<(u32, &str)> {
         match self {
             Call::Tabs {} => None,
-            Call::Read { tab, site, .. } | Call::Screenshot { tab, site } | Call::Click { tab, site, .. } | Call::Type { tab, site, .. } | Call::Navigate { tab, site, .. } | Call::Wait { tab, site, .. } => Some((*tab, site)),
+            Call::Read { tab, site, .. } | Call::Click { tab, site, .. } | Call::Fill { tab, site, .. } | Call::Open { tab, site, .. } => Some((*tab, site)),
         }
     }
 }

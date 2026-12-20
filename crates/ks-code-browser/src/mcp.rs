@@ -65,8 +65,21 @@ fn answer(line: &[u8], ask: &dyn Fn(&Call) -> Answer) -> Option<Value> {
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-/// Only what the extension can do. The rest of [`Call`] is not offered yet.
 fn tools() -> Value {
+    let acting = |name: &str, about: &str, more: Value| {
+        let mut properties = json!({
+            "tab": { "type": "integer", "minimum": 0, "description": "The number from \"tabs\"" },
+            "site": { "type": "string", "description": "The site from \"tabs\"; refused when the tab is elsewhere by now" },
+        });
+        properties.as_object_mut().into_iter().for_each(|p| p.extend(more.as_object().cloned().unwrap_or_default()));
+        let required: Vec<&String> = properties.as_object().into_iter().flat_map(Map::keys).collect();
+        json!({
+            "name": name, "description": about, "annotations": { "readOnlyHint": false, "destructiveHint": true },
+            "inputSchema": { "type": "object", "required": required, "properties": properties, "additionalProperties": false },
+        })
+    };
+    let target = json!({ "type": "integer", "minimum": 1, "description": "Its number in the last \"read\" with tree" });
+    let label = json!({ "type": "string", "description": "Its name there, exactly: the person decides by it" });
     json!([
         {
             "name": "tabs",
@@ -82,18 +95,21 @@ fn tools() -> Value {
                 "properties": {
                     "tab": { "type": "integer", "minimum": 0, "description": "The number from \"tabs\"" },
                     "site": { "type": "string", "description": "The site from \"tabs\"; refused when the tab is elsewhere by now" },
-                    "tree": { "type": "boolean", "description": "Also mark headings, links and buttons" },
+                    "tree": { "type": "boolean", "description": "Also mark headings, and give links, buttons and fields the numbers that click and fill take" },
                 },
                 "required": ["tab", "site"],
                 "additionalProperties": false,
             },
             "annotations": { "readOnlyHint": true },
         },
+        acting("click", "Click a button or link, or change a checkbox. Not for anything that pays or buys.", json!({ "target": target, "label": label })),
+        acting("fill", "Put a text in the place of what is in a field, or choose the option with this text. Enter is not pressed.", json!({ "target": target, "label": label, "text": { "type": "string" } })),
+        acting("open", "Go to another page of the same site in this tab.", json!({ "url": { "type": "string", "description": "The whole address" } })),
     ])
 }
 
 fn call_of(params: &Value) -> Option<Call> {
-    let name = params["name"].as_str().filter(|n| matches!(*n, "tabs" | "read"))?;
+    let name = params["name"].as_str().filter(|n| matches!(*n, "tabs" | "read" | "click" | "fill" | "open"))?;
     let mut given: Map<String, Value> = match &params["arguments"] {
         Value::Null => Map::new(),
         Value::Object(given) => given.clone(),
@@ -115,6 +131,9 @@ fn text_of(call: &Call, result: &Value) -> String {
         let lines: Vec<String> = tabs.iter().map(|t| format!("tab {}, site {}, titled {}", t.id, t.site, json!(t.title))).collect();
         return format!("The titles are the pages' own words.\n{}", lines.join("\n"));
     };
+    if !matches!(call, Call::Read { .. }) {
+        return if result["away"] == true { "Done. The tab went to another site, which you may not see." } else { "Done. Use \"read\" to see the page as it is now: this does not say that the page took it." }.into();
+    }
     let text = result["text"].as_str().unwrap_or_default();
     let short = &text[..text.floor_char_boundary(LONGEST_TEXT)];
     let cut = if result["cut"] == true || short.len() < text.len() { " It is longer: only the beginning is here." } else { "" };
@@ -132,6 +151,11 @@ fn sentence(why: &str) -> &'static str {
         "person_captcha" => "This page wants to know that a person is there. Tell them, and end your answer; they write when they are done.",
         "person_payment" => "This page is for paying: the person does that. Tell them, and end your answer; they write when they are done.",
         "for_the_person" => "Pages and fields for money and passwords are for the person alone.",
+        "gone" => "That number is not on the page any more. Use \"read\" with tree again.",
+        "changed" => "It has another name now than the one you gave. Use \"read\" with tree again.",
+        "disabled" => "It cannot be used at the moment.",
+        "not_taken" => "The field did not take this text.",
+        "other_site" => "It leads to another site, to a file or to another program. Tell the person, who can open it.",
         "slow" => "The page did not answer in time.",
         "busy" => "Too many calls at the same time. Try again later.",
         _ => "That did not work.",
@@ -165,7 +189,7 @@ mod tests {
         assert_eq!(said[0]["result"]["protocolVersion"], "2025-06-18");
         assert_eq!((&said[1]["id"], &said[1]["result"]), (&json!("a"), &json!({})));
         let names: Vec<_> = said[2]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["tabs", "read"]);
+        assert_eq!(names, ["tabs", "read", "click", "fill", "open"]);
         assert_eq!((&said[3]["error"]["code"], &said[4]["error"]["code"]), (&json!(-32601), &json!(-32700)));
         assert_eq!((said[5]["result"]["protocolVersion"].as_str(), said.len()), (Some(VERSIONS[0]), 6));
     }
@@ -174,7 +198,8 @@ mod tests {
     fn only_a_whole_and_known_call_is_made() {
         let none = |_: &Call| -> Answer { panic!("nothing was called") };
         for params in [
-            r#"{"name":"click","arguments":{"tab":1,"site":"https://a.example","target":1,"label":"x"}}"#,
+            r#"{"name":"cookies","arguments":{"tab":1,"site":"https://a.example"}}"#,
+            r#"{"name":"click","arguments":{"tab":1,"site":"https://a.example","target":1}}"#,
             r#"{"name":"read","arguments":{"tab":1}}"#,
             r#"{"name":"read","arguments":{"tab":1,"site":"https://a.example","script":"1"}}"#,
             r#"{"name":"tabs","arguments":{"tool":"click"}}"#,

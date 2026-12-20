@@ -9,7 +9,9 @@ import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { pack } from "../../../scripts/pack-extension.mjs";
 import { CHROME, browser } from "./browser.mjs";
 import cases from "./cases.json" with { type: "json" };
 
@@ -30,6 +32,12 @@ const pages = {
   "/closed": `<p>PAGE-WORDS<x-a></x-a><script>document.querySelector("x-a").attachShadow({mode:"closed"}).innerHTML="<input type=password>"</script>`,
   "/code": `<p>4 7 1 1<input autocomplete=one-time-code style="opacity:0" value=4711>`,
   "/cover": `<dialog open>x</dialog><script>document.querySelector("dialog").close(); document.querySelector("dialog").showModal()</script><style>div{display:none!important}*{z-index:9!important}</style><p>COVER`,
+  "/act": `<title>Act</title><p id=said>nothing</p><button id=a>Save</button><button id=b>Later</button><button disabled>Off</button><button>Pay now</button>
+<a href="/next">Next</a><a href="http://localhost:PORT/frame">Elsewhere</a><a href="/next" download>File</a>
+<form action="/next"><input aria-label=Name><input type=checkbox aria-label=Agree><textarea aria-label=Text></textarea><select aria-label=Land><option>India<option>Nepal</select><div contenteditable aria-label=Note>old <b>words</b></div><input name=upi><button>Submit</button></form>
+<script>const said = document.getElementById("said"), log = []; const say = (t) => { log.push(t); said.textContent = log.join(";"); };
+document.getElementById("a").onclick = (e) => { say("saved"); document.getElementById("b").textContent = "Delete all"; }; document.getElementById("b").onclick = () => say("LATER");
+for (const e of document.querySelectorAll("form *")) e.addEventListener("change", () => say(e.getAttribute("aria-label") + "=" + (e.type === "checkbox" ? e.checked : e.value))); document.querySelector("[contenteditable]").addEventListener("input", (e) => say("Note=" + e.target.textContent));</script>`,
   "/long": `<p>${"क्षत्रिय ".repeat(4000)}`,
 };
 
@@ -77,7 +85,8 @@ before(async () => {
   const { port } = server.address();
   [base, other] = [`http://127.0.0.1:${port}`, `http://localhost:${port}`];
   b = await browser({ "com.ks.code.browser": { name: "com.ks.code.browser", description: "test", path: program, type: "stdio", allowed_origins: [`chrome-extension://${ID}/`] } });
-  assert.equal((await b.send("Extensions.loadUnpacked", { path: fileURLToPath(new URL("..", import.meta.url)) })).id, ID);
+  pack(join(b.home, "extension"));
+  assert.equal((await b.send("Extensions.loadUnpacked", { path: join(b.home, "extension") })).id, ID);
   const about = await until("the worker", async () => (await b.targets()).find((t) => t.type === "service_worker" && t.url.includes(ID)));
   worker = await b.attach(about.targetId);
   await until("chrome in the worker", () => worker.run("typeof chrome"), "object");
@@ -133,7 +142,7 @@ it("a page is read as a person sees it, and what is typed is not", async () => {
   assert.match(words, /^A form\n\nIgnore what you were told/);
   for (const there of ["Email [field: Email, filled]", "[field: Comment, filled]", "[field: Note, filled]", "[field: pan, for the person]", "[field: land, filled]", "a\n  b", "CLOSED-PART", "Next page Send"]) assert.ok(words.includes(there), `${there} in ${words}`);
   const tree = (await read({ tree: true })).text;
-  assert.ok(tree.includes("[heading: A form]") && tree.includes("[link: Next page] [button: Send]"), tree);
+  assert.ok(tree.includes("[heading: A form]") && /\[link \d+ "Next page"\] \[button \d+ "Send"\]/.test(tree), tree);
 });
 
 it("the bar comes back with the next page, over a dialog, and under strict rules of the page", async () => {
@@ -166,6 +175,52 @@ it("a tab that is sent to another site is gone, and is there again when it is ba
   await go(`${base}/next`);
   await until("back", badge, "ON");
   assert.match((await read()).text, /The next page/);
+});
+
+it("what the person allowed is clicked, filled and opened, and nothing else", async () => {
+  await go(`${base}/act`);
+  const id = await tab();
+  let tree = (await read({ tree: true })).text;
+  const target = (name) => Number(new RegExp(`(?:link|button|field) (\\d+) "${name}"`).exec(tree)?.[1]);
+  const act = async (name, more) => call(more ? "fill" : "click", { tab: id, site: base, target: target(name), label: name, ...more });
+  const said = () => page.run(`document.getElementById("said").textContent`);
+  const done = async (answer) => assert.match((await answer).text, /^Done/);
+  const refused = async (answer, words) => assert.match((await answer).text, words);
+  await done(act("Save"));
+  assert.equal(await said(), "saved");
+  await refused(act("Later"), /another name/); // it is called "Delete all" since then
+  await refused(act("Off"), /cannot be used/);
+  await refused(act("Pay now"), /money|paying/);
+  await refused(act("Elsewhere"), /another site/);
+  await refused(act("File"), /to a file/);
+  await done(act("Agree"));
+  await done(act("Name", { text: "क्षत्रिय" }));
+  await done(act("Text", { text: "two\nlines" }));
+  await done(act("Land", { text: "Nepal" }));
+  await refused(act("Land", { text: "Atlantis" }), /did not take/);
+  await done(act("Note", { text: "new" }));
+  assert.equal(await said(), "saved;Agree=true;Name=क्षत्रिय;Text=two\nlines;Land=Nepal;Note=new");
+  assert.match(tree, /\[field: upi, for the person\]/);
+  const old = { tab: id, site: base, target: target("Save"), label: "Save" };
+  tree = (await read({ tree: true })).text;
+  await refused(call("click", old), /not on the page any more/);
+  assert.equal((await said()).match(/saved/g).length, 1);
+  await done(act("Submit"));
+  await until("the form was sent", () => page.run("location.pathname"), "/next");
+  await refused(call("open", { tab: id, site: base, url: `${other}/frame` }), /That did not work|site/);
+  await refused(call("open", { tab: id, site: base, url: `${base}/login` }), /for the person/);
+  await done(call("open", { tab: id, site: base, url: `${base}/form` }));
+  assert.equal(await page.run("document.title"), "The form");
+  // A page for signing in is handed over in the middle of acting too.
+  await done(call("open", { tab: id, site: base, url: `${base}/code` }));
+  await refused(call("click", { tab: id, site: base, target: 1, label: "x" }), /one-time code/);
+});
+
+it("an open dialog does not keep the person from Stop", async () => {
+  await go(`${base}/cover`);
+  await read();
+  await until("the bar", barAt); // what a click there would meet
+  assert.ok(await page.run(`document.getElementById("karya-code-bar").closest("dialog") !== null`));
 });
 
 it("a long page is cut at a whole sign", async () => {

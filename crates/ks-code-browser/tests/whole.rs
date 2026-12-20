@@ -22,7 +22,7 @@ impl Home {
     }
 
     fn browser(&self) -> PathBuf {
-        self.0.join(if cfg!(windows) { "com.ks.code/browser" } else { "Library/Application Support/com.ks.code/browser" })
+        self.0.join(if cfg!(windows) { "" } else { "Library/Application Support" }).join(ks_code_browser::APP_ID).join("browser")
     }
 
     fn place(&self) -> Value {
