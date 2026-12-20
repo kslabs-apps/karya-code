@@ -1353,6 +1353,38 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
     let _ = std::fs::remove_dir_all(data.parent().unwrap());
 }
 
+/// Its signature stands in the file and is nothing to read. What is taken off is the entry whose button it was.
+#[gpui::test]
+fn an_app_for_karya_computer_is_shown_without_its_signature(cx: &mut TestAppContext) {
+    use crate::extensions::{Kind, Origin, granted, tests as made};
+    cx.executor().allow_parking();
+    let (shell, cx) = demo(cx);
+    let place = made::place("window-apps");
+    let archives = place.data.join("archives");
+    made::dev_archive(&archives, Kind::Computer, "1.0.0", b"runs");
+    place.install(Kind::Computer, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives) }, &Default::default()).unwrap();
+    let signer = "0a".repeat(16);
+    let signed = format!("com.example.notes@{signer}");
+    let seen = || place.state(Kind::Computer).server.unwrap();
+    place.choose(&seen(), &["--target-app", "com.example.notes", "--target-app", &signed].map(String::from)).unwrap();
+    let idle = |s: &Shell| s.extensions.doing.is_none() && s.extensions.states.is_some();
+    shell.update(cx, |s, cx| {
+        s.extensions.place = Some(place.clone());
+        s.settings_shown = true;
+        s.look_at_extensions(cx);
+    });
+    until(&shell, cx, "what is there was read", idle);
+    let said = spoken(cx);
+    assert!(said.contains("Remove the app com.example.notes") && said.contains("\"com.example.notes\"") && said.contains("\"notes\"") && !said.contains(&signer), "{said}");
+    shell.update(cx, |s, cx| s.take_app_off("com.example.notes".into(), cx));
+    until(&shell, cx, "it was taken off", idle);
+    assert_eq!(granted(&seen().args), [signed.as_str()]);
+    shell.update(cx, |s, cx| s.take_app_off(signed.clone(), cx));
+    until(&shell, cx, "it was taken off", idle);
+    assert!(granted(&seen().args).is_empty());
+    let _ = std::fs::remove_dir_all(place.data.parent().unwrap());
+}
+
 /// Its entry is gone from the file, or an uninstalling did not end: each has a way on. And where Chrome cannot be told
 /// of the browser helper, that is said before it is installed, and nothing is asked of the person in Chrome.
 #[gpui::test]

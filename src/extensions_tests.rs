@@ -329,6 +329,36 @@ fn the_arguments_of_karya_computer() {
     assert_eq!(granted(&args), ["a", "B"]);
     assert_eq!(with_app(&args, "b"), ["--log", "x", "--target-app", "a", "--target-app", "b"], "once");
     assert_eq!(without_app(&args, "a"), ["--log", "x", "--target-app", "B"]);
+    // Chosen again: the grant for the id alone is gone, which also let in an unsigned app that says it has this id, and
+    // the one for an older signature. Another app stays.
+    let (old, new) = (format!("com.example.notes@{}", "0a".repeat(16)), format!("com.example.notes@{}", "f9".repeat(16)));
+    let both = |one: &str, two: &str| ["--target-app", one, "--target-app", two].map(String::from).to_vec();
+    let next = "com.example.notes2";
+    assert_eq!(with_app(&both("com.example.notes", next), &new), both(next, &new));
+    assert_eq!(with_app(&both(&old, next), &new), both(next, &new));
+    assert_eq!(with_app(&both(&old, next), "Com.Example.Notes"), both(next, "Com.Example.Notes"));
+    // Taken off: the entry that was shown and no other, also when a person wrote two for one app.
+    for (gone, left) in [("com.example.notes", &new), (&new, &"com.example.notes".to_owned())] {
+        assert_eq!(without_app(&both("com.example.notes", &new), gone), ["--target-app", left]);
+    }
+    assert_eq!(without_app(&args, "b"), args, "not what was shown");
+}
+
+#[test]
+fn the_id_of_an_app_is_told_from_its_signature() {
+    let signed = format!("com.example.notes@{}", "0a".repeat(16));
+    assert_eq!(app_id(&signed), "com.example.notes");
+    // A path on Windows may have such a sign in it too.
+    for whole in ["com.example.notes", r"C:\me@home\notes.exe", "a@0a0a", &format!("a@{}", "0A".repeat(16)), &format!("a@{}", "é".repeat(16))] {
+        assert_eq!(app_id(whole), whole);
+    }
+    let said = format!(r#"{{"permission":true,"apps":{{"{signed}":false}}}}"#);
+    assert_eq!(serde_json::from_str::<Permission>(&said).unwrap().missing(), Some(vec!["com.example.notes"]), "what a person reads");
+}
+
+#[test]
+fn the_actions_and_the_language_of_karya_computer() {
+    let args: Vec<String> = ["--log", "x"].map(String::from).into();
     let on = with_actions(&args, true);
     assert_eq!((with_actions(&on, true), with_actions(&on, false)), (on.clone(), args));
     assert_eq!(with_language(&with_language(&on, "hi"), "en")[on.len()..], ["--language", "en"], "once");

@@ -188,7 +188,7 @@ pub struct Permission {
 impl Permission {
     /// The apps that it may not use yet, or that the system asks about first. None when it has no permission at all.
     pub fn missing(&self) -> Option<Vec<&str>> {
-        self.permission.then(|| self.apps.iter().filter(|(_, may)| **may == Some(false)).map(|(app, _)| app.as_str()).collect())
+        self.permission.then(|| self.apps.iter().filter(|(_, may)| **may == Some(false)).map(|(app, _)| app_id(app)).collect())
     }
 }
 
@@ -727,15 +727,29 @@ pub fn granted(args: &[String]) -> Vec<&str> {
     args.windows(2).filter(|w| w[0] == "--target-app").map(|w| w[1].as_str()).collect()
 }
 
+/// The id or path of an app, without what `--look-at` adds on the Mac: `@` and 32 letters and digits for its signature.
+pub fn app_id(app: &str) -> &str {
+    match app.rsplit_once('@') {
+        Some((id, signer)) if signer.len() == 32 && signer.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => id,
+        _ => app,
+    }
+}
+
+/// In place of every entry that the app had: one without a signature would still let in whoever says it has this id.
 pub fn with_app(args: &[String], app: &str) -> Vec<String> {
-    let mut all = without_app(args, app);
+    let mut all = without(args, |a| app_id(a).eq_ignore_ascii_case(app_id(app)));
     all.extend(["--target-app".into(), app.into()]);
     all
 }
 
+/// Without exactly this entry.
 pub fn without_app(args: &[String], app: &str) -> Vec<String> {
+    without(args, |a| a == app)
+}
+
+fn without(args: &[String], gone: impl Fn(&str) -> bool) -> Vec<String> {
     let mut all = args.to_vec();
-    while let Some(at) = all.windows(2).position(|w| w[0] == "--target-app" && w[1].eq_ignore_ascii_case(app)) {
+    while let Some(at) = all.windows(2).position(|w| w[0] == "--target-app" && gone(&w[1])) {
         all.drain(at..at + 2);
     }
     all

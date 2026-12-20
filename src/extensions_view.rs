@@ -223,6 +223,11 @@ impl Shell {
         self.with_extension(Kind::Computer, Doing::Short, move |place, _, _| place.choose(&seen, &args), |_| {}, cx);
     }
 
+    /// `app` is its whole entry, not what is shown of it.
+    pub(super) fn take_app_off(&mut self, app: String, cx: &mut Context<Self>) {
+        self.choose_for_computer(|args| extensions::without_app(args, &app), cx);
+    }
+
     pub(super) fn grant_app(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let Some(seen) = self.extension(Kind::Computer).and_then(|s| s.server.clone()) else { return };
         let job = move |place: &Place, _: &Origin, _: &Progress| place.choose(&seen, &extensions::with_app(&seen.args, &place.app_at(&path)?));
@@ -341,12 +346,9 @@ impl Shell {
         let apps = extensions::granted(&server.args);
         let none = apps.is_empty();
         let lines = apps.into_iter().enumerate().map(|(n, app)| {
-            let gone = app.to_owned();
+            let (whole, app) = (app.to_owned(), extensions::app_id(app));
             div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = ("computer-app-name", n), app_name(app))).child(div().text_size(px(13.)).text_color(c.subtle).child(text!(id = ("computer-app", n), SharedString::from(app.to_owned()))))).when(change, |d| {
-                d.child(button(("computer-remove", n), l.t("extensions.computer.remove"), c).aria_label(l.with("extensions.computer.remove_app", "app", app)).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| {
-                    let gone = gone.clone();
-                    this.choose_for_computer(move |args| extensions::without_app(args, &gone), cx);
-                })))
+                d.child(button(("computer-remove", n), l.t("extensions.computer.remove"), c).aria_label(l.with("extensions.computer.remove_app", "app", app)).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| this.take_app_off(whole.clone(), cx))))
             })
         });
         let may = server.args.iter().any(|a| a == ACTIONS);
