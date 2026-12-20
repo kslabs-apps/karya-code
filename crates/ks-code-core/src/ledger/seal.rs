@@ -130,6 +130,19 @@ impl Seal {
         self.open(record, &self.secret_bound(model, address))
     }
 
+    /// The dictionary of dictation, bound to this ledger and to being that.
+    fn words_bound(&self) -> Vec<u8> {
+        [b"ks-code voice words 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_words(&self, words: &[u8]) -> Result<Vec<u8>> {
+        self.close(words, &self.words_bound())
+    }
+
+    pub fn open_words(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.words_bound())
+    }
+
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
         self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
     }
@@ -188,6 +201,19 @@ mod tests {
             changed[at] ^= 1;
             assert!(seal.open_secret("own-1", "https://a.example", &changed).is_none() && seal.open_secret("own-1", "https://a.example", &kept[..at]).is_none(), "byte {at}");
         }
+    }
+
+    #[test]
+    fn the_dictionary_is_nothing_else_and_nothing_else_is_the_dictionary() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let kept = seal.close_words(b"words").unwrap();
+        assert_eq!(**seal.open_words(&kept).unwrap(), *b"words");
+        assert!(seal.open_secret("", "", &kept).is_none() && seal.open_head(&kept).is_none());
+        assert!(seal.open_words(&seal.close_secret("", "", "sk-4711").unwrap()).is_none());
+        assert!(seal.open_words(&seal.close_head(&End::default()).unwrap()).is_none());
+        assert!(Seal::new(&key, [2; 16]).open_words(&kept).is_none(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_words(&kept).is_none(), "with another key");
     }
 
     #[test]

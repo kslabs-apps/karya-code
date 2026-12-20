@@ -14,3 +14,4 @@ pub mod server;
 pub mod settings;
 pub mod strings;
 pub mod updates;
+pub mod voice;

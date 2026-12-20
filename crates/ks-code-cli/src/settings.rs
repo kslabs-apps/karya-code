@@ -16,6 +16,7 @@ use crate::logs::Extension;
 use crate::place::Place;
 use crate::strings::LanguageChoice;
 use crate::updates::Memory;
+use crate::voice::Voice;
 
 /// The DEV variant has its own name and folder, so it never touches the threads of the released app.
 pub const APP_ID: &str = if cfg!(feature = "dev") { "com.ks.code.dev" } else { "com.ks.code" };
@@ -37,6 +38,7 @@ struct File {
     max_helpers: usize,
     helpers_unasked: bool,
     logs: Extension,
+    voice: Voice,
     connectors: Connectors,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     own: Vec<Source>,
@@ -60,6 +62,8 @@ pub struct Settings {
     pub helpers_unasked: bool,
     /// The log helper.
     pub logs: Extension,
+    /// Dictation.
+    pub voice: Voice,
     /// The person's own servers and connectors, for each provider.
     pub connectors: Connectors,
     /// Models that the person added.
@@ -85,6 +89,7 @@ impl Settings {
                 max_helpers: f.max_helpers,
                 helpers_unasked: f.helpers_unasked,
                 logs: f.logs,
+                voice: f.voice,
                 connectors: f.connectors,
                 own: f.own,
                 pinned: f.pinned,
@@ -108,6 +113,7 @@ impl Settings {
             max_helpers: self.max_helpers,
             helpers_unasked: self.helpers_unasked,
             logs: self.logs,
+            voice: self.voice,
             connectors: self.connectors,
             own: self.own.clone(),
             pinned: self.pinned.clone(),
@@ -179,6 +185,7 @@ mod tests {
             max_helpers: 12,
             helpers_unasked: true,
             logs: Extension::Off,
+            voice: Voice { installed: true, language: ks_code_voice::protocol::Language::Hinglish, model: ks_code_voice::model::Model::Small, ..Default::default() },
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],
@@ -189,6 +196,7 @@ mod tests {
         std::fs::write(&path, "theme = \"dark\"\nfuture = 1\n").unwrap();
         assert_eq!(Settings::load(&path).theme, ThemeMode::Dark, "a field of a newer app does no harm");
         assert_eq!(Settings::load(&path).connectors, Connectors::default(), "off until the person turns them on");
+        assert!(!Settings::load(&path).voice.is_on(), "not there until the person installs it");
         std::fs::write(&path, "[connectors]\nclaude = true\n").unwrap();
         assert_eq!(Settings::load(&path).connectors, Connectors { claude: true, ..Default::default() });
         for (said, counts) in [("", 5), ("max_helpers = 3", 3), ("max_helpers = 12", 12), ("max_helpers = 500", 5)] {

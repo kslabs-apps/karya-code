@@ -1,0 +1,49 @@
+//! The model files: where they come from and how each has to look. Read from Hugging Face's own list of files
+//! on 2026-12-20. The addresses name one revision, so what is behind them does not change.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct File {
+    pub name: &'static str,
+    pub url: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+}
+
+macro_rules! whisper {
+    ($name:literal, $bytes:literal, $sha256:literal) => {
+        File { name: $name, url: concat!("https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/", $name), bytes: $bytes, sha256: $sha256 }
+    };
+}
+
+/// Finds where speech is. Needed with every model.
+pub const DETECTOR: File = File {
+    name: "ggml-silero-v6.2.0.bin",
+    url: "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin",
+    bytes: 885_098,
+    sha256: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Model {
+    #[default]
+    Turbo,
+    /// The same with finer numbers: larger, perhaps faster without a graphics chip.
+    Turbo8,
+    /// For a slow computer.
+    Small,
+}
+
+impl Model {
+    pub const ALL: [Model; 3] = [Model::Turbo, Model::Turbo8, Model::Small];
+
+    pub const fn file(self) -> File {
+        match self {
+            Model::Turbo => whisper!("ggml-large-v3-turbo-q5_0.bin", 574_041_195, "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
+            Model::Turbo8 => whisper!("ggml-large-v3-turbo-q8_0.bin", 874_188_075, "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1"),
+            Model::Small => whisper!("ggml-small-q5_1.bin", 190_085_487, "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"),
+        }
+    }
+}

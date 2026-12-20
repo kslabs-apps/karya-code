@@ -7,7 +7,7 @@ tags: [extension, voice, whisper, microphone, encryption, macos, windows]
 
 # karya-voice
 
-Dictation into the prompt field without a network, for Apple silicon and 64-bit Windows. **Design only: no code, nothing added, nothing downloaded** (2026-12-20). What is marked **?** was not tried or measured.
+Dictation into the prompt field without a network, for Apple silicon and 64-bit Windows. **Design, with a first part built** (2026-12-20): messages, the program's work, cutting at pauses, dictionary and settings, tested with a made-up engine and microphone. No real engine, no real microphone and nothing in the window yet: the program refuses every model. No outside package was added, nothing downloaded. What is marked **?** was not tried or measured.
 
 Decided by the owner (D71): a program of its own in `crates/ks-code-voice`, whisper.cpp with whisper-large-v3-turbo, Silero VAD, words of the workspace as the prompt, and an encrypted dictionary that learns from corrections, for English, Hindi and Hinglish. **Not in this version:** keeping recordings, and training (LoRA).
 
@@ -32,13 +32,38 @@ Text appears at the end of each spoken part (a pause found by the VAD), not word
 
 | Part | Where | |
 |---|---|---|
-| page, button, key, inserting | app, `src/voice_view.rs` | starts the program at the first use, ends it after 5 minutes without use, which frees its memory |
-| messages, dictionary, choosing words | `crates/ks-code-voice/src/lib.rs` | plain Rust without the engine; tested everywhere |
-| microphone | `src/mic_mac.rs`, `src/mic_windows.rs` | 16 kHz, one channel, 32-bit float |
-| engine | `src/engine.rs`, `engine/shim.cpp` | whisper.cpp behind about five C functions of our own (load, run, text, stop, free) |
-| program | `src/main.rs` | `karya-voice`; `--wav <file>` does the same from a file, for tests |
+| messages | `crates/ks-code-voice/src/protocol.rs` | built |
+| the program's work, with the traits `Engine` and `Microphone` | `program.rs` | built |
+| cutting at pauses | `cutter.rs` | built |
+| dictionary, learning, choosing words | `words.rs` | built |
+| the model files | `model.rs` | their addresses, sizes and checksums; built |
+| the person's choices, and the dictionary's file | `crates/ks-code-cli/src/voice.rs`, `[voice]` in `settings.toml` | built |
+| sealing | `ledger/seal.rs`, `close_words` and `open_words` | built |
+| download, page, button, key, inserting | app | open. The program starts at the first use and ends after 5 minutes without use, which frees its memory |
+| microphones | `mic_mac.rs`, `mic_windows.rs` | open. 16 kHz, one channel, 32-bit float |
+| engine | `engine.rs`, `engine/shim.cpp` | open. whisper.cpp behind about five C functions of our own |
 
-**Messages** are lines of JSON, as for the [log helper](logs.md), over input and output on Windows and over a socket on the Mac (see there). To the program: the model's path, the language, the words, start, stop, cancel. Back: ready, level, text, error. Sound never leaves the program and is never written to disk.
+### Messages
+
+One JSON object in each line, at most 64 KB, over input and output; on the Mac over a socket (see there). Sound never leaves the program and is never written to disk.
+
+| To the program | |
+|---|---|
+| `load` | the two model files, which the app has checked |
+| `start` | a number, the language, the words to expect |
+| `stop` | ends listening; the rest of the text still comes |
+| `cancel` | ends it, also while the engine works; no text comes any more |
+
+| From the program | |
+|---|---|
+| `ready`, `listening`, `level` | the level is 0 to 100, about ten times a second |
+| `text` | what was said up to a pause |
+| `done` | nothing more comes: stopped, cancelled, silence, limit or failed |
+| `problem` | a word for which the app has the text, never a text of the engine |
+
+The app counts the number up with each dictation, so nothing of an earlier one is taken for the present. When the input ends, the program stops listening and ends.
+
+**Cutting:** a part ends after 0.7 s without speech, or after 28 s, since the engine works on 30 s at a time. 0.3 s from before the speech is kept. Listening ends after 30 s without speech and after 5 minutes in all.
 
 ## Engine
 
@@ -122,14 +147,17 @@ Always the task "transcribe", never "translate". Published tests of the larger l
 
 **Prompt.** Whisper takes at most 224 tokens, and Devanagari needs many for a word. So in this order until it is full: the dictionary's words used last, the project's name, names of open and changed files, identifiers of the open file that a dictionary would not have, languages and libraries of the project. Made anew at each start of listening, on the app's side, in memory. Files that git ignores and everything that looks like a key are left out. It stays on the computer.
 
-**Learning.** The app remembers what was put in. When the prompt is sent it compares, word by word:
+**Learning.** The app remembers what was put in, and compares it with what the person sends, word by word:
 
-- one to three words replaced by others that sound or look alike are a correction ("cargo tommel" to "Cargo.toml"); a rewritten sentence is not;
-- the right word goes into the prompt from the first time; the wrong one is replaced by itself only after the same correction **twice**, and never when it is a common word;
-- nothing that looks like a key, a number, an address or a mail address is learnt, and nothing in a private thread;
-- Settings shows the list: change, remove, add, remove all, learning off. At most 500 entries; the one unused for longest goes first.
+- one to three words changed into one to three others are a correction when at most two in five letters differ ("cargo tommel" to "Cargo.toml"), or when one word became one of the other script ("गिटहब" to "GitHub"). A large letter at the start alone is none;
+- the right word goes into the prompt from the first time. The wrong one is **replaced by itself after the same correction twice**, never when it is one of about 60 very common words. The newest correction of a word counts;
+- who changes a replacement back removes it;
+- nothing is learnt that has four digits or more, an `@`, `//` or a backslash, is longer than 40 letters, or looks like a key. Nothing is to be learnt in a private thread, which the window has to see to;
+- at most 500 entries; the one unused for longest goes first. The page in Settings shows the list: change, remove, add, remove all, learning off.
 
-**Encrypted** as the keys of models are: `voice/words`, sealed with the **ledger's key** (XChaCha20-Poly1305), with a mark of its own as associated data, so that it can stand for nothing else. One small function in `ledger/seal.rs`, no new cipher and no second entry in the Keychain, so no further question. The program never gets the key: the app opens the dictionary and hands over words. Limits are those of [encryption](encryption.md): a lost key loses the dictionary.
+**A limit:** a person who changes a word to another one that is written almost alike, and means it, twice, teaches a mistake. It shows in the list, and changing it back once removes it.
+
+**Encrypted:** `voice/words`, sealed whole with the **ledger's key** (XChaCha20-Poly1305) and a mark of its own as associated data, so that it can stand for nothing else and opens with no other ledger. No second entry in the Keychain, so no further question. The program never gets the key: the app opens the dictionary and hands over words. One that does not open is an error, and nothing may be written over it. Limits are those of [encryption](encryption.md): a lost key loses the dictionary, and an older copy of the whole file is not noticed.
 
 ## Security
 
@@ -141,7 +169,7 @@ Always the task "transcribe", never "translate". Published tests of the larger l
 
 ## Dependencies
 
-**None is added; the owner decides.**
+**No outside package is added; the owner decides.** The program has `serde`, `serde_json` and `zeroize` (wipes sound from memory), all direct dependencies of the app before. `Cargo.lock` has only the new member itself.
 
 | Name | Version | Licence | In the lock | Size | Why | With none |
 |---|---|---|---|---|---|---|
@@ -173,8 +201,8 @@ Size of the finished program: 3 to 8 MB **?**. Its own download with the suite's
 
 ## Steps
 
-1. Trial on the Mac with nothing new: an empty `Karya Voice.app` with the microphone, to see whose permission it is.
-2. The parts without the engine, with tests.
+1. Trial on the Mac with nothing new: `Karya Voice TRIAL.app` is built and waits for the person to open it. It shows whether an ad hoc app of its own gets the microphone. Whether the permission stays its own when Karya Code starts it is the next trial.
+2. **Done:** the parts without the engine, with tests.
 3. The engine, from WAV files, on the Mac; measure the models.
 4. Microphone, page, button; a DEV build.
 5. Windows: build in CI, measure on the laptop, choose its default model.

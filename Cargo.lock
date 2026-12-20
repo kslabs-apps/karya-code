@@ -2802,6 +2802,7 @@ version = "0.0.0"
 dependencies = [
  "ks-code-core",
  "ks-code-logs",
+ "ks-code-voice",
  "ks-utility",
  "serde",
  "serde_json",
@@ -2834,6 +2835,15 @@ dependencies = [
  "tree-sitter-php",
  "tree-sitter-python",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "ks-code-voice"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]
