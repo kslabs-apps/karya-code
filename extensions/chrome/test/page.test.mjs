@@ -44,7 +44,7 @@ test("what a field contains never leaves the page", () => {
     el("INPUT", { name: "pan", value: typed }), el("INPUT", { type: "checkbox", labels: [{ textContent: " I  agree " }] }), el("INPUT", { type: "submit", value: "Send" }));
   const found = seen(body);
   assert.ok(!JSON.stringify(found).includes(typed));
-  assert.equal(textOf(rules, found, true).text, "[field: Email, filled][field: Comment, filled][field: Mail, filled][field: land, filled][field: pan, for the person][field: I agree, empty][button: Send]");
+  assert.equal(textOf(rules, found, true).text, "[field: Email, filled] [field: Comment, filled] [field: Mail, filled] [field: land, filled] [field: pan, for the person] [field: I agree, empty] [button: Send]");
 });
 
 test("pages for the person are found by their fields, frames and addresses", () => {
@@ -89,7 +89,7 @@ test("the bar takes only real clicks, replaces itself and goes", () => {
     made.push(e);
     return e;
   };
-  const document = { createElement: element, getElementById: (id) => there[id] ?? null, documentElement: { append: (e) => (there[e.id] = e) } };
+  const document = { createElement: element, getElementById: (id) => there[id] ?? null, querySelectorAll: () => [], documentElement: { append: (e) => (there[e.id] = e) } };
   const sent = [];
   const chrome = { runtime: { sendMessage: async (m) => sent.push(m) } };
   inPage(bar, { document, chrome }, BAR, { text: "one", stop: "Stop" });

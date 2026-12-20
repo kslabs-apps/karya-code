@@ -15,10 +15,10 @@ export function look(most, bar) {
   const parts = [];
   const frames = [];
   let [signs, nodes, cut] = [0, 0, false];
-  const text = (t) => {
+  const text = (t, plain = false) => {
     signs += t.length;
     if (signs > most) cut = true;
-    else parts.push({ as: "text", text: t });
+    else parts.push({ as: "text", text: t, plain });
   };
   const short = (t) => (t ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
   const seen = (e, opacityProperty) => e.checkVisibility({ visibilityProperty: true, opacityProperty });
@@ -36,7 +36,7 @@ export function look(most, bar) {
   function walk(node, plain, depth, faint) {
     if (cut) return;
     if (++nodes > 200_000 || depth > 500) return void (cut = true);
-    if (node.nodeType === 3) return void (faint || text(plain ? node.data : node.data.replace(/\s+/g, " ")));
+    if (node.nodeType === 3) return void (faint || text(plain ? node.data : node.data.replace(/\s+/g, " "), plain));
     if (node.nodeType !== 1 || node.id === bar) return;
     const tag = node.tagName.toUpperCase();
     if (silent.has(tag)) return;
@@ -103,8 +103,8 @@ export function bar(id, words) {
   // A click that the page makes itself does not count.
   stop.addEventListener("click", (e) => e.isTrusted && chrome.runtime.sendMessage({ type: "stop" }).catch(() => {}));
   root.append(said, stop);
-  document.documentElement.append(host);
-  // Above everything else of the page, its dialogs too.
+  // Above everything else of the page. While a dialog holds the page, only what is in it can be clicked.
+  ([...document.querySelectorAll("dialog:modal")].at(-1) ?? document.documentElement).append(host);
   host.popover = "manual";
   host.showPopover();
 }

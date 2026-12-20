@@ -32,14 +32,14 @@ export function textOf(rules, { parts, cut }, tree) {
   let out = "";
   const open = [];
   for (const p of parts) {
-    if (p.as === "text") out += p.text;
+    if (p.as === "text") out += !p.plain && /(^|\s)$/.test(out.slice(-1)) ? p.text.trimStart() : p.text;
     else if (p.as === "line") out += "\n";
     else if (p.as === "open") {
       open.push(p.kind);
       if (tree || p.kind === "image") out += `[${p.kind}: `;
     } else if (p.as === "close") {
       if (open.pop() === "image" || tree) out += "]";
-    } else if (!p.faint) out += `[field: ${p.names[0] ?? p.type}, ${refuseField(rules, p) ? "for the person" : p.filled ? "filled" : "empty"}]`;
+    } else if (!p.faint) out += `${/\S$/.test(out) ? " " : ""}[field: ${p.names[0] ?? p.type}, ${refuseField(rules, p) ? "for the person" : p.filled ? "filled" : "empty"}] `;
   }
   // Signs that nobody sees can carry words for a model. The joiners stay: Hindi needs them.
   out = out.replace(/[\u00AD\u200B\u2060-\u2064\u202A-\u202E\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu, "");
