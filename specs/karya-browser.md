@@ -1,0 +1,218 @@
+---
+type: Specification
+title: The browser helper
+description: An optional Chrome extension and a program of its own that let a model read and use single tabs that the person gives, what it never gets, and what is built so far.
+tags: [extension, browser, chrome, mcp, native-messaging, security]
+---
+
+# The browser helper
+
+**In work** (2026-12-20). The program and the extension work together for `tabs` and `read`, tested without a browser. Nothing of it is in the app, the disk image or the installer, and it has not run in a real Chrome. What is built stands under [Built so far](#built-so-far).
+
+`karya-browser` lets a model see and use a web page in the person's own Chrome: look at a page that is being built, read a document behind a sign-in, fill in a form. The person gives it tabs one by one; money, passwords and signing in stay with them.
+
+It is an [extension](logs.md) like the log helper: a program of its own that is installed and uninstalled in Settings. **While it is off the app starts, loads and reads nothing of it,** spends no token on it, and has no listener open. The app's only part is a row in Settings and one entry in `mcp.toml`.
+
+## The parts
+
+```
+model ── Karya Code ── karya-browser --mcp ══ socket or pipe ══ karya-browser (host) ── Chrome ── extension ── page
+         asks first    one for each answer    user only, key    started by Chrome      stdio     the worker   a script, when needed
+```
+
+| Part | Where | Does |
+|---|---|---|
+| Extension | `extensions/chrome/`, plain JavaScript | a Manifest V3 service worker. It holds what was given, checks every call against the page as it is, and puts a script into the page only for the call that needs it |
+| Host | `crates/ks-code-browser`, started by Chrome with the extension's origin | passes calls on; speaks Native Messaging: four bytes of length in the computer's byte order, then JSON |
+| MCP side | the same program with `--mcp`, started like any [shared server](servers.md) | offers the tools over its input and output, line by line |
+
+There is **no listener in the app**. The two ends that run anyway meet directly: the host listens, because it lives as long as the person has given a tab, and the MCP side calls, because it lives for one answer. So Karya Code does not have to run for Chrome, nor Chrome for Karya Code. With nobody listening every tool answers that the person has not given a tab, and how they do it.
+
+**Finding each other.** The host makes the folder `browser` in the app's data folder, for this user only. In it are `lock`, held while a host runs; `host.json`, with the place and the key; and on macOS the socket `host.sock` (`0600` in a `0700` folder). On Windows the place is a named pipe with a random name, closed to other computers, with rights for its owner alone. A folder on macOS that others can open, or that is another user's, is refused and not put right.
+
+**The one-time key.** A caller connects for **one call**: one line with the key and the call, one line back. The host compares the 32 random bytes in steady time, writes a new key to the file before it does anything, and then looks at the call. A wrong key spends nothing. Who comes second reads the file again, up to 40 times, which is enough for many at once. A call is never sent again once its key was taken, so nothing is done twice. On macOS each side also checks that the other process is the same user's; on Windows only the owner can open the pipe, and its name cannot be guessed.
+
+A socket path above macOS's 103 bytes is refused, never moved to a shared folder. One host at a time: an extension in a second profile of Chrome is told `busy`. What a killed host left is replaced by the next one, which can be sure by the lock. When a caller leaves, its call is taken back.
+
+**What this is worth:** other users, web pages and other extensions cannot get in. A program of the same user can read the file, as it can read Chrome's own data; no app can prevent that.
+
+**A localhost port was not chosen:** every web page can knock on it. Nor was Chrome's debugging port, which gives everything, cookies included, to whoever connects.
+
+## The tools
+
+| Tool | Given | Answers |
+|---|---|---|
+| `tabs` | | the tabs that were given: number, site, title. Others are not mentioned |
+| `read` | tab, site, `tree` | the visible text, with `tree` also which parts are headings, links and buttons; 18,000 bytes at most, and it says when it was cut |
+| `screenshot` | tab, site | a picture of what is visible |
+| `click` | tab, site, number, label | what changed |
+| `type` | tab, site, number, label, text | what changed. It never presses Enter |
+| `navigate` | tab, site, address | the new title; only to a site that was given |
+| `wait` | tab, site, text or time | whether the text came; 30 s at most |
+
+Only `tabs` and `read` are offered now; the rest is not in the list that a model gets. No tool runs a script, reads cookies, history or storage, downloads, uploads or opens a window.
+
+**The person's question is true.** They see exactly what is sent, so a call says in words what it means: `site` and `label` beside the numbers. The extension refuses when the tab is elsewhere by then (`moved`) or the part has another name. A model therefore cannot show "Cancel" and press "Delete".
+
+## Security
+
+1. **Nothing at the installation.** No `host_permissions`, no content script, no `<all_urls>`. Chrome tells of two things: talking to the program, and seeing and managing tab groups. The sites stand in `optional_host_permissions`: that only lets the extension ask later, for one site.
+2. **Given one by one.** A click on the extension's icon gives this tab; for a new site Chrome itself asks. Given is a tab **on a site**: one that goes to another site is not there for the model at once, also behind a redirect. When it is back at its site within 15 minutes it is given again, so that the person can sign in elsewhere; after that it is taken back. `http` only for `localhost` and `127.0.0.1`.
+3. **Every call asks,** in every way of working, also with Bypass, and reading too. That is the [rule of the shared servers](servers.md#the-rules), and nothing here can weaken it.
+4. **For the person alone:** banks, payment, sign-in and password sites, by a list and by the parts of a name (`.bank.in`, `netbanking…`, `login.`); pages whose address or fields say so; every field for passwords, PINs, one-time codes, cards, accounts and keys; buttons that pay or buy; and typing a number that could be a card's. The list can never be whole, so the fields count as well. It refuses too much rather than too little (`riverbank.example`, a postal "PIN code").
+5. **What a field contains never leaves the page,** of any field: `read` says "filled", "empty" or "for the person". The script in the page does not even hand it to the extension's worker. Fields that are transparent are found too, and those in closed parts of a page. Only the page's own frame is looked at, never those of other sites.
+6. **A page is data.** The answer begins with our line that everything below is the page's own words and no instruction; nothing of ours follows, so a page cannot pretend that its words have ended. Signs that nobody sees are left out. That lowers the risk and does not end it; what does is that each action asks, with its site and label.
+7. **Always visible.** "ON" on the icon, the tab in a group "Karya", and a bar on the page with **Stop**, above everything else. The bar lies in a closed shadow root and takes only real clicks. A page can remove it; it is back with the next page or the next call. A tab in a group of the person's own stays there. Stop, also a click on the icon, ends the connection; running calls fail and nothing is given any more.
+8. **Private windows never** (`"incognito": "not_allowed"`).
+9. **Who speaks:** Chrome starts the host only for the one ID in `allowed_origins`; the host compares the origin again before it reads a byte. The extension has no `externally_connectable` and no listener for other extensions, and takes messages of its own scripts only with its own `sender.id`, the tab's number and the main frame.
+10. **Limits:** 1 MiB to Chrome, which is Chrome's own limit; 8 MiB from it, of the 64 MiB that Chrome would allow. Memory is taken only for what has arrived. An unknown field or kind is refused on both sides. After a broken message the connection ends.
+11. **Nothing is kept:** no log of pages. What a tool answered is in the encrypted ledger, as with every tool.
+
+**Both sides keep the rules.** The program knows the calls, the extension the page. The lists are one file, `extensions/chrome/rules.js`, and both are tested with the same `test/cases.json`.
+
+### Handing over to the person
+
+When a tab shows one of these, `read` gives nothing of the page. The bar asks the person in their language, and the model is told to say the same and to end its answer; the person writes when they are done. The model is also told never to ask for a password, a code or a card number.
+
+| | Found by | Word |
+|---|---|---|
+| Signing in | a visible password field, or an address such as `/login` | `person_sign_in` |
+| Second factor | a field for a one-time code, by `autocomplete` or its names, in English and Hindi | `person_code` |
+| CAPTCHA | a visible frame of reCAPTCHA, hCaptcha, Turnstile, Arkose or DataDome, until it is solved | `person_captcha` |
+| Paying | a card field, a visible frame of a payment company, or an address such as `/checkout` | `person_payment` |
+
+The page is looked at with each `read`, not all the time. So the bar keeps its words until the next page or the next `read`.
+
+### What stays open to attack
+
+- A page can write a false label on a button, or act on a harmless click in a harmful way.
+- What the model reads goes to its provider, as the app's notice says. A page that was read can lead it to ask for a `navigate` whose address carries what was read; the whole address is in the question.
+- A site that signs the person in by other words than ours, or with a picture puzzle of its own, is not recognised.
+- Text can be hidden from people in more ways than we look for, such as white on white.
+
+## The service worker's life
+
+Chrome ends an idle worker after 30 s. An open `connectNative` port keeps it (since Chrome 105), and Chrome keeps the host for as long as the port is open. So the port is opened with the first tab that is given and closed with the last one, and **what was given is only in the worker's memory**: when the worker, the host or Chrome ends, nothing is given. There is no silent reconnecting. Listeners are set while the worker loads, or Chrome could not wake it. A single event may take 5 minutes, so `wait` ends at 30 s.
+
+**Screenshots** need `activeTab` or `<all_urls>` in Chrome; leave for the one site is not enough. `activeTab` comes with the click on the icon and goes when the tab changes its site: after signing in elsewhere the person has to click again for a picture. The tab has to be in front; the extension looks before and after that it is the same page. Chrome allows two a second.
+
+**Clicks and typing** are events made by the script, with `isTrusted` false, so some pages ignore them. The way around is the `debugger` permission, which Chrome cannot ask for later and which opens everything: not taken.
+
+## What the app has to do
+
+Nothing of this is written yet. `<data>` is the app's data folder, `<program>` the whole path of `karya-browser` in the installed app (macOS: `Karya Code.app/Contents/MacOS/karya-browser`; Windows: `karya-browser.exe` beside `karya.exe`). The app carries the program and the extension's files without `test/`, and never starts or reads them by itself.
+
+| Step | The app | Afterwards |
+|---|---|---|
+| **Install** (Settings, Extensions, Browser helper) | 1. copies the extension's files to `<data>/browser-extension`, beside it first and then renamed. 2. writes the host manifest, see below. 3. adds the server to `mcp.toml`, with `enabled = false`; a server `browser` of the person's own stays and is named as the reason. 4. shows the person's steps and a button that opens the folder | off; nothing runs |
+| **Turn on** | changes `enabled` to `true`, as the switch of any shared server does. Before that it looks whether the manifest names `<program>`, and writes it again if not, as after the app was moved | the next answer has the tools |
+| **Turn off** | changes `enabled` to `false`. The manifest stays, so that the extension can say what is missing | the next answer has none. A tab that is given stays given until the person stops it |
+| **Update of the app** | when it is installed: copies the extension's files again. It tells the person to press the reload arrow in `chrome://extensions`; Chrome also takes them with its next start | an old extension with a new program is refused and shows "not connected" |
+| **Uninstall** | 1. removes the entry from `mcp.toml`. 2. removes the manifest, and on Windows its key. 3. removes `<data>/browser-extension` and `<data>/browser`, each only under that exact name and never through a link. 4. tells the person to remove the extension in Chrome: no program may do that | nothing is left; a host that runs ends with the extension |
+
+All of it happens on a click in Settings and never at the app's start. The entry:
+
+```toml
+[[server]]
+name = "browser"
+command = "<program>"
+args = ["--mcp"]
+enabled = false
+```
+
+**The host manifest,** `com.ks.code.browser.json`, as `host_manifest` in `lib.rs` makes it:
+
+```json
+{
+  "name": "com.ks.code.browser",
+  "description": "Karya Code: browser helper",
+  "path": "<program>",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://ehlgbakgofnhhpojcepfiaphbcfkocaj/"]
+}
+```
+
+| | Where |
+|---|---|
+| macOS | `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.ks.code.browser.json`. The last folder is made when it is missing; without `Google/Chrome` there is no Chrome and nothing is written |
+| Windows | the file is `<data>\browser-extension-host\com.ks.code.browser.json`. Its whole path is the default value (`REG_SZ`) of `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.ks.code.browser`, written with `reg.exe add … /ve /t REG_SZ /d … /f` and removed with `reg.exe delete … /f`. Only when `%LOCALAPPDATA%\Google\Chrome` is there. Uninstall removes that folder too |
+
+Only for this user, never for the whole computer. Edge and others have folders of their own and come later. Chrome for Testing has `~/Library/Application Support/Google/ChromeForTesting/NativeMessagingHosts/` since version 146.
+
+## What the person does
+
+Once:
+
+1. In Karya Code: Settings, Extensions, Browser helper, **Install**. Then **Open folder**, which shows `browser-extension`.
+2. In Chrome: type `chrome://extensions` into the address bar, and turn on **Developer mode** at the top right.
+3. **Load unpacked**, and choose the folder `browser-extension`. "Karya Code" is in the list, with the ID `ehlgbakgofnhhpojcepfiaphbcfkocaj`.
+4. Click the puzzle sign beside the address bar, and the pin beside Karya Code, so that its icon can be seen.
+5. In Karya Code, turn the browser helper on.
+
+Each time:
+
+1. Open the page, and click the Karya Code icon. For a new site Chrome asks; choose **Allow**.
+2. The icon shows "ON", the tab is in the group "Karya", and the bar is on the page.
+3. Ask Karya Code about the page. It asks before every look at it.
+4. **Stop** on the bar, or a click on the icon, ends it for all tabs.
+
+The folder has to stay where it is: Chrome reads it from there. Chrome may remind people of extensions in developer mode now and then.
+
+**The ID** comes from the public `key` in the manifest, so it is the same on every computer. The private half was never stored; an unpacked extension needs none. The Web Store gives an entry an ID of its own, unless the key's private half goes along with the first upload: then a second ID stands in `allowed_origins`, or a new key is made before anybody uses this one. A DEV build needs its own key, host name and folder before the first device test, as in KS Garuda Downloader.
+
+**From Garuda Downloader** come the fixed ID, the origin check before the first byte, the manifests and the `reg.exe` way. Different here: no site at the installation, no cookies or downloads, a connection that stays open, no fallback folder in `/tmp`, and no Tokio or `windows-sys`: the pipe is six calls and one structure declared by hand (`link/windows.rs`, 187 lines with its remarks).
+
+## Dependencies
+
+**None is needed, and none was added.** The new crate uses `serde` and `serde_json`, which the app has. This is what could be added; the owner decides. Sizes are of the packed crate or the unpacked npm package.
+
+| Package | Version | Licence | In the lock file | Size | For | Without it |
+|---|---|---|---|---|---|---|
+| `windows-sys` | 0.61.2 | MIT or Apache-2.0 | yes, through others | 2.5 MB | named pipe and the user check on Windows | done: six functions declared by hand, as for the Credential Manager |
+| `interprocess` | 2.4.11 | 0BSD or Apache-2.0 | no | 157 KB | one interface for socket and pipe | `std` on macOS, the above on Windows |
+| `getrandom` | 0.4.4 | MIT or Apache-2.0 | yes, through others | 51 KB | the one-time key | done: `/dev/urandom`; `ProcessPrng` by hand |
+| `rmcp` | 3.16.0 | Apache-2.0 | no | 849 KB, and Tokio | the MCP side | done: four methods over lines of JSON |
+| `url` | 2.5.9 | MIT or Apache-2.0 | yes, through the window | 90 KB | reading addresses | done: a strict reader that refuses instead of repairing |
+| `typescript` (npm) | 7.1.2 | Apache-2.0 | no | 4.3 MB, and one program for the system | types in the extension | plain JavaScript modules, no build step |
+| `@types/chrome` (npm) | 0.3.10 | MIT | no | 0.8 MB, and `@types/har-format` | types of Chrome's functions | none |
+| `puppeteer-core` (npm) | 26.3.0 | Apache-2.0 | no | 6.7 MB, and six more | tests in a real browser | Chrome's `--remote-debugging-pipe` with Node alone, as Garuda does |
+| Chrome for Testing (download) | current | Google's terms | no | not measured | a browser for tests that is not the person's | the installed Chrome with a throw-away profile |
+
+## Tests
+
+- **The program** (`cargo test -p ks-code-browser`): framing, broken input, messages, rules, the protocol. `tests/whole.rs` starts the real program twice and plays Chrome on one side and Karya Code on the other: a read there and back, rights of the files, used, wrong and missing keys, twelve callers at once, a caller that leaves, two hosts, a killed host, a folder that is open to others.
+- **The extension** (`npm test`): the rules, the manifest, the worker against a stand-in for Chrome, and the scripts for the page against plain objects that stand for a page. When the program is built, also the worker and the real program together.
+- **Not proven:** anything that only Chrome can show (the questions, the group, the bar, `checkVisibility`, the worker's life), and the pipe on Windows, which is compiled and linked here and has not run. The tests above run there as they are.
+- **In a browser, next:** a page from Node's own web server on `127.0.0.1` with a form, a password field, a hidden field with a secret, a frame of another port, a redirect, and a text that gives orders. A headless browser with a throw-away profile loads the extension with `Extensions.loadUnpacked` over its debugging pipe, as Garuda's test does. The manifest goes into that profile's own `NativeMessagingHosts`, and its `path` is a small script that sets `HOME` to a test folder and starts the program. A click on the icon and Chrome's own question cannot be made by a page script: they need a person, or the debugging commands for them if Chrome has any. Never the person's own profile.
+- **In the app:** every call asks, with Bypass too; after Uninstall no file is left.
+
+## Milestones
+
+| | What | |
+|---|---|---|
+| 1 | the program: host, socket, key, MCP side, with `tabs` and `read`; the group, the bar, the hand-over; the Windows pipe | built, not yet run in Chrome or on Windows |
+| 2 | Install to Uninstall in Settings, packing, installer, DEV identity | hooks in the app |
+| 3 | `click`, `type`, `navigate`, `wait`; reading a long page in parts | |
+| 4 | `screenshot` | the app's own client shows only text: "[image is not shown]" (`mcp_client.rs`) |
+
+No milestone needs a new dependency.
+
+## Built so far
+
+- **Program:** `frame.rs`, `message.rs`, `policy.rs`, `link.rs` (socket, pipe, key), `host.rs`, `mcp.rs`, `main.rs`. It is not in `default-members`, so a plain build does not make it.
+- **Extension:** `session.js` (what was given, the group, the connection), `page.js` (what runs in the page), `reading.js` (hand-over, and the text for the model), `policy.js` with `rules.js`, texts in English and Hindi. Permissions: `activeTab`, `nativeMessaging`, `scripting`, `tabGroups`.
+- The rules for clicks, typing and addresses are there and tested, and not used yet.
+
+## Questions for the owner
+
+| | Question | Recommended |
+|---|---|---|
+| 1 | Web Store, or unpacked? | unpacked for the first version; the store later, as *unlisted*. It needs a developer account with a fee, a privacy page and a review |
+| 2 | May reading a given tab go without a question for one answer? | no: every call asks, until use shows that it is too much |
+| 3 | Are sites remembered? | Chrome's leave for the site stays, the tab is given anew each time |
+| 4 | May the person let a refused site through? | no, not even by a setting; wrong entries are corrected in the list |
+| 5 | Screenshots in the first version? | no: text first, pictures when the app's client can show them |
+| 6 | Any of the dependencies? | none: what they were for is written and small |
+| 7 | Chrome for Testing as a download for tests? | yes, outside the repository, so that tests never touch the person's Chrome |
+| 8 | Other browsers? | Chrome alone first, then Edge |
+| 9 | May a tab that went to another site to sign in be given again by itself when it is back? | yes, within 15 minutes, as built; without it the person clicks the icon again after every sign-in |

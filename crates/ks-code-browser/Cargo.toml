@@ -1,0 +1,18 @@
+[package]
+name = "ks-code-browser"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Karya Code's browser helper: what it says to its Chrome extension, and what it never lets a model do there"
+
+[lib]
+name = "ks_code_browser"
+
+[[bin]]
+name = "karya-browser"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
