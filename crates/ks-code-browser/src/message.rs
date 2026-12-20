@@ -37,6 +37,8 @@ pub enum FromChrome {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToChrome {
     Welcome { v: u32 },
+    /// Another copy of the extension is connected, as in another profile of Chrome. This one ends.
+    Busy {},
     Call { id: u64, call: Call },
     /// Nobody waits for this call any more.
     Cancel { id: u64 },

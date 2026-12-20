@@ -1,10 +1,21 @@
 //! Karya Code's browser helper (`specs/karya-browser.md`): the messages between it and its Chrome extension, and
-//! the rules that both keep. Only the parts without a program so far: nothing here opens, starts or listens to
-//! anything, and the app does not use it.
+//! the rules that both keep. One program in two parts, which find each other through a file of the user's:
+//! `host`, which Chrome starts, and `mcp`, which the app starts for an answer. Only `link` has `unsafe`, for a few
+//! calls of the system that `std` does not offer.
+
+#![deny(unsafe_code)]
 
 pub mod frame;
+pub mod host;
+pub mod link;
+pub mod mcp;
 pub mod message;
 pub mod policy;
+
+/// What a lock guards here is whole at any moment, so a thread that panicked leaves nothing half done.
+pub(crate) fn lock<T>(guarded: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    guarded.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The extension's ID, which the public `key` in `extensions/chrome/manifest.json` fixes.
 pub const EXTENSION_ID: &str = "ehlgbakgofnhhpojcepfiaphbcfkocaj";
