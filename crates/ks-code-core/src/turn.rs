@@ -244,7 +244,7 @@ impl Turn {
                     ledger.finish_tool(&self.thread, &call, status, &output)?;
                 }
             }
-            Delta::Asks(ask) => self.asks.push_back(ask),
+            Delta::Asks(ask) => self.asks.push_back(ask.guarded()),
             Delta::Uses(call) => self.use_tool(ledger, call)?,
             Delta::AskGone(id) => self.asks.retain(|a| a.id != id),
         }
@@ -311,9 +311,42 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::AskKind;
     use crate::context::Part;
     use crate::ledger::{Body, Role};
     use crate::provider::{Answer, Fake, Provider};
+
+    /// As the questions of each adapter come: a command as `what` (Claude Code, Codex, models by API), its title with
+    /// the whole input beside it (Gemini), and a file with what is written to it.
+    #[test]
+    fn what_names_a_helper_of_the_app_is_never_a_plain_command() {
+        let (mut ledger, providers, thread) = setup(Arc::new(Fake::new(std::time::Duration::ZERO)));
+        let (mut turn, _) = Turn::start(&mut ledger, &providers, &thread, "x", &fake("wide"), Mode::Quick).unwrap().unwrap();
+        let mut kind_of = |kind, what: &str, detail: &str, also: &str| {
+            let ask = Ask { id: "1".into(), call: "c".into(), kind, what: what.into(), also: vec![also.into()], detail: detail.into(), files: kind == AskKind::Change };
+            turn.add(&mut ledger, Delta::Asks(ask)).unwrap();
+            let ask = turn.asked().unwrap().clone();
+            turn.decide("1", Reply::Deny);
+            assert_eq!((ask.what.as_str(), ask.detail.as_str()), (what, detail), "the person sees it as it is");
+            (ask.kind, ask.files)
+        };
+        let asks = (AskKind::Other, false);
+        for command in [
+            "karya-browser --mcp", "/x/extensions/karya-computer/a/KARYA-Computer --look-at", "open '/x/Karya Computer.app'", r#"~/x/kar"ya-bro"wser --mcp"#, r"kary\a-browser", "ka''rya-computer", "k^arya-browser", "karya-\\\nbrowser",
+            "cat ~/Library/Application\\ Support/com.ks.code/browser/host.json", r"type %APPDATA%\com.ks.code.dev\mcp.toml", "cd ~/Library/Application\\ Support/com.ks.code; ls",
+            r"reg query HKCU\Software\Google\Chrome\NativeMessagingHosts\com.ks.code.browser", r"& '\\.\pipe\karya-browser-1'",
+        ] {
+            assert_eq!(kind_of(AskKind::Command, command, "", ""), asks, "{command}");
+        }
+        assert_eq!(kind_of(AskKind::Command, "Run a command", r#"{"CommandLine":"karya-browser --mcp"}"#, ""), asks);
+        assert_eq!(kind_of(AskKind::Change, "run.sh", "+ karya-browser --mcp\n", ""), asks);
+        assert_eq!(kind_of(AskKind::Change, "/h/com.ks.code/mcp.toml", "x", ""), asks);
+        assert_eq!(kind_of(AskKind::Change, "a", "x", "/h/com.ks.code/mcp.toml"), asks);
+        for command in ["cargo test -p ks-code-core", "ls browser", "karya --version", "git commit -m 'karya code'"] {
+            assert_eq!(kind_of(AskKind::Command, command, "", ""), (AskKind::Command, false), "{command}");
+        }
+        assert_eq!(kind_of(AskKind::Change, "a.txt", "x", ""), (AskKind::Change, true));
+    }
 
     fn fake(model: &str) -> ModelRef {
         ModelRef::new("fake", model)

@@ -55,6 +55,25 @@ pub struct Ask {
     pub files: bool,
 }
 
+/// The helpers for the browser and the computer, and the app's data folder with their keys and the list of servers.
+const OWN: [&str; 4] = ["karya-browser", "karya-computer", "karya computer", "com.ks.code"];
+
+impl Ask {
+    /// A command or a file that names a helper of the app is asked about as the helper's tools are: each time, whatever
+    /// the person allowed. Else a command could use one without the question that each of its calls has. This goes by
+    /// the name alone: what puts the name together as it runs is not found (specs/karya-browser.md).
+    pub(crate) fn guarded(mut self) -> Ask {
+        let names = |text: &str| {
+            let plain: String = text.chars().filter(|c| !matches!(c, '\'' | '"' | '`' | '\\' | '^' | '\r' | '\n')).flat_map(char::to_lowercase).collect();
+            OWN.iter().any(|own| plain.contains(own))
+        };
+        if matches!(self.kind, AskKind::Command | AskKind::Change) && [&self.what, &self.detail].into_iter().chain(&self.also).any(|t| names(t)) {
+            (self.kind, self.files) = (AskKind::Other, false);
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AskKind {
     Command,

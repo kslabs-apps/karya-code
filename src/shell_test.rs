@@ -616,6 +616,26 @@ fn bypass_still_asks_before_each_call_of_a_connector(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn bypass_still_asks_before_a_command_that_names_a_helper_of_the_app(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.popup = Some((Popup::Trust, 2));
+        s.choose(window, cx);
+        assert!(s.trust() == Trust::All);
+    });
+    for (command, asks) in [("echo {} | ~/x/karya-browser --mcp", true), ("ls -la", false), ("open 'Karya Computer.app'", true)] {
+        say(cx, &format!("/run {command}"));
+        cx.run_until_parked();
+        let asked = shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).cloned());
+        assert_eq!(asked.as_ref().map(|a| a.what.as_str()), asks.then_some(command));
+        if let Some(ask) = asked {
+            shell.update(cx, |s, cx| s.reply(&ask.id, Reply::Deny, cx));
+            cx.run_until_parked();
+        }
+    }
+}
+
+#[gpui::test]
 fn a_plan_is_approved_built_and_reviewed_by_another_model(cx: &mut TestAppContext) {
     let (shell, cx) = demo(cx);
     click(&shell, cx, |s, window, cx| {

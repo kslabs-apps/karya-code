@@ -89,6 +89,10 @@ impl Adapter for Fake {
                 pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "Bash".into(), input: "{\"command\": \"cargo test\"}".into() });
                 pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Command, what: "cargo test".into(), also: Vec::new(), detail: String::new(), files: false }));
             }
+        } else if let Some(command) = question.strip_prefix("/run ") {
+            words(&mut pieces, "I will run a command.");
+            pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "Bash".into(), input: "{}".into() });
+            pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Command, what: command.into(), also: Vec::new(), detail: String::new(), files: false }));
         } else if question.starts_with("/server") {
             words(&mut pieces, "I will look something up.");
             pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "x: look".into(), input: "{}".into() });
