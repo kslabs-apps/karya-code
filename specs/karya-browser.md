@@ -133,6 +133,12 @@ None of these gets an approval by that. What still holds even with one: only tab
 
 ### What stays open to attack
 
+**Three things first, in plain words:**
+
+1. The whole way with the real certificate has not run yet. Its parts were tried one by one.
+2. A program of the same user can start the genuine helper itself and play Chrome to it. It can then read what is approved at that time, but not act in the real browser.
+3. The computer helper and the dictation helper still check the sender in the old way, by the socket (`mac_peer.rs`, `peer.rs`). No release offers them. They get a piece of work of their own before one does.
+
 - **The yes itself** is only as good as the app. These can get calls approved without the person, each running as this user:
   - code that gets into the running app. The app is signed with the hardened runtime, and so is not open to a debugger or a foreign library; a flaw in it would be another way;
   - the app's or the helper's files replaced. On macOS the app's signature fails then, but a person's program can also replace the helper, which then asks nobody. On Windows the installed `ks-code.exe` can be written by every program of the user, and its path is all that is checked;
