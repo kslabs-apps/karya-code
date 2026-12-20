@@ -22,7 +22,7 @@ fn open_at<'a>(cx: &'a mut TestAppContext, version: &'static str, net: Arc<Answe
     let mut trust = crate::updates::trust();
     trust.public_keys = vec![KEY.into()];
     let folder = std::env::temp_dir().join(format!("ks-code-window-{}-{:?}", std::process::id(), std::thread::current().id()));
-    let updater = Updater { net, version, platform: Some(ks_utility::app_update::Platform::MacosArm64), trust, folder };
+    let updater = Updater { net, version, platform: Some(ks_utility::app_update::Platform::MacosArm64), trust, folder, install: crate::updates::install, quit: |cx| cx.quit() };
     cx.add_window_view(|window, cx| Shell::new(ledger, providers, updater, settings, path, Language::English, window, cx))
 }
 
@@ -477,6 +477,27 @@ fn a_file_that_is_not_ours_is_refused_and_said(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(step(&shell, cx), (Step::Failed(Trouble::NotVerified), true));
     assert!(spoken(cx).contains("could not be verified, so nothing was installed"));
+}
+
+struct HasQuit;
+impl gpui::Global for HasQuit {}
+
+// issue: CD-016
+#[gpui::test]
+fn the_app_quits_by_itself_when_the_update_is_ready(cx: &mut TestAppContext) {
+    let (shell, cx) = open_at(cx, "1.0.0", Arc::new(release_two()), Ledger::in_memory().unwrap(), fake(), automatic(true), None);
+    let wait = Duration::from_millis(1_500);
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        s.updating.updater.install = |_, _| Ok(crate::updates::Handed { said: "common.appUpdate.installing", quit_after: Duration::from_millis(1_500) });
+        s.updating.updater.quit = |cx| cx.set_global(HasQuit);
+        s.install_update(window, cx);
+    });
+    until(&shell, cx, "the hand-over", |s| matches!(s.updating.step, Step::Handed(_)));
+    assert!(!cx.update(|_, cx| cx.has_global::<HasQuit>()), "first it is said");
+    cx.executor().advance_clock(wait);
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| cx.has_global::<HasQuit>()), "then the app ends, or it is never replaced");
 }
 
 #[gpui::test]

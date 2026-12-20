@@ -4,6 +4,9 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+### Fixed
+- Updates: after **Install** the app now closes by itself and the new version opens. Until now you had to quit it yourself while it said "installing". To get this version from 1.0.1 or 1.0.3, do that once more.
+
 ## [1.0.3] - 2026-12-20
 
 ### Changed

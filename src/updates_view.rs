@@ -16,13 +16,16 @@ pub struct Updater {
     pub trust: Trust,
     /// The folder of the downloaded installer, emptied before each.
     pub folder: PathBuf,
+    /// Installs a verified update, and ends the app so that it can be replaced.
+    pub install: fn(&updates::Verified, &Trust) -> Result<updates::Handed, Trouble>,
+    pub quit: fn(&mut App),
 }
 
 impl Updater {
     pub fn of_this_build(data: &std::path::Path) -> Updater {
         // A DEV image gets a release's version while it is being made; it is still no production app.
         let version = if cfg!(feature = "dev") { "0.0.0" } else { updates::VERSION };
-        Updater { net: Arc::new(updates::Curl), version, platform: Platform::current(), trust: updates::trust(), folder: data.join("updates") }
+        Updater { net: Arc::new(updates::Curl), version, platform: Platform::current(), trust: updates::trust(), folder: data.join("updates"), install: updates::install, quit: |cx| cx.quit() }
     }
 }
 
@@ -41,7 +44,7 @@ pub(super) enum Step {
 }
 
 pub(super) struct Updating {
-    updater: Updater,
+    pub(super) updater: Updater,
     pub(super) step: Step,
     pub(super) popup: bool,
     rolled_back: Option<String>,
@@ -166,12 +169,13 @@ impl Shell {
         }
         let Some(found) = self.settings.updates.known(self.version()).cloned() else { return };
         let (u, progress) = (self.updating.updater.clone(), Arc::new(Progress::default()));
+        let quit = u.quit;
         self.updating.progress = progress.clone();
         self.updating.step = Step::Downloading;
         let now = progress.clone();
         let work = cx.background_executor().spawn(async move {
             let update = updates::download(&*u.net, &found, &u.folder, &u.trust.public_keys, &progress)?;
-            updates::install(&update, &u.trust)
+            (u.install)(&update, &u.trust)
         });
         // The number moves while it runs.
         self.updating.ticks = Some(cx.spawn(async move |this, cx| {
@@ -188,10 +192,11 @@ impl Shell {
         }));
         self.updating.work = Some(cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            let quit_after = this.update(cx, |this, cx| {
+            let _ = this.update(cx, |this, cx| {
                 if now.is_stopped() && result.is_err() {
-                    return None;
+                    return;
                 }
+                // This very task: it ends at its next wait, so nothing may follow here.
                 this.updating.work = None;
                 cx.notify();
                 match result {
@@ -200,18 +205,18 @@ impl Shell {
                         this.updating.step = Step::Handed(handed.said);
                         // The answers end and the thread is kept before the app is replaced.
                         this.end();
-                        Some(handed.quit_after)
+                        // A task of its own, which nothing can drop: the update waits for the app to end.
+                        cx.spawn(async move |_, cx| {
+                            if !handed.quit_after.is_zero() {
+                                cx.background_executor().timer(handed.quit_after).await;
+                            }
+                            cx.update(quit);
+                        })
+                        .detach();
                     }
-                    Err(why) => {
-                        this.updating.step = Step::Failed(why);
-                        None
-                    }
+                    Err(why) => this.updating.step = Step::Failed(why),
                 }
             });
-            if let Ok(Some(wait)) = quit_after {
-                cx.background_executor().timer(wait).await;
-                let _ = cx.update(|_, cx| cx.quit());
-            }
         }));
         cx.notify();
     }
