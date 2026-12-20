@@ -18,11 +18,16 @@ const example = built("examples/app");
 /** Only a DEV program believes an app that was signed without a certificate, as the one of these tests. */
 const notHere = process.platform === "win32" || ![program, example].every((f) => existsSync(f) && readFileSync(f).includes(Buffer.from("com.ks.code.dev"))) ? "not here: cargo build -p ks-code-browser --bins --examples --features dev" : false;
 
+/** A copy that is signed as `name`, without a certificate. The app and the program believe only each other. */
+export function signed(from, to, name = "com.ks.code.dev.browser") {
+  copyFileSync(from, to);
+  execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", "-i", name, to], { stdio: "ignore" });
+  return to;
+}
+
 /** Karya Code's window after the person's yes (`examples/app.rs`), signed as the app. `approve` gives "yes" or why not. */
 export function app(home, name = "com.ks.code.dev") {
-  const copy = join(home, `app-${name}`);
-  copyFileSync(example, copy);
-  execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", "-i", name, copy], { stdio: "ignore" });
+  const copy = signed(example, join(home, `app-${name}`), name);
   const child = spawn(copy, [], { env: { HOME: home }, stdio: ["pipe", "pipe", "inherit"] });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   return {
@@ -58,8 +63,7 @@ export async function browser(hosts = {}, port = 0) {
   const profile = join(home, "profile");
   mkdirSync(join(profile, "NativeMessagingHosts"), { recursive: true });
   // A copy: macOS asks the person before this browser may start a program in their Downloads or Documents folder.
-  const copy = join(home, "karya-browser");
-  copyFileSync(place.program, copy);
+  const copy = signed(place.program, join(home, "karya-browser"));
   for (const [name, manifest] of Object.entries(hosts)) writeFileSync(join(profile, "NativeMessagingHosts", `${name}.json`), JSON.stringify({ ...manifest, path: copy }));
   const child = spawn(CHROME, [...FLAGS, `--user-data-dir=${profile}`, "--remote-debugging-pipe", "--enable-unsafe-extension-debugging", "about:blank"], {
     env: { HOME: home, CFFIXED_USER_HOME: home, PATH: "/usr/bin:/bin", TMPDIR: home }, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],

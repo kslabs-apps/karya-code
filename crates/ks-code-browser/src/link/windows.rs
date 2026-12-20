@@ -52,6 +52,7 @@ mod calls {
         fn ConnectNamedPipe(pipe: RawHandle, overlapped: *mut c_void) -> i32;
         fn PeekNamedPipe(pipe: RawHandle, buffer: *mut c_void, size: u32, read: *mut u32, there: *mut u32, left: *mut u32) -> i32;
         fn GetNamedPipeClientProcessId(pipe: RawHandle, process: *mut u32) -> i32;
+        fn GetNamedPipeServerProcessId(pipe: RawHandle, process: *mut u32) -> i32;
         fn OpenProcess(rights: u32, inherited: i32, process: u32) -> RawHandle;
         fn GetProcessTimes(process: RawHandle, began: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
         fn GetSystemTimePreciseAsFileTime(now: *mut u64);
@@ -111,17 +112,19 @@ mod calls {
         now
     }
 
-    /// The program that called at the other end of a pipe before `met`. The number of a process is given anew when it
+    /// The program that opened the other end of a pipe before `met`: the caller, or with `made` who made the pipe. The
+    /// system keeps that from the beginning: an end that was handed on still counts as the first one's. The number of a process is given anew when it
     /// has ended, so the process is held while it is asked, and has to be older than the call: one that got the number
     /// later is younger.
-    pub fn caller(pipe: &File, met: u64) -> Option<PathBuf> {
+    pub fn other_end(pipe: &File, met: u64, made: bool) -> Option<PathBuf> {
         let (mut number, mut name, mut size) = (0, vec![0; 32 << 10], 32 << 10);
         let mut times = [0; 4];
         let [began, ended, kernel, user] = &mut times;
         // SAFETY: the pipe lives through the calls, every place is as large as said, and the new handle is owned and
         // closed by `process` alone.
         unsafe {
-            if GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut number) == 0 {
+            let found = if made { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut number) } else { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut number) };
+            if found == 0 {
                 return None;
             }
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, number);
@@ -186,7 +189,7 @@ impl Listener {
     pub fn close(&self, _: &Path) {}
 }
 
-/// And when the other end was met, where it called.
+/// And when the other end was met.
 pub struct Stream(File, u64);
 
 impl Stream {
@@ -198,17 +201,20 @@ impl Stream {
         }
         match OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(at) {
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => Ok(None),
-            opened => opened.map(|f| Some(Stream(f, 0))),
+            opened => opened.map(|f| Some(Stream(f, calls::now()))),
         }
     }
 
     /// Whether the program at the other end is the installed app, by its whole path: the installer knows only this one
     /// (`desktop/windows/installer.wxs`). Our programs are not signed for Windows.
-    pub fn is_app(&self) -> bool {
+    fn is_app(&self) -> bool {
         let folder = if cfg!(feature = "dev") { "Karya Code DEV" } else { "Karya Code" };
-        let app = std::env::var_os("LOCALAPPDATA").map(|l| Path::new(&l).join(folder).join("ks-code.exe")).filter(|p| p.is_absolute());
-        let real = |p: std::path::PathBuf| std::fs::canonicalize(p).ok();
-        app.and_then(real).is_some_and(|app| calls::caller(&self.0, self.1).and_then(real) == Some(app))
+        std::env::var_os("LOCALAPPDATA").is_some_and(|l| self.is(&Path::new(&l).join(folder).join("ks-code.exe"), false))
+    }
+
+    fn is(&self, program: &Path, made: bool) -> bool {
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        program.is_absolute() && real(program).is_some_and(|p| calls::other_end(&self.0, self.1, made).and_then(|o| real(&o)) == Some(p))
     }
 
     /// Reads what is there, 0 at the end; `TimedOut` when nothing comes.
@@ -223,6 +229,32 @@ impl Stream {
                 Ok(_) => return self.0.read(into),
             }
         }
+    }
+}
+
+/// How the app and the helper prove to each other who they are: here the pipe itself tells it.
+pub struct Door;
+
+impl Door {
+    pub fn open() -> io::Result<Door> {
+        Ok(Door)
+    }
+
+    pub fn name(&self) -> &str {
+        ""
+    }
+
+    /// The app's side: gives `line` to the helper, when it is the installed one. `folder`: `browser` in the app's data.
+    pub fn tell(&self, host: &mut Stream, folder: &Path, line: &[u8]) -> io::Result<()> {
+        if !folder.parent().is_some_and(|data| host.is(&data.join("extensions/karya-browser/karya-browser.exe"), true)) {
+            return Err(io::Error::other("not_the_helper"));
+        }
+        host.write_all(&[line, b"\n"].concat())
+    }
+
+    /// The helper's side: what the installed app has to say, and nobody else.
+    pub fn told(app: &mut Stream, _: &str) -> Option<Vec<u8>> {
+        if app.is_app() { super::read_line(app, super::LONGEST_CALL, super::TO_SAY_IT).ok() } else { None }
     }
 }
 
@@ -257,12 +289,51 @@ mod tests {
         let name = std::thread::current().name().unwrap().to_owned();
         let mut child = std::process::Command::new(&here).args(["--exact", &name]).env(AT, &at).stdout(std::process::Stdio::null()).spawn().unwrap();
         let met = listener.accept().unwrap();
-        assert_eq!(calls::caller(&met.0, before), None);
-        assert_eq!(calls::caller(&met.0, met.1).map(|p| std::fs::canonicalize(p).unwrap()), Some(std::fs::canonicalize(&here).unwrap()));
+        assert_eq!(calls::other_end(&met.0, before, false), None);
+        assert_eq!(calls::other_end(&met.0, met.1, false).map(|p| std::fs::canonicalize(p).unwrap()), Some(std::fs::canonicalize(&here).unwrap()));
         assert!(!met.is_app());
+        // Who made the pipe is this program.
+        let mut back = Stream::to(&at).unwrap().unwrap();
+        let _second = listener.accept().unwrap();
+        assert_eq!(calls::other_end(&back.0, back.1, true).map(|p| std::fs::canonicalize(p).unwrap()), Some(std::fs::canonicalize(&here).unwrap()));
+        assert!(back.read_within(&mut [0], Duration::ZERO).is_err());
         // One that has ended, though its number is still held here, is nobody either.
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(calls::caller(&met.0, met.1), None);
+        assert_eq!(calls::other_end(&met.0, met.1, false), None);
+    }
+
+    /// The system keeps who opened the pipe: an end that the genuine app inherits, also as its only user, does not
+    /// count as the app's. The genuine app is a copy of this test in another file.
+    #[test]
+    fn an_end_that_was_handed_on_stays_that_of_who_opened_it() {
+        const AT: &str = "KARYA_TEST_HANDED";
+        const APP: &str = "KARYA_TEST_APP_FILE";
+        let name = std::thread::current().name().unwrap().to_owned();
+        if let Some(at) = std::env::var_os(AT) {
+            if at == "app" {
+                std::thread::sleep(Duration::from_secs(5));
+                return;
+            }
+            let to = Stream::to(&at.into_string().unwrap()).unwrap().unwrap();
+            let mut app = std::process::Command::new(std::env::var_os(APP).unwrap());
+            let mut app = app.args(["--exact", &name]).env(AT, "app").stdin(std::process::Stdio::from(to.0)).stdout(std::process::Stdio::null()).spawn().unwrap();
+            app.wait().unwrap();
+            return;
+        }
+        let here = std::env::current_exe().unwrap();
+        let app = std::env::temp_dir().join(format!("kb-app-{}.exe", std::process::id()));
+        std::fs::copy(&here, &app).unwrap();
+        let (listener, at) = Listener::open(Path::new("")).unwrap();
+        let mut child = std::process::Command::new(&here).args(["--exact", &name]).env(AT, &at).env(APP, &app).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let met = listener.accept().unwrap();
+        std::thread::sleep(Duration::from_secs(1)); // the app runs, and has the end
+        assert!(!met.is(&app, false) && met.is(&here, false));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!met.is(&app, false) && !met.is(&here, false), "now the app alone has it");
+        assert!(calls::there(&met.0).is_ok(), "and it is open");
+        std::thread::sleep(Duration::from_secs(5));
+        std::fs::remove_file(&app).unwrap();
     }
 }

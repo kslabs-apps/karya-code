@@ -3,20 +3,20 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { look } from "../page.js";
 import rules from "../rules.js";
 import { serve } from "../session.js";
-import { app, place } from "./browser.mjs";
+import { app, place, signed } from "./browser.mjs";
 
-const program = fileURLToPath(new URL("../../../target/debug/karya-browser", import.meta.url));
 const extension = JSON.parse(readFileSync(new URL("../dev.json", import.meta.url), "utf8")).id;
 const skip = place.notHere;
 
 test("a page goes from the worker through the program to the model's side", { skip, timeout: 20_000 }, async () => {
   const home = mkdtempSync("/tmp/kb-node-"); // a socket's path must be short
+  const program = signed(place.program, join(home, "karya-browser"));
   const run = (...args) => spawn(program, args, { env: { HOME: home }, stdio: ["pipe", "pipe", "inherit"] });
   const on = {};
   const listen = (name) => ({ addListener: (f) => (on[name] = f) });

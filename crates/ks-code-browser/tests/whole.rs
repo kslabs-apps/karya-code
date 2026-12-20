@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -50,9 +50,19 @@ impl Home {
     fn program(&self, args: &[&str]) -> Child {
         let root = std::env::var_os("SYSTEMROOT").map(|r| ("SYSTEMROOT", r));
         let place = if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" };
-        // On another computer than the one that built this, the program is somewhere else.
-        let program = std::env::var_os("KARYA_TEST_PROGRAM").unwrap_or_else(|| env!("CARGO_BIN_EXE_karya-browser").into());
-        Command::new(program).args(args).env_clear().envs(root).env(place, &self.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
+        Command::new(self.installed()).args(args).env_clear().envs(root).env(place, &self.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
+    }
+
+    /// The program where the app installs it, and signed as it is when there is no certificate.
+    fn installed(&self) -> PathBuf {
+        let program = self.browser().with_file_name("extensions").join("karya-browser").join(format!("karya-browser{}", std::env::consts::EXE_SUFFIX));
+        if !program.exists() {
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            // On another computer than the one that built this, it is somewhere else.
+            std::fs::copy(std::env::var_os("KARYA_TEST_PROGRAM").unwrap_or_else(|| env!("CARGO_BIN_EXE_karya-browser").into()), &program).unwrap();
+            sign(&program, ks_code_browser::HOST_NAME);
+        }
+        program
     }
 
     /// The extension, not yet connected.
@@ -119,6 +129,13 @@ impl Drop for Chrome {
     }
 }
 
+fn sign(program: &Path, name: &str) {
+    if cfg!(target_os = "macos") {
+        let done = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "--options", "runtime", "-i", name]).arg(program).stderr(Stdio::null()).status().unwrap();
+        assert!(done.success());
+    }
+}
+
 /// `examples/app.rs`: the window of Karya Code, after the person's yes. It is signed as `who`, with no certificate,
 /// and on Windows it lies where the app is installed, or beside it.
 struct App {
@@ -135,8 +152,7 @@ impl App {
         let program = folder.join(if cfg!(unix) { who } else if who == APP_ID || who == COPY { "ks-code.exe" } else { "other.exe" });
         if !program.exists() {
             std::fs::copy(built, &program).unwrap();
-            #[cfg(target_os = "macos")]
-            assert!(Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "--options", "runtime", "-i", who]).arg(&program).stderr(Stdio::null()).status().unwrap().success());
+            sign(&program, who);
         }
         let place = if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" };
         let mut child = Command::new(program).env(place, &home.0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -221,7 +237,7 @@ fn a_page_is_read_from_the_model_to_the_extension_and_back() {
     let mut karya = Karya::new(&home);
     let (good, text) = karya.call("tabs", json!({}));
     assert!(!good && text.contains("click the Karya Code icon"), "{text}");
-    assert!(!home.browser().exists() && !home.browser().parent().unwrap().exists(), "the app's side makes nothing");
+    assert!(!home.browser().exists(), "the app's side makes nothing");
 
     let mut chrome = home.given();
     #[cfg(unix)]
@@ -367,7 +383,7 @@ fn another_caller_and_broken_input_end_it() {
     let home = Home::new();
     let mut other = home.program(&["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"]);
     assert_eq!(other.wait().unwrap().code(), Some(2));
-    assert_eq!(std::fs::read_dir(&home.0).unwrap().count(), 0);
+    assert!(!home.browser().exists(), "it makes nothing");
     for first in [&b"\x02\0\0\0{}"[..], b"\xff\xff\xff\xff", b"\x05\0\0\0{"] {
         let mut chrome = home.chrome();
         chrome.raw(first);
@@ -395,17 +411,19 @@ fn without_the_persons_yes_in_the_app_nothing_is_done() {
         refused(script.call_alone("tabs", json!({})));
         refused(script.call_alone("read", read.clone()));
     }
+    // Without a certificate a production program on macOS believes nobody, so the app's side ends it first.
+    let no = if cfg!(any(windows, feature = "dev")) { "not_the_app" } else { "not_the_helper" };
     // Another program, one with a name like the app's, and the `karya` command beside it.
     for who in ["other", "com.ks.code.x", "karya", COPY] {
-        assert_eq!(home.approve(who, "one", "read", &read), "not_the_app", "{who}");
+        assert_eq!(home.approve(who, "one", "read", &read), no, "{who}");
     }
     // This test itself, which is signed as whatever the compiler calls it.
     let here = home.browser();
     let call = ks_code_browser::message::call("read", &read).unwrap();
-    assert_eq!(ks_code_browser::link::approve(&here, "one", &call).err().unwrap().to_string(), "not_the_app");
+    assert_eq!(ks_code_browser::link::approve(&here, "one", &call).err().unwrap().to_string(), no);
     // The app's name in a signature of nobody's is enough for a DEV program alone.
     let believed = home.approve(APP_ID, "one", "open", &json!({ "tab": 7, "site": A, "url": A }));
-    assert_eq!(believed, if cfg!(any(windows, feature = "dev")) { "yes" } else { "not_the_app" });
+    assert_eq!(believed, if cfg!(any(windows, feature = "dev")) { "yes" } else { no });
     refused(Karya::new(&home).call_alone("read", read));
     // The extension heard of none of it.
     assert!(chrome.close() && chrome.hear().is_none());
@@ -450,4 +468,24 @@ fn an_approval_is_for_one_call_of_one_answer_once_and_while_the_app_is_there() {
     std::thread::sleep(Duration::from_millis(10_300));
     refused(one.call_alone("click", click("Save")));
     assert!(chrome.close() && chrome.hear().is_none(), "none of these reached the extension");
+}
+
+/// Another program of the same person may be there first. It gets no content of what was approved.
+#[test]
+fn whoever_takes_the_hosts_place_learns_nothing() {
+    use ks_code_browser::link;
+    let home = Home::new();
+    home.installed();
+    let other = std::sync::Arc::new(link::Home::open(&home.browser()).unwrap().unwrap());
+    let (tell, heard) = std::sync::mpsc::channel();
+    let host = other.clone();
+    std::thread::spawn(move || {
+        let mut app = host.accept().unwrap();
+        let Some((answer, link::Wish::Approve(door))) = host.hear(&mut app) else { panic!("not an approval") };
+        tell.send((answer, link::approval(&mut app, &door))).unwrap();
+    });
+    let said = home.approve(APP_ID, "one", "fill", &json!({ "tab": 7, "site": A, "target": 1, "label": "Note", "text": "PRIVATE" }));
+    assert_eq!(said, "not_the_helper");
+    assert_eq!(heard.recv_timeout(Duration::from_secs(20)).unwrap(), (String::new(), None));
+    other.leave();
 }

@@ -21,6 +21,7 @@ mod system;
 mod system;
 
 pub use system::{Listener, Stream};
+use system::Door;
 
 const FILE: &str = "host.json";
 /// The longest call: a text of 20,000 bytes may take six times that as JSON.
@@ -68,8 +69,15 @@ struct Asked {
 pub enum Wish {
     /// To do it. The host does what was approved.
     Call(Call),
-    /// The person said yes to it. Only the app's word counts.
-    Approve(Call),
+    /// The person said yes to something. The app says what as soon as both know who the other is, at this door.
+    Approve(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    answer: String,
+    call: Call,
 }
 
 /// The host's end. While it is there nobody else of this user can be host.
@@ -156,7 +164,7 @@ pub fn answer(caller: &mut Stream, answer: &Answer) -> io::Result<()> {
     Ok(())
 }
 
-/// Tells the app that its approval is there. The line stays open.
+/// Tells the app that it was understood. The line stays open.
 pub fn noted(app: &mut Stream) -> io::Result<()> {
     app.write_all(b"{\"done\":null}\n")?;
     app.flush()
@@ -176,14 +184,24 @@ pub fn ask(folder: &Path, answer: &str, call: &Call) -> io::Result<Answer> {
     say(folder, answer, &Wish::Call(call.clone()), TO_ANSWER).map(|(said, _)| said)
 }
 
-/// Tells the host that the person said yes to this call, in the app alone. It holds as long as what comes back is
-/// held, and for [`crate::approvals::FOR`] at most.
+/// Tells the host that the person said yes to this call, in the app alone. Whoever took the host's place learns
+/// nothing of it. It holds as long as what comes back is held, and for [`crate::approvals::FOR`] at most.
 pub fn approve(folder: &Path, answer: &str, call: &Call) -> io::Result<Held> {
-    match say(folder, answer, &Wish::Approve(call.clone()), TO_SAY_IT)? {
-        (Answer::Done(_), Some(host)) => Ok(Held(host)),
-        (Answer::Refused(why), _) => Err(io::Error::other(why)),
-        _ => Err(io::ErrorKind::ConnectionAborted.into()),
+    let door = Door::open()?;
+    let (said, host) = say(folder, "", &Wish::Approve(door.name().into()), TO_SAY_IT)?;
+    let (Answer::Done(_), Some(mut host)) = (said, host) else { return Err(io::ErrorKind::ConnectionAborted.into()) };
+    door.tell(&mut host, folder, &serde_json::to_vec(&Approval { answer: answer.into(), call: call.clone() })?)?;
+    match serde_json::from_slice(&read_line(&mut host, LONGEST_ANSWER, TO_SAY_IT)?)? {
+        Answer::Done(_) => Ok(Held(host)),
+        Answer::Refused(why) => Err(io::Error::other(why)),
     }
+}
+
+/// The host's side of it: the answer and the call that the installed app said at `door`.
+pub fn approval(app: &mut Stream, door: &str) -> Option<(String, Call)> {
+    noted(app).ok()?;
+    let said: Approval = serde_json::from_slice(&Door::told(app, door)?).ok()?;
+    Some((said.answer, said.call))
 }
 
 /// An approval. When this is gone, also because the app was ended, so is the approval.

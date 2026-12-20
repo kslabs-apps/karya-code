@@ -14,8 +14,31 @@ const LONGEST_PATH: usize = 103;
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-#[path = "mac_peer.rs"]
-mod peer;
+#[path = "mac_door.rs"]
+mod door;
+/// Nowhere else is there an app.
+#[cfg(not(target_os = "macos"))]
+mod door {
+    use std::{io, path::Path};
+
+    pub struct Door;
+
+    impl Door {
+        pub fn open() -> io::Result<Door> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        pub fn name(&self) -> &str {
+            ""
+        }
+        pub fn tell(&self, _: &mut super::Stream, _: &Path, _: &[u8]) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        pub fn told(_: &mut super::Stream, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+    }
+}
+pub use door::Door;
 
 #[allow(unsafe_code)]
 mod user {
@@ -100,14 +123,6 @@ impl Stream {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(Some(Stream(stream)))
-    }
-
-    /// Whether the program at the other end is the installed app. Nowhere but on macOS is there one.
-    pub fn is_app(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        return peer::is_app(self.0.as_raw_fd());
-        #[cfg(not(target_os = "macos"))]
-        false
     }
 
     /// Reads what is there, 0 at the end; `TimedOut` when nothing comes.

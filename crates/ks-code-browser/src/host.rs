@@ -85,7 +85,7 @@ impl<W: Write + Send + 'static> Host<W> {
                     // Before anything else: not even the list of tabs is there for who was not approved.
                     Some((answer, Wish::Call(call))) if !host.approvals.take(&answer, &call) => Some(Answer::Refused("not_approved".into())),
                     Some((_, Wish::Call(call))) => host.run(&call, &mut caller),
-                    Some((answer, Wish::Approve(call))) => host.approved(answer, call, &mut caller),
+                    Some((_, Wish::Approve(door))) => host.approved(&door, &mut caller),
                     None => None,
                 };
                 if let Some(answer) = answer {
@@ -97,10 +97,8 @@ impl<W: Write + Send + 'static> Host<W> {
     }
 
     /// Keeps the approval while its app is there. An answer only when it is not taken.
-    fn approved(&self, answer: String, call: Call, app: &mut Stream) -> Option<Answer> {
-        if !app.is_app() {
-            return Some(Answer::Refused("not_the_app".into()));
-        }
+    fn approved(&self, door: &str, app: &mut Stream) -> Option<Answer> {
+        let Some((answer, call)) = link::approval(app, door) else { return Some(Answer::Refused("not_the_app".into())) };
         let until = Instant::now() + approvals::FOR;
         let Some(number) = self.approvals.add(answer, call, until) else { return Some(Answer::Refused("busy".into())) };
         if link::noted(app).is_ok() {

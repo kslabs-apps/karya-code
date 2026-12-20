@@ -1473,7 +1473,7 @@ fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
         assert!(std::env::var_os("CI").is_none(), "karya-browser is not built");
         return eprintln!("not tested: karya-browser is not built");
     };
-    // The helper believes only the app. So this test runs once more as a copy that is signed as the app is when it has
+    // The app and the helper believe only each other. So this test runs once more as a copy that is signed as the app is when it has
     // no certificate, with a home folder of its own.
     if std::env::var_os("KARYA_TEST_SIGNED").is_none() {
         // Short: a socket is in it.
@@ -1482,10 +1482,13 @@ fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
         let app = home.join("app");
         std::fs::copy(&here, &app).unwrap();
         let signed = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "-i", ks_code_browser::APP_ID]).arg(&app).stderr(Stdio::null()).status().unwrap();
-        let done = Command::new(&app).args(["--exact", OURS, "--nocapture"]).envs([("HOME", &home), ("KARYA_TEST_SIGNED", &program)]).output().unwrap();
+        let helper = home.join("karya-browser");
+        std::fs::copy(&program, &helper).unwrap();
+        let helper_signed = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "-i", ks_code_browser::HOST_NAME]).arg(&helper).stderr(Stdio::null()).status().unwrap();
+        let done = Command::new(&app).args(["--exact", OURS, "--nocapture"]).envs([("HOME", &home), ("KARYA_TEST_SIGNED", &helper)]).output().unwrap();
         std::fs::remove_dir_all(&home).unwrap();
         let said = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
-        return assert!(signed.success() && done.status.success() && said.contains("1 passed"), "{said}");
+        return assert!(signed.success() && helper_signed.success() && done.status.success() && said.contains("1 passed"), "{said}");
     }
     let program = PathBuf::from(std::env::var_os("KARYA_TEST_SIGNED").unwrap());
     let home = std::env::home_dir().unwrap();
