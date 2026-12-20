@@ -344,16 +344,20 @@ fn what_macos_says_of_the_permission() {
 
 /// The archives that `scripts/pack-archives.mjs dev` made, with their real programs, in a folder of their own:
 /// `KS_CODE_ARCHIVES=<folder> cargo test --features ks-selftest --lib -- --ignored the_real_archives`.
+/// Archives of any version are taken, also those that GitHub made. With `KS_CODE_ARCHIVES_VERSION=1.0.5` they have to be of that one.
 #[cfg(feature = "dev")]
 #[test]
 #[ignore = "needs packed archives"]
 fn the_real_archives_are_installed_started_and_removed() {
     let place = Place { look: look_at_new, ..place("real") };
     let origin = Origin { folder: Some(std::env::var_os("KS_CODE_ARCHIVES").unwrap().into()), ..dev(&place) };
+    let version = std::env::var("KS_CODE_ARCHIVES_VERSION").ok();
     for kind in Kind::ALL {
         let begun = Instant::now();
         place.install(kind, &origin, &Progress::default()).unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
-        eprintln!("{}: {} bytes, {} ms", kind.folder(), place.state(kind).bytes, begun.elapsed().as_millis());
+        let state = place.state(kind);
+        assert!(version.is_none() || state.version == version, "{kind:?} is {:?}", state.version);
+        eprintln!("{} {}: {} bytes, {} ms", kind.folder(), state.version.unwrap(), state.bytes, begun.elapsed().as_millis());
     }
     if cfg!(target_os = "macos") {
         let look = |path: &str| place.app_at(Path::new(path));
@@ -570,4 +574,61 @@ fn a_released_app_that_does_not_know_its_certificate_takes_nothing() {
         assert_eq!(wanted("a.b", Some(leaf), dev).unwrap(), format!("-R=identifier \"a.b\" and certificate leaf = H\"{leaf}\""));
     }
     assert_eq!((wanted("a.b", None, false), wanted("a.b", None, true).as_deref()), (None, Some("-R=identifier \"a.b\"")));
+}
+
+/// A crash while Chrome's file is written leaves a half one beside it, in the person's own folder.
+#[test]
+fn a_half_written_file_for_chrome_goes_too() {
+    let place = place("half-host");
+    let origin = dev(&place);
+    dev_archive(origin.folder.as_ref().unwrap(), Kind::Browser, "1.0.0", b"runs");
+    place.install(Kind::Browser, &origin, &Progress::default()).unwrap();
+    let hosts = place.host_file().parent().unwrap().to_owned();
+    let others = ["com.example.other.json", "com.example.other.json.tmp"];
+    for name in others.into_iter().chain([&*format!("{HOST_NAME}.json.tmp")]) {
+        std::fs::write(hosts.join(name), "{").unwrap();
+    }
+    place.uninstall(Kind::Browser).unwrap();
+    assert_eq!(all(&hosts), others, "those of others stay");
+    // Alone it is a part that is left, and can go.
+    std::fs::write(hosts.join(format!("{HOST_NAME}.json.tmp")), "{").unwrap();
+    assert!(place.state(Kind::Browser).left);
+    place.uninstall(Kind::Browser).unwrap();
+    assert!(!place.state(Kind::Browser).left && all(&hosts) == others);
+    away(&place);
+}
+
+/// A file that may not be written stops it before anything is fetched, and no half file stays beside it.
+#[test]
+fn a_file_that_may_only_be_read_is_said_before_the_download() {
+    let place = place("read-only");
+    let file = place.data.join(mcp::FILE);
+    let only_read = |yes: bool| {
+        let mut mode = std::fs::metadata(&file).unwrap().permissions();
+        #[cfg(unix)]
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, if yes { 0o400 } else { 0o600 });
+        #[cfg(windows)]
+        mode.set_readonly(yes);
+        std::fs::set_permissions(&file, mode).unwrap();
+    };
+    std::fs::write(&file, "# mine\n").unwrap();
+    only_read(true);
+    let net = Arc::new(Shelf::release("v2.0.0"));
+    let origin = Origin { net: net.clone(), ..from(Shelf::default()) };
+    let install = || place.install(Kind::Browser, &origin, &Progress::default());
+    assert!(matches!(install(), Err(Trouble::Files(why)) if why.starts_with("mcp.toml: ")));
+    assert!(net.asked.lock().unwrap().is_empty() && all(&place.data) == ["mcp.toml"]);
+    // Once it is there: an update writes nothing into the file, and the switch says why it does nothing.
+    only_read(false);
+    install().unwrap();
+    only_read(true);
+    install().unwrap();
+    let seen = place.state(Kind::Browser).server.unwrap();
+    assert!(matches!(place.switch(Kind::Browser, &seen, "en"), Err(Trouble::Files(_))));
+    assert!(matches!(place.uninstall(Kind::Browser), Err(Trouble::Files(_))) && place.state(Kind::Browser).version.is_some());
+    assert_eq!(all(&place.data), ["extensions", "mcp.toml"]);
+    only_read(false);
+    place.uninstall(Kind::Browser).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\n");
+    away(&place);
 }

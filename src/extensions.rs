@@ -260,10 +260,20 @@ fn is_there(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// An error when the person's `mcp.toml` is there and may not be written. A new file in its place would go around that.
+fn may_write(data: &Path) -> io::Result<()> {
+    let file = data.join(mcp::FILE);
+    if !is_there(&file) {
+        return Ok(());
+    }
+    std::fs::OpenOptions::new().write(true).open(file).map(drop).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", mcp::FILE)))
+}
+
 /// Writes the person's `mcp.toml`. It may be a link to where they keep such files, and closed to others: both stay.
 pub fn save_servers(data: &Path, text: &str) -> io::Result<()> {
     let mut file = data.join(mcp::FILE);
     if is_there(&file) {
+        may_write(data)?;
         file = std::fs::canonicalize(&file)?;
         // The new one gets its mode before there is a word in it. What writes it keeps the file that it finds.
         let new = temp_path(&file);
@@ -415,7 +425,7 @@ impl Place {
     /// What it has outside its own folder, but for its entry and the key for Chrome on Windows.
     fn made(&self, kind: Kind) -> Vec<PathBuf> {
         match kind {
-            Kind::Browser => vec![self.host_file(), self.data.join("browser")],
+            Kind::Browser => vec![self.host_file(), temp_path(&self.host_file()), self.data.join("browser")],
             Kind::Computer => vec![self.log(), self.log().with_extension("old")],
             Kind::Voice => vec![voice::folder(&self.data)],
         }
@@ -436,6 +446,9 @@ impl Place {
     pub fn install(&self, kind: Kind, origin: &Origin, progress: &Progress) -> Result<(), Trouble> {
         // Before anything is fetched: a file with a mistake, or a name that is taken, would only show at the end.
         self.server_for(kind)?;
+        if !self.keeps_entry(kind)? {
+            may_write(&self.data)?;
+        }
         self.room(ROOM)?;
         let extensions = self.extensions();
         if !is_folder(&extensions)? {
@@ -500,13 +513,18 @@ impl Place {
         if kind == Kind::Voice { Ok(None) } else { self.server(kind) }
     }
 
+    /// Nothing is written for it into `mcp.toml`: it has no entry, or it is installed and has one.
+    fn keeps_entry(&self, kind: Kind) -> Result<bool, Trouble> {
+        Ok(kind == Kind::Voice || (about(kind, &self.of(kind)).is_some() && self.server(kind)?.is_some()))
+    }
+
     /// Writes its entry, off, before it is put in place. Not when it is there and has one. Whether the file was changed.
     fn enter_new(&self, kind: Kind) -> Result<bool, Trouble> {
-        let Some(new) = self.entry(kind) else { return Ok(false) };
-        let listed = self.server(kind)?.is_some();
-        if listed && about(kind, &self.of(kind)).is_some() {
+        if self.keeps_entry(kind)? {
             return Ok(false);
         }
+        let new = self.entry(kind).ok_or(Trouble::Changed)?;
+        let listed = self.server(kind)?.is_some();
         self.change(|text| if listed { mcp::added(&mcp::removed(text, &new.name)?, &new) } else { mcp::added(text, &new) })?;
         Ok(true)
     }
@@ -682,7 +700,8 @@ impl Place {
 
     fn forget_chrome(&self) -> Result<(), Trouble> {
         match &self.chrome {
-            Chrome::Folder(_) => remove(&self.host_file()),
+            // A crash while it was written leaves a half one.
+            Chrome::Folder(_) => [self.host_file(), temp_path(&self.host_file())].iter().try_for_each(|p| remove(p)),
             // Nothing was written.
             Chrome::Registry { reg: None, .. } => Ok(()),
             Chrome::Registry { key, reg: Some(reg), .. } => {

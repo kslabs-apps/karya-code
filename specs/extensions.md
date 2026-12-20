@@ -17,7 +17,7 @@ tags: [extension, settings, security, updates, release]
 
 One thing at a time, with progress and Stop. An error leaves everything as it was: also the text of `mcp.toml` and, after a first install, no file for Chrome.
 
-1. `mcp.toml` is read first. With a mistake in it, or a server of the person's own with the name, it ends there and says so.
+1. `mcp.toml` is read first. With a mistake in it, when it has to be changed and may only be read, or a server of the person's own with the name, it ends there and says so.
 2. The list of checksums and its signature come from the release of **this app's version** (`v…`, else `mac-v…` or `windows-v…`), checked with the suite's keys by the same code as [updates](updates.md). If the release or the archive is not there, the card says that this version does not come with it yet.
 3. There has to be room on the disk: twice the largest archive, 135 MB, and for a speech model what is missing of it and 500 MB more. Then the archive, at most 64 MB, with the system's `curl`, then its SHA-256.
 4. Unpacked beside the place (`src/unpack.rs`): a plain tar without compression, so no package is needed. Only files and folders with simple names; a link, a way out, a name twice, or anything else is refused, and nothing is written over.
