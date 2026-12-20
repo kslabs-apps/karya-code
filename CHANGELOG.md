@@ -4,6 +4,8 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-20
+
 ### Changed
 - "Bypass" now says that connectors still ask. They always did.
 
