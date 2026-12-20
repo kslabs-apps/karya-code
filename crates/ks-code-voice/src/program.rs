@@ -7,8 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
-pub use crate::cutter::{FRAME, RATE, Sound};
-use crate::cutter::Cutter;
+pub use crate::cutter::{Cutter, FRAME, RATE, Sound};
 use crate::protocol::{Command, Language, Problem, Report, Why};
 
 /// No message is near this.
@@ -16,6 +15,8 @@ const LONGEST: u64 = 64 << 10;
 
 pub trait Engine {
     fn load(&mut self, model: &Path, detector: &Path) -> Result<(), Problem>;
+    /// A new dictation begins.
+    fn begin(&mut self) {}
     /// How likely it is that somebody speaks in this frame, from 0 to 1.
     fn speech(&mut self, frame: &[f32]) -> f32;
     /// What was said. It looks at `stop` while it works and ends early when that says so.
@@ -95,7 +96,8 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                     };
                     match ready {
                         Ok(()) => {
-                            now = Some(Dictation { id, language, words, cutter: Cutter::new(), ending: false, level: (0, 0.0) });
+                            engine.begin();
+                            now = Some(Dictation { id, language, words, cutter: Cutter::default(), ending: false, level: (0, 0.0) });
                             tell(Report::Listening { id })?;
                         }
                         Err(what) => {

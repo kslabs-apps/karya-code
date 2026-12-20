@@ -10,6 +10,12 @@ description = "karya-voice: an optional program that turns speech into text on t
 name = "karya-voice"
 path = "src/main.rs"
 
+[features]
+default = []
+# Speech into text with whisper.cpp, built with CMake (specs/karya-voice.md). Without it the program refuses every
+# model, so that the workspace's tests need neither CMake nor minutes of building.
+engine = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

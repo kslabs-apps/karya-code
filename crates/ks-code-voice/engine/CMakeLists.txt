@@ -1,0 +1,40 @@
+# Builds whisper.cpp and our few functions over it into static libraries. build.rs starts it.
+cmake_minimum_required(VERSION 3.16)
+project(karya_voice_engine C CXX)
+if(APPLE)
+  enable_language(OBJC)
+endif()
+
+function(choose name value)
+  set(${name} ${value} CACHE BOOL "" FORCE)
+endfunction()
+choose(BUILD_SHARED_LIBS OFF)
+choose(WHISPER_BUILD_IS_DEV OFF)
+choose(WHISPER_BUILD_TESTS OFF)
+choose(WHISPER_BUILD_EXAMPLES OFF)
+choose(WHISPER_BUILD_SERVER OFF)
+choose(WHISPER_ALL_WARNINGS OFF)
+# The program runs on other computers than this one.
+choose(GGML_NATIVE OFF)
+choose(GGML_CCACHE OFF)
+# Its library would have to be given along.
+choose(GGML_OPENMP OFF)
+choose(GGML_BLAS OFF)
+choose(GGML_LLAMAFILE ON)
+if(APPLE)
+  choose(GGML_METAL ON)
+  # The shaders as text in the program: no Xcode is needed to build it.
+  choose(GGML_METAL_EMBED_LIBRARY ON)
+  choose(GGML_ACCELERATE ON)
+  set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
+else()
+  # What every processor that Windows 11 takes has; the program looks before it uses it.
+  foreach(set SSE42 AVX AVX2 FMA F16C BMI2)
+    choose(GGML_${set} ON)
+  endforeach()
+endif()
+
+add_subdirectory(whisper.cpp EXCLUDE_FROM_ALL)
+add_library(karya_shim STATIC shim.cpp)
+target_compile_features(karya_shim PRIVATE cxx_std_17)
+target_link_libraries(karya_shim PRIVATE whisper)

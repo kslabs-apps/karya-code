@@ -268,7 +268,7 @@ fn the_level_comes_about_ten_times_a_second() {
 fn speech_is_cut_at_pauses_and_before_it_is_too_long() {
     let speech = |f: &[f32]| f[0];
     let seconds = |s: f32, loud: f32| vec![loud; (s * RATE as f32) as usize];
-    let mut c = Cutter::new();
+    let mut c = Cutter::default();
     assert_eq!(c.push(&seconds(5.0, 0.0), speech), (vec![], None));
     // A short pause stays inside.
     let (parts, end) = c.push(&[seconds(1.0, 0.9), seconds(0.4, 0.0), seconds(1.0, 0.9), seconds(1.0, 0.0)].concat(), speech);
@@ -277,14 +277,14 @@ fn speech_is_cut_at_pauses_and_before_it_is_too_long() {
     assert!((3.2..3.5).contains(&length), "with a little before and the pause: {length}");
     assert_eq!(parts[0][0], 0.0);
     // Without any pause.
-    let mut c = Cutter::new();
+    let mut c = Cutter::default();
     let (parts, end) = c.push(&seconds(60.0, 0.9), speech);
     assert_eq!((parts.len(), end), (2, None));
     assert!(parts.iter().all(|p| p.len() <= 28 * RATE));
     assert!(c.take().is_some_and(|rest| rest.len() > 3 * RATE));
     assert!(c.take().is_none());
-    assert_eq!(Cutter::new().push(&seconds(31.0, 0.0), speech), (vec![], Some(Why::Silence)));
-    let (parts, end) = Cutter::new().push(&seconds(301.0, 0.9), speech);
+    assert_eq!(Cutter::default().push(&seconds(31.0, 0.0), speech), (vec![], Some(Why::Silence)));
+    let (parts, end) = Cutter::default().push(&seconds(301.0, 0.9), speech);
     assert_eq!(end, Some(Why::Limit));
     assert_eq!(parts.iter().map(|p| p.len()).sum::<usize>(), 300 * RATE / FRAME * FRAME, "all of it, up to the limit");
 }

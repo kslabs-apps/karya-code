@@ -70,6 +70,8 @@ pub enum Problem {
     NoModel,
     /// The model could not be loaded.
     Model,
+    /// This processor has not what the engine needs (AVX2).
+    Processor,
     /// The engine failed.
     Engine,
     /// There is no microphone, or it went away.
