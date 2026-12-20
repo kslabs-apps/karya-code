@@ -37,12 +37,14 @@ pub struct Cutter {
     all: usize,
 }
 
-impl Cutter {
-    pub fn new() -> Cutter {
+impl Default for Cutter {
+    fn default() -> Cutter {
         // Room for the longest part from the start: a vector that grows leaves copies behind.
         Cutter { rest: Zeroizing::new(Vec::with_capacity(FRAME)), part: room(), speaking: false, quiet: 0, all: 0 }
     }
+}
 
+impl Cutter {
     /// Takes sound in and gives the parts that ended in it, and why listening has to end, if it does.
     pub fn push(&mut self, sound: &[f32], mut speech: impl FnMut(&[f32]) -> f32) -> (Vec<Sound>, Option<Why>) {
         let mut parts = Vec::new();

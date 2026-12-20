@@ -17,5 +17,7 @@ fn it_answers_each_line_and_ends_with_its_input() {
     drop(input);
     assert!(child.wait().unwrap().success());
     assert_eq!(lines[0], "{\"is\":\"problem\",\"id\":null,\"what\":\"message\"}\n");
-    assert_eq!(lines[1], "{\"is\":\"problem\",\"id\":null,\"what\":\"engine\"}\n");
+    // There is no such file; without an engine it does not even look.
+    let what = if cfg!(feature = "engine") { "model" } else { "engine" };
+    assert_eq!(lines[1], format!("{{\"is\":\"problem\",\"id\":null,\"what\":\"{what}\"}}\n"));
 }

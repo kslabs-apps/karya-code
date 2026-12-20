@@ -11,3 +11,6 @@ pub mod protocol;
 pub mod words;
 #[cfg(test)]
 mod tests;
+pub mod wav;
+#[cfg(feature = "engine")]
+pub mod whisper;
