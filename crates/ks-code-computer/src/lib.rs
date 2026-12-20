@@ -9,6 +9,7 @@ pub mod desktop;
 #[cfg(test)]
 mod fake;
 pub mod journal;
+pub mod keys;
 #[cfg(target_os = "macos")]
 pub mod mac;
 #[cfg(target_os = "macos")]
@@ -16,10 +17,11 @@ pub mod mac_app;
 #[cfg(target_os = "macos")]
 mod mac_panel;
 #[cfg(target_os = "macos")]
-mod mac_peer;
+pub mod mac_peer;
 pub mod panel;
 pub mod picture;
 pub mod policy;
+pub mod rows;
 pub mod server;
 #[cfg(test)]
 mod tests;

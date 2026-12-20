@@ -25,7 +25,7 @@ pub struct Window {
     pub place: Rect,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     Window,
     Group,
@@ -48,6 +48,11 @@ pub enum Role {
 }
 
 impl Role {
+    /// It only shows or holds something: what is in it does what it says itself.
+    pub fn passive(self) -> bool {
+        matches!(self, Role::Window | Role::Group | Role::Text | Role::Image | Role::Other)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Role::Window => "window",
@@ -101,12 +106,21 @@ pub struct Tree {
     pub whole: bool,
 }
 
+/// The handle of an element that was not among those read.
+pub const UNREAD: u64 = u64::MAX;
+
 /// What is at a point, or has the keyboard.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
     pub window: u64,
     pub app: App,
+    /// The nearest one that was read, from what is really there outwards; or one before it that does something itself.
+    /// None in a window that was not read: nothing is asked of it.
     pub element: Option<Element>,
+    /// What is really there is that element itself, and it was read.
+    pub exact: bool,
+    /// What is really there, or something between it and `element`, is a secure field.
+    pub secret: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +187,12 @@ pub trait Desktop {
         Err(Fault::Absent)
     }
 
+    /// Who signed a running app, in a form that can be compared. None when nobody did, or on a system where an app is
+    /// known by its place. The same id with another signature is another app.
+    fn signer(&mut self, app: &App) -> Result<Option<String>, Fault> {
+        Err(Fault::Absent)
+    }
+
     /// The running apps. No app is asked anything for this.
     fn apps(&mut self) -> Result<Vec<App>, Fault> {
         Err(Fault::Absent)
@@ -212,8 +232,8 @@ pub trait Desktop {
         Err(Fault::Absent)
     }
 
-    /// Shows the person which app is operated, with Stop. Without it nothing is done.
-    fn show_stop(&mut self, app: &App) -> Result<(), Fault> {
+    /// Shows the person which app is operated, with Stop, on the screen where that window is. Without it nothing is done.
+    fn show_stop(&mut self, window: &Window) -> Result<(), Fault> {
         Err(Fault::Absent)
     }
 

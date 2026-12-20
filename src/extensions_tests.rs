@@ -391,7 +391,19 @@ fn the_real_archives_are_installed_started_and_removed() {
     }
     if cfg!(target_os = "macos") {
         let look = |path: &str| place.app_at(Path::new(path));
-        assert_eq!(look("/System/Applications/TextEdit.app").unwrap(), "com.apple.TextEdit");
+        // With who signed it, the same each time, and another one for another app. It takes the place of the id alone.
+        let edit = look("/System/Applications/TextEdit.app").unwrap();
+        assert!(edit.starts_with("com.apple.TextEdit@") && app_id(&edit) == "com.apple.TextEdit", "{edit}");
+        assert_eq!(look("/System/Applications/TextEdit.app").unwrap(), edit);
+        let sum = look("/System/Applications/Calculator.app").unwrap();
+        assert!(app_id(&sum).eq_ignore_ascii_case("com.apple.calculator") && sum[app_id(&sum).len()..] != edit[app_id(&edit).len()..], "{sum}");
+        let seen = || place.state(Kind::Computer).server.unwrap();
+        for app in ["com.apple.TextEdit", &sum, &edit] {
+            place.choose(&seen(), &with_app(&seen().args, app)).unwrap();
+        }
+        assert_eq!(granted(&seen().args), [&sum, &edit]);
+        place.choose(&seen(), &without_app(&seen().args, &sum)).unwrap();
+        assert_eq!(granted(&seen().args), [&edit]);
         assert_eq!((look("/System/Library/CoreServices/Finder.app"), look("/System")), (Err(Trouble::Never), Err(Trouble::NotAnApp)));
         // One byte of a program is another: its signature does not hold.
         let program = place.program(Kind::Browser);

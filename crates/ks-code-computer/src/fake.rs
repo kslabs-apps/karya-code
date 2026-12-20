@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use crate::desktop::{App, Desktop, Element, Fault, Hit, Key, Need, Role, Tree, Value, Window};
 use crate::picture::{Picture, Rect};
+use crate::walk::around;
 use crate::server::Stop;
 
 #[derive(Default)]
@@ -15,11 +16,20 @@ pub struct Screen {
     /// What lies over everything, if anything does.
     pub over: Option<Hit>,
     pub focus: Option<Hit>,
+    /// Came after the reading, each in the element of this number.
+    pub inside: Vec<(u64, Element)>,
+    /// The window that was read last. Of another one only whose it is can be said.
+    pub read: u64,
+    /// Who signed an app, by its name.
+    pub signer: Option<(&'static str, &'static str)>,
     /// The keyboard goes there after so many pieces of typing.
     pub focus_taken: Option<(usize, Hit)>,
     pub stop_after: Option<(usize, Stop)>,
     pub missing: Option<Need>,
     pub no_panel: bool,
+    /// Happens while the window with Stop comes: an element gets another label, some change places.
+    pub relabel: Option<(u64, &'static str)>,
+    pub swap: Vec<(u64, u64)>,
     /// The panel is covered after so many pieces of typing.
     pub panel_gone: Option<usize>,
     pub not_agreed: bool,
@@ -74,6 +84,19 @@ impl Fake {
         self.0.borrow().done.clone()
     }
 
+    /// What is there, as a system says it.
+    fn hit(&self, window: &Window, raw: u64) -> Result<Hit, Fault> {
+        let screen = self.0.borrow();
+        let new = |n: &u64| screen.inside.iter().find(|(_, e)| e.handle == *n);
+        let now = |n: &u64, handle| Ok(Element { handle, ..new(n).map(|(_, e)| e.clone()).map_or_else(|| self.element_of(&screen, *n), Ok)? });
+        let found = around(raw, |n| new(n).is_none().then_some(*n), now, |n| Ok(new(n).map(|(parent, _)| *parent)))?;
+        Ok(Hit { window: window.id, app: window.app.clone(), element: Some(found.element), exact: found.exact, secret: found.secret })
+    }
+
+    fn element_of(&self, screen: &Screen, handle: u64) -> Result<Element, Fault> {
+        screen.elements.iter().flat_map(|(_, all)| all).find(|e| e.handle == handle).cloned().ok_or(Fault::Gone)
+    }
+
     fn did(&self, what: String) -> Result<(), Fault> {
         self.0.borrow_mut().done.push(what);
         Ok(())
@@ -101,13 +124,14 @@ impl Desktop for Fake {
     }
 
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree, Fault> {
+        self.0.borrow_mut().read = window;
         let screen = self.0.borrow();
         let (_, all) = screen.elements.iter().find(|(id, _)| *id == window).ok_or(Fault::Gone)?;
         Ok(Tree { elements: all.iter().take(most).cloned().collect(), whole: all.len() <= most })
     }
 
     fn again(&mut self, handle: u64) -> Result<Element, Fault> {
-        self.0.borrow().elements.iter().flat_map(|(_, all)| all).find(|e| e.handle == handle).cloned().ok_or(Fault::Gone)
+        self.element_of(&self.0.borrow(), handle)
     }
 
     fn at(&mut self, x: f64, y: f64) -> Result<Hit, Fault> {
@@ -116,12 +140,26 @@ impl Desktop for Fake {
             return Ok(over.clone());
         }
         let window = screen.windows.iter().find(|w| w.place.holds(x, y)).ok_or(Fault::Gone)?;
-        let mut all = screen.elements.iter().filter(|(id, _)| *id == window.id).flat_map(|(_, all)| all);
-        Ok(Hit { window: window.id, app: window.app.clone(), element: all.rfind(|e| e.place.holds(x, y)).cloned() })
+        if screen.read != window.id {
+            return Ok(Hit { window: window.id, app: window.app.clone(), element: None, exact: false, secret: false });
+        }
+        let old = screen.elements.iter().filter(|(id, _)| *id == window.id).flat_map(|(_, all)| all);
+        let new = screen.inside.iter().map(|(_, e)| (usize::MAX, e));
+        match old.map(|e| (e.depth, e)).chain(new).filter(|(_, e)| e.place.holds(x, y)).max_by_key(|(depth, _)| *depth).map(|(_, e)| e) {
+            Some(e) => self.hit(window, e.handle),
+            None => Ok(Hit { window: window.id, app: window.app.clone(), element: None, exact: false, secret: false }),
+        }
     }
 
     fn focused(&mut self) -> Result<Hit, Fault> {
-        self.0.borrow().focus.clone().ok_or(Fault::Gone)
+        let hit = self.0.borrow().focus.clone().ok_or(Fault::Gone)?;
+        // The last of those that came into it took the keyboard.
+        let new = self.0.borrow().inside.iter().rfind(|(parent, _)| hit.element.as_ref().is_some_and(|e| e.handle == *parent)).map(|(_, e)| e.handle);
+        let window = self.0.borrow().windows.iter().find(|w| w.id == hit.window).cloned().ok_or(Fault::Gone)?;
+        match new.or(hit.element.as_ref().filter(|_| hit.exact).map(|e| e.handle)) {
+            Some(raw) => self.hit(&window, raw),
+            None => Ok(hit),
+        }
     }
 
     fn picture(&mut self, window: u64) -> Result<Picture, Fault> {
@@ -135,7 +173,23 @@ impl Desktop for Fake {
         Ok(b"png".into())
     }
 
-    fn show_stop(&mut self, _: &App) -> Result<(), Fault> {
+    fn signer(&mut self, app: &App) -> Result<Option<String>, Fault> {
+        Ok(self.0.borrow().signer.filter(|(name, _)| *name == app.name).map(|(_, signer)| signer.into()))
+    }
+
+    fn show_stop(&mut self, _: &Window) -> Result<(), Fault> {
+        let (relabel, swap) = {
+            let mut screen = self.0.borrow_mut();
+            (screen.relabel.take(), std::mem::take(&mut screen.swap))
+        };
+        if let Some((handle, label)) = relabel {
+            self.change(handle, |e| e.label = label.into());
+        }
+        for (a, b) in swap {
+            let (first, second) = (self.again(a)?.place, self.again(b)?.place);
+            self.change(a, |e| e.place = second);
+            self.change(b, |e| e.place = first);
+        }
         if self.0.borrow().no_panel { Err(Fault::Absent) } else { Ok(()) }
     }
 
@@ -161,7 +215,7 @@ impl Desktop for Fake {
         let mut screen = self.0.borrow_mut();
         let id = screen.elements.iter().find(|(_, all)| all.iter().any(|e| e.handle == handle)).ok_or(Fault::Gone)?.0;
         let app = screen.windows.iter().find(|w| w.id == id).ok_or(Fault::Gone)?.app.clone();
-        screen.focus = Some(Hit { window: id, app, element: Some(element) });
+        screen.focus = Some(Hit { window: id, app, element: Some(element), exact: true, secret: false });
         Ok(())
     }
 

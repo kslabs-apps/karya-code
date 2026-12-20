@@ -55,8 +55,8 @@ fn an_app_is_looked_at_before_it_can_be_granted() {
     #[cfg(target_os = "macos")]
     {
         let (text, finder) = (look("/System/Applications/TextEdit.app"), look("/System/Library/CoreServices/Finder.app"));
-        assert!(text["app"] == "com.apple.TextEdit" && text["never"].is_null(), "{text}");
-        assert!(finder["app"] == "com.apple.finder" && finder["never"].is_string(), "{finder}");
+        assert!(text["app"].as_str().is_some_and(|a| a.len() == 51 && a.starts_with("com.apple.TextEdit@")) && text["never"].is_null(), "{text}");
+        assert!(finder["app"].as_str().is_some_and(|a| a.starts_with("com.apple.finder@")) && finder["never"].is_string(), "{finder}");
     }
     #[cfg(windows)]
     {
