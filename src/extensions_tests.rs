@@ -373,3 +373,52 @@ fn the_real_archives_are_installed_started_and_removed() {
     assert!(all(&place.data.join("extensions")).is_empty() && mcp::load(&place.data).unwrap().is_empty());
     away(&place);
 }
+
+/// Chrome on Windows reads one key for this user alone. It is written by the installing, with nothing else, and goes
+/// with the uninstalling. A script stands in for `reg.exe`: it keeps a file for the key and writes down what it is told.
+#[cfg(unix)]
+#[test]
+fn the_key_for_chrome_on_windows_comes_with_install_and_goes_with_uninstall() {
+    let made = place("registry");
+    let base = made.data.parent().unwrap().to_owned();
+    let (reg, told, there, chrome) = (base.join("reg"), base.join("told"), base.join("there"), base.join("Chrome"));
+    std::fs::create_dir_all(&chrome).unwrap();
+    let script = format!("#!/bin/sh\nprintf '%s|' \"$@\" >> '{0}'\necho >> '{0}'\ncase \"$1\" in add) touch '{1}';; query) test -f '{1}';; delete) rm '{1}';; esac\n", told.display(), there.display());
+    std::fs::write(&reg, script).unwrap();
+    std::fs::set_permissions(&reg, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let key = format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}");
+    let with = |reg: Option<PathBuf>| Place { chrome: Chrome::Registry { chrome: chrome.clone(), key: key.clone(), reg }, ..made.clone() };
+    let place = with(Some(reg.clone()));
+    let origin = Origin { net: Arc::new(crate::updates::tests::Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(made.data.join("archives")) };
+    dev_archive(&made.data.join("archives"), Kind::Browser, "1.0.0", b"runs");
+    let said = || std::fs::read_to_string(&told).unwrap_or_default();
+    let file = made.data.join("browser-extension-host").join(format!("{HOST_NAME}.json"));
+
+    place.state(Kind::Browser);
+    assert_eq!(said(), "", "looking writes nothing");
+    place.install(Kind::Browser, &origin, &Progress::default()).unwrap();
+    let added = format!("add|{key}|/ve|/t|REG_SZ|/d|{}|/f|\n", file.display());
+    assert_eq!(said(), added);
+    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!((manifest["name"].as_str(), manifest["path"].as_str()), (Some(HOST_NAME), place.program(Kind::Browser).to_str()));
+    for _ in 0..2 {
+        place.switch(Kind::Browser, &place.state(Kind::Browser).server.unwrap(), "en").unwrap();
+    }
+    assert_eq!(said(), added, "on and off write nothing");
+    place.uninstall(Kind::Browser).unwrap();
+    assert_eq!(said(), format!("{added}query|{key}|\ndelete|{key}|/f|\n"));
+    assert!(!there.exists() && !file.exists() && !file.parent().unwrap().exists());
+    // Somebody took the key away before.
+    place.install(Kind::Browser, &origin, &Progress::default()).unwrap();
+    std::fs::remove_file(&there).unwrap();
+    place.uninstall(Kind::Browser).unwrap();
+
+    // A build that may not: no key, no file, and the card says so.
+    let before = said();
+    let silent = with(None);
+    assert!(!silent.chrome.may_be_told() && place.chrome.may_be_told());
+    silent.install(Kind::Browser, &origin, &Progress::default()).unwrap();
+    silent.uninstall(Kind::Browser).unwrap();
+    assert!(said() == before && !file.exists());
+    std::fs::remove_dir_all(&base).unwrap();
+}

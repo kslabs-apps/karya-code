@@ -40,7 +40,7 @@ Its program is started by the button, not by an answer. So it is ended before it
 
 A DEV build has its own data folder, names (`Karya Computer (DEV).app`, `com.ks.code.dev.browser`) and Chrome extension ID (`extensions/chrome/dev.json`). It never asks a release: it takes the archives in `<data>/archives`, with the `SHA256SUMS` beside them and no signature. That code is in no released app's way, as the feature `dev` decides it.
 
-On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome started with `--user-data-dir` there, never into the person's. **On Windows Chrome finds a program by a key in the person's registry, one for all its folders. No build writes it yet,** DEV or released (`REGISTRY` in `extensions.rs`): the owner is asked first. Until then the card says that the browser helper does not work with Chrome there.
+On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome started with `--user-data-dir` there, never into the person's. **On Windows Chrome finds a program by a key in the person's registry, one for all its folders. No build writes it yet,** DEV or released (`REGISTRY` in `extensions.rs`): the owner is asked first. The step is built, and tested with a script in place of `reg.exe`: the one place that Chrome documents, for this user only ([which](karya-browser.md)), written by Install and Update, never by turning on or at a start, and removed by Uninstall. Who installs Chrome later installs the helper once more. Until then the card says that the browser helper does not work with Chrome there.
 
 ## Packing and releasing
 

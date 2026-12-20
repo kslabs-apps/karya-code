@@ -21,7 +21,7 @@ use crate::updates::{self, Found, Net, Progress};
 
 const DEV: bool = cfg!(feature = "dev");
 /// Chrome on Windows finds a program by a key in the person's registry, one for all its folders. No build writes it
-/// before the owner has said yes; until then the card says that the browser helper does not work there yet.
+/// before the owner has said yes (this is the one place to change then); until then the card says that the browser helper does not work there yet.
 pub const REGISTRY: bool = false;
 /// The archive and what is in it, at most: there must be room for both.
 const ROOM: u64 = 2 * MOST_BYTES;
@@ -125,8 +125,9 @@ impl From<io::Error> for Trouble {
 pub enum Chrome {
     /// Chrome's folder of the person, where it is there.
     Folder(PathBuf),
-    /// On Windows a key of the person's registry, where Chrome's folder is there.
-    Registry { chrome: PathBuf, key: String },
+    /// On Windows a key of the person's registry, where Chrome's folder is there. `reg` is the program that writes it:
+    /// the system's, none where this build may not, and the tests have their own.
+    Registry { chrome: PathBuf, key: String, reg: Option<PathBuf> },
 }
 
 impl Chrome {
@@ -135,7 +136,8 @@ impl Chrome {
     fn of_this_build(data: &Path) -> Chrome {
         let base = |var: &str| std::env::var_os(var).map(PathBuf::from).unwrap_or_default();
         if cfg!(windows) {
-            Chrome::Registry { chrome: base("LOCALAPPDATA").join("Google").join("Chrome"), key: format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}") }
+            let reg = REGISTRY.then(|| base("SystemRoot").join("System32").join("reg.exe"));
+            Chrome::Registry { chrome: base("LOCALAPPDATA").join("Google").join("Chrome"), key: format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}"), reg }
         } else if DEV {
             Chrome::Folder(data.join("chrome-for-tests"))
         } else {
@@ -145,7 +147,7 @@ impl Chrome {
 
     /// Whether this build may tell Chrome about the program.
     pub fn may_be_told(&self) -> bool {
-        REGISTRY || matches!(self, Chrome::Folder(_))
+        !matches!(self, Chrome::Registry { reg: None, .. })
     }
 
     pub fn is_there(&self) -> bool {
@@ -448,8 +450,9 @@ impl Place {
             if kind == Kind::Computer && granted(&seen.args).is_empty() {
                 return Err(Trouble::NoApp);
             }
-            if kind == Kind::Browser {
-                // The app may have been moved, or Chrome installed, since the extension was.
+            if kind == Kind::Browser && matches!(self.chrome, Chrome::Folder(_)) {
+                // The app may have been moved, or Chrome installed, since the extension was. The registry is written
+                // only by the installing.
                 self.tell_chrome()?;
             }
         }
@@ -593,8 +596,8 @@ impl Place {
             std::fs::create_dir_all(file.parent().expect("it is in a folder"))?;
             write_atomic(&file, text.as_bytes())?;
         }
-        if let Chrome::Registry { key, .. } = &self.chrome {
-            registry(&["add", key, "/ve", "/t", "REG_SZ", "/d", &file.to_string_lossy(), "/f"])?;
+        if let Chrome::Registry { key, reg: Some(reg), .. } = &self.chrome {
+            registry(reg, &["add", key, "/ve", "/t", "REG_SZ", "/d", &file.to_string_lossy(), "/f"])?;
         }
         Ok(())
     }
@@ -603,19 +606,20 @@ impl Place {
         match &self.chrome {
             Chrome::Folder(_) => remove(&self.host_file()),
             // Nothing was written.
-            Chrome::Registry { .. } if !REGISTRY => Ok(()),
-            Chrome::Registry { key, .. } => {
-                // It fails when there is no such key, which is what is wanted.
-                let _ = registry(&["delete", key, "/f"]);
+            Chrome::Registry { reg: None, .. } => Ok(()),
+            Chrome::Registry { key, reg: Some(reg), .. } => {
+                // It fails when there is no such key.
+                if registry(reg, &["query", key]).is_ok() {
+                    registry(reg, &["delete", key, "/f"])?;
+                }
                 remove(&self.data.join("browser-extension-host"))
             }
         }
     }
 }
 
-fn registry(args: &[&str]) -> Result<(), Trouble> {
-    let windows = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound).map_err(io::Error::from)?;
-    let done = quiet(Path::new(&windows).join(r"System32\reg.exe").as_ref()).args(args).stdin(Stdio::null()).output()?;
+fn registry(reg: &Path, args: &[&str]) -> Result<(), Trouble> {
+    let done = quiet(reg.as_ref()).args(args).stdin(Stdio::null()).output()?;
     if done.status.success() { Ok(()) } else { Err(Trouble::Files(String::from_utf8_lossy(&done.stderr).trim().to_owned())) }
 }
 
