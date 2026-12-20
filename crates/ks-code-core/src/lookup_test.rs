@@ -146,3 +146,25 @@ fn documents_come_in_small_pieces_and_nothing_from_outside() {
     }
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+/// issue: CD-018
+#[test]
+fn a_file_with_keys_is_not_read_by_its_headings_either() {
+    let here = std::env::temp_dir().join(format!("ks-code-lookup-headings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&here);
+    std::fs::create_dir_all(here.join("docs")).unwrap();
+    for with_git in [false, true] {
+        if with_git {
+            git(&here, &["init", "-q"]).unwrap();
+        }
+        // In such a file a remark looks like a heading.
+        for (file, text) in [(".env", "# Keys\nTOKEN=planted\n"), (".gitignore", "own.md\n"), ("own.md", "# Keys\nplanted\n"), ("docs/index.md", "# Keys\nopen\n")] {
+            std::fs::write(here.join(file), text).unwrap();
+        }
+        for file in [".env", "docs/../.env"].into_iter().chain(with_git.then_some("own.md")) {
+            assert!(index(&here, file).is_err() && section(&here, file, "Keys").is_err(), "{file}");
+        }
+        assert!(index(&here, "").unwrap().contains("open") && section(&here, "docs/index.md", "Keys").unwrap().contains("open"));
+    }
+    let _ = std::fs::remove_dir_all(here);
+}

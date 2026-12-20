@@ -168,7 +168,7 @@ fn headings(text: &str) -> Vec<(usize, usize, &str)> {
 fn index(folder: &Path, path: &str) -> io::Result<String> {
     const USUAL: [&str; 4] = ["specs/index.md", "docs/index.md", "README.md", "readme.md"];
     let path = if path.is_empty() { USUAL.into_iter().find(|p| folder.join(p).is_file()).ok_or_else(|| io::Error::other("This project has no index."))? } else { path };
-    let text = text_of(folder, path)?;
+    let text = shown(folder, path)?;
     if path.ends_with("index.md") {
         return Ok(format!("{path}\n\n{text}"));
     }
@@ -178,7 +178,7 @@ fn index(folder: &Path, path: &str) -> io::Result<String> {
 }
 
 fn section(folder: &Path, path: &str, heading: &str) -> io::Result<String> {
-    let text = text_of(folder, path)?;
+    let text = shown(folder, path)?;
     let (all, wanted) = (headings(&text), heading.trim_start_matches('#').trim().to_lowercase());
     let at = all.iter().position(|(_, _, words)| words.to_lowercase() == wanted).ok_or_else(|| io::Error::other("There is no such heading. read_index with this path lists them, and read_lines reads any file."))?;
     let (from, level, _) = all[at];
@@ -208,11 +208,16 @@ fn is_of_the_project(folder: &Path, file: &Path) -> io::Result<bool> {
     })
 }
 
-fn lines(folder: &Path, path: &str, from: u64) -> io::Result<String> {
+/// The text of a file for a model, whichever tool asks for it.
+fn shown(folder: &Path, path: &str) -> io::Result<String> {
     if !is_of_the_project(folder, &inside(folder, path)?)? {
         return Err(io::Error::other("This file is not read: git ignores it, or it may hold a password or key."));
     }
-    let text = text_of(folder, path)?;
+    text_of(folder, path)
+}
+
+fn lines(folder: &Path, path: &str, from: u64) -> io::Result<String> {
+    let text = shown(folder, path)?;
     let (all, first) = (text.lines().count(), usize::try_from(from).unwrap_or(usize::MAX).max(1));
     let (mut out, mut next) = (String::new(), first);
     for line in text.lines().skip(first - 1) {

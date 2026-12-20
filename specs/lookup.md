@@ -15,8 +15,10 @@ Code in `crates/ks-code-core/src`: `lookup.rs` (the tools), `ledger/mod.rs` ("Wh
 | `read_notes`, `add_note` | the project's notes; a note has at most 1,000 bytes |
 | `read_index` | the project's `specs/index.md`, `docs/index.md` or README, or the headings of one Markdown file with their lengths |
 | `read_section` | one section of a Markdown file |
-| `read_lines` | the text of any file, such as code, in parts; not what git ignores, and no file whose name says that it holds a password or key (`.env`, `*.pem` and the like) |
+| `read_lines` | the text of any file, such as code, in parts |
 | `repo_map` | the files and folders of one folder, with counts, without what git ignores |
+
+**None of them reads** what git ignores, or a file whose name says that it holds a password or key (`.env`, `*.pem` and the like).
 
 One answer has at most 20,000 bytes, so that a model reads the part it needs and not the whole file. Paths outside the project are refused, also through a link. Helpers do not get these tools.
 
