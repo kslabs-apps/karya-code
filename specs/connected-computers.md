@@ -51,13 +51,15 @@ An unknown field, kind or number ends the connection. It is never guessed.
 1. On the listening computer the person presses "Connect a computer". It shows its address and a PIN of 6 digits, for 2 minutes, for one computer.
 2. On the other one they type both.
 3. J-PAKE (RFC 8236) over this TLS connection. The two identities in its proofs are role and public key. The confirmation covers the whole exchange and TLS's exported keying material. Someone in between has two TLS sessions, so the confirmation fails.
-4. Both show the other's name and the same 8 signs, made from both keys, and the person agrees on both. Only now both keys are pinned and the listener gives a random 256-bit token. It keeps only the token's SHA-256.
+4. Both show the other's name and the same 20 hex digits, made from both keys and the TLS session, and the person agrees on both. Only now both keys are pinned and the listener gives a random 256-bit token. It keeps only the token's SHA-256.
 
-**Guesses:** one for each run. After 3 wrong ones the PIN is gone; after 10 in an hour pairing is closed for an hour. Three guesses in a million are 0.0003 %.
+**Guesses:** one for each run, on both sides. On the side that shows the PIN: after 3 wrong ones it is gone, after 10 in an hour pairing is closed for an hour. The side that types it gives a guess too, to whoever answers at the address: each time the PIN is typed, and at most 10 times an hour for all addresses together. So an attacker who answers in place of the other computer has 3 guesses in a million for a PIN and one more for each time it is typed to them; in an hour at most 20 with both computers, 1 in 50 000.
+
+**What the other side says** before it has shown that it knows the PIN ("wrong PIN", "still open") is marked `claimed`, and the app says "The computer there says …".
 
 **QR:** a computer has no good way to scan another's screen: it would need the camera, its permission and a reading library. So the first version is PIN only, which D71 allows ("PIN or QR code"). A QR code becomes useful with a phone app.
 
-**Revoking,** on either computer, at once and without the other: token and key are removed, the connection and all its commands end. What the other computer has already, it keeps; nothing can call it back.
+**Revoking,** on either computer, at once and without the other: a pairing with that computer that still runs ends, token and key are removed, the connection and all its commands end. What the other computer has already, it keeps; nothing can call it back.
 
 ## What is synced
 
@@ -120,7 +122,7 @@ The model runs on the computer that holds the lease, with the sign-ins there. If
 | Who | What protects, what is left |
 |---|---|
 | Someone in the same network, listening or in between | TLS 1.3 with both keys pinned; at pairing J-PAKE bound to the TLS session. They see that two computers talk, when and how much, and can interrupt it |
-| Someone guessing the PIN | 3 tries, 2 minutes, only while the window is open |
+| Someone guessing the PIN | 3 tries, 2 minutes, only while the window is open; on the side that types it, 10 an hour |
 | Replay | TLS; tokens only inside it; numbers of events, leases and commands |
 | Flooding | the limits above. The program can be brought down, the app not |
 | A stolen paired computer | revoke it. It keeps what it has. FileVault or BitLocker and the login protect that |
@@ -192,7 +194,7 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 | **C. `spake2` 0.4.0** | RustCrypto | never audited; no confirmation; another protocol |
 | **D. No PIN protocol: a random code of 26 signs** | only HMAC, no new cryptography | long to type, or to carry over by hand |
 
-**A is acceptable to build and try, not to release unseen.** Before a release: a review by somebody who did not write it, every check of the RFC with a test that fails without it (proofs, identities, own proof sent back, the zero point), and agreement with a second small implementation written from the RFC. The tests and the second implementation are there; the review is not ([handover](connected-computers-review.md)). D is the way out if that review does not come.
+**A is acceptable to build and try, not to release unseen.** Before a release: a review by somebody who did not write it, every check of the RFC with a test that fails without it (proofs, identities, own proof sent back, the zero point), and agreement with a second small implementation written from the RFC. The tests and the second implementation are there. A first review was made on 2026-12-20; its fixes still need one ([handover](connected-computers-review.md)). D is the way out if that review does not come.
 
 ## Parts
 
@@ -216,22 +218,22 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 
 ## State
 
-2026-12-20, parts 0, 1 and 2. Nothing of it is in the app yet.
+2026-12-20, parts 0, 1 and 2, after the fixes of the [first review](connected-computers-review.md#the-first-independent-review). Nothing of it is in the app yet.
 
 | Shown | How |
 |---|---|
-| Wrong PIN, replay, neutral and malformed elements, reflected messages, three wrong tries, closing the window at any moment | 50 tests of the program's library |
+| Wrong PIN, replay, neutral and malformed elements, reflected messages, three wrong tries, closing the window at any moment | 62 tests of the program's library |
 | Foreign or missing key, key without its private half, missing purpose; limits of size, time and number | the same |
 | The program begins and ends with its input, and refuses nonsense with a reason | 2 tests of the program |
-| Mac and Windows 11 in one real network: wrong PIN, pairing, 300 messages each way at once, 7.5 MB in one message, 50 s without a word, new start of either side, revoking | `tests/two_computers.py`, run once |
-| Pairing with the Mac's `.local` name typed on Windows; a Mac that falls silent is noticed after 45 s and connected again 1.5 s after it wakes | by hand from the same script, once. Silent means that the process was stopped, not that the Mac slept |
-| No firewall rule and no administrator on Windows; the program listens at nothing there | the rules counted before and after, 603 both times |
+| Mac and Windows 11 in one real network: wrong PIN, pairing, 300 messages each way at once, 7.5 MB in one message, 50 s without a word, new start of either side, revoking | `tests/two_computers.py`, run before and after the fixes |
+| Pairing with the Mac's `.local` name typed on Windows; a Mac that falls silent is noticed after 45 s and connected again when it wakes | the name by hand, once, before the fixes; the silence in the script. Silent means that the process was stopped, not that the Mac slept |
+| No firewall rule and no administrator on Windows; the program listens at nothing there | the rules counted before and after, 603 each time; the listening looked at once, before the fixes |
 
-Measured once: 11.6 MB of memory on Windows and 7 MB on the Mac just after the 7.5 MB message; 7.5 MB in 2.3 s and 52 ms there and back, both with SSH's own time in them, so the link itself is faster by an unknown amount. Program: 1.9 MB for macOS, 2.5 MB for Windows.
+Measured twice, the memory once before the fixes: 11.6 MB of memory on Windows and 7 MB on the Mac just after the 7.5 MB message; 7.5 MB in 1.2 to 2.3 s and 33 to 52 ms there and back, both with SSH's own time in them, so the link itself is faster by an unknown amount. Program: 1.9 MB for macOS, 2.4 MB for Windows.
 
 **Not shown:**
 
-- The security review has not happened.
+- The fixes have not been reviewed by somebody else.
 - What macOS asks when the app itself starts the program (a run from a terminal is exempt), and what it asks for an outgoing connection.
 - Real sleep, a change of the network, a guest network that keeps computers apart, IPv6 between two computers.
 - The released kind of Windows build (MSVC, signed): the one tested was built on the Mac with the GNU tools.
