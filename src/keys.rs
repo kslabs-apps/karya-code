@@ -170,7 +170,7 @@ mod tests {
         let told = outcome.clone();
         gpui_platform::application().run(move |cx| {
             cx.spawn(async move |cx| {
-                let mut run = async || -> Result<(), String> {
+                let run = async || -> Result<(), String> {
                     // The window writes, the command reads.
                     cx.update(|cx| cx.write_credentials(&name, APP_NAME, &secret)).await.map_err(|e| e.to_string())?;
                     let read = System.read(&name)?;
