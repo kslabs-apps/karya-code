@@ -15,6 +15,8 @@ pub mod mac;
 pub mod mac_app;
 #[cfg(target_os = "macos")]
 mod mac_panel;
+#[cfg(target_os = "macos")]
+mod mac_peer;
 pub mod panel;
 pub mod picture;
 pub mod policy;

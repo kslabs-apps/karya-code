@@ -1,5 +1,5 @@
 #!/bin/sh
-# The trial of specs/karya-computer.md: which app does macOS give the permission "Accessibility" to, the one that
+# The trial of specs/karya-computer.md: which app does macOS give the permission to control other apps to, the one that
 # starts a program or the program? Two small apps and a plain program in ~/Applications/aiDevTest/karya-trial.
 # They only look whether they have the permission. Nothing here asks for it, and the person gives it by hand.
 #

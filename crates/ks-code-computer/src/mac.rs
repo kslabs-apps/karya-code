@@ -26,7 +26,7 @@ const MOMENT: Duration = Duration::from_secs(1);
 /// The longest text that is taken over from an app, in UTF-16 units.
 const LONGEST: isize = 4_000;
 
-type Ref = *const c_void;
+pub(crate) type Ref = *const c_void;
 
 #[repr(C)]
 struct Range {
@@ -45,6 +45,9 @@ struct Point {
 unsafe extern "C" {
     static kCFTypeArrayCallBacks: c_void;
     static kCFBooleanTrue: Ref;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+    fn CFDictionaryCreate(allocator: Ref, keys: *const Ref, values: *const Ref, count: isize, of_keys: *const c_void, of_values: *const c_void) -> Ref;
     fn CFRetain(it: Ref) -> Ref;
     fn CFRelease(it: Ref);
     fn CFEqual(a: Ref, b: Ref) -> u8;
@@ -72,6 +75,9 @@ unsafe extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: Ref) -> u8;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGPreflightListenEventAccess() -> bool;
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementCreateSystemWide() -> Ref;
     fn AXUIElementCreateApplication(pid: i32) -> Ref;
@@ -103,6 +109,7 @@ unsafe extern "C" {
 
 unsafe extern "C" {
     fn geteuid() -> u32;
+    fn dlsym(library: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void;
     fn proc_listallpids(to: *mut c_void, size: i32) -> i32;
     fn proc_pidpath(pid: i32, to: *mut c_void, size: u32) -> i32;
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, to: *mut c_void, size: i32) -> i32;
@@ -128,10 +135,32 @@ const UNSUPPORTED: i32 = -25205;
 const NOT_PERMITTED: i32 = -25211;
 const NO_VALUE: i32 = -25212;
 
-/// Whether the system lets this program read and operate other apps. Looks only: the system asks nobody.
+/// Whether the system lets this program read and operate other apps, or at least one of them (macOS 27.3). Looks only:
+/// the system asks nobody.
 pub fn trusted() -> bool {
     // SAFETY: takes nothing and only looks.
     unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// Whether the person allowed this one app. None before macOS 27.3, where the permission was for all. It is a hint: the
+/// system decides at each request, and may ask the person then ("Ask First").
+pub fn trusted_with(app: &str) -> Option<bool> {
+    // SAFETY: looks in what is loaded already (-2). The name is not there on an older system.
+    let key = unsafe { dlsym(-2isize as *mut c_void, c"kAXTrustedCheckOptionTargetBundleIdentifier".as_ptr()) } as *const Ref;
+    if key.is_null() {
+        return None;
+    }
+    let app = Held::word(app)?;
+    // SAFETY: it is a constant text of the system.
+    let options = Held::pairing(unsafe { *key }, app.at())?;
+    // SAFETY: alive. Without the option to ask, the system asks nobody.
+    Some(unsafe { AXIsProcessTrustedWithOptions(options.at()) != 0 })
+}
+
+/// Whether keys of the person in other apps reach this program. Looks only.
+pub(crate) fn hears_keys() -> bool {
+    // SAFETY: takes nothing and only looks.
+    unsafe { CGPreflightListenEventAccess() }
 }
 
 /// Whether this program runs as administrator, which it never should.
@@ -141,7 +170,7 @@ pub fn elevated() -> bool {
 }
 
 /// An object of the system that this program holds, and lets go when dropped.
-struct Held(NonNull<c_void>);
+pub(crate) struct Held(NonNull<c_void>);
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -159,7 +188,7 @@ impl PartialEq for Held {
 
 impl Held {
     /// What a function with "Create" or "Copy" in its name gave: the hold is already ours.
-    fn made(it: Ref) -> Option<Held> {
+    pub(crate) fn made(it: Ref) -> Option<Held> {
         NonNull::new(it.cast_mut()).map(Held)
     }
 
@@ -169,7 +198,7 @@ impl Held {
         Held::made(if it.is_null() { it } else { unsafe { CFRetain(it) } })
     }
 
-    fn at(&self) -> Ref {
+    pub(crate) fn at(&self) -> Ref {
         self.0.as_ptr()
     }
 
@@ -178,9 +207,15 @@ impl Held {
         unsafe { CFGetTypeID(self.at()) == kind() }
     }
 
-    fn word(text: &str) -> Option<Held> {
+    pub(crate) fn word(text: &str) -> Option<Held> {
         // SAFETY: the bytes are copied, and are as many as said.
         Held::made(unsafe { CFStringCreateWithBytes(null(), text.as_ptr(), text.len() as isize, UTF8, 0) })
+    }
+
+    /// A dictionary with one thing in it.
+    pub(crate) fn pairing(key: Ref, value: Ref) -> Option<Held> {
+        // SAFETY: both are alive and held by the dictionary from then on.
+        Held::made(unsafe { CFDictionaryCreate(null(), &key, &value, 1, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks) })
     }
 
     fn list(of: &[Held]) -> Option<Held> {
@@ -437,6 +472,10 @@ fn stroke(key: u16, down: bool) -> Option<Held> {
 
 /// Keys that the person holds would change what ours mean.
 fn free() -> Result<(), Fault> {
+    // Without this permission the system drops them and says nothing.
+    if !unsafe { CGPreflightPostEventAccess() } {
+        return Err(Fault::NotPermitted(Need::Act));
+    }
     // SAFETY: only looks.
     let busy = unsafe { CGEventSourceFlagsState(1) & HOLDS != 0 || CGEventSourceButtonState(1, 0) || CGEventSourceButtonState(1, 1) };
     if busy { Err(Fault::System("the person is using the keyboard or the mouse".into())) } else { Ok(()) }

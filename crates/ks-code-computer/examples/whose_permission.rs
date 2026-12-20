@@ -1,5 +1,5 @@
 //! A trial, never shipped (`specs/karya-computer.md`, "The trial"): to which app does macOS give the permission
-//! "Accessibility"? `scripts/mac/trial-permission.sh` puts it into two small apps and a plain program. Each writes
+//! to control others? `scripts/mac/trial-permission.sh` puts it into two small apps and a plain program. Each writes
 //! into a file whether the system trusts it. It reads no window and never makes the system ask.
 
 #[cfg(not(target_os = "macos"))]

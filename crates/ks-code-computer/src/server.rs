@@ -175,7 +175,8 @@ impl<D: Desktop> Server<D> {
                         count = (count + windows.len()).min(MOST_WINDOWS);
                         continue;
                     }
-                    Err(fault @ (Fault::NotPermitted(_) | Fault::Absent)) => return Err(said(fault)),
+                    Err(Fault::Absent) => return Err(said(Fault::Absent)),
+                    // Also one that the system does not permit: the person may have allowed another one.
                     Err(fault) => said(fault),
                 },
             };
@@ -381,6 +382,7 @@ impl<D: Desktop> Server<D> {
     /// The window as it is now, if the person granted its app.
     fn window(&mut self, id: u64, tool: &str) -> Result<Window, String> {
         self.ready(Need::Look)?;
+        let mut not_permitted = None;
         for app in self.desktop.apps().map_err(said)? {
             if self.policy.judge(&app).is_err() {
                 continue;
@@ -391,13 +393,17 @@ impl<D: Desktop> Server<D> {
                         return Ok(window);
                     }
                 }
-                Err(fault @ (Fault::NotPermitted(_) | Fault::Absent)) => return Err(said(fault)),
+                Err(Fault::Absent) => return Err(said(Fault::Absent)),
+                Err(fault @ Fault::NotPermitted(_)) => not_permitted = Some(fault),
                 // Another app may have it.
                 Err(_) => {}
             }
         }
         // Whether there is such a window of another app is not known, and not looked for.
         self.note(tool, "", "", "refused")?;
+        if let Some(fault) = not_permitted {
+            return Err(said(fault));
+        }
         Err("There is no such window of an app that the person granted. List the windows again. Do not look for another way: only the person can grant an app.".into())
     }
 
@@ -490,8 +496,8 @@ fn said(fault: Fault) -> String {
                 Need::Picture => "to take pictures of windows",
                 Need::Act => "to click and type",
             };
-            let place = if need == Need::Picture { "Screen & System Audio Recording" } else { "Accessibility" };
-            format!("The system does not permit karya-computer {what}. Only the person can allow it: on a Mac in System Settings, Privacy & Security, {place}. Tell them, and do not try another way.")
+            let place = if need == Need::Picture { "Screen & System Audio Recording" } else { "System & App Protection Override (before macOS 27.3: Device Control and Data Access, or Accessibility). There they should choose only the apps they need, each with Ask First, and not Bypass System Protections, which gives control of the whole Mac and all data" };
+            format!("The system does not permit karya-computer {what}, or not in this app. Only the person can allow it: on a Mac in System Settings, Privacy & Security, {place}. Tell them, and do not try another way.")
         }
         Fault::NotAgreed => "The person did not allow karya-computer for this answer. Do nothing more on the screen, and do not try another way.".into(),
         Fault::Gone => CHANGED.into(),

@@ -250,6 +250,19 @@ fn a_missing_permission_is_said_and_not_asked_for() {
     }
 }
 
+/// Since macOS 27.3 the person allows single apps.
+#[test]
+fn an_app_that_the_system_refuses_does_not_hide_the_others() {
+    let mut s = session(&["--target-app", "com.example.notes", "--target-app", "com.example.mail"]);
+    s.fake.0.borrow_mut().not_permitted = Some("Notes");
+    let (good, text) = s.call("list_windows", json!({}));
+    assert!(good && text.contains("5 Mail") && text.contains("No windows of Notes: The system does not permit"), "{text}");
+    let (_, text) = s.call("read_window", json!({ "window": 5 }));
+    assert!(!text.contains("does not permit"), "{text}");
+    let (good, text) = s.call("read_window", json!({ "window": 3 }));
+    assert!(!good && text.contains("does not permit"), "{text}");
+}
+
 // ---- Pictures ----
 
 #[test]

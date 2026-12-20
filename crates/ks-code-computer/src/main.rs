@@ -3,7 +3,8 @@
 //!
 //! `karya-computer --look-at <path>` is for the page in Settings: which app that is, and whether it is one that is
 //! never operated. It says so in one line of JSON and ends. No app is started or asked anything.
-//! `karya-computer --permission` says in the same way whether the system permits it.
+//! `karya-computer --permission [--target-app <app>]` says in the same way whether the system permits it, and for which
+//! of these apps.
 
 use ks_code_computer::policy;
 
@@ -33,8 +34,8 @@ fn main() {
 #[cfg(not(target_os = "macos"))]
 fn run() -> Result<(), String> {
     // Windows asks the person for none.
-    if std::env::args().skip(1).eq(["--permission"]) {
-        println!("{}", serde_json::json!({ "permission": cfg!(windows) }));
+    if std::env::args().nth(1).is_some_and(|a| a == "--permission") {
+        println!("{}", serde_json::json!({ "permission": cfg!(windows), "apps": {} }));
         return Ok(());
     }
     use ks_code_computer::journal::Journal;

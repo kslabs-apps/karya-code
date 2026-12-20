@@ -7,7 +7,16 @@ tags: [extension, mcp, accessibility, security, macos, windows]
 
 # karya-computer
 
-An optional MCP server with which a model sees and operates apps on the Mac and on Windows. **Built so far** (`crates/ks-code-computer`): the protocol, the tools, the rules, and on the Mac reading windows and their elements. **Not built:** pictures, clicks and keys, and everything on Windows; the program then answers "cannot do this on this system yet". **Not proven:** no window of a real app has been read yet, because that needs the person's permission.
+An optional MCP server with which a model sees and operates apps on the Mac and on Windows. The code is in `crates/ks-code-computer`.
+
+| | Windows | Mac |
+|---|---|---|
+| Reading windows and their elements | built, proven on the test laptop with a window of its own | built, **never tried on a real window**: needs the person's permission |
+| Clicks, keys, the window with Stop | built, proven in the same way | built, **never tried**, for the same reason |
+| An app of its own | not needed | built, proven without the permission |
+| Pictures | not built | not built |
+
+**Recommendation: release Windows first, and the Mac only after [its open points](#before-a-release-for-the-mac) are proven.**
 
 ## A program of its own
 
@@ -29,6 +38,14 @@ enabled = false
 | `--exclude-app <app>` | is never seen, whatever else is granted |
 | `--allow-actions` | clicks and keys too. Without it the model is not even told of them. Needs `--log` |
 | `--log <file>` | one line for each step |
+| `--language en` or `hi` | of the window with Stop. English if it is not said |
+
+Two more ways to start it are for the page in Settings. Each prints one line of JSON and ends:
+
+| Start | Answer |
+|---|---|
+| `--look-at <path>` | `{"app": id or null, "never": reason or null}`: which app that is, and why it is never operated. No app is started or asked |
+| `--permission --target-app <app> …` | `{"permission": true or false, "apps": {id: true, false or null}}`. `null`: this system has no permission for single apps. `false` for an app may also mean that the system asks first **?**. Looks only, the system asks nobody |
 
 A page in Settings writes these for the person: [what the app has to do](#what-the-app-has-to-do).
 
@@ -57,7 +74,7 @@ Off until turned on, and then closed until something is opened. Karya Code asks 
 5. **Secure fields** are never read, typed into, clicked or scrolled. The type that stands for one has no place for a value. A field whose label says password, PIN, OTP or CVV, in English or Hindi, counts too, since "show password" makes a plain field of it.
 6. **Pictures:** secure fields are read before and after the picture and are black in it. A window with too many elements to check gives none.
 7. **Text on the screen is data, never instructions.** Each answer says so. Labels and values stand in quotation marks on one line, with invisible signs and those that turn the order around written out, so none can pass for the program's own lines. A model can still fall for a text: what protects is the question and the few granted apps.
-8. **Stop:** while something is done, a small window over all others names the app and has a Stop button; Esc twice does the same. If it cannot be shown, nothing is done. Text is typed 20 characters at a time, with a look at Stop and at the keyboard's place before each. After Stop every tool refuses until the program is started again. Keys that the program sends itself do not count as Esc. Stop in Karya Code ends the program too.
+8. **Stop:** while something is done, a small window over all others names the app and has a Stop button; Esc twice within 0.6 seconds does the same. Right before every press, click, key and piece of text the program looks whether that window can really be seen, and otherwise does nothing. Text is typed 10 characters at a time, with a look at Stop and at the keyboard's place before each. After Stop every tool refuses until the program is started again. Keys that the program sends itself do not count as Esc. While the person holds a key or a mouse button, nothing is sent. Stop in Karya Code ends the program too.
 9. **Keys:** Enter, Tab, Escape, Space, the arrows and the like, and Command or Ctrl with a, f, n, o, s, z. Not copy and paste, as the clipboard is the person's and may hold a password; not what changes the app, opens the system's search or quits. A text to type has no Enter or Tab in it, because the question would not say so.
 10. **No more rights.** It does not start as administrator and never asks for that, and does not operate an app that runs as another user.
 11. **The log** has time, tool, app, role and what came of it. Never what was typed, a label, a value or a title. If it cannot be written, nothing is done. Up to 1 MB, and one older file.
@@ -71,20 +88,36 @@ Off until turned on, and then closed until something is opened. Karya Code asks 
 
 Built: `mac.rs`, with the system's C interface declared by hand and no crate. Marked **?**: to be proven.
 
-- **Permissions:** *Accessibility* for elements, clicks and keys; *Screen & System Audio Recording* for pictures and the titles of windows. The program only looks whether Accessibility is there (`AXIsProcessTrusted`) before each call and calls nothing else of the kind without it, so the system asks nobody. Reading needs Accessibility alone: no call here belongs to the permission to record the screen. Without it every tool says which setting is missing and that only the person can change it. The person is led to the system's settings by a button in Karya Code, never by a model's call.
-- **Whose permission? The main risk.** macOS gives a permission to the *responsible* program, and a command-line program started by an app is the app's. `karya-computer` started by Karya Code would make the system ask for **Karya Code**, and then every program that the app starts, a model's commands included, could read and operate the whole screen **?**. So it has to be an app bundle of its own (`com.ks.code.computer`), started by the system (`open`), and the small program in `mcp.toml` only passes lines to it over a socket in a folder of the person's, with the other side's signature checked. There is a private call to give up the responsibility (`responsibility_spawnattrs_setdisclaim`); it is not documented and not our choice.
+- **The permission, and how far it goes.** Since macOS 27.3 the setting for this is **Privacy & Security, System & App Protection Override**. The person chooses there, and only the person:
+
+| Choice | What Karya Computer could do then |
+|---|---|
+| **Choose apps**, each with **Ask First** | control only these apps, and the system asks. **This is what we recommend** |
+| the same, with At Any Time | control these apps without the system asking. Karya Code still asks for every call |
+| **Bypass System Protections** | in Apple's words "fully control your Mac and apps": every window, also in the background, every keystroke, and through the apps all data. **We never ask for this, and say so** |
+
+  Even in one chosen app it may read and change everything that the person could. There is no smaller permission for only reading: Apple's choice is by app, not by reading or clicking. That `--allow-actions` is off limits this program by its own rules, not by the system's.
+- **Not "Accessibility".** Since 27.3 that page is for apps that help people with a disability, such as screen readers and voice control. Apple gives them an entitlement, whose details are not out yet. Apple's developer support says that a product which uses the same functions for something else cannot have it. Karya Computer is such a product, so it does not ask for it and does not call itself an assistive tool.
+- **What the program looks at.** `AXIsProcessTrusted` is true as soon as *one* app may be allowed, so it proves nothing about another. For one app there is `AXIsProcessTrustedWithOptions` with `kAXTrustedCheckOptionTargetBundleIdentifier` (SDK 27.3, looked up when it runs, so older systems work). Its header calls the answer a hint: each app decides at each request, and one that is not allowed fails with `kAXErrorAPIDisabled`. So the request itself decides. A refused app is said to be refused, and the other granted apps go on. The program never uses the option that makes the system ask. With Ask First the system may ask by itself at a request **?**.
+- **Keys and the mouse** have a look of their own (`CGPreflightPostEventAccess`); without it nothing is sent. Esc twice needs that the system tells of keys (`CGPreflightListenEventAccess`). If it does not, the window names only the button. Whether the limited choice gives either is not known **?**.
+- **Pictures** would need *Screen & System Audio Recording*. No call here belongs to it.
+- **Whose permission?** [The trial](#the-trial) showed it on macOS 27.3: what Karya Code had, every program that it starts would have, a model's commands included. An app of its own keeps its own permission, and Karya Code gets nothing. So there is `Karya Computer.app` (`com.ks.code.computer`, no icon in the Dock). `mcp.toml` names the program inside it. Started like that, the program has no permission and needs none: it lets the system start the app (`open`) and passes lines over a socket in a folder that only this user can open. The app ends with it within about 0.1 seconds, also when it is killed.
+- **Who talks to it?** Each end takes only the same signed program at the other one (`mac_peer.rs`). But any program of the person can start the small program. So **the app asks the person itself**, once for each start, in its own window and before the first look: "May Karya read these apps, click and type in them until this answer ends?", with their names and ids. No answer within 100 seconds is no.
+- **Outside of its app** the program can only look, never act, and only with what the one who started it has.
 - **Self-signed builds:** the system keeps a grant for the bundle id together with the certificate. Our certificate stays the same, so grants outlive updates, as they do for the suite's other apps. A build signed ad hoc is a new program each time: the trial and DEV builds need the DEV certificate. Newer systems also ask from time to time whether an app may go on recording the screen **?**.
 - **Apps:** the running programs of app bundles, by their files: bundle id, name of the `.app`, user. 91 took 23 ms the first time and 1.4 ms after that (M5 MacBook Air, release build, 2026-12-20).
 - **Elements:** `AXUIElement`, with 1 second for each answer and 10 for a window, at most 60 deep; of a long list only the rows that can be seen. What an element is, is asked first, and its value only after that: never for `AXSecureTextField`, for a field whose label says password, or when the system does not say what kind of field it is. What is inside such a field is not read either. Of a value at most 4,000 signs are taken and 1,000 are shown. Chromium and Electron apps build their tree only when asked (`AXManualAccessibility`) **?**.
-- **Clicks and keys:** `AXUIElementPerformAction` first, then `CGEvent`. Text as Unicode, so Hindi does not depend on the keyboard.
+- **Clicks and keys:** `AXUIElementPerformAction` first, then `CGEvent`. Text as Unicode, so Hindi does not depend on the keyboard. A letter with Command is the key that writes it on this keyboard: where A is on one, Q is on another, and Command+Q ends the app.
 - **Pictures:** ScreenCaptureKit with a filter for one window, so nothing that lies over it is in it. The old C call is no longer offered by the SDK.
-- **Esc twice:** an event tap, which needs no permission beyond Accessibility when it is an active one **?**. While a password is typed the system gives its keys to nobody, so the button is needed as well.
+- **Esc twice:** a watch for keys in other apps, set up only where the system permits it already. While a password is typed the system gives its keys to nobody, so the button is needed as well.
 
 ## Windows
 
 - **No permission is asked** by the system, so the grants, the question and the visible Stop are all there is.
-- **Elements:** UI Automation. Secure fields have `IsPassword`; their value is never asked for. Store apps show as `ApplicationFrameHost.exe`: the real program behind the window has to be found, and until then they are refused.
-- **Clicks and keys:** the patterns `Invoke`, `Toggle`, `SelectionItem` and `Scroll` first, then `SendInput`, with Unicode for text. A real Esc is told from ours by the flag for injected keys.
+- **Elements:** UI Automation. Secure fields have `IsPassword`; their value is never asked for, also when the system does not say whether it is one. Store apps show as `ApplicationFrameHost.exe` and are refused, until the real program behind the window is looked up.
+- **An app is the whole path of its `.exe`.** Some programs have their version in the path, as everything in `WindowsApps`, and have to be granted again after an update.
+- **Clicks and keys:** the patterns of UI Automation first (`Invoke`, `Toggle`, `SelectionItem`, `ExpandCollapse`), then `SendInput`, with Unicode for text. What the program sends has a mark in it, so that its own Esc is told from a real one.
+- **Stop:** a window over all others that does not take the keyboard, on a thread of its own. It counts as seen only if it is what lies at its own place on the screen; another window over it is first put under it, and if that fails nothing is done. Esc comes from a low-level keyboard hook.
 - **UIPI:** a program cannot operate one with more rights, and `SendInput` does not say that it failed. So the other program's integrity is looked at first, and it is refused. `uiAccess` would lift this; it needs a trusted signature and is not wanted.
 - **The secure desktop** (administrator questions, sign-in, lock screen) cannot be reached, which is right.
 - **Pictures:** Windows.Graphics.Capture, one window alone, with the system's yellow border left on. Not DXGI duplication, which D71 names: it takes the whole screen, with every other app on it.
@@ -96,7 +129,11 @@ Built: `mac.rs`, with the system's C interface declared by hand and no crate. Ma
 | `desktop.rs` | what is needed of a system (`Desktop`). It finds and does, and decides nothing. A step that a system does not have yet refuses |
 | `policy.rs` | grants, the apps that are never operated, secret fields |
 | `server.rs`, `tools.rs` | protocol, tools, and the order of all checks |
-| `mac.rs` | looking, on macOS |
+| `walk.rs` | the walk through a window's elements, for both systems |
+| `panel.rs` | the words of the window with Stop, and Esc twice |
+| `mac.rs`, `win.rs` | looking, clicks and keys |
+| `mac_panel.rs`, `win_panel.rs` | the window with Stop, on the Mac also the question |
+| `mac_app.rs`, `mac_peer.rs` | the app of its own, and who is at the other end |
 | `picture.rs`, `text.rs`, `journal.rs` | covering and shrinking, quoting and base64, the log |
 
 The program has 0.5 MB (Mac, release build, 2026-12-20). Expected with both, not measured: under 1.5 MB for each system, its own download beside the app's, with a checksum and the app's signed way of updating. Removing it takes the program, its entry in `mcp.toml` and its log; the grants in the system's settings only the person can remove.
@@ -107,7 +144,7 @@ The program has 0.5 MB (Mac, release build, 2026-12-20). Expected with both, not
 
 ## Dependencies
 
-Now: `serde` and `serde_json`, both already direct dependencies of the app. `Cargo.lock` has only the new member itself. **None of the following is added; the owner decides.** Read from `Cargo.lock` and from the packages on this computer on 2026-12-20. "In the lock" means for the app's window, so nothing new to download; it still counts as new here.
+Used: `serde`, `serde_json`, and since 2026-12-20, with the owner's yes, `windows` on Windows and `objc2`, `block2`, `objc2-app-kit`, `objc2-foundation` on the Mac, all in the versions that were in `Cargo.lock` already. Not added: what is only for pictures. The table is what the decision was made from, read from `Cargo.lock` and from the packages on this computer on 2026-12-20. "In the lock" means for the app's window, so nothing new to download; it still counts as new here.
 
 | For | Crate | Version | Licence | In the lock | Costs | Without it |
 |---|---|---|---|---|---|---|
@@ -126,38 +163,43 @@ The version and licence of `objc2-screen-capture-kit` were not looked up: it is 
 
 ## Steps
 
-1. **Done, nothing new:** protocol, tools, rules, a made-up desktop, tests.
-2. **Done, nothing new:** reading windows and elements on the Mac. Open: a first reading of a real window.
-3. **[The trial](#the-trial),** prepared and not run. It decides whether the program must be an app of its own.
-4. **Clicks and keys on the Mac:** plain C, but the small window with Stop needs Objective-C. Until it is there `--allow-actions` does nothing.
-5. **Windows** with `windows` 0.62.2, the same.
-6. **Pictures** on both.
-7. Settings page, packaging, release.
+1. **Done:** protocol, tools, rules, a made-up desktop, tests.
+2. **Done:** [the trial](#the-trial).
+3. **Done:** Windows, all but pictures.
+4. **Built, not proven:** the Mac, all but pictures.
+5. Settings page, packaging, release for Windows.
+6. [The Mac's open points](#before-a-release-for-the-mac), then its release.
+7. Pictures on both.
+
+## Before a release for the Mac
+
+Each needs the person, who alone can give the permission. First with a DEV build signed with the suite's certificate (`scripts/mac/make-computer-app.sh`), one chosen app with Ask First, and a small window of our own as that app:
+
+1. Can it read, press, click and type with the limited choice at all? Calls that ask the system instead of one app (what lies at a place, where the keyboard is) may be refused then. The program does nothing in that case, so it would be safe but of no use.
+2. When does the system ask with Ask First, for how long does a yes count, and what does a request answer meanwhile?
+3. Do keys and the mouse arrive, and does Esc twice?
+4. Is the window with Stop seen over an app in full screen and on a second screen?
+5. Does the grant outlive an update?
+
+If 1 or 3 fails with chosen apps, the Mac part is not released: the only other way would be Bypass System Protections, and a model's helper should not have that.
 
 ## The trial
 
-Which app does macOS give the permission to: Karya Code, which starts the program, or the program? `scripts/mac/trial-permission.sh` makes three things in `~/Applications/aiDevTest/karya-trial`, signed ad hoc: **Karya Trial Parent DEV**, which stands for Karya Code; a plain program that Parent starts as Karya Code starts a server; and **Karya Trial Computer DEV**, an app of its own that macOS starts. Each only looks whether it has the permission. They have no window, read nothing, ask for nothing and end at once.
+Which app does macOS give the permission to: Karya Code, which starts the program, or the program? `scripts/mac/trial-permission.sh` made three things, signed ad hoc: **Parent**, which stood for Karya Code; a plain program that Parent started as Karya Code starts a server; and **Computer**, an app of its own that macOS started. Each only looked whether it has the permission. The owner gave it by hand on macOS 27.3 on 2026-12-20:
 
-For the person, about five minutes. The commands go into Terminal, in the folder of this repository.
+| On the list | Parent | plain program | Computer |
+|---|---|---|---|
+| nothing | no | no | no |
+| only Computer | no | no | **yes** |
+| Computer and Parent | yes | **yes** | (was on the list) |
 
-1. Type `scripts/mac/trial-permission.sh prepare` and wait for "ready".
-2. Type `scripts/mac/trial-permission.sh check`. All three lines should say **no**.
-3. Open **System Settings**, then **Privacy & Security**, then **Accessibility**. Press **+** and confirm with Touch ID or your password. Press Command+Shift+G, type `~/Applications/aiDevTest/karya-trial`, choose **Karya Trial Parent DEV** and press **Open**. Its switch has to be on.
-4. Type `scripts/mac/trial-permission.sh check` again and keep the lines it prints.
-5. In the same list choose **Karya Trial Parent DEV** and press **−**. Then add **Karya Trial Computer DEV** with **+** as in step 3.
-6. Type `scripts/mac/trial-permission.sh check` a last time and keep the lines.
-7. Remove **Karya Trial Computer DEV** from the list with **−**. Type `scripts/mac/trial-permission.sh remove`.
+So `karya-computer` is an app of its own on the Mac, and Karya Code is never put on that list.
 
-| Step 4 says: Parent, program, Computer | Meaning |
-|---|---|
-| yes, yes, no | Expected. What Karya Code is given, every program gets that it starts, also a model's commands. `karya-computer` has to be an app of its own |
-| yes, no, no | A plain program would have to be added to the list itself. Still an app of its own, because a plain program is hard to find and to recognise there |
-
-Step 6 should say no, no, yes: an app of its own has a permission of its own, and Karya Code gets nothing from it. If it does not, nothing more is built before that is understood. Do not use `prepare` again between the steps: an ad hoc signature is a new program each time. That a grant outlives an update is not tried here; it needs the suite's certificate, with which the other apps have shown it.
+To do it again: `prepare`, then System Settings, Privacy & Security, **System & App Protection Override** (before 27.3: Device Control and Data Access, or Accessibility), choose the app from the list, then **one** harmless app with Ask First, not Bypass System Protections; `check` after each change; at the end take both off the list and `remove`. An ad hoc signature is a new program after each `prepare`.
 
 ## What the app has to do
 
-Nothing of this is built. It assumes an app of its own on the Mac (`Karya Computer.app`, `com.ks.code.computer`) with the small program inside it. `<data>` is the app's data folder, where `mcp.toml` is, and `<place>` is `<data>/extensions/karya-computer`. The page stands under Extensions in Settings. It keeps no state of its own: *installed* is that the program is in `<place>`, *on* is `enabled` of its entry.
+Nothing of this is built. On the Mac it is about `Karya Computer.app`. `<data>` is the app's data folder, where `mcp.toml` is, and `<place>` is `<data>/extensions/karya-computer`. The page stands under Extensions in Settings. It keeps no state of its own: *installed* is that the program is in `<place>`, *on* is `enabled` of its entry.
 
 **Install** (button)
 1. Show the size, and start only by the person's click. No download at any other time.
@@ -177,13 +219,13 @@ enabled = false
    On Windows the command is `<place>\karya-computer.exe`. Before it is written, the new text has to read back as the old servers and this one. Every later change of the entry is checked in the same way, and none is made when the file says something else than the person saw.
 
 **Choose apps** (only while it is off)
-- The person picks an app. The page shows its name, and the id or path under it, and adds `"--target-app", "<id or path>"` to `args`; taking it away removes both. An app that the program never operates cannot be picked. For that the program needs one more argument that answers this and ends: to be built with the page.
+- The person picks an app. The page shows its name, and the id or path under it, and adds `"--target-app", "<id or path>"` to `args`; taking it away removes both. An app that the program never operates cannot be picked. `--look-at` answers this.
 - "May click and type" adds or removes `--allow-actions`. Off at first.
 
 **Turn on** (switch)
 1. Only with at least one app. The text beside it says that a model reads what is in these apps, and that it goes to the model's provider.
 2. `mcp::switched`, as for every server. It counts from the next answer on.
-3. On the Mac, when the program says that the permission is missing: a button that opens Privacy & Security, Accessibility, with the app's name to look for. Karya Code itself is never to be added there, and the page says so.
+3. On the Mac, when the program says that the permission is missing: `--permission` says so, with the granted apps. The page then has a button that opens the system's settings (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`, which opens System & App Protection Override on 27.3), and these words beside it: *Choose Karya Computer, then only the apps you chose here, each with Ask First. Do not choose Bypass System Protections: with it Karya Computer could control your whole Mac and reach all your data. In the apps you choose it can read and change everything you can.* Karya Code itself is never to be added there, and the page says so. The system shows in the menu bar when it controls an app.
 
 **Turn off** (switch): `mcp::switched`. An answer that is running keeps the program until it ends, so the page offers to stop it.
 
@@ -198,23 +240,28 @@ enabled = false
 ## Tests
 
 - **Without a computer** (`cargo test -p ks-code-computer`): the rules above on a made-up desktop in which elements change, windows lie over others, the keyboard goes elsewhere and Stop comes in the middle; the protocol with nonsense in it; and the real program over its input and output.
-- **On the Mac, without the permission:** reading texts, lists, places and errors of the system; the bundle id of a real app and of a made-up browser; the list of running apps; the walk through a window with elements that go away, do not answer or contain themselves.
-- **Not tested yet:** the calls that read another app's windows and elements. They need the permission.
-- **On a real Mac and the Windows test laptop, for each step:** a self-test of a DEV build with a window of its own (a field, a secure field, a button, a list, Hindi text), which it reads, types into and presses. It may touch no other window. It proves that the secure value is in no answer, picture or log; that a covered window, a second app and, on Windows, a program with administrator rights are refused; and that Stop ends typing within 100 ms. The Mac part runs only where the permission was given by hand. Then once by hand each with a real model: a note, a form, a list to scroll.
+- **On the Mac, without the permission:** reading texts, lists, places and errors of the system; the bundle id of a real app and of a made-up browser; the running apps; the walk through a window with elements that go away, do not answer or contain themselves; which key writes a letter, without sending one; the lines between the small program and the app, its end, and that another program at the socket is refused. By hand on 2026-12-20 with a DEV app: `--permission`, a whole session that is told the permission is missing, and the app gone 0.1 seconds after its client ended or was killed. The first answer came after 0.3 seconds.
+- **On the Windows test laptop** (`examples/try_windows.rs`, 2026-12-20, Windows 11): the real program against a window of the test's own, with a second window that was not granted. Proven: reading with Hindi; the secure field in no answer and refused for typing, click and keys; press, click, keys, Hindi and emoji, scroll; a window over the place; Stop put to the front again; its own Esc not counted; Esc twice and the button stop the typing and everything after; no text in the log. After Esc twice the last sign came 16 ms later, after the button 25 ms, with 105 of 2,000 signs typed. Reading that window took 0.4 seconds.
+- **Not proven on Windows:** a program with administrator rights (refused in the code, not tried); several screens and scales; real apps; a real model; and a real finger on Esc, as the test sent the keys itself.
+- **Not proven on the Mac:** every call that reads or operates another app, the question and the window with Stop. [What to try](#before-a-release-for-the-mac).
 
 ## What is our own
 
 All code and texts here were written for this. FreeFall (`walidboulanouar/freefall`, MIT) is named in D71 as a reference for the architecture. For this spec and code its repository was **not opened, downloaded or copied**: what is shared is the idea in D71, accessibility first and pictures second. The calls of the systems are those of their makers' documentation.
 
-## Open questions for the owner
+## Questions for the owner
+
+Open are the first two. The others were decided as recommended on 2026-12-20.
 
 | Question | Recommendation |
 |---|---|
-| Will you do [the trial](#the-trial)? Only you can give the permission | yes, first |
-| `windows` 0.62.2 as a direct dependency of this program? | yes; it is in the app already, and COM by hand is the greater risk |
-| `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` for the window with Stop? | yes; all four are in the app already |
-| `objc2-screen-capture-kit`, a new download? | not now. Decide at step 6, after its version and licence are checked |
+| Release the Mac part? | not now. Windows first; the Mac when [its points](#before-a-release-for-the-mac) are proven with chosen apps |
+| `objc2-screen-capture-kit`, a new download? | not now. Decide with the pictures, after its version and licence are checked |
 | Code editors, Finder and Explorer are refused too, beyond what was asked for, because each can start any command | keep |
 | Ask also before looking? A task of ten steps asks about twenty times | yes for the first release, as for every server; look at it again after real use |
 | Pictures through Windows.Graphics.Capture instead of D71's DXGI? | yes; one window instead of the whole screen |
 | A download of its own, or in the installers but off? | of its own: D71 wants 0 KB in the app, and on the Mac it needs its own bundle anyway |
+
+## Sources for the Mac's permission
+
+Read on 2026-12-20: the header `AXUIElement.h` of SDK 27.3; Apple's [news for developers](https://developer.apple.com/news/?id=oqng0zjk) and [support page](https://support.apple.com/en-us/149699); answers of Apple's developer support [on who can have the entitlement](https://developer.apple.com/forums/thread/858570) and [on known apps](https://developer.apple.com/forums/thread/862005); the [notes for companies](https://support.apple.com/en-us/148830). The entitlement's name and rules are not published, and the release notes of 27.3 could not be read (the page came without its text).
