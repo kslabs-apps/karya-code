@@ -510,7 +510,13 @@ fn whoever_writes_takes_over_unless_an_answer_is_running() {
     // An answer that a crash cut off holds nobody up.
     window.begin_turn(&thread, "last", &a(), Mode::Quick).unwrap();
     drop(window);
-    assert!(command.take_over_if_idle().unwrap() && command.recovered() == 1);
+    // A program that another test starts at this moment holds a copy of the lock until it runs: 0.15 ms were seen.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while !command.take_over_if_idle().unwrap() {
+        assert!(std::time::Instant::now() < end, "the lock stays held");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(command.recovered(), 1);
     assert!(!command.busy_elsewhere().unwrap());
 }
 
