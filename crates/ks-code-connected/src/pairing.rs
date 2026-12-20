@@ -100,7 +100,11 @@ fn strange<T>() -> Result<T, Ended> {
 
 /// The next word, or the other side's reason for ending it. `known`: it has shown that it knows the PIN.
 fn hear(session: &mut Session, known: bool) -> Result<Word, Ended> {
-    match session.receive().map_err(gone)? {
+    goes_on(session.receive().map_err(gone)?, known)
+}
+
+fn goes_on(word: Word, known: bool) -> Result<Word, Ended> {
+    match word {
         Word::No { why, open } => Err(Ended { why, open, claimed: !known }),
         word => Ok(word),
     }
@@ -239,8 +243,11 @@ fn both_agree(session: &mut Session, name: &str, signs: &str, desk: &dyn Desk) -
     desk.agree(&name, signs)?;
     // The other person may take as long as this one was allowed to.
     session.extend(AGREE + STEP);
+    // Who ended it while this person was still looking has closed the connection by now. To write into that
+    // would throw away the reason, which waits here.
+    let come = session.receive_now().map_err(gone)?.map(|word| goes_on(word, true)).transpose()?;
     say(session, &Word::Agree { yes: true })?;
-    match hear(session, true)? {
+    match come.map_or_else(|| hear(session, true), Ok)? {
         Word::Agree { yes: true } => {}
         Word::Agree { yes: false } => return Err(PairingTrouble::NotAgreed.into()),
         _ => return strange(),

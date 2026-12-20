@@ -315,6 +315,17 @@ impl Session {
         read(&self.receive_bytes()?)
     }
 
+    /// What has come already; none when there is nothing yet.
+    pub fn receive_now<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
+        self.socket.stream.set_nonblocking(true)?;
+        let come = self.receive();
+        self.socket.stream.set_nonblocking(false)?;
+        match come {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            come => come.map(Some),
+        }
+    }
+
     pub fn receive_bytes(&mut self) -> io::Result<Zeroizing<Vec<u8>>> {
         loop {
             let message = self.joiner.next(SMALL).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

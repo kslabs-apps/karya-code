@@ -257,6 +257,19 @@ fn closing_the_window_ends_it_at_any_moment() {
     assert!(mac.node.0.state().computers.is_empty() && windows.node.0.state().computers.is_empty());
 }
 
+/// The one that ended it waits a second for the other to go. A person may take longer than that.
+#[test]
+fn who_answers_late_still_hears_why_it_ended() {
+    let (mac, windows) = (Side::mac(), Side::windows());
+    let pin = mac.pin();
+    windows.join(mac.at.unwrap(), pin.reveal());
+    mac.agree(false);
+    assert_eq!(mac.failed().0, PairingTrouble::NotAgreed);
+    thread::sleep(Duration::from_millis(1500));
+    windows.agree(true);
+    assert_eq!(windows.failed().0, PairingTrouble::NotAgreed);
+}
+
 #[test]
 fn closing_the_window_after_ones_own_yes_still_counts() {
     let (mac, windows) = (Side::mac(), Side::windows());
