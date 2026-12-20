@@ -22,7 +22,7 @@ fn parts(name: &str) -> Option<Vec<&str>> {
         let first = p.split('.').next().unwrap_or("").trim_end().to_ascii_lowercase();
         // Windows takes these for a device, also with an ending.
         let device = matches!(&*first, "con" | "prn" | "aux" | "nul") || (first.len() == 4 && (first.starts_with("com") || first.starts_with("lpt")) && first.ends_with(|c: char| c.is_ascii_digit()));
-        !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b)) && !p.starts_with(' ') && !p.ends_with(['.', ' ']) && !device
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b" ._-()".contains(&b)) && !p.starts_with(' ') && !p.ends_with(['.', ' ']) && !device
     };
     let all: Vec<&str> = name.strip_suffix('/').unwrap_or(name).split('/').collect();
     (all.len() <= DEEPEST && all.iter().all(good)).then_some(all)
@@ -123,14 +123,14 @@ pub(crate) mod tests {
             unpack(&file, &to)
         };
         let long = vec![7; 1300];
-        let good = archive(&[("_locales/", b'5', 0o755, b""), ("_locales/hi", b'0', 0o644, b"x"), ("A b.app", b'0', 0o755, &long), ("empty", b'0', 0o644, b"")]);
+        let good = archive(&[("_locales/", b'5', 0o755, b""), ("_locales/hi", b'0', 0o644, b"x"), ("A (b).app", b'0', 0o755, &long), ("empty", b'0', 0o644, b"")]);
         take(&good).unwrap();
-        assert_eq!((std::fs::read(to.join("A b.app")).unwrap(), std::fs::read(to.join("_locales").join("hi")).unwrap()), (long, b"x".to_vec()));
+        assert_eq!((std::fs::read(to.join("A (b).app")).unwrap(), std::fs::read(to.join("_locales").join("hi")).unwrap()), (long, b"x".to_vec()));
         assert!(to.join("empty").is_file());
         #[cfg(unix)]
         {
             let mode = |name: &str| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(to.join(name)).unwrap().permissions()) & 0o777;
-            assert_eq!((mode("A b.app"), mode("empty")), (0o700, 0o600));
+            assert_eq!((mode("A (b).app"), mode("empty")), (0o700, 0o600));
         }
         assert!(unpack(&file, &to).is_err(), "the folder is there already");
 
