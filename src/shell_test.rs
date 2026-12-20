@@ -585,7 +585,7 @@ fn what_is_allowed_beforehand_is_not_asked_and_only_in_that_thread(cx: &mut Test
     cx.run_until_parked();
     assert!(asks(cx) && shell.read_with(cx, |s, _| s.trust()) == Trust::Ask);
 
-    let change = |files| Ask { id: String::new(), call: String::new(), kind: AskKind::Change, what: String::new(), also: Vec::new(), detail: String::new(), files };
+    let change = |files| Ask { id: String::new(), call: String::new(), kind: AskKind::Change, what: String::new(), also: Vec::new(), detail: String::new(), files, server: None };
     assert!(Trust::Files.allows(&change(true)) && !Trust::Files.allows(&change(false)), "only in the project's folder");
 }
 
@@ -1467,17 +1467,34 @@ fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
     use ks_code_core::provider::{Kind, Source, Web};
     use serde_json::{Value, json};
 
+    const OURS: &str = "shell::tests::bypass_asks_before_each_tool_of_the_browser_helper";
     let here = std::env::current_exe().unwrap();
     let Some(program) = here.ancestors().map(|f| f.join("karya-browser")).find(|p| p.is_file()) else {
         assert!(std::env::var_os("CI").is_none(), "karya-browser is not built");
         return eprintln!("not tested: karya-browser is not built");
     };
-    // Short: a socket is in it.
-    let home = PathBuf::from(format!("/tmp/kb-asks-{}", std::process::id()));
-    std::fs::create_dir(&home).unwrap();
-    let folder = home.join("data");
-    std::fs::create_dir(&folder).unwrap();
-    std::fs::write(folder.join("mcp.toml"), format!("[[server]]\nname = \"browser\"\ncommand = \"/usr/bin/env\"\nargs = ['HOME={}', '{}', \"--mcp\"]\nenabled = true\n", home.display(), program.display())).unwrap();
+    // The helper believes only the app. So this test runs once more as a copy that is signed as the app is when it has
+    // no certificate, with a home folder of its own.
+    if std::env::var_os("KARYA_TEST_SIGNED").is_none() {
+        // Short: a socket is in it.
+        let home = PathBuf::from(format!("/tmp/kb-asks-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let app = home.join("app");
+        std::fs::copy(&here, &app).unwrap();
+        let signed = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "-i", ks_code_browser::APP_ID]).arg(&app).stderr(Stdio::null()).status().unwrap();
+        let done = Command::new(&app).args(["--exact", OURS, "--nocapture"]).envs([("HOME", &home), ("KARYA_TEST_SIGNED", &program)]).output().unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        let said = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
+        return assert!(signed.success() && done.status.success() && said.contains("1 passed"), "{said}");
+    }
+    let program = PathBuf::from(std::env::var_os("KARYA_TEST_SIGNED").unwrap());
+    let home = std::env::home_dir().unwrap();
+    assert!(home.starts_with("/tmp/"));
+    let folder = home.join("Library/Application Support").join(ks_code_browser::APP_ID);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("mcp.toml"), format!("[[server]]\nname = \"browser\"\ncommand = '{}'\nargs = [\"--mcp\"]\nenabled = true\n", program.display())).unwrap();
+    // Only a DEV helper believes an app without a certificate. Any other refuses each call after the yes too.
+    let believed = cfg!(feature = "dev");
 
     // The extension, with one tab given. It writes down every call that reaches it.
     let site = "https://a.example";
@@ -1563,19 +1580,19 @@ fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
             assert!(ask.kind == AskKind::Other && !ask.files);
             assert_eq!(serde_json::from_str::<Value>(&ask.detail).unwrap(), *input, "the person sees all that is sent");
             // `tabs` is answered by the program, without the extension.
-            let before: Vec<_> = tools[..n].iter().map(|t| t.0).filter(|t| allowed && *t != "tabs").collect();
+            let before: Vec<_> = tools[..n].iter().map(|t| t.0).filter(|t| allowed && believed && *t != "tabs").collect();
             assert_eq!(*reached.lock().unwrap(), before, "nothing reaches the page before the yes to {name}");
             shell.update(cx, |s, cx| s.reply(&ask.id, if allowed { Reply::Allow } else { Reply::Deny }, cx));
         }
         until(&shell, cx, "the end", |s| s.running.is_empty());
-        let ends = shell.read_with(cx, |s, _| s.entries.iter().filter_map(|e| if let Body::Tool { result, .. } = &e.body { result.as_ref().map(|r| (r.0, r.1.contains("PAGE-WORDS"))) } else { None }).collect::<Vec<_>>());
+        let ends = shell.read_with(cx, |s, _| s.entries.iter().filter_map(|e| if let Body::Tool { result, .. } = &e.body { result.as_ref().map(|r| (r.0, r.1.contains("PAGE-WORDS"), r.1.contains("has not approved this call"))) } else { None }).collect::<Vec<_>>());
         let ends = &ends[ends.len() - tools.len()..];
-        assert!(ends.iter().all(|e| e.0 == if allowed { ToolStatus::Done } else { ToolStatus::Denied }), "{ends:?}");
-        assert_eq!(ends.iter().filter(|e| e.1).count(), usize::from(allowed), "only what was read is told");
+        let wanted = if !allowed { ToolStatus::Denied } else if believed { ToolStatus::Done } else { ToolStatus::Failed };
+        assert!(ends.iter().all(|e| e.0 == wanted && e.2 == (wanted == ToolStatus::Failed)), "{ends:?}");
+        assert_eq!(ends.iter().filter(|e| e.1).count(), usize::from(allowed && believed), "only what was read is told");
     }
-    assert_eq!(*reached.lock().unwrap(), ["read", "click", "fill", "open"]);
+    assert_eq!(*reached.lock().unwrap(), if believed { &["read", "click", "fill", "open"][..] } else { &[] });
     assert_eq!(*offered.lock().unwrap(), tools.each_ref().map(|t| t.0), "there is no tool that was not tried here");
     host.kill().unwrap();
     host.wait().unwrap();
-    std::fs::remove_dir_all(&home).unwrap();
 }

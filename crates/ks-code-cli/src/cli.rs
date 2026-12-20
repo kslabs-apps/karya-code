@@ -548,7 +548,13 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                         }
                         turn.add(&mut self.ledger, piece)?;
                         while let Some(ask) = turn.asked().cloned() {
-                            let reply = self.decide(ask.kind, &ask.what, &ask.detail, ask.files)?;
+                            // The helper would refuse it: it believes only the window.
+                            let reply = if turn.is_for_window(&ask) {
+                                self.say(&format!("\n{}\n\n    {}", self.l.text("cli.window"), ask.what))?;
+                                Reply::Deny
+                            } else {
+                                self.decide(ask.kind, &ask.what, &ask.detail, ask.files)?
+                            };
                             denied = reply == Reply::Deny;
                             turn.decide(&ask.id, reply);
                         }
@@ -726,6 +732,24 @@ mod tests {
             assert_eq!(said.contains("The test command ran."), ran, "{typed}: {said}");
             assert!(!said.contains("Failed"), "{said}");
         }
+    }
+
+    /// The browser helper takes a yes from the window alone, so nobody is asked for one here. Any other server asks.
+    #[test]
+    fn the_browser_helper_is_refused_here_also_after_a_yes() {
+        let data = std::env::temp_dir().join(format!("ks-code-cli-window-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        for (program, refused) in [("karya-browser", true), ("other", false)] {
+            std::fs::write(data.join("mcp.toml"), format!("[[server]]\nname = \"x\"\ncommand = \"/nowhere/{program}\"\nargs = [\"--mcp\"]\nenabled = true\n")).unwrap();
+            let mut talk = Talk {
+                ledger: Ledger::in_memory().unwrap(), providers: Providers::new(vec![Arc::new(Fake::instant())]).with_kept(&data, Default::default()), l: Language::English, data: data.clone(), here: "/work/demo".into(),
+                model: None, person: true, input: Cursor::new("y\n".to_owned()), out: Vec::new(),
+            };
+            let Ok(code) = talk.run(wish("/server")) else { panic!() };
+            let said = String::from_utf8(talk.out).unwrap();
+            assert_eq!((code, said.contains("only from the window of Karya Code"), talk.input.position() == 0), (0, refused, refused), "{said}");
+        }
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

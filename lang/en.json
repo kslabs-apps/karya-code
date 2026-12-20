@@ -307,6 +307,7 @@
   "cli.no_spec_file": "There is no new spec, or no locked spec file that it could update.",
   "cli.spec_update": "Update {file}?",
   "cli.nobody": "Not allowed: nobody is there to ask.",
+  "cli.window": "Not allowed here: the browser helper works only from the window of Karya Code. Ask this there.",
   "cli.ask": "y = allow, n = don't allow:",
   "cli.ask_files": "y = allow, a = allow all file changes in this answer, n = don't allow:",
   "voice.start": "Dictate",

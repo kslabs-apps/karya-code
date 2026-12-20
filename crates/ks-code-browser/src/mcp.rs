@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Read, Write};
 use serde_json::{Map, Value, json};
 
 use crate::link::Answer;
-use crate::message::{Call, Tab};
+use crate::message::{self, Call, Tab};
 
 /// The versions of the protocol in which these few messages are the same.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -109,16 +109,7 @@ fn tools() -> Value {
 }
 
 fn call_of(params: &Value) -> Option<Call> {
-    let name = params["name"].as_str().filter(|n| matches!(*n, "tabs" | "read" | "click" | "fill" | "open"))?;
-    let mut given: Map<String, Value> = match &params["arguments"] {
-        Value::Null => Map::new(),
-        Value::Object(given) => given.clone(),
-        _ => return None,
-    };
-    if given.insert("tool".into(), name.into()).is_some() {
-        return None;
-    }
-    serde_json::from_value(given.into()).ok()
+    message::call(params["name"].as_str()?, &params["arguments"])
 }
 
 /// The page's own words come last, so that nothing on the page can pretend to be behind them.
@@ -143,6 +134,7 @@ fn text_of(call: &Call, result: &Value) -> String {
 /// For the model, which tells the person in their language. A word that is not known is not handed on.
 fn sentence(why: &str) -> &'static str {
     match why {
+        "not_approved" => "Karya Code has not approved this call. Each call needs the person's yes to it in Karya Code's window, and holds once and for a few seconds after that. It does not work from a command or a script, nor with `karya` in a terminal: tell the person to ask in the window.",
         "no_host" | "stopped" | "ended" => "No tab of the browser is given to you now. Tell the person to open the page in Chrome and click the Karya Code icon there.",
         "no_tab" | "moved" => "That tab is not given to you, or it is at another site now, perhaps because the person signs in there. Ask \"tabs\" again when they say that they are done.",
         "not_granted" => "The person has not given you that site.",

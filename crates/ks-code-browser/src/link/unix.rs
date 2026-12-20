@@ -12,6 +12,11 @@ const SOCKET: &str = "host.sock";
 /// What fits into macOS's `sun_path` beside its end.
 const LONGEST_PATH: usize = 103;
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+#[path = "mac_peer.rs"]
+mod peer;
+
 #[allow(unsafe_code)]
 mod user {
     unsafe extern "C" {
@@ -95,6 +100,14 @@ impl Stream {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(Some(Stream(stream)))
+    }
+
+    /// Whether the program at the other end is the installed app. Nowhere but on macOS is there one.
+    pub fn is_app(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return peer::is_app(self.0.as_raw_fd());
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 
     /// Reads what is there, 0 at the end; `TimedOut` when nothing comes.

@@ -1,25 +1,23 @@
 // The worker and the real program together, with a stand-in for Chrome between them. Only where the program has
-// been built (`cargo build -p ks-code-browser`) and on macOS: on Windows it would use the person's own folder.
+// been built (`cargo build -p ks-code-browser --bins --examples --features dev`) and on macOS: on Windows it would use the person's own folder.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { look } from "../page.js";
 import rules from "../rules.js";
 import { serve } from "../session.js";
-import cases from "./cases.json" with { type: "json" };
+import { app, place } from "./browser.mjs";
 
 const program = fileURLToPath(new URL("../../../target/debug/karya-browser", import.meta.url));
-const DEV = JSON.parse(readFileSync(new URL("../dev.json", import.meta.url), "utf8"));
-// A test of the DEV variant leaves the DEV program here, which knows only its own extension.
-const extension = existsSync(program) && readFileSync(program).includes(DEV.id) ? DEV.id : cases.extension_id;
-const skip = process.platform === "win32" || !existsSync(program) ? "the program is not built here" : false;
+const extension = JSON.parse(readFileSync(new URL("../dev.json", import.meta.url), "utf8")).id;
+const skip = place.notHere;
 
 test("a page goes from the worker through the program to the model's side", { skip, timeout: 20_000 }, async () => {
   const home = mkdtempSync("/tmp/kb-node-"); // a socket's path must be short
-  const run = (arg) => spawn(program, [arg], { env: { HOME: home }, stdio: ["pipe", "pipe", "inherit"] });
+  const run = (...args) => spawn(program, args, { env: { HOME: home }, stdio: ["pipe", "pipe", "inherit"] });
   const on = {};
   const listen = (name) => ({ addListener: (f) => (on[name] = f) });
   const tab = { id: 1, url: "https://a.example/", title: "A page", windowId: 1, groupId: -1 };
@@ -57,10 +55,12 @@ test("a page goes from the worker through the program to the model's side", { sk
       },
     },
   };
-  const karya = run("--mcp");
+  const karya = run("--mcp", "--answer", "one");
+  const window = app(home);
   try {
     const lines = createInterface({ input: karya.stdout })[Symbol.asyncIterator]();
     const call = async (name, args = {}) => {
+      await window.approve("one", name, args);
       karya.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })}\n`);
       return JSON.parse((await lines.next()).value).result.content[0].text;
     };
@@ -78,6 +78,7 @@ test("a page goes from the worker through the program to the model's side", { sk
     assert.match(await call("tabs"), /click the Karya Code icon/);
   } finally {
     karya.kill();
+    window.kill();
     host?.kill();
     rmSync(home, { recursive: true, force: true });
   }

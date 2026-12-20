@@ -11,7 +11,7 @@ use crate::ledger::{CallId, Ledger, LedgerError, Mode, ModelRef, ProjectId, Resu
 use crate::lookup;
 use crate::memory;
 use crate::spec_file;
-use crate::provider::{Adapter, Ask, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply};
+use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply};
 use crate::tools::{Tool, Use};
 use crate::workers::{self, Helper, Wants, Workers};
 
@@ -75,6 +75,8 @@ pub struct Turn {
     workers: Option<Workers>,
     /// Calls of the app's own tools that wait for the person, by the id of the question.
     uses: HashMap<String, Use>,
+    /// The name of the browser helper, when this turn has it.
+    helper: Option<String>,
 }
 
 /// What comes after an answer, or after a question was written down.
@@ -98,11 +100,12 @@ impl Turn {
         let agreed = project.as_ref().map_or(Ok(Vec::new()), |p| ledger.agreed(p))?;
         let memory = providers.memory().snapshot(ledger, thread)?;
         let id = ledger.begin_turn(thread, question, model, mode)?;
+        let (with_servers, helper) = providers.for_turn(adapter, id.as_str());
         let mut turn = Turn {
             thread: thread.clone(),
             model: model.clone(),
             id,
-            adapter: providers.for_turn(adapter),
+            adapter: with_servers,
             description: description.clone(),
             text: String::new(),
             rounds: 0,
@@ -117,6 +120,7 @@ impl Turn {
             replier: None,
             workers: None,
             uses: HashMap::new(),
+            helper,
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
             turn.workers = Some(Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str(), agreed));
@@ -256,6 +260,16 @@ impl Turn {
         self.asks.front()
     }
 
+    /// Whether it is about a call that the browser helper makes only after a yes in the window.
+    pub fn is_for_window(&self, ask: &Ask) -> bool {
+        ask.server.as_ref().is_some_and(|c| Some(&c.server) == self.helper.as_ref())
+    }
+
+    /// What the person allowed beforehand decides about `id`. Never about a tool of a server.
+    pub fn allow_beforehand(&mut self, id: &str) -> bool {
+        self.asks.iter().any(|a| a.id == id && a.kind != AskKind::Other && a.server.is_none()) && self.decide(id, Reply::Allow)
+    }
+
     /// The person has decided about `id`, and whoever waits is told. False when nothing waits under it.
     pub fn decide(&mut self, id: &str, reply: Reply) -> bool {
         let Some(ask) = self.asks.iter().position(|a| a.id == id).and_then(|n| self.asks.remove(n)) else { return false };
@@ -271,8 +285,20 @@ impl Turn {
         if reply == Reply::Deny {
             self.denied.insert(ask.call.clone());
         }
-        if let Some(replier) = &self.replier {
-            replier.reply(&ask, reply);
+        let Some(replier) = self.replier.clone() else { return true };
+        match (&ask.server, self.providers.approver()) {
+            // Told before the reply, since the call may come at once; beside the window, which waits for nothing.
+            (Some(_), Some(approver)) if reply != Reply::Deny && self.is_for_window(&ask) => {
+                let answer = self.id.as_str().to_owned();
+                std::thread::spawn(move || {
+                    let held = ask.server.as_ref().and_then(|call| approver(&answer, call));
+                    replier.reply(&ask, reply);
+                    if let Some(hold) = held {
+                        hold();
+                    }
+                });
+            }
+            _ => replier.reply(&ask, reply),
         }
         true
     }
@@ -311,7 +337,6 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::AskKind;
     use crate::context::Part;
     use crate::ledger::{Body, Role};
     use crate::provider::{Answer, Fake, Provider};
@@ -323,7 +348,7 @@ mod tests {
         let (mut ledger, providers, thread) = setup(Arc::new(Fake::new(std::time::Duration::ZERO)));
         let (mut turn, _) = Turn::start(&mut ledger, &providers, &thread, "x", &fake("wide"), Mode::Quick).unwrap().unwrap();
         let mut kind_of = |kind, what: &str, detail: &str, also: &str| {
-            let ask = Ask { id: "1".into(), call: "c".into(), kind, what: what.into(), also: vec![also.into()], detail: detail.into(), files: kind == AskKind::Change };
+            let ask = Ask { id: "1".into(), call: "c".into(), kind, what: what.into(), also: vec![also.into()], detail: detail.into(), files: kind == AskKind::Change, server: None };
             turn.add(&mut ledger, Delta::Asks(ask)).unwrap();
             let ask = turn.asked().unwrap().clone();
             turn.decide("1", Reply::Deny);
@@ -346,6 +371,84 @@ mod tests {
             assert_eq!(kind_of(AskKind::Command, command, "", ""), (AskKind::Command, false), "{command}");
         }
         assert_eq!(kind_of(AskKind::Change, "a.txt", "x", ""), (AskKind::Change, true));
+    }
+
+    /// Only the person's yes in the window is told to the browser helper, for this answer, before the program goes on.
+    #[test]
+    fn the_browser_helper_is_told_of_a_yes_for_one_call_and_of_nothing_else() {
+        use crate::provider::ServerCall;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let (mut ledger, plain, thread) = setup(Arc::new(Fake::instant()));
+        let data = std::env::temp_dir().join(format!("ks-code-approver-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(crate::mcp::FILE), "[[server]]\nname = \"browser\"\ncommand = \"/x/karya-browser\"\nargs = [\"--mcp\"]\nenabled = true\n[[server]]\nname = \"b\"\ncommand = \"/x/b\"\nargs = [\"--mcp\"]\nenabled = true\n").unwrap();
+        let (say, said) = channel();
+        let told = say.clone();
+        let approver = move |answer: &str, call: &ServerCall| {
+            told.send(format!("told {answer} {} {}", call.tool, call.input)).unwrap();
+            let told = told.clone();
+            Some(Box::new(move || told.send("held".into()).unwrap()) as Box<dyn FnOnce() + Send>)
+        };
+        let in_command = plain.with_kept(&data, Default::default());
+        let in_window = in_command.clone().with_approver(Arc::new(approver));
+        let ask = |server: &str, kind| Ask { id: "1".into(), call: "c".into(), kind, what: "w".into(), also: vec![], detail: "d".into(), files: false, server: Some(ServerCall { server: server.into(), tool: "click".into(), input: serde_json::json!({ "tab": 1 }) }) };
+        let next = || said.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        for (providers, server, reply, is_told) in [
+            (&in_window, "shared-browser", Some(Reply::Allow), true),
+            (&in_window, "shared-browser", Some(Reply::Deny), false),
+            (&in_window, "shared-b", Some(Reply::Allow), false),
+            (&in_window, "browser", Some(Reply::Allow), false),
+            (&in_command, "shared-browser", Some(Reply::Allow), false),
+            (&in_window, "shared-browser", None, false),
+        ] {
+            let (mut turn, _) = Turn::start(&mut ledger, providers, &thread, "q", &fake("wide"), Mode::Build).unwrap().unwrap();
+            let replied = say.clone();
+            turn.listen(Some(crate::provider::Replier::new(move |_| replied.send("replied".into()).unwrap())));
+            let ask = ask(server, if reply.is_some() { AskKind::Other } else { AskKind::Command });
+            assert_eq!(turn.is_for_window(&ask), server == "shared-browser");
+            turn.add(&mut ledger, Delta::Asks(ask)).unwrap();
+            let Some(reply) = reply else {
+                assert!(!turn.allow_beforehand("1") && turn.asked().is_some(), "Bypass, also when the kind is wrong");
+                assert!(said.try_recv().is_err());
+                continue;
+            };
+            assert!(turn.decide("1", reply));
+            if is_told {
+                assert_eq!(next(), format!("told {} click {{\"tab\":1}}", turn.id.as_str()));
+            }
+            assert_eq!(next(), "replied");
+            if is_told {
+                assert_eq!(next(), "held");
+            }
+            assert_eq!(said.recv_timeout(std::time::Duration::from_millis(50)), Err(RecvTimeoutError::Timeout));
+            turn.finish(&mut ledger).unwrap();
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn only_the_browser_helper_learns_which_answer_it_is() {
+        struct Args(Provider, Arc<std::sync::Mutex<Vec<Vec<String>>>>);
+        impl Adapter for Args {
+            fn provider(&self) -> &Provider {
+                &self.0
+            }
+            fn for_turn(&self, servers: Vec<crate::mcp::Server>) -> Option<Arc<dyn Adapter>> {
+                *self.1.lock().unwrap() = servers.into_iter().map(|s| s.args).collect();
+                None
+            }
+            fn ask(&self, _: &Request) -> std::result::Result<Box<dyn Answer>, ProviderError> {
+                unreachable!("only started")
+            }
+        }
+        let args = Arc::default();
+        let (mut ledger, plain, thread) = setup(Arc::new(Args(Fake::instant().provider().clone(), Arc::clone(&args))));
+        let data = std::env::temp_dir().join(format!("ks-code-answer-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(crate::mcp::FILE), "[[server]]\nname = \"browser\"\ncommand = \"/x/karya-browser\"\nargs = [\"--mcp\"]\nenabled = true\n[[server]]\nname = \"b\"\ncommand = \"/x/b\"\nargs = [\"--mcp\"]\nenabled = true\n").unwrap();
+        let (turn, _) = Turn::start(&mut ledger, &plain.with_kept(&data, Default::default()), &thread, "q", &fake("wide"), Mode::Build).unwrap().unwrap();
+        assert_eq!(*args.lock().unwrap(), [vec!["--mcp", "--answer", turn.id.as_str()], vec!["--mcp"]]);
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     fn fake(model: &str) -> ModelRef {

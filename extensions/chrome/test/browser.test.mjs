@@ -49,7 +49,7 @@ for (const e of document.querySelectorAll("form *")) e.addEventListener("change"
 };
 
 const hits = [];
-let b, server, base, other, karya, lines, worker, page, tabTarget;
+let b, server, base, other, karya, window, lines, worker, page, tabTarget;
 const until = async (what, ask, value) => {
   let last;
   for (const end = Date.now() + 8_000; Date.now() < end; await sleep(25)) {
@@ -60,6 +60,11 @@ const until = async (what, ask, value) => {
 };
 const badge = () => worker.run(`chrome.tabs.query({}).then((all) => Promise.all(all.map((t) => chrome.action.getBadgeText({ tabId: t.id })))).then((t) => t.filter(Boolean).join())`);
 const call = async (name, args = {}) => {
+  await window.approve("one", name, args);
+  return alone(name, args);
+};
+/** As a script of the model's would: without the person's yes in the window. */
+const alone = async (name, args = {}) => {
   karya.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })}\n`);
   const { content, isError } = JSON.parse((await lines.next()).value).result;
   return { text: content[0].text, good: !isError };
@@ -104,11 +109,13 @@ before(async () => {
   await until("one tab", () => worker.run("chrome.tabs.query({}).then((t) => `${t.length} ${t[0].active} ${t[0].status}`)"), "1 true complete");
   tabTarget = (await b.targets()).find((t) => t.type === "tab" && t.url.startsWith(base)).targetId;
   karya = place.karya(b.home);
+  window = place.app(b.home);
   lines = createInterface({ input: karya.stdout })[Symbol.asyncIterator]();
 });
 
 after(async () => {
   karya?.kill();
+  window?.kill();
   await b?.close();
   server?.closeAllConnections();
   server?.close();
@@ -291,12 +298,31 @@ it("a button of a row is named with its row, and is not clicked when the row is 
   assert.equal(await page.run(`document.getElementById("o").textContent`), "deleted A");
 });
 
+it("a script that uses the program without Karya Code's window gets nothing", async () => {
+  const id = await tab();
+  await go(`${base}/slow`);
+  const { target, label } = (await marked()).find("Send mail");
+  const click = { tab: id, site: base, target, label };
+  for (const [name, args] of [["tabs", {}], ["read", { tab: id, site: base }], ["click", click]]) {
+    const { text, good } = await alone(name, args);
+    assert.ok(!good && /has not approved this call/.test(text) && !text.includes("Send mail"), text);
+  }
+  const other = place.app(b.home, "karya");
+  assert.equal(await other.approve("one", "click", click), "not_the_app");
+  other.kill();
+  assert.ok(!(await alone("click", click)).good);
+  assert.equal(await page.run("clicked"), 0);
+  assert.ok((await call("click", click)).good && !(await alone("click", click)).good, "once");
+  assert.equal(await page.run("clicked"), 1);
+});
+
 it("a click whose caller has left is not made later", async () => {
   await go(`${base}/slow`);
   const { target, label } = (await marked()).find("Send mail");
   const id = await tab();
   const left = place.karya(b.home);
   await page.run("hang(2500)");
+  assert.equal(await window.approve("one", "click", { tab: id, site: base, target, label }), "yes");
   left.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "click", arguments: { tab: id, site: base, target, label } } })}\n`);
   await sleep(700);
   left.kill();

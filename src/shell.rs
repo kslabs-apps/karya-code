@@ -13,7 +13,7 @@ use gpui::{
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, SpecChange, Standing, Thread, ThreadId, TurnOutcome};
-use ks_code_core::provider::{Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
+use ks_code_core::provider::{Approver, Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
 use ks_code_core::workers::{AT_ONCE, HelperState};
 use ks_code_voice::model::Model;
@@ -107,6 +107,16 @@ enum Trust {
     Files,
     /// Everything but the tools of a person's own servers: each call of one asks.
     All,
+}
+
+/// Tells the browser helper of the person's yes. Called only for a call of it, so without the helper nothing is looked
+/// for or connected.
+fn approver(data: PathBuf) -> Arc<Approver> {
+    Arc::new(move |answer, call| {
+        let call = ks_code_browser::message::call(&call.tool, &call.input)?;
+        let held = ks_code_browser::link::approve(&data.join("browser"), answer, &call).ok()?;
+        Some(Box::new(move || held.wait()))
+    })
 }
 
 impl Trust {
@@ -683,7 +693,7 @@ impl Shell {
         let helpers = self.settings_path.as_deref().and_then(Path::parent).and_then(|data| self.settings.helpers(data));
         let providers = self.providers.clone().with_helpers(helpers).with_connectors(self.settings.connectors);
         let providers = match self.data_folder() {
-            Some(data) => providers.with_kept(&data, self.settings.memory(&data)),
+            Some(data) => providers.with_kept(&data, self.settings.memory(&data)).with_approver(approver(data)),
             None => providers,
         };
         let started = Turn::start(&mut self.ledger, &providers, &thread, question, model, mode);
@@ -842,7 +852,9 @@ impl Shell {
         let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
         let Some(running) = self.running.get_mut(thread.as_str()) else { return };
         while let Some(id) = running.turn.asked().filter(|a| trust.allows(a)).map(|a| a.id.clone()) {
-            running.turn.decide(&id, Reply::Allow);
+            if !running.turn.allow_beforehand(&id) {
+                break; // it waits for the person
+            }
         }
     }
 

@@ -53,7 +53,21 @@ pub struct Ask {
     pub detail: String,
     /// Whether [`Reply::AllowFiles`] is possible.
     pub files: bool,
+    /// The call of a person's server that it is about, as it will be made: the texts above are for reading.
+    pub server: Option<ServerCall>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerCall {
+    /// As the programs of the providers know it ([`mcp::Server::shared_name`]).
+    pub server: String,
+    pub tool: String,
+    pub input: serde_json::Value,
+}
+
+/// Tells a helper of the app that the person said yes to exactly this call of this answer. What comes back, if it
+/// was told, is run after the reply: the helper believes it only as long as that takes.
+pub type Approver = dyn Fn(&str, &ServerCall) -> Option<Box<dyn FnOnce() + Send>> + Send + Sync;
 
 /// The helpers for the browser and the computer, and the app's data folder with their keys and the list of servers.
 const OWN: [&str; 4] = ["karya-browser", "karya-computer", "karya computer", "com.ks.code"];
@@ -99,14 +113,14 @@ pub struct Replier(Arc<SayTo>);
 
 type SayTo = dyn Fn(Said<'_>) + Send + Sync;
 
-pub(super) enum Said<'a> {
+pub(crate) enum Said<'a> {
     Reply(&'a Ask, Reply),
     /// Of the [`Use`] with this id.
     Result { id: &'a str, good: bool, text: &'a str },
 }
 
 impl Replier {
-    pub(super) fn new(send: impl Fn(Said<'_>) + Send + Sync + 'static) -> Replier {
+    pub(crate) fn new(send: impl Fn(Said<'_>) + Send + Sync + 'static) -> Replier {
         Replier(Arc::new(send))
     }
 
@@ -273,6 +287,7 @@ pub struct Providers {
     /// The app's data folder, where the person's file with servers for every model is.
     data: Option<std::path::PathBuf>,
     memory: Memory,
+    approver: Option<Arc<Approver>>,
 }
 
 impl Providers {
@@ -295,15 +310,29 @@ impl Providers {
         Providers { data: Some(data.into()), memory, ..self }
     }
 
+    /// Who tells the browser helper of a yes. Only the window has one: in the `karya` command it does nothing.
+    pub fn with_approver(self, approver: Arc<Approver>) -> Providers {
+        Providers { approver: Some(approver), ..self }
+    }
+
+    pub(crate) fn approver(&self) -> Option<Arc<Approver>> {
+        self.approver.clone()
+    }
+
     pub fn memory(&self) -> &Memory {
         &self.memory
     }
 
     /// The adapter for the model of a turn. Helpers are asked through the one of [`Providers::find`], which has
-    /// no servers.
-    pub(crate) fn for_turn(&self, adapter: &Arc<dyn Adapter>) -> Arc<dyn Adapter> {
-        let servers = self.data.as_deref().map(mcp::enabled).unwrap_or_default();
-        if servers.is_empty() { adapter.clone() } else { adapter.for_turn(servers).unwrap_or_else(|| adapter.clone()) }
+    /// no servers. Beside it the name of the browser helper, if it is one of them, which is told its `answer`.
+    pub(crate) fn for_turn(&self, adapter: &Arc<dyn Adapter>, answer: &str) -> (Arc<dyn Adapter>, Option<String>) {
+        let mut servers = self.data.as_deref().map(mcp::enabled).unwrap_or_default();
+        let mut helper = None;
+        for server in servers.iter_mut().filter(|s| s.is_browser_helper()) {
+            server.args.extend(["--answer".into(), answer.into()]);
+            helper = Some(server.shared_name());
+        }
+        (if servers.is_empty() { adapter.clone() } else { adapter.for_turn(servers).unwrap_or_else(|| adapter.clone()) }, helper)
     }
 
     pub fn connectors(&self) -> Connectors {

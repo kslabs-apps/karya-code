@@ -2,7 +2,7 @@
 //! sides: the two come in one version, and nothing is guessed.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 pub const VERSION: u32 = 1;
 /// The most tabs and sites that are kept, and the longest title, in bytes.
@@ -67,6 +67,19 @@ impl Call {
             Call::Read { tab, site, .. } | Call::Click { tab, site, .. } | Call::Fill { tab, site, .. } | Call::Open { tab, site, .. } => Some((*tab, site)),
         }
     }
+}
+
+/// A call as a model makes it. `None` for an unknown tool, and for arguments that it does not have.
+pub fn call(tool: &str, arguments: &Value) -> Option<Call> {
+    let mut given: Map<String, Value> = match arguments {
+        Value::Null => Map::new(),
+        Value::Object(given) => given.clone(),
+        _ => return None,
+    };
+    if given.insert("tool".into(), tool.into()).is_some() {
+        return None;
+    }
+    serde_json::from_value(given.into()).ok()
 }
 
 /// Reads a message of the extension's. `None` for anything that is not one of them, or longer than it may be.
