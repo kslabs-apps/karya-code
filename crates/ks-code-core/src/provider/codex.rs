@@ -13,6 +13,7 @@ use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
 use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
 use crate::context::Request;
+use crate::mcp::{self, Server};
 use crate::tools::{Tool, Use};
 
 /// The settings of the app's own profile.
@@ -25,13 +26,21 @@ pub struct Codex {
     profile: PathBuf,
     /// The person's own settings of the program, for the servers in them.
     settings: Option<PathBuf>,
+    /// Those that the person lets every model use. Only for one turn: see [`Codex::with_servers`].
+    servers: Vec<Server>,
     /// Only in tests.
     program: Option<PathBuf>,
 }
 
 impl Codex {
     pub fn installed(profile: PathBuf) -> Codex {
-        Codex { provider: Provider::parse(include_str!("../../providers/codex.toml")).expect("a description that is part of the app"), profile, settings: settings_of("CODEX_HOME", ".codex").map(|f| f.join("config.toml")), program: None }
+        Codex { provider: Provider::parse(include_str!("../../providers/codex.toml")).expect("a description that is part of the app"), profile, settings: settings_of("CODEX_HOME", ".codex").map(|f| f.join("config.toml")), servers: Vec::new(), program: None }
+    }
+
+    /// The same for one turn, whose model may use these servers. Each call asks. A helper is asked through the
+    /// one without them.
+    pub fn with_servers(&self, servers: Vec<Server>) -> Codex {
+        Codex { provider: self.provider.clone(), profile: self.profile.clone(), settings: self.settings.clone(), servers, program: self.program.clone() }
     }
 
     /// The profile as this version of the app wants it, whatever was written there since.
@@ -127,6 +136,10 @@ impl Adapter for Codex {
         &self.provider
     }
 
+    fn for_turn(&self, servers: Vec<Server>) -> Option<Arc<dyn Adapter>> {
+        Some(Arc::new(self.with_servers(servers)))
+    }
+
     fn takes_tools(&self) -> bool {
         true
     }
@@ -140,6 +153,13 @@ impl Adapter for Codex {
         let running = Running::start(&mut command, String::new(), true).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         let input = running.input().ok_or_else(|| error(Problem::Broken, "no input"))?;
         let asks = request.may_change && request.folder.is_some();
+        // The program hands on no variable whose name it is not given.
+        let shared = mcp::given(&self.servers, |s, about| {
+            about["env_vars"] = json!(s.pass_env);
+            about["default_tools_approval_mode"] = "prompt".into();
+            about["required"] = false.into();
+        });
+        let names: Vec<String> = shared.keys().cloned().collect();
         // In a project that it trusts, the project's own `.codex` could allow commands.
         let real = folder.canonicalize().unwrap_or_else(|_| folder.clone());
         let untrusted: serde_json::Map<String, Value> = [&folder, &real].into_iter().map(|f| (f.to_string_lossy().into_owned(), json!({ "trust_level": "untrusted" }))).collect();
@@ -148,16 +168,18 @@ impl Adapter for Codex {
             "model": request.model.model,
             "cwd": folder,
             // Reading runs by itself; what changes something is kept from it until the person says yes.
-            "approvalPolicy": if asks || request.connectors { "on-request" } else { "never" },
+            "approvalPolicy": if asks || request.connectors || !names.is_empty() { "on-request" } else { "never" },
             "approvalsReviewer": "user",
             "sandbox": "read-only",
             "ephemeral": true,
             "baseInstructions": request.system,
             "dynamicTools": request.tools.iter().map(|t| described(t)).collect::<Vec<_>>(),
         });
-        if let Some(settings) = self.settings.as_ref().filter(|_| request.connectors) {
+        if request.connectors || !names.is_empty() {
             // Said, and not written into the profile: they may hold keys.
-            begin["config"]["mcp_servers"] = Value::Object(servers_in(settings));
+            let mut all = self.settings.as_deref().filter(|_| request.connectors).map(servers_in).unwrap_or_default();
+            all.extend(shared);
+            begin["config"]["mcp_servers"] = Value::Object(all);
         }
         if request.folder.is_none() {
             // Nowhere to read, and no commands.
@@ -169,6 +191,7 @@ impl Adapter for Codex {
             begin: Some((begin, as_text(request))),
             asks,
             connectors: request.connectors,
+            shared: names,
             calls: HashMap::new(),
             folder,
             sign_in: sign_in(&self.profile),
@@ -201,6 +224,8 @@ struct Talk {
     /// Whether the person is asked. Otherwise nothing is allowed.
     asks: bool,
     connectors: bool,
+    /// The names of the servers for every model that it was given.
+    shared: Vec<String>,
     /// The open calls of servers' tools.
     calls: HashMap<String, Value>,
     folder: PathBuf,
@@ -448,7 +473,7 @@ impl Talk {
             "item/fileChange/requestApproval" if ours && self.asks && params["grantRoot"].is_null() => {
                 self.changes.get(&call).and_then(change).map(|(what, also, detail)| ask(id.clone(), call, AskKind::Change, &what, also, &detail))
             }
-            "mcpServer/elicitation/request" if ours && self.connectors && params["_meta"]["codex_approval_kind"] == "mcp_tool_call" => self.of_server(id.clone(), params),
+            "mcpServer/elicitation/request" if ours && (self.connectors || self.shared.iter().any(|s| params["serverName"] == s.as_str())) && params["_meta"]["codex_approval_kind"] == "mcp_tool_call" => self.of_server(id.clone(), params),
             _ => None,
         };
         if let Some(piece) = piece {

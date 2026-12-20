@@ -84,6 +84,10 @@ Code: `provider/connectors.rs`. In the programs of the providers a person can se
 - **Codex:** the app gives the `[mcp_servers]` of `~/.codex/config.toml` in the message that starts the thread and writes them nowhere. Each gets `default_tools_approval_mode = "prompt"` and loses what was allowed for single tools, since by itself Codex runs without a question what a server calls harmless. Plugins, hooks and apps stay off. The program asks through `mcpServer/elicitation/request`; any other request of that kind, such as a form to fill in, is refused.
 - **Proven with the real programs** (Claude Code 2.1.332 and Antigravity 1.6.1 on a Mac, 2026-12-19, in a mode that changes nothing): off, the tool is not there; on, its call asks, a no does not call it and a yes does; a file was not written in any of them, and a server that the project brought did not run. To repeat: `the_real_claude_uses_connectors_only_when_allowed` and `the_real_program_uses_connectors_only_when_allowed`. Codex 0.178.0 was tried the same way with a server on the same computer that plays the model; a real answer of Codex was not.
 
+## Servers for every model
+
+Besides the connectors, a person can write down servers that every model may use ([servers](servers.md)). `with_servers` of Claude, Gemini and Codex gives them to one turn: nothing of a provider's own connectors comes along, each call asks in every mode, and helpers get none.
+
 ## Models of one's own
 
 Code: `provider/web.rs` and, in the window, `models_view.rs` (Settings, "Your own models"). The person gives an address, the model's name, its context size and perhaps a key and a name to show. Eleven starting points fill in the address, which can be changed: Ollama, LM Studio, llama.cpp, OpenAI, Anthropic, Google, NVIDIA Cloud, OpenRouter, DeepSeek, GLM and Qwen.

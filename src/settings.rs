@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ks_code_core::ledger::ModelRef;
+use ks_code_core::memory;
 use ks_code_core::provider::{Connectors, Source};
 use ks_code_core::workers::{AT_ONCE, Helpers, USUAL};
 use ks_utility::atomic::write_atomic;
@@ -39,6 +40,8 @@ struct File {
     connectors: Connectors,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     own: Vec<Source>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pinned: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -61,6 +64,8 @@ pub struct Settings {
     pub connectors: Connectors,
     /// Models that the person added.
     pub own: Vec<Source>,
+    /// The ids of the notes that every model is told at the start (`specs/context.md`, "Memory").
+    pub pinned: Vec<String>,
 }
 
 impl Settings {
@@ -82,6 +87,7 @@ impl Settings {
                 logs: f.logs,
                 connectors: f.connectors,
                 own: f.own,
+                pinned: f.pinned,
             },
             Err(_) => {
                 let _ = std::fs::rename(path, path.with_file_name("settings-unreadable.toml"));
@@ -104,6 +110,7 @@ impl Settings {
             logs: self.logs,
             connectors: self.connectors,
             own: self.own.clone(),
+            pinned: self.pinned.clone(),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         write_atomic(path, text.as_bytes())
@@ -114,6 +121,11 @@ impl Settings {
     /// What models may do with helpers, for an app with this data folder.
     pub fn helpers(&self, data: &Path) -> Option<Helpers> {
         (!self.no_helpers).then(|| Helpers { folder: data.join("helpers"), ask_first: !self.helpers_unasked, at_once: self.at_once() })
+    }
+
+    /// What models are told at the start of a turn, for an app with this data folder.
+    pub fn memory(&self, data: &Path) -> memory::Memory {
+        memory::Memory { profile: Some(data.join(memory::PROFILE)), pinned: self.pinned.clone() }
     }
 
     /// How many helpers may run at the same time. A number that is no choice counts as none.
@@ -169,9 +181,11 @@ mod tests {
             logs: Extension::Off,
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
+            pinned: vec!["n1".into()],
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
+        assert_eq!(s.memory(&dir), memory::Memory { profile: Some(dir.join("profile.md")), pinned: vec!["n1".into()] });
         std::fs::write(&path, "theme = \"dark\"\nfuture = 1\n").unwrap();
         assert_eq!(Settings::load(&path).theme, ThemeMode::Dark, "a field of a newer app does no harm");
         assert_eq!(Settings::load(&path).connectors, Connectors::default(), "off until the person turns them on");

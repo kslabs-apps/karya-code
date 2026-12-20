@@ -13,6 +13,7 @@ use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
 use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
 use crate::context::Request;
+use crate::mcp::{self, Server};
 use crate::tools::{self, Heard, Tool, Use};
 
 /// What it may use in a project's folder when it only reads.
@@ -30,11 +31,19 @@ pub struct Claude {
     program: Option<PathBuf>,
     /// Where the program itself writes down the servers that the person added for themselves.
     settings: Option<PathBuf>,
+    /// Those that the person lets every model use. Only for one turn: see [`Claude::with_servers`].
+    servers: Vec<Server>,
 }
 
 impl Claude {
     pub fn installed() -> Claude {
-        Claude { provider: Provider::parse(include_str!("../../providers/claude.toml")).expect("a description that is part of the app"), program: None, settings: settings_file() }
+        Claude { provider: Provider::parse(include_str!("../../providers/claude.toml")).expect("a description that is part of the app"), program: None, settings: settings_file(), servers: Vec::new() }
+    }
+
+    /// The same for one turn, whose model may use these servers. Each call asks. A helper is asked through the
+    /// one without them.
+    pub fn with_servers(&self, servers: Vec<Server>) -> Claude {
+        Claude { provider: self.provider.clone(), program: self.program.clone(), settings: self.settings.clone(), servers }
     }
 }
 
@@ -60,6 +69,10 @@ impl Adapter for Claude {
         &self.provider
     }
 
+    fn for_turn(&self, servers: Vec<Server>) -> Option<Arc<dyn Adapter>> {
+        Some(Arc::new(self.with_servers(servers)))
+    }
+
     fn takes_tools(&self) -> bool {
         true
     }
@@ -72,25 +85,36 @@ impl Adapter for Claude {
         command.args(["--print", "--verbose", "--include-partial-messages", "--input-format", "stream-json", "--output-format", "stream-json"]);
         command.args(["--no-session-persistence", "--restricted", "--permission-mode", "manual"]);
         let (asks, connectors) = (request.may_change && request.folder.is_some(), request.connectors);
-        if connectors {
-            // `--restricted` keeps the servers of the project's own `.mcp.json` away: they would start unasked.
-            // This makes the program wait a moment for the others, so that the model knows them from the start.
+        // The program fills in a variable's value itself: no argument holds one.
+        let shared = mcp::given(&self.servers, |s, about| s.passed().for_each(|v| about["env"][v] = format!("${{{v}}}").into()));
+        let servers = connectors || !shared.is_empty();
+        if servers {
+            // This makes the program wait a moment for them, so that the model knows them from the start.
             command.env("MCP_CONNECTION_NONBLOCKING", "0");
-        } else {
+        }
+        // `--restricted` keeps the servers of the project's own `.mcp.json` away: they would start unasked.
+        if !connectors {
             command.arg("--strict-mcp-config");
         }
-        command.args(if asks || connectors { &["--permission-prompts", "host", "--permission-prompt-tool", "stdio"][..] } else { &["--permission-prompts", "none"] });
+        command.args(if asks || servers { &["--permission-prompts", "host", "--permission-prompt-tool", "stdio"][..] } else { &["--permission-prompts", "none"] });
         command.args(["--model", &request.model.model, "--system-prompt", &request.system]);
         let own = if asks { CHANGING } else if request.folder.is_some() { READING } else { "" };
-        command.arg("--tools").arg([own, if connectors { SEARCH } else { "" }].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(","));
+        command.arg("--tools").arg([own, if servers { SEARCH } else { "" }].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(","));
         let ours = request.tools.clone();
         let theirs = self.settings.as_ref().filter(|f| connectors && has_servers(f));
-        if theirs.is_some() || !ours.is_empty() {
+        if theirs.is_some() || !shared.is_empty() || !ours.is_empty() {
             command.arg("--mcp-config");
         }
         if let Some(file) = theirs {
             // The program reads its own file: its keys are in no argument and in no copy.
             command.arg(file);
+        }
+        let mut may_ask: Vec<String> = shared.keys().map(|name| format!("{OF_SERVERS}{name}__")).collect();
+        if connectors {
+            may_ask.push(OF_SERVERS.into());
+        }
+        if !shared.is_empty() {
+            command.arg(json!({ "mcpServers": shared }).to_string());
         }
         if !ours.is_empty() {
             // Spoken over its input and output (`tools`). They are allowed as a whole: the app itself asks the
@@ -103,8 +127,8 @@ impl Adapter for Claude {
         // Set when the app itself was started from Claude Code, which then refuses to start another one.
         command.env_remove("CLAUDECODE");
         let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": as_text(request) }] } }));
-        let running = Running::start(&mut command, input, asks || connectors || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
-        Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asks, asked: Arc::default(), tools: ours }))
+        let running = Running::start(&mut command, input, asks || servers || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
+        Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asks, may_ask, asked: Arc::default(), tools: ours }))
     }
 }
 
@@ -115,6 +139,8 @@ struct Reading {
     over: bool,
     /// Whether it may ask for changes and commands, and not only for tools of servers.
     asks: bool,
+    /// How the names of the tools begin that it may always ask for.
+    may_ask: Vec<String>,
     /// The questions that wait for a reply, as the program put them.
     asked: Asked,
     tools: Vec<&'static Tool>,
@@ -140,7 +166,7 @@ impl Answer for Reading {
             // Before the question goes out: the reply may come at once.
             if let Some(request) = self.script.asked.take() {
                 let id = request["request_id"].as_str().unwrap_or_default().to_owned();
-                let of_server = request["request"]["tool_name"].as_str().is_some_and(|n| n.starts_with(OF_SERVERS));
+                let of_server = request["request"]["tool_name"].as_str().is_some_and(|n| self.may_ask.iter().any(|m| n.starts_with(m)));
                 if request["request"]["subtype"] == "can_use_tool" && !self.asks && !of_server {
                     // Only looking: nobody is asked for anything else.
                     self.ready.retain(|d| !matches!(d, Delta::Asks(a) if a.id == id));
@@ -521,6 +547,46 @@ mod tests {
                 let (on, _) = with_connectors("connectors-none", true, other);
                 assert!(!on.contains("--mcp-config") && on.contains("wait=0"), "{on}");
             }
+        }
+
+        /// As above, with a server that the person lets every model use.
+        #[test]
+        fn a_shared_server_is_given_by_itself_and_each_call_asks() {
+            let asks = |id: &str, tool: &str| json!({ "type": "control_request", "request_id": id, "request": { "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": id, "input": {} } }).to_string();
+            let tools = ["Bash", "mcp__other__look", "mcp__shared-tickets-2__look", "mcp__shared-tickets__look"];
+            let steps: String = tools.iter().enumerate().map(|(n, t)| format!("printf '%s\\n' '{}'; read reply; ", asks(&format!("r{n}"), t))).collect();
+            let log = std::env::temp_dir().join(format!("ks-code-claude-shared-{}.txt", std::process::id()));
+            let script = format!("printf '%s|' \"$MCP_CONNECTION_NONBLOCKING\" \"$@\" > '{}'; read question; {steps} echo '{{\"type\":\"result\"}}'; cat >/dev/null", log.display());
+            let plain = claude("shared", &script);
+            let server = Server { name: "tickets".into(), command: "/bin/cat".into(), args: vec!["a b".into()], pass_env: vec!["HOME".into(), "KS_CODE_NOT_SET".into()], enabled: true };
+            let run = |claude: &Claude, may_change: bool| {
+                let asking = Request { folder: Some(std::env::temp_dir()), may_change, ..request(vec![message(Role::User, "a")]) };
+                let (mut answer, mut asked) = (claude.ask(&asking).unwrap(), Vec::new());
+                while let Some(piece) = answer.next().unwrap() {
+                    let Delta::Asks(ask) = piece else { continue };
+                    // Bypass never answers for one of this kind.
+                    assert_eq!(ask.kind == AskKind::Other, ask.what.starts_with("mcp__") || ask.what == "Bash");
+                    answer.replier().unwrap().reply(&ask, Reply::Deny);
+                    asked.push(ask.what);
+                }
+                (std::fs::read_to_string(&log).unwrap(), asked)
+            };
+            // The program goes with the first one, not with its copies.
+            let copy = |servers| std::mem::ManuallyDrop::new(plain.with_servers(servers));
+            let with = copy(vec![server.clone()]);
+            let (said, asked) = run(&with, false);
+            assert_eq!(asked, [tools[3]], "a plan asks for the tool of that server, and for nothing else");
+            assert!(said.starts_with("0|") && said.contains("|--strict-mcp-config|--permission-prompts|host|") && said.contains("|--tools|Read,Glob,Grep,ToolSearch|--mcp-config|{"), "{said}");
+            assert!(said.contains(r#""shared-tickets":{"#) && said.contains(r#""HOME":"${HOME}""#) && !said.contains(r#""KS_CODE_NOT_SET":"#) && !said.contains("--allowedTools"), "{said}");
+            assert_eq!(run(&with, true).1, tools, "nothing runs without a question");
+            // The one for helpers has none, and neither has a server that is off or whose program is not there.
+            for without in [copy(Vec::new()), copy(vec![Server { enabled: false, ..server.clone() }]), copy(vec![Server { command: "/nowhere/x".into(), ..server }])] {
+                let asking = Request { folder: Some(std::env::temp_dir()), may_change: true, ..request(vec![message(Role::User, "a")]) };
+                drop(without.ask(&asking).unwrap().next());
+                let said = std::fs::read_to_string(&log).unwrap();
+                assert!(!said.contains("--mcp-config|") && !said.contains("ToolSearch") && said.contains("--strict-mcp-config|"), "{said}");
+            }
+            let _ = std::fs::remove_file(log);
         }
 
         #[test]

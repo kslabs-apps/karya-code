@@ -779,6 +779,61 @@ fn every_provider_with_a_program_has_its_own_connector_switch_and_all_are_off(cx
     let _ = std::fs::remove_dir_all(place);
 }
 
+/// The servers for every model: what the file has, a switch that changes it, and what is wrong with it.
+#[gpui::test]
+fn servers_for_every_model_are_listed_switched_and_their_mistakes_are_said(cx: &mut TestAppContext) {
+    let (place, shell, cx) = in_folder(cx, "servers");
+    let file = place.join("mcp.toml");
+    shell.update(cx, |s, cx| {
+        s.settings_path = Some(place.join("settings.toml"));
+        s.settings_shown = true;
+        cx.notify();
+    });
+    let again = |cx: &mut VisualTestContext| {
+        shell.update(cx, |_, cx| cx.notify());
+        spoken(cx)
+    };
+    let said = again(cx);
+    assert!(said.contains("Servers for every model") && !said.contains("Use the server") && said.contains("profile.md"), "{said}");
+    let here = std::env::current_exe().unwrap();
+    let text = format!("# mine\n[[server]]\nname = \"tickets\"\ncommand = '{}'\nargs = [\"one\"]\n\n[[server]]\nname = \"gone\"\ncommand = \"ks-code-no-such-program\"\n", here.display());
+    std::fs::write(&file, &text).unwrap();
+    let said = again(cx);
+    assert!(said.contains("Use the server tickets") && said.contains("Its program was not found"), "{said}");
+    let seen = ks_code_core::mcp::load(&place).unwrap().remove(0);
+    assert!(!seen.enabled, "off until the person turns it on");
+    shell.update(cx, |s, cx| s.switch_server(&seen, cx));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text.replace("\"tickets\"", "\"tickets\"\nenabled = true"));
+    // The file is another one now than what the person saw: nothing is turned on.
+    let other = text.replace("one", "two");
+    std::fs::write(&file, &other).unwrap();
+    shell.update(cx, |s, cx| s.switch_server(&seen, cx));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+    std::fs::write(&file, text.replace("args = [\"one\"]", "env = { TOKEN = \"sk-secret\" }")).unwrap();
+    let said = again(cx);
+    assert!(said.contains("The server tickets has env in the file") && !said.contains("sk-secret") && !said.contains("Use the server"), "{said}");
+    let _ = std::fs::remove_dir_all(place);
+}
+
+#[gpui::test]
+fn only_the_person_pins_a_note(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    let id = shell.update(cx, |s, cx| {
+        let open = s.open.as_ref().unwrap();
+        let (thread, project) = (open.id.clone(), open.project.clone());
+        s.ledger.add_note(&thread, "The port is 4711.").unwrap();
+        s.settings_shown = true;
+        cx.notify();
+        s.ledger.notes(&project).unwrap().remove(0).id.0
+    });
+    assert!(spoken(cx).contains("Tell every model this note at the start: The port is 4711."));
+    shell.update(cx, |s, cx| {
+        s.settings.pinned.push(id);
+        cx.notify();
+    });
+    assert!(spoken(cx).contains("Do not tell every model this note any more: The port is 4711."));
+}
+
 /// The window and the `karya` command on one ledger: reading along, going on here, and the way back.
 #[gpui::test]
 fn the_window_reads_along_with_the_command(cx: &mut TestAppContext) {

@@ -1,6 +1,6 @@
 # The person's own Codex program (specs/providers.md, "Codex"). The ids are those of its list of models, version
 # 0.179.0: https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/models-manager/models.json, read 2026-12-19.
-# They take 272,000 tokens or more there. What a plan gives may be less, so the app keeps to 200,000.
+# They take 272,000 tokens or more there, so 272,000 is what the app counts on.
 format = 1
 id = "codex"
 name = "Codex"
@@ -8,7 +8,7 @@ name = "Codex"
 [[models]]
 id = "gpt-6.3-astra"
 name = "GPT-6.3 Astra"
-context_window = 200000
+context_window = 272000
 max_output = 32000
 tools = true
 tier = "deep"
@@ -16,14 +16,14 @@ tier = "deep"
 [[models]]
 id = "gpt-6.2-sol"
 name = "GPT-6.2 Sol"
-context_window = 200000
+context_window = 272000
 max_output = 32000
 tools = true
 
 [[models]]
 id = "gpt-6-luna"
 name = "GPT-6 Luna"
-context_window = 200000
+context_window = 272000
 max_output = 32000
 tools = true
 tier = "fast"

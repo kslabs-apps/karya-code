@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 use crate::context::{Part, Request};
 use crate::ledger::{Body, Entry, ModelRef, Role};
+use crate::mcp::{self, Server};
+use crate::memory::Memory;
 use crate::tools::Use;
 use crate::workers::Helpers;
 
@@ -227,6 +229,10 @@ pub trait Adapter: Send + Sync {
     fn takes_tools(&self) -> bool {
         false
     }
+    /// The same for one turn, whose model may use these servers. None: it cannot give them to its model.
+    fn for_turn(&self, _servers: Vec<Server>) -> Option<Arc<dyn Adapter>> {
+        None
+    }
     /// Sends the request. May wait, so it is called away from the window's thread.
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError>;
 }
@@ -237,6 +243,9 @@ pub struct Providers {
     adapters: Vec<Arc<dyn Adapter>>,
     helpers: Option<Helpers>,
     connectors: Connectors,
+    /// The app's data folder, where the person's file with servers for every model is.
+    data: Option<std::path::PathBuf>,
+    memory: Memory,
 }
 
 impl Providers {
@@ -252,6 +261,22 @@ impl Providers {
     /// What the person allows of their own servers and connectors.
     pub fn with_connectors(self, connectors: Connectors) -> Providers {
         Providers { connectors, ..self }
+    }
+
+    /// The servers for every model in this data folder, and what every model is told at the start of a turn.
+    pub fn with_kept(self, data: &std::path::Path, memory: Memory) -> Providers {
+        Providers { data: Some(data.into()), memory, ..self }
+    }
+
+    pub fn memory(&self) -> &Memory {
+        &self.memory
+    }
+
+    /// The adapter for the model of a turn. Helpers are asked through the one of [`Providers::find`], which has
+    /// no servers.
+    pub(crate) fn for_turn(&self, adapter: &Arc<dyn Adapter>) -> Arc<dyn Adapter> {
+        let servers = self.data.as_deref().map(mcp::enabled).unwrap_or_default();
+        if servers.is_empty() { adapter.clone() } else { adapter.for_turn(servers).unwrap_or_else(|| adapter.clone()) }
     }
 
     pub fn connectors(&self) -> Connectors {

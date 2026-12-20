@@ -84,6 +84,12 @@ pub fn estimate(text: &str) -> u32 {
     u32::try_from(ascii.div_ceil(3) + other).unwrap_or(u32::MAX)
 }
 
+/// The most that is used of what a model can look at, its answer included.
+const LARGEST: u32 = 400_000;
+/// What a request is brought down to where shorter old tool outputs are enough for it. It is all that a model of
+/// 200,000 tokens takes with an answer of 32,000, so those are given what they were given before.
+const LEAN: u32 = 158_000;
+
 /// What a message and a part cost besides their text.
 const FRAME: u32 = 8;
 
@@ -154,23 +160,37 @@ pub fn compile(entries: &[Entry], model: &Model, target: &ModelRef, instructions
         c.request.system.clone_from(&system);
         c
     };
-    let budget = model.input_budget();
-    let fits = |count: usize| build(count).request.estimate() <= budget;
-
+    // More than this is dear and slow, and a model finds less in it.
+    let budget = Model { context_window: model.context_window.min(LARGEST), ..model.clone() }.input_budget();
+    let lean = budget.min(LEAN);
+    let whole = build(0);
+    if whole.request.estimate() <= lean {
+        return Ok(whole);
+    }
+    let fits = |count: usize, limit: u32| build(count).request.estimate() <= limit;
     // The fewest savings that are enough: halving finds the place, a saving that cost more than it
     // gave (a note in place of a tiny message) only makes it look a little further.
-    let (mut low, mut high) = (0, savings.len());
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if fits(middle) { high = middle } else { low = middle + 1 }
-    }
-    while !fits(low) {
-        low += 1;
-        if low > savings.len() {
-            return Err(CompileError::TooLong { needed: build(savings.len()).request.estimate(), budget });
+    let least = |from: usize, end: usize, limit: u32| {
+        let (mut low, mut high) = (from, end);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if fits(middle, limit) { high = middle } else { low = middle + 1 }
+        }
+        (low..=end).find(|n| fits(*n, limit))
+    };
+    // Down to the lean size only old tool outputs get shorter. Anything else goes only when it has to.
+    let mut from = 0;
+    if lean < budget {
+        let old = savings.iter().take_while(|s| matches!(s, Saving::Output(..))).count();
+        from = least(0, old, lean).unwrap_or(old);
+        if fits(from, budget) {
+            return Ok(build(from));
         }
     }
-    Ok(build(low))
+    match least(from, savings.len(), budget) {
+        Some(count) => Ok(build(count)),
+        None => Err(CompileError::TooLong { needed: build(savings.len()).request.estimate(), budget }),
+    }
 }
 
 fn exchanges(entries: &[Entry]) -> Vec<Exchange<'_>> {

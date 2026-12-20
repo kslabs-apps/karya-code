@@ -127,6 +127,47 @@ fn what_goes_first_when_it_is_too_much() {
     assert!(!text.contains("answer 0 ") && text.contains("answer 19 ") && text.ends_with("the last question"));
 }
 
+/// A model with the answer that the providers' descriptions have.
+fn large(window: u32) -> Model {
+    Model { max_output: 32_000, ..model(window, true) }
+}
+
+#[test]
+fn a_large_model_is_given_a_lean_request_and_never_less_than_a_smaller_one() {
+    // About 10,000 tokens each.
+    let output = "x".repeat(30_000);
+    let at = |outputs: usize, texts: usize, window| {
+        let mut bodies = vec![user("the task")];
+        for n in 0..outputs.max(texts) {
+            bodies.push(user(&format!("question {n}:")));
+            if n < outputs {
+                bodies.push(tool("read", Some(&output)));
+            }
+            bodies.push(says(other(), &if n < texts { "y".repeat(30_000) } else { "short".into() }));
+        }
+        bodies.push(user("the last question"));
+        compile(&talk(bodies), &large(window), &target(), "", None).unwrap()
+    };
+    let fits = at(15, 0, 400_000);
+    assert_eq!((fits.shortened, fits.request.estimate() <= LEAN), (0, true), "nothing is shorter than it has to be");
+    let lean = at(30, 0, 400_000);
+    assert!(lean.left_out == 0 && (15..=16).contains(&lean.shortened) && lean.request.estimate() <= LEAN, "{} {}", lean.left_out, lean.shortened);
+    // What people and models wrote stays as long as the model takes it, also above the lean size.
+    let words = at(5, 25, 400_000);
+    assert!(words.left_out == 0 && words.shortened == 5 && words.request.estimate() > LEAN);
+    let before = at(5, 25, 200_000);
+    assert!(before.left_out > 0 && before.request.estimate() <= LEAN);
+    // More than the largest size is never used.
+    let most = at(0, 60, 1_000_000);
+    assert!(most.left_out > 0 && most.request.estimate() <= large(400_000).input_budget());
+    assert_eq!(most, at(0, 60, 400_000));
+}
+
+#[test]
+fn the_lean_size_is_what_a_model_of_200000_took_before() {
+    assert_eq!(large(200_000).input_budget(), LEAN);
+}
+
 #[test]
 fn the_question_is_never_cut() {
     let all = talk(vec![user("old"), says(other(), "a"), user(&"क्षत्रिय ".repeat(500))]);

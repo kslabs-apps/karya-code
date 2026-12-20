@@ -17,6 +17,7 @@ use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderErr
 use crate::context::Request;
 use crate::ledger::lock;
 use crate::lookup;
+use crate::mcp::{self, Server};
 
 /// The oldest one that was seen to keep the limits below.
 const OLDEST: [u64; 3] = [1, 6, 1];
@@ -34,6 +35,8 @@ pub struct Gemini {
     profile: PathBuf,
     /// The person's own settings of the program, for the servers in them.
     home: Option<PathBuf>,
+    /// Those that the person lets every model use. Only for one turn: see [`Gemini::with_servers`].
+    servers: Vec<Server>,
     /// Only in tests.
     program: Option<PathBuf>,
 }
@@ -150,7 +153,13 @@ fn about(project: &Path, may_change: bool, connectors: bool) -> String {
 
 impl Gemini {
     pub fn installed(profile: PathBuf) -> Gemini {
-        Gemini { provider: Provider::parse(include_str!("../../providers/gemini.toml")).expect("a description that is part of the app"), profile, home: settings_of("", ".gemini"), program: None }
+        Gemini { provider: Provider::parse(include_str!("../../providers/gemini.toml")).expect("a description that is part of the app"), profile, home: settings_of("", ".gemini"), servers: Vec::new(), program: None }
+    }
+
+    /// The same for one turn, whose model may use these servers. Each call asks. A helper is asked through the
+    /// one without them.
+    pub fn with_servers(&self, servers: Vec<Server>) -> Gemini {
+        Gemini { provider: self.provider.clone(), profile: self.profile.clone(), home: self.home.clone(), servers, program: self.program.clone() }
     }
 }
 
@@ -163,16 +172,28 @@ impl Adapter for Gemini {
         &self.provider
     }
 
+    fn for_turn(&self, servers: Vec<Server>) -> Option<Arc<dyn Adapter>> {
+        Some(Arc::new(self.with_servers(servers)))
+    }
+
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
         let program = self.program.clone().or_else(|| program::find("agy", &[".local/bin"]));
         let program = program.ok_or_else(|| error(Problem::NoProgram, "agy"))?;
         let project = request.folder.as_deref();
         let may_change = request.may_change && project.is_some();
-        let servers = request.connectors.then(|| self.home.as_deref().map(servers_of).unwrap_or_default());
+        // The values of their variables are not written down: the program hands on its own, which are the app's.
+        let shared = mcp::given(&self.servers, |_, _| {});
+        let names: Vec<String> = shared.keys().cloned().collect();
+        let asks_for_servers = request.connectors || !names.is_empty();
+        let servers = asks_for_servers.then(|| {
+            let mut all = self.home.as_deref().filter(|_| request.connectors).map(servers_of).unwrap_or_default();
+            all.extend(shared);
+            all
+        });
         let profile = Profile::new(&self.profile, project, may_change, servers).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         let mut command = Command::new(program);
         command.args(["acp", "--process-per-session", "--disable-telemetry", "--gemini-dir"]).arg(&profile.0).current_dir(profile.empty());
-        let place = project.map(|p| about(p, may_change, request.connectors) + "\n\n").unwrap_or_default();
+        let place = project.map(|p| about(p, may_change, asks_for_servers) + "\n\n").unwrap_or_default();
         let running = Running::start(&mut command, String::new(), true).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         let input = running.input().ok_or_else(|| error(Problem::Broken, "no input"))?;
         Ok(Box::new(Talk {
@@ -181,6 +202,7 @@ impl Adapter for Gemini {
             begin: Some(format!("{}\n\n{place}{}", request.system, as_text(request))),
             may_change,
             connectors: request.connectors,
+            shared: names,
             project: request.folder.clone(),
             asking: false,
             session: String::new(),
@@ -205,6 +227,8 @@ struct Talk {
     begin: Option<String>,
     may_change: bool,
     connectors: bool,
+    /// The names of the servers for every model that it was given.
+    shared: Vec<String>,
     project: Option<PathBuf>,
     /// The program has said that it asks. From then on it must not leave that mode.
     asking: bool,
@@ -391,8 +415,12 @@ impl Talk {
 
     fn permission(&mut self, said: &Value) {
         let (number, params) = (&said["id"], &said["params"]);
-        let server = of_server(&params["toolCall"]["rawInput"]).filter(|_| self.connectors);
-        if !self.may_change && server.is_none() {
+        // What was said before of the call counts too: a server's tool must never look like a command, which
+        // Bypass allows.
+        let raw = Some(&params["toolCall"]["rawInput"]).filter(|r| !r.is_null()).or_else(|| Some(&self.calls.get(params["toolCall"]["toolCallId"].as_str()?)?["rawInput"]));
+        let server = raw.and_then(of_server);
+        let given = self.connectors || raw.is_some_and(|r| self.shared.iter().any(|s| r["ServerName"] == s.as_str()));
+        if server.is_some() && !given || server.is_none() && !self.may_change {
             let _ = self.input.send(reply_line(number, &params["options"], false));
             return;
         }
@@ -698,6 +726,39 @@ cat > /dev/null"#;
                 assert_eq!(servers["mcpServers"], json!({ "x": { "command": "look" }, "good_docs": { "serverUrl": "https://example.org" } }));
             }
             assert_eq!(std::fs::read_dir(stand.0.join("profile")).unwrap().count(), 0, "no key of a server stays");
+        }
+    }
+
+    #[test]
+    fn a_shared_server_is_given_by_itself_and_each_call_asks() {
+        let server = Server { name: "tickets".into(), command: "/bin/cat".into(), args: vec!["a b".into()], pass_env: vec!["HOME".into()], enabled: true };
+        for (may_change, given) in [(false, true), (true, true), (false, false), (true, false)] {
+            let calls = CALLS.replace(r#""ServerName":"x""#, r#""ServerName":"shared-tickets""#);
+            // A server that it was not given is refused, also when its name was said before the question.
+            let other = r#"get; up '{"sessionUpdate":"tool_call","toolCallId":"o","kind":"execute","title":"x","rawInput":{"ServerName":"x","ToolName":"look","Arguments":{}}}'; say '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"o","kind":"execute","title":"x","status":"pending"},"options":[{"optionId":"once","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}'"#;
+            let steps = calls.replacen("get\nsay '{\"jsonrpc\":\"2.0\",\"id\":4", &format!("{other}\nget\nsay '{{\"jsonrpc\":\"2.0\",\"id\":4"), 1);
+            let stand = Stand::new(&format!("shared-{may_change}-{given}"), "1.6.1", MODE, &format!("{SET}\n{steps}"));
+            // The person's own for this program stay apart: their switch is off.
+            std::fs::create_dir_all(stand.0.join("home/config")).unwrap();
+            std::fs::write(stand.0.join("home/config/mcp_config.json"), r#"{"mcpServers":{"x":{"command":"look"}}}"#).unwrap();
+            let gemini = stand.gemini().with_servers(if given { vec![server.clone()] } else { vec![Server { enabled: false, ..server.clone() }] });
+            let (pieces, end) = take(&gemini, &stand.request("do it", may_change), Reply::Allow);
+            assert_eq!(end, Ok(()));
+            let asks: Vec<(AskKind, &str)> = pieces.iter().filter_map(|p| if let Delta::Asks(a) = p { Some((a.kind, &*a.what)) } else { None }).collect();
+            let (servers, rules, call) = (stand.read("servers.txt"), stand.read("rules.txt"), (AskKind::Other, "shared-tickets: look"));
+            let rule = |list: &str| serde_json::from_str::<Value>(&rules).unwrap()["permissions"][list].as_array().unwrap().contains(&OF_SERVERS.into());
+            assert_eq!((rule("ask"), rule("deny")), (given, !given), "{rules}");
+            match (given, may_change) {
+                (false, _) => assert!(asks.iter().all(|a| a.0 == AskKind::Command) && servers.is_empty()),
+                (true, false) => assert_eq!(asks, [call]),
+                (true, true) => assert_eq!(asks, [(AskKind::Command, "rm a"), call], "a server that it was not given is no command: Bypass would allow it"),
+            }
+            if given {
+                let servers: Value = serde_json::from_str(&servers).unwrap();
+                assert_eq!(servers["mcpServers"].as_object().unwrap().keys().collect::<Vec<_>>(), ["shared-tickets"]);
+                assert_eq!(servers["mcpServers"]["shared-tickets"]["env"].as_object().unwrap().keys().collect::<Vec<_>>(), ["PATH"], "no value of a variable is written down");
+            }
+            assert_eq!(std::fs::read_dir(stand.0.join("profile")).unwrap().count(), 0);
         }
     }
 

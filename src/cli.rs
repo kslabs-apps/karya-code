@@ -134,7 +134,7 @@ fn talk(opened: Opened, wish: Wish, l: Language) -> i32 {
     let person = io::stdin().is_terminal();
     // Ctrl+C then ends the engine's program together with this one.
     share_terminal();
-    let mut talk = Talk { ledger, providers: Providers::of_this_build(data).with_own(own).with_helpers(settings.helpers(data)).with_connectors(settings.connectors), l, data: data.into(), here, model: settings.model, person, input: io::stdin().lock(), out: io::stdout().lock() };
+    let mut talk = Talk { ledger, providers: Providers::of_this_build(data).with_own(own).with_helpers(settings.helpers(data)).with_connectors(settings.connectors).with_kept(data, settings.memory(data)), l, data: data.into(), here, model: settings.model, person, input: io::stdin().lock(), out: io::stdout().lock() };
     match talk.run(wish) {
         Ok(code) => code,
         // The other end of a pipe was closed: nobody reads any more.

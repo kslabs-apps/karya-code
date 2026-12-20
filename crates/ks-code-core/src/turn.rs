@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::context::{self, CompileError, Request};
 use crate::ledger::{CallId, Ledger, LedgerError, Mode, ModelRef, ProjectId, Result, Standing, ThreadId, ToolStatus, TurnId, TurnOutcome};
 use crate::lookup;
+use crate::memory;
 use crate::spec_file;
 use crate::provider::{Adapter, Ask, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply};
 use crate::tools::{Tool, Use};
@@ -58,6 +59,8 @@ pub struct Turn {
     called: bool,
     /// Where a provider's own program works.
     folder: Option<PathBuf>,
+    /// What every model is told at the start, as it was when the turn began.
+    memory: String,
     /// Tools that a provider's own program runs now, by its names for the calls.
     runs: HashMap<String, CallId>,
     pub mode: Mode,
@@ -93,17 +96,19 @@ impl Turn {
         let project = ledger.thread(thread)?.map(|t| t.project);
         let folder = ledger.projects()?.into_iter().find(|p| Some(&p.id) == project.as_ref()).and_then(|p| p.folder);
         let agreed = project.as_ref().map_or(Ok(Vec::new()), |p| ledger.agreed(p))?;
+        let memory = providers.memory().snapshot(ledger, thread)?;
         let id = ledger.begin_turn(thread, question, model, mode)?;
         let mut turn = Turn {
             thread: thread.clone(),
             model: model.clone(),
             id,
-            adapter: adapter.clone(),
+            adapter: providers.for_turn(adapter),
             description: description.clone(),
             text: String::new(),
             rounds: 0,
             called: false,
             folder: folder.map(PathBuf::from),
+            memory,
             runs: HashMap::new(),
             mode,
             asks: VecDeque::new(),
@@ -141,7 +146,7 @@ impl Turn {
             Some((text, file)) => (Some(text), Some(file)),
             None => (standing.spec.filter(|_| self.mode != Mode::Spec), None),
         };
-        let mut system = instructions(self.mode, spec.is_some(), file.as_deref());
+        let mut system = memory::within(&instructions(self.mode, spec.is_some(), file.as_deref()), &self.memory);
         if let Some(workers) = &self.workers {
             system = format!("{system}\n\n{}", workers.limits());
         }
@@ -485,6 +490,43 @@ mod tests {
         let (mut l, p, t) = setup(Arc::new(Stubborn(Fake::instant().provider().clone())));
         assert_eq!(run(&mut l, &p, &t, "q", &fake("wide"), usize::MAX).len(), MOST_ROUNDS);
         assert!(matches!(bodies(&l, &t).last(), Some(Body::TurnEnded { detail, .. }) if detail == TOO_MANY_ROUNDS));
+    }
+
+    /// An adapter that says in its answer how many servers it has.
+    struct Counts(Provider, usize);
+
+    impl Adapter for Counts {
+        fn provider(&self) -> &Provider {
+            &self.0
+        }
+
+        fn for_turn(&self, servers: Vec<crate::mcp::Server>) -> Option<Arc<dyn Adapter>> {
+            Some(Arc::new(Counts(self.0.clone(), servers.len())))
+        }
+
+        fn ask(&self, _: &Request) -> std::result::Result<Box<dyn Answer>, ProviderError> {
+            Ok(Box::new(Pieces(vec![Delta::Text(format!("{} servers", self.1))].into_iter())))
+        }
+    }
+
+    #[test]
+    fn a_turn_has_the_memory_and_the_servers_that_are_on_and_the_plain_adapter_has_none() {
+        let (mut l, _, t) = setup(Arc::new(Fake::instant()));
+        let data = std::env::temp_dir().join(format!("ks-code-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let plain = Providers::new(vec![Arc::new(Counts(Fake::instant().provider().clone(), 0))]);
+        let p = plain.clone().with_kept(&data, crate::memory::Memory { profile: Some(data.join("profile.md")), pinned: Vec::new() });
+        let nothing = run(&mut l, &p, &t, "q", &fake("wide"), usize::MAX).remove(0).system;
+        assert_eq!((nothing.as_str(), last_text(&l, &t)), (INSTRUCTIONS, "0 servers".to_owned()), "nothing kept is not one token");
+        std::fs::write(data.join("profile.md"), "I use Rust.").unwrap();
+        std::fs::write(data.join(crate::mcp::FILE), "[[server]]\nname = \"a\"\ncommand = \"x\"\nenabled = true\n[[server]]\nname = \"b\"\ncommand = \"x\"\n").unwrap();
+        let first = run(&mut l, &p, &t, "q", &fake("wide"), usize::MAX).remove(0).system;
+        assert!(first.starts_with(INSTRUCTIONS) && first.contains("## User Profile\nI use Rust."), "{first}");
+        assert_eq!(last_text(&l, &t), "1 servers");
+        assert_eq!(run(&mut l, &p, &t, "q", &fake("wide"), usize::MAX).remove(0).system, first, "the same to the byte");
+        // What a helper is asked through.
+        assert!(matches!(p.find(&fake("wide")).unwrap().0.ask(&run(&mut l, &plain, &t, "q", &fake("wide"), usize::MAX)[0]).unwrap().next(), Ok(Some(Delta::Text(t))) if t == "0 servers"));
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub mod files;
 mod git;
 pub mod ledger;
 pub mod lookup;
+pub mod mcp;
+pub mod memory;
 pub mod provider;
 mod spec_file;
 pub mod text;

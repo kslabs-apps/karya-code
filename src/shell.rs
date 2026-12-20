@@ -672,6 +672,10 @@ impl Shell {
         }
         let helpers = self.settings_path.as_deref().and_then(Path::parent).and_then(|data| self.settings.helpers(data));
         let providers = self.providers.clone().with_helpers(helpers).with_connectors(self.settings.connectors);
+        let providers = match self.data_folder() {
+            Some(data) => providers.with_kept(&data, self.settings.memory(&data)),
+            None => providers,
+        };
         let started = Turn::start(&mut self.ledger, &providers, &thread, question, model, mode);
         let Some(Some((turn, next))) = self.ok(started) else {
             cx.notify();
@@ -1296,6 +1300,8 @@ impl Shell {
                 .child(self.own_section(l, c, cx))
                 .child(self.helpers_section(l, c, cx))
                 .child(self.connectors_section(l, c, cx))
+                .children(self.servers_section(l, c, cx))
+                .children(self.profile_section(l, c))
                 .children(self.notes_section(l, c, cx))
                 .child(self.extensions_section(l, c, cx))
                 .child(self.updates_section(l, c, cx))
@@ -1356,6 +1362,7 @@ impl Shell {
     fn notes_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Div> {
         let notes = self.ledger.notes(&self.open.as_ref()?.project).ok().filter(|n| !n.is_empty())?;
         let lines = notes.into_iter().enumerate().map(|(n, note)| {
+            let pin = self.pin_button(n, &note, l, c, cx);
             let label = l.with("notes.remove", "note", &note.text);
             let remove = button(("note-remove", n), l.t("notes.remove_short"), c).aria_label(label).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| {
                 if this.may_write() {
@@ -1364,7 +1371,7 @@ impl Shell {
                 }
                 cx.notify();
             }));
-            div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = ("note-text", n), SharedString::from(note.text)))).child(remove)
+            div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = ("note-text", n), SharedString::from(note.text)))).child(pin).child(remove)
         });
         Some(
             div()
@@ -1933,6 +1940,8 @@ mod files_view;
 mod logs_view;
 #[path = "models_view.rs"]
 mod models_view;
+#[path = "servers_view.rs"]
+mod servers_view;
 #[path = "updates_view.rs"]
 pub mod updates_view;
 

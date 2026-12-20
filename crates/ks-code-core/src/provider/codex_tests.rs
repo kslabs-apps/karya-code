@@ -553,3 +553,36 @@ await Promise.all([go("new.txt"), go("b.txt")]);"#;
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn a_shared_server_is_given_by_itself_and_each_call_asks() {
+    let server = Server { name: "tickets".into(), command: "/bin/cat".into(), args: vec!["a b".into()], pass_env: vec!["TICKETS_TOKEN".into()], enabled: true };
+    for (given, reply, said) in [(true, Reply::Allow, "accept"), (true, Reply::Deny, "decline"), (false, Reply::Allow, "decline")] {
+        // It, and then one that it was not given.
+        let stand = Stand::new(&format!("shared-{given}-{said}"), &format!("{WORK}{}{SERVER}{DONE}", SERVER.replace("\"x\"", "\"shared-tickets\"").replace("s1", "s0").replace("\"id\":9", "\"id\":19")));
+        let mut codex = stand.codex();
+        let settings = stand.0.join("config.toml");
+        std::fs::write(&settings, "[mcp_servers.x]\ncommand = \"look\"\n").unwrap();
+        codex.settings = Some(settings);
+        let codex = codex.with_servers(vec![Server { enabled: given, ..server.clone() }]);
+        let (pieces, end) = take(&codex, &stand.request(false), reply);
+        assert_eq!(end, Ok(()));
+        let sent = stand.sent();
+        let start = &sent[3]["params"];
+        assert_eq!((&start["sandbox"], &start["approvalPolicy"]), (&json!("read-only"), &json!(if given { "on-request" } else { "never" })));
+        assert!(sent[5..7].iter().all(|l| l["result"]["decision"] == "decline"), "a plan changes nothing: {sent:?}");
+        let replies: Vec<&str> = sent.iter().filter_map(|l| l["result"]["action"].as_str()).collect();
+        assert_eq!(replies, [said, "decline", "decline", "decline"]);
+        let asked: Vec<_> = asks(&pieces).into_iter().map(|a| (a.kind, a.what.as_str())).collect();
+        let servers = &start["config"]["mcp_servers"];
+        if given {
+            assert_eq!(asked, [(AskKind::Other, "shared-tickets: look")]);
+            assert_eq!(servers.as_object().unwrap().keys().collect::<Vec<_>>(), ["shared-tickets"], "the person's own for this program stay apart");
+            let one = &servers["shared-tickets"];
+            assert_eq!((&one["default_tools_approval_mode"], &one["required"], &one["env_vars"]), (&json!("prompt"), &json!(false), &json!(["TICKETS_TOKEN"])));
+        } else {
+            assert!(asked.is_empty() && servers.is_null());
+        }
+        assert!(!std::fs::read_to_string(stand.0.join("profile/config.toml")).unwrap().contains("mcp_servers"));
+    }
+}
