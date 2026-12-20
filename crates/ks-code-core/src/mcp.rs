@@ -214,7 +214,8 @@ exec "$@""#;
 /// The small `karya` beside the app, which starts a server on Windows as the shell above does on macOS (`karya
 /// --start-server`, `specs/cli.md`). None when it is not there: a server is not started without it.
 fn karya_beside() -> Option<PathBuf> {
-    let beside = std::env::current_exe().ok()?.canonicalize().ok()?;
+    // Not made canonical: Windows would write `\\?\` before it, which not every program can start.
+    let beside = std::env::current_exe().ok()?;
     ["karya.exe", "karya-dev.exe"].into_iter().map(|name| beside.with_file_name(name)).find(|p| p.is_file())
 }
 

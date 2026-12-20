@@ -41,7 +41,7 @@ A server runs with the person's rights: what it does by itself, the app does not
 
 ## In the providers' programs
 
-On macOS each program gets `/bin/sh` with a fixed text of the app as the command. It goes to the other folder, forgets the variables that are not named, and becomes the server. Command and arguments of the server follow as separate arguments and are never read as a command. **On Windows** there is no such step: with Claude a server stands in the project and, like with Antigravity, knows the variables that the program hands on.
+On macOS each program gets `/bin/sh` with a fixed text of the app as the command. It goes to the other folder, forgets the variables that are not named, and becomes the server. Command and arguments of the server follow as separate arguments and are never read as a command. **On Windows** the small `karya` beside the app does the same (`karya --start-server`, [the command](cli.md)), and ends the server with itself. Without that file no server is given.
 
 - **Claude:** one more `--mcp-config`, as an argument without any value of a variable (`"TICKETS_TOKEN": "${TICKETS_TOKEN}"`, which the program fills in). With the connectors off, `--strict-mcp-config` stays, so these are the only ones. In a mode that changes nothing, only the tools of these servers are asked about and the rest is refused.
 - **Gemini:** in the profile of the answer, with the rule `mcp(*)` as `ask`; without any server it stays `deny` ([CD-014](issues.md)). No value of a variable is written down; the program hands on its own.

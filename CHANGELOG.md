@@ -12,6 +12,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 - A short profile of you and the notes that you pin are told to every model.
 
 ### Changed
+- Windows: the `karya` command is a small program of its own, a third of the app's size.
 - Long conversations use fewer tokens, and Claude keeps up to 400,000 of them.
 - Less work while the window is behind another one: it reads the conversations every fifth second, and at once when it comes forward.
 
