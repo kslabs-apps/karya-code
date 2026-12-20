@@ -7,7 +7,7 @@ tags: [extension, sync, security, pairing, tls, ledger, macos, windows]
 
 # Connected Computers
 
-**Design of 2026-12-20. Nothing is built and no dependency is added.** Decision: D71. The person turns it on; it is off by default; no cloud. Marked **?**: not proven yet.
+**Being built since 2026-12-20; not in a release.** Decision: D71; the questions at the end were approved as recommended on 2026-12-20, commands on the other computer only for a later release. The person turns it on; it is off by default; no cloud. Marked **?**: not proven yet.
 
 ## A program of its own
 
@@ -160,7 +160,7 @@ So the first version has the Mac listen, and needs neither. Apple asks for an Ap
 
 ## Dependencies
 
-**None is added; the owner decides.** Only for the program; the app gets no new crate. Read from `Cargo.lock`, the packages on this computer and crates.io on 2026-12-20.
+Approved 2026-12-20 at exactly these versions and only for the program; the app gets no new crate from outside. `windows-sys` 0.52.0 also came into `Cargo.lock`, for Windows on ARM alone: it is in no build of ours. Read from `Cargo.lock`, the packages on this computer and crates.io on 2026-12-20.
 
 | Crate | Version | Licence | In our lock | Audited | Package |
 |---|---|---|---|---|---|
@@ -198,7 +198,7 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 
 | | Files, all its own | Needs |
 |---|---|---|
-| 0 | `crates/ks-code-connected/src/wire.rs`, `Cargo.toml`s, empty modules | first, alone |
+| 0 | `crates/ks-code-connected-wire` (a crate of its own, so that the app never has the program's crates), `Cargo.toml`s, empty modules | first, alone. Done |
 | 1 | `…/jpake.rs`, `pairing.rs` | 0 |
 | 2 | `…/tls.rs`, `frame.rs`, `link.rs`, `main.rs` | 0 |
 | 3 | `crates/ks-code-core/src/connected/{share,replica}.rs`, `ledger/*` (nobody else touches it) | 0 |

@@ -1,0 +1,429 @@
+//! What is said in Connected Computers (`specs/connected-computers.md`): between two computers
+//! ([`Message`]), and between the app and its network program `karya-connected` ([`ToProgram`],
+//! [`FromProgram`]; one JSON text a line). Only the words and their limits: no network and no cryptography,
+//! since the app has this crate too.
+//!
+//! Everything that comes from the other computer is checked while it is read: an unknown word, field or a
+//! value that cannot be is an error, never a guess.
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+/// Two computers with another number do not talk; both say which one needs an update.
+pub const PROTOCOL: u32 = 1;
+/// The most that one [`Message`] may take as JSON. An event that does not fit stops its thread, and the app
+/// says so; nothing is cut.
+pub const LARGEST_MESSAGE: usize = 8 << 20;
+/// What a sender aims at when it puts events together into one message.
+pub const USUAL_MESSAGE: usize = 1 << 20;
+/// Events in one message.
+pub const MOST_EVENTS: usize = 1000;
+/// Projects or threads in one message.
+pub const MOST_ENTRIES: usize = 5000;
+/// How many bytes may wait to be sent to one computer. The app counts with [`FromProgram::Sent`]; the program
+/// ends the connection when there is more.
+pub const MOST_WAITING: usize = 16 << 20;
+/// Signs of a computer's, project's or model's name and of a title.
+pub const LONGEST_NAME: usize = 400;
+
+/// Why a value was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Invalid(pub &'static str);
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+/// The id of a project, thread or turn, as the ledger makes them: 1 to 64 of `0-9 a-z -`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Id(String);
+
+impl Id {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Id {
+    type Error = Invalid;
+
+    fn try_from(id: String) -> Result<Id, Invalid> {
+        let fits = (1..=64).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'-'));
+        if fits { Ok(Id(id)) } else { Err(Invalid("no id")) }
+    }
+}
+
+impl From<Id> for String {
+    fn from(id: Id) -> String {
+        id.0
+    }
+}
+
+/// 32 bytes, written as 64 small hex digits: a public key, or a SHA-256.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Bytes32(pub [u8; 32]);
+
+impl fmt::Display for Bytes32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex(&self.0))
+    }
+}
+
+impl fmt::Debug for Bytes32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl TryFrom<String> for Bytes32 {
+    type Error = Invalid;
+
+    fn try_from(text: String) -> Result<Bytes32, Invalid> {
+        unhex(&text).and_then(|b| b.try_into().ok()).map(Bytes32).ok_or(Invalid("not 64 hex digits"))
+    }
+}
+
+impl From<Bytes32> for String {
+    fn from(bytes: Bytes32) -> String {
+        hex(&bytes.0)
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Only small digits, so that a value has one way to be written.
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    rest.is_empty().then(|| pairs.iter().map(|[a, b]| Some(digit(*a)? << 4 | digit(*b)?)).collect())?
+}
+
+/// A private key, a token or a PIN. It is wiped when it is let go of and never shows itself in a message.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(text: String) -> Secret {
+        Secret(text)
+    }
+
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+// ---- Between two computers ----
+
+/// How far a thread is known: the number of its events and the hash over them.
+///
+/// The hash of no event is 32 zero bytes. Each event goes on from the one before it:
+/// `SHA-256("karya thread 1\0" ‖ hash before ‖ at_ms ‖ version ‖ length of payload ‖ payload)`, the three
+/// numbers as 8 bytes, the lowest first. `payload` is exactly the text of [`ThreadEvent::payload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mark {
+    pub count: u64,
+    pub hash: Bytes32,
+}
+
+impl Mark {
+    pub const START: Mark = Mark { count: 0, hash: Bytes32([0; 32]) };
+}
+
+/// The last entry that a branch shares with the thread it was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub thread: Id,
+    /// The number of that event in `thread`, from 1.
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    pub id: Id,
+    pub name: String,
+}
+
+/// One thread that the sender shares, as it is now. One that is not in an [`Message::Offer`] any more is
+/// shared no longer: its copy goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Offered {
+    pub thread: Id,
+    pub project: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    pub end: Mark,
+    pub lease: Lease,
+}
+
+/// Who may write in a thread. `number` grows by 1 each time it is passed on; a smaller one is old.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lease {
+    pub number: u64,
+    /// The computer that has it, by its public key.
+    pub holder: Bytes32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadEvent {
+    pub at_ms: i64,
+    /// `EVENT_VERSION` of the ledger it comes from.
+    pub version: i64,
+    /// The event as JSON text. It is the ledger's event, only that it names no project, and a branch names its
+    /// [`Origin`] in place of the `seq`, which means nothing on another computer.
+    pub payload: String,
+}
+
+/// Why a thread was not given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Refusal {
+    /// It is not shared, or not there.
+    Unknown,
+    /// The one that was asked does not hold it.
+    NotHolder,
+    /// An answer runs; it has to be stopped first.
+    Running,
+    /// What the other one knows of the thread is not the beginning of this one.
+    Different,
+}
+
+/// What two apps say to each other over a connection whose both ends are known. The program carries it and
+/// looks only at its form and size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "say", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Message {
+    /// Everything that is shared: sent after connecting and whenever something of it changes except the
+    /// number of events. When it does not fit into one message, `more` is set on all but the last part.
+    Offer { projects: Vec<Project>, threads: Vec<Offered>, more: bool },
+    /// Asks for the events after `known`, and for all later ones as they come.
+    Want { thread: Id, known: Mark },
+    /// The events after `after`; `end` is the mark behind the last of them.
+    Events { thread: Id, after: Mark, events: Vec<ThreadEvent>, end: Mark },
+    /// `known` is not the beginning of this thread: the copy has to be made anew from [`Mark::START`].
+    Restart { thread: Id },
+    /// The text of the running answer that no event has yet: `text` stands at the byte `from`.
+    /// Another `turn`, or `from` = 0, begins anew.
+    Live { thread: Id, turn: Id, from: u64, text: String },
+    /// No answer runs in the thread any more.
+    Quiet { thread: Id },
+    /// Asks the holder to stop the running answer.
+    Stop { thread: Id },
+    /// "Continue here". `known` is what the asker has; `number` is the lease it saw.
+    Ask { thread: Id, number: u64, known: Mark },
+    /// The answer, after the giver has written it down: from now on it does not write in the thread. Asked
+    /// again for the same `lease.number - 1`, it says the same again.
+    Given { thread: Id, lease: Lease, end: Mark },
+    /// The asker has written down that it holds the thread.
+    Taken { thread: Id, number: u64 },
+    Refused { thread: Id, why: Refusal },
+}
+
+impl Message {
+    /// Reads a message of the other computer and checks what its form alone does not say.
+    pub fn read(json: &[u8]) -> Result<Message, Invalid> {
+        if json.len() > LARGEST_MESSAGE {
+            return Err(Invalid("a message is too large"));
+        }
+        let message: Message = serde_json::from_slice(json).map_err(|_| Invalid("a message makes no sense"))?;
+        message.check()?;
+        Ok(message)
+    }
+
+    /// The message as JSON, or an error when the other computer would refuse it.
+    pub fn write(&self) -> Result<Vec<u8>, Invalid> {
+        self.check()?;
+        let json = serde_json::to_vec(self).map_err(|_| Invalid("a message cannot be written"))?;
+        if json.len() > LARGEST_MESSAGE { Err(Invalid("a message is too large")) } else { Ok(json) }
+    }
+
+    fn check(&self) -> Result<(), Invalid> {
+        match self {
+            Message::Offer { projects, threads, .. } => {
+                if projects.len() > MOST_ENTRIES || threads.len() > MOST_ENTRIES {
+                    return Err(Invalid("too many entries"));
+                }
+                if projects.iter().any(|p| !is_name(&p.name)) {
+                    return Err(Invalid("a name is too long"));
+                }
+                if threads.iter().any(|t| t.origin.as_ref().is_some_and(|o| o.at == 0 || o.thread == t.thread)) {
+                    return Err(Invalid("a branch of nothing"));
+                }
+            }
+            Message::Events { after, events, end, .. } => {
+                if events.is_empty() || events.len() > MOST_EVENTS {
+                    return Err(Invalid("no events, or too many"));
+                }
+                if after.count.checked_add(events.len() as u64) != Some(end.count) {
+                    return Err(Invalid("the events are miscounted"));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Whether a name is short enough to be shown.
+pub fn is_name(name: &str) -> bool {
+    name.chars().count() <= LONGEST_NAME
+}
+
+// ---- Between the app and its program ----
+
+/// A paired computer, as the app keeps it, encrypted with the ledger's key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Computer {
+    pub key: Bytes32,
+    pub name: String,
+    pub way: Way,
+}
+
+/// Who opens the connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Way {
+    /// The other computer comes to this one. Of its token only the SHA-256 is kept.
+    Waits { token_hash: Bytes32 },
+    /// This one connects to `address` (`host:port`) and shows the token.
+    Connects { address: String, token: Secret },
+}
+
+/// What the app says to its program, one JSON text a line. The end of the input ends the program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ToProgram {
+    /// Always the first line.
+    Start {
+        /// [`PROTOCOL`] of the app.
+        protocol: u32,
+        /// How this computer calls itself on the other one.
+        name: String,
+        /// The private key as it was given in [`FromProgram::Ready`]; none at the very first start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<Secret>,
+        /// Where to listen; none: nowhere. Port 0: any free one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listen: Option<std::net::SocketAddr>,
+        computers: Vec<Computer>,
+    },
+    /// Shows a PIN and lets one computer in with it.
+    OpenPairing,
+    /// The other computer shows a PIN: connects to it.
+    JoinPairing { address: String, pin: Secret },
+    /// The person's answer to [`FromProgram::Agree`].
+    Agreed { yes: bool },
+    ClosePairing,
+    /// `number` comes back in [`FromProgram::Sent`].
+    Send { to: Bytes32, number: u64, message: Message },
+    /// At once, without the other one: its connection ends and it does not get in again.
+    Revoke { key: Bytes32 },
+}
+
+/// What the program says to the app, one JSON text a line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum FromProgram {
+    /// `new_key`: to be kept before anything is paired. `listens`: where, when it does.
+    Ready {
+        key: Bytes32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_key: Option<Secret>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listens: Option<std::net::SocketAddr>,
+    },
+    PairingOpen { pin: Secret, seconds: u64 },
+    /// The PIN was right. The person has to agree on both computers: `signs` are the same on both.
+    Agree { name: String, signs: String },
+    /// Both agreed; to be kept.
+    Paired { computer: Computer },
+    /// `open`: the same PIN still counts.
+    PairingFailed { why: PairingTrouble, open: bool },
+    Connected { key: Bytes32, name: String },
+    /// The program tries again by itself when it is the one that connects.
+    Disconnected { key: Bytes32, why: Trouble },
+    Got { from: Bytes32, message: Message },
+    /// It went out to the network, which does not say that the other one has it.
+    Sent { to: Bytes32, number: u64 },
+    /// It did not, as there is no connection.
+    NotSent { to: Bytes32, number: u64 },
+    /// The program ends after this.
+    Failed { why: Trouble },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PairingTrouble {
+    WrongPin,
+    /// Three wrong ones: this PIN is gone.
+    TooManyTries,
+    /// Ten wrong ones within an hour.
+    ClosedForAnHour,
+    TimeOver,
+    /// One of the two persons said no, or closed the window.
+    NotAgreed,
+    NotReached,
+    /// The address is not in a private network.
+    NotPrivate,
+    OtherVersion,
+    /// The other side did something that is not allowed.
+    Broken,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Trouble {
+    NotReached,
+    /// The computer there has another key than the one that was paired.
+    OtherKey,
+    /// It does not know this computer any more.
+    Revoked,
+    OtherVersion,
+    /// Nothing was heard for too long, or the connection ended.
+    Lost,
+    /// A message made no sense or was too large.
+    Broken,
+    /// The app sent more than [`MOST_WAITING`].
+    TooMuchWaiting,
+    /// The address is in use, or the system does not allow it.
+    CannotListen,
+    /// The private key cannot be read, or the app said something that makes no sense.
+    BadStart,
+}
+
+#[cfg(test)]
+mod tests;
