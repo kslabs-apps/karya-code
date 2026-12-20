@@ -1,0 +1,231 @@
+---
+type: Specification
+title: Connected Computers
+description: Two computers of one person in the same network share threads without a cloud. The program, pairing, sync, who may write, commands on the other computer, threats, dependencies, and what the owner decides.
+tags: [extension, sync, security, pairing, tls, ledger, macos, windows]
+---
+
+# Connected Computers
+
+**Design of 2026-12-20. Nothing is built and no dependency is added.** Decision: D71. The person turns it on; it is off by default; no cloud. Marked **?**: not proven yet.
+
+## A program of its own
+
+`karya-connected` (`crates/ks-code-connected`), a workspace member but no default member. The person installs it. It holds the network, TLS and pairing. It **never gets the ledger's key, a model's key or a provider's sign-in**.
+
+| | Does |
+|---|---|
+| `karya-connected` | listens or connects, pairs, checks the other side, carries messages. JSON lines over its input and output, as the [log helper](logs.md). It ends with the app |
+| The app | reads and writes the ledger, decides what is shared and who may write, asks the person, runs commands |
+
+Off or not installed: no program, port, timer or replica in memory. The app reads one word in `settings.toml` that it reads anyway. On: the program starts after the window has drawn. The code in the app for replicas, leases and the page in Settings is there also when off, but not run (estimate 0.2 to 0.4 MB, not measured).
+
+It works only while Karya Code runs on both computers.
+
+## The connection
+
+- **Who listens:** normally the Mac listens and Windows connects. Then macOS asks nothing ([permissions](#permissions-and-firewall)) and Windows needs no inbound rule. One connection carries both directions. Either side can be told to listen.
+- **Finding:** the person types the address or the name (`name.local`) that the other computer shows. The last address is kept. Finding by itself (mDNS) is not in the first version. Whether Windows finds the Mac by `name.local`: **?**
+- **Where:** only private, link-local and loopback addresses, on both sides. A VPN with private addresses counts as one, so the address is no protection; the keys are.
+- **TLS 1.3 only,** both sides with an Ed25519 key. rustls takes raw public keys (RFC 7250), so there is no certificate, no name, no expiry date and no need for a right clock. No resumption, no early data. Each side accepts exactly the key it pinned. Any other is cut off in the handshake, except while the pairing window is open.
+- **The private key** is made on the computer, kept encrypted with the ledger's key as the [keys of models](encryption.md#keys-of-models) are, and handed to the program over its input. So the Keychain gets no further entry.
+
+### Messages
+
+Length (4 bytes) and JSON. First message: protocol version, app version, token. Another main version: both say which side to update.
+
+| Limit | |
+|---|---|
+| A message | 1 MB; a larger event in parts, 8 MB together |
+| An event above that | this thread is not synced, and the app says so. Nothing is cut silently |
+| Before a side is known | 4 connections, 10 seconds, 64 KB, no thread data |
+| Waiting to be taken | 8 MB, then the sender waits |
+| Still there? | a ping every 15 s; gone after 45 s, by the monotonic clock |
+| Connecting again | after 1 s, growing to 60 s, with some chance in it |
+| Paired computers | 8 |
+
+An unknown field, kind or number ends the connection. It is never guessed.
+
+## Pairing
+
+1. On the listening computer the person presses "Connect a computer". It shows its address and a PIN of 6 digits, for 2 minutes, for one computer.
+2. On the other one they type both.
+3. J-PAKE (RFC 8236) over this TLS connection. The two identities in its proofs are role and public key. The confirmation covers the whole exchange and TLS's exported keying material. Someone in between has two TLS sessions, so the confirmation fails.
+4. Both show the other's name and the last 8 signs of its key, and the person agrees on both. Only now both keys are pinned and the listener gives a random 256-bit token. It keeps only the token's SHA-256.
+
+**Guesses:** one for each run. After 3 wrong ones the PIN is gone; after 10 in an hour pairing is closed for an hour. Three guesses in a million are 0.0003 %.
+
+**QR:** a computer has no good way to scan another's screen: it would need the camera, its permission and a reading library. So the first version is PIN only, which D71 allows ("PIN or QR code"). A QR code becomes useful with a phone app.
+
+**Revoking,** on either computer, at once and without the other: token and key are removed, the connection and all its commands end. What the other computer has already, it keeps; nothing can call it back.
+
+## What is synced
+
+The unit is one thread. The person chooses **projects** to share; none at first. A private thread, or a branch of one, is never sent.
+
+| Synced | Never synced |
+|---|---|
+| messages, titles, models' names, tool calls with results, turns, locked specs, notes, archive | ledger key, keys of models, provider sign-ins, `settings.toml`, `mcp.toml`, variables |
+| a project's name | a project's folder as a place to work in: the other computer picks its own |
+| | permissions: `ProviderAgreed`, "Allow file changes", Bypass |
+| | the project's files. Git is for those |
+
+Paths and keys **inside** a message or a tool's result do go along, as they are part of the conversation. The page says so before the first project is shared.
+
+**Attachments** do not exist in the ledger yet. **Deleting** does not either, only the archive; that is synced. "Remove that computer's threads" deletes its replica.
+
+### Replicas
+
+Each computer writes **only its own** `conversations.db`. What comes from the other goes into a file of its own, `connected/<computer>/conversations.db`: the same format, its own random key, every event sealed again there. Its key is encrypted with the ledger's own. Nothing is ever merged, so there are no conflicts:
+
+- **Place of an event:** thread id and its number *in that thread*, 1, 2, 3 … `seq` stays local. `ThreadBranched.at`, which is a `seq`, is sent as thread and number and turned into the local `seq` again. Parents are sent before their branches.
+- **Hash:** each thread has a running SHA-256 over its events in the form they are sent in. It is worked out when the connection starts, not stored, and not when off.
+- **Going on:** the receiver says how far it is and its hash. If the sender has the same, it sends the rest. Sending twice changes nothing.
+- **Another hash,** because a backup was put back, or a thread became private or is shared no longer: that replica is written anew without it.
+- **Every event is checked** as at any start (`views::apply`). A bad one stops that thread and is shown. A peer can never put anything into `conversations.db` by syncing.
+
+### Live view
+
+Finished events are written and synced as they come. Text that a model is still writing is sent up to 10 times a second and kept in memory only. The other computer shows "Running on <name>", reads only, and has **Stop** and **Continue here**.
+
+## One writer
+
+A lease says which computer may write in a thread. It is stored encrypted in `ledger_meta`, changed in the same transaction as the events, and checked inside every `append`, so the window and the `karya` command both obey.
+
+- **It does not expire, and no clock is in it.** A lease that ends by itself lets two write when a computer sleeps or its clock is wrong. Each passing on adds 1 to its number; a smaller number is refused.
+- **At first** the computer that started the thread has it.
+- **Continue here:** a running answer is stopped first, after a question. The holder sends the rest, writes "given to B, number n, hash h" durably, and only then says so. From then on it refuses to write. B checks the hash, copies the thread into its own `conversations.db` with the same ids and writes that it holds it. On the way back only the new events are added.
+- **The answer is lost:** B asks again and gets the same answer. In between nobody writes, which is safe.
+- **The other computer is off or gone:** "Continue a copy here" makes a **new thread** with new ids. Both stay; nothing is merged and nothing lost. There is no "take it anyway".
+- **Crash, sleep:** the lease is on the disk and stays as it was. A cut-off turn is marked interrupted by its own computer, as today.
+- **Not the same beginning** (a backup was put back, an older app wrote): refused, and offered as a copy.
+
+The model runs on the computer that holds the lease, with the sign-ins there. If the model is not there, the person picks another.
+
+## Commands on the other computer
+
+**Built last, and a switch of its own, off.** Turned on at the computer that will run them, for one named computer and chosen project folders; it ends when Karya Code closes there.
+
+- **Every command asks** on the computer in front of the person, with the computer's name, the folder and the whole command. **Bypass never answers for it,** as for [servers](servers.md#the-rules), and there is no "always allow".
+- **The running computer cannot prove that the other one asked.** Who controls the paired computer can run anything as the user. The switch says exactly that. The folder is where a command starts, not a wall.
+- The running computer shows a line with the name, the command and Stop, and keeps a log.
+- The same runner and limits as [here](cloud-tools.md#commands). The network goes away, or Stop: the command is ended.
+- Each has a random number and runs at most once. After a lost connection it is "not known whether it ran", and never repeated by itself.
+- Mac `bash`, Windows PowerShell: the model is told which.
+
+**karya-computer on the other computer:** later, after it works on one. It would be one more tool over the same switch, with its own grants there.
+
+## Threats
+
+| Who | What protects, what is left |
+|---|---|
+| Someone in the same network, listening or in between | TLS 1.3 with both keys pinned; at pairing J-PAKE bound to the TLS session. They see that two computers talk, when and how much, and can interrupt it |
+| Someone guessing the PIN | 3 tries, 2 minutes, only while the window is open |
+| Replay | TLS; tokens only inside it; numbers of events, leases and commands |
+| Flooding | the limits above. The program can be brought down, the app not |
+| A stolen paired computer | revoke it. It keeps what it has. FileVault or BitLocker and the login protect that |
+| A paired computer taken over | reads what is shared, can write false text into its threads, can stop answers. No keys, no other projects, no writing into this ledger. With commands on: everything the user can do |
+| Text from it that gives a model orders | is a conversation to the model. Each change and command still asks here |
+| Text that deceives the eye | invisible signs written out, as in the questions today |
+| A fault in the network program | it has the shared text and its own private key, not the ledger's key |
+| A program of the same user | no protection, as [today](encryption.md#what-it-protects) |
+
+## Permissions and firewall
+
+| | Asked | Who can answer |
+|---|---|---|
+| Mac **listens** | **nothing** from Local Network: Apple exempts listening and accepting TCP (TN3179). The Mac's own firewall, when on, may ask about incoming connections. It is off on the owner's Mac (2026-12-20) | the person |
+| Mac **connects**, resolves `.local`, or uses mDNS | Local Network. The system asks for **Karya Code**, as the helper belongs to it, and the yes then covers every program the app starts, models' commands too | only the person |
+| Windows **connects** | nothing **?** | |
+| Windows **listens** | the firewall's question; an inbound rule needs an administrator | only the person |
+| Keychain, Credential Manager | nothing new | |
+
+So the first version has the Mac listen, and needs neither. Apple asks for an Apple-issued signature for reliable tracking of Local Network; ours is self-signed, one more reason.
+
+**Sleep:** the app keeps no computer awake. The connection ends and is made again.
+
+## The ledger's format
+
+`conversations.db` keeps version 2 and events version 1. **No step, no new kind of event, nothing rewritten.** That matters: today's app refuses a whole ledger that has one event it does not know.
+
+| Change | When | An older app |
+|---|---|---|
+| a row `leases` in `ledger_meta`, encrypted | at the first "Continue here" | does not look at it |
+| events of a continued thread, as ordinary events with their own times | at "Continue here" | reads them |
+| the folder `connected/` | when a computer is paired | does not look at it |
+
+**Risk for conversations that exist:** syncing does not write to that file. "Continue here" only adds, in one transaction, all or none. What is added cannot be taken out again, only archived. An older app would write into a thread that was given away; the hash finds that, and a copy is offered.
+
+**Going back:** turn it off and delete `connected/`. Before the first "Continue here", the app copies `conversations.db` with SQLite's own backup, once. The copy needs the same key. Tests use ledgers made by 1.0.3, never the person's.
+
+## Dependencies
+
+**None is added; the owner decides.** Only for the program; the app gets no new crate. Read from `Cargo.lock`, the packages on this computer and crates.io on 2026-12-20.
+
+| Crate | Version | Licence | In our lock | Audited | Package |
+|---|---|---|---|---|---|
+| `rustls`, only `std` and `ring` | 0.23.46 | Apache-2.0, ISC or MIT | no | Cure53, 2020, an older version, with ring and webpki; four small findings | 386 KB |
+| `ring` | 0.17.14 | Apache-2.0 and ISC | no | in the same audit, older. Only security upkeep, by the rustls team | 1.5 MB |
+| `rustls-webpki` (comes with rustls) | 0.103.17 | ISC | no | its forerunner in the same audit | 93 KB |
+| `rustls-pki-types` (same) | 1.16.0 | MIT or Apache-2.0 | no | none known | 40 KB |
+| `untrusted` (same) | 0.9.0 | ISC | no | none known | 14 KB |
+| `curve25519-dalek`, for J-PAKE | 4.1.3 | BSD-3-Clause | yes | Quarkslab, 2019, an older version | 306 KB |
+
+`once_cell`, `subtle`, `zeroize`, `cfg-if`, `getrandom` 0.2.17, `libc` and `cc` are in the lock. Random numbers, HMAC, HKDF and SHA-256 come from `ring`. The six packages above are already on the Mac, as two other apps of the suite use the same versions, so **the Mac downloads nothing**. 0.23.49 is the newest `rustls`; its changes since 0.23.46 have to be read before a release. The program: 1.5 to 2.5 MB (estimate).
+
+| Not taken | Why |
+|---|---|
+| `aws-lc-rs` 1.20.0 | larger, more build tools on Windows |
+| `rcgen` 0.14.12 | raw public keys need no certificate |
+| `mdns-sd` 0.23.1 (MIT or Apache-2.0, 205 KB) | a typed name or address does it; mDNS brings the Mac's question |
+| `qrcodegen` 1.8.0 (MIT, 15 KB) | no QR in the first version |
+| `tokio` | two connections need no async runtime |
+
+### J-PAKE, plainly
+
+There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0.1.0: weeks old, 30 downloads, no audit, its own big-number code. The suite's own J-PAKE is Kotlin over Bouncy Castle and cannot be used here; its design is (the roles, the confirmation, three tries).
+
+| | For | Against |
+|---|---|---|
+| **A. Our own, on `curve25519-dalek` (Ristretto)** | D71 as decided; no new package; small, about 200 lines; the hard mathematics is in an audited library | hand-written protocol code, not audited; the RFC has no test values for this group |
+| **B. `cpace` of 1Password** | Cure53, 2022, nothing significant | another protocol than D71; an early draft (06); not the `cpace` on crates.io, which is by someone else: it would come from GitHub; not looked into |
+| **C. `spake2` 0.4.0** | RustCrypto | never audited; no confirmation; another protocol |
+| **D. No PIN protocol: a random code of 26 signs** | only HMAC, no new cryptography | long to type, or to carry over by hand |
+
+**A is acceptable to build and try, not to release unseen.** Before a release: a review by somebody who did not write it, every check of the RFC with a test that fails without it (proofs, identities, own proof sent back, the zero point), and agreement with a second small implementation written from the RFC. D is the way out if that review does not come.
+
+## Parts
+
+| | Files, all its own | Needs |
+|---|---|---|
+| 0 | `crates/ks-code-connected/src/wire.rs`, `Cargo.toml`s, empty modules | first, alone |
+| 1 | `…/jpake.rs`, `pairing.rs` | 0 |
+| 2 | `…/tls.rs`, `frame.rs`, `link.rs`, `main.rs` | 0 |
+| 3 | `crates/ks-code-core/src/connected/{share,replica}.rs`, `ledger/*` (nobody else touches it) | 0 |
+| 4 | `…/connected/lease.rs`, tested on a made-up ledger; joins with 3 at the end | 0 |
+| 5 | `…/connected/commands.rs`, `provider/web_work.rs` | 0, last |
+| 6 | `src/connected.rs`, `src/connected_view.rs`, `lang/*`; small hooks in `shell.rs` | 0; hooks after 3 and 4 |
+
+## Tests
+
+- **Without a person:** both programs on 127.0.0.1 with two data folders and a key store in memory. Loopback asks nothing on either system. A made-up peer sends nonsense, wrong keys, old numbers, floods.
+- **The lease:** a crash after each step on either side, lost and doubled messages, random order with fixed seeds. Never two writers, never a lost event.
+- **Real network:** the Mac listens, the Windows test laptop connects, both started over SSH or a terminal, which macOS exempts from the question. DEV builds, `aiDevTest` folders, made-up threads.
+- **Only with the person:** the first start of the finished app on both, since a run from a terminal does not show what the system asks an app.
+- **Off:** start time and memory as before, no port open (`lsof`, `netstat`).
+
+## For the owner to decide
+
+| | Question | Recommendation |
+|---|---|---|
+| 1 | `rustls` 0.23.46, `ring` 0.17.14 and the three that come with them? | yes |
+| 2 | `curve25519-dalek` 4.1.3 as a direct dependency, and J-PAKE of our own on it? | yes to build; release only after a separate review |
+| 3 | If cargo has to load these same packages on the Windows laptop or in CI? | yes, these versions only |
+| 4 | PIN only, no QR, in the first version? | yes |
+| 5 | Address or name typed, no finding by itself? | yes |
+| 6 | The Mac listens, Windows connects? | yes |
+| 7 | Sharing by project, none at first, never private threads? | yes |
+| 8 | The lease without expiry; with the other computer gone, a copy? | yes |
+| 9 | A program of its own to install, not in the installers? | yes, as D71 |
+| 10 | Commands on the other computer: ask only where the person sits, off again when the app closes? | yes, but in a later release |
+| 11 | May DEV builds be tried between the Mac and the Windows laptop in `aiDevTest`, the Mac with an open port while the test runs? | yes |
