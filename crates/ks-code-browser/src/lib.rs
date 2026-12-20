@@ -27,8 +27,9 @@ pub const HOST_NAME: &str = if cfg!(feature = "dev") { "com.ks.code.dev.browser"
 
 /// Whether Chrome started this program for our own extension. `args` is the whole command line. To be asked before
 /// anything is read: Chrome gives the caller's origin as the first argument, and on Windows a window after it.
+/// `black_box`: the ID stays in the program as text, by which `scripts/pack-archives.mjs` tells the variants apart.
 pub fn called_by_ours(args: &[String]) -> bool {
-    args.get(1).and_then(|a| a.strip_prefix("chrome-extension://")).and_then(|a| a.strip_suffix('/')) == Some(EXTENSION_ID)
+    args.get(1).and_then(|a| a.strip_prefix("chrome-extension://")).and_then(|a| a.strip_suffix('/')) == Some(std::hint::black_box(EXTENSION_ID))
 }
 
 /// The file that tells Chrome where the program is and that only our extension may start it.

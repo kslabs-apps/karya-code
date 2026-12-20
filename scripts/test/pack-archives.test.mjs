@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { IN_A_RELEASE, archiveName, tar } from "../pack-archives.mjs";
+import { IN_A_RELEASE, archiveName, isVariant, tar } from "../pack-archives.mjs";
 
 const read = (file) => readFileSync(fileURLToPath(new URL(`../../${file}`, import.meta.url)), "utf8");
 
@@ -30,4 +30,13 @@ test("the app asks for the names that are packed", () => {
   // What a release has, the app says too: the cards of the others have no Install.
   assert.deepEqual(IN_A_RELEASE, { macos: ["browser"], windows: ["browser"] });
   assert.ok(app.includes("DEV || self == Kind::Browser"));
+});
+
+test("a browser program is packed only as the variant it is, and not at all when it names neither", () => {
+  const dev = JSON.parse(read("extensions/chrome/dev.json")).id;
+  const released = JSON.parse(read("extensions/chrome/test/cases.json")).extension_id;
+  for (const [held, asDev, asReleased] of [[dev, true, false], [released, false, true], ["", false, false], [dev + released, false, false]]) {
+    const built = Buffer.from(`\0${held}\0`);
+    assert.deepEqual([isVariant(built, true), isVariant(built, false)], [asDev, asReleased]);
+  }
 });

@@ -75,6 +75,9 @@ const plist = (name, id, program, version, more = "") => `<?xml version="1.0" en
 
 /** Which names the DEV variant of the browser helper has (specs/karya-browser.md). */
 const DEV = JSON.parse(readFileSync(join(root, "extensions/chrome/dev.json"), "utf8"));
+const RELEASED = JSON.parse(readFileSync(join(root, "extensions/chrome/test/cases.json"), "utf8")).extension_id;
+/** It has to hold the ID of its own variant and not the other: a program in which neither is found is refused too. */
+export const isVariant = (built, dev) => built.includes(dev ? DEV.id : RELEASED) && !built.includes(dev ? RELEASED : DEV.id);
 
 const run = (...command) => execFileSync(command[0], command.slice(1), { cwd: root, stdio: ["ignore", "ignore", "inherit"] });
 
@@ -82,7 +85,7 @@ const run = (...command) => execFileSync(command[0], command.slice(1), { cwd: ro
 function layOut(name, { dev, system, version, sign, programs, folder }) {
   const program = `karya-${name}`;
   const built = readFileSync(join(programs, program + (system === "windows" ? ".exe" : "")));
-  if (name === "browser" && built.includes(DEV.id) !== dev) throw new Error(`${program} is not the ${dev ? "DEV" : "production"} variant`);
+  if (name === "browser" && !isVariant(built, dev)) throw new Error(`${program} is not the ${dev ? "DEV" : "production"} variant`);
   if (name === "voice" && !dev && !built.includes("ggml")) throw new Error(`${program} has no engine (feature ks-code-voice/engine)`);
   if (/vcruntime\d+\.dll/i.test(built.toString("latin1"))) throw new Error(`${program} needs the Visual C++ runtime`);
   const put = (path, bytes, runs = false) => {
