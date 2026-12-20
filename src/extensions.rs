@@ -50,7 +50,12 @@ impl Kind {
 
     /// What is fetched for it, about, in MB. Without the speech model. Nothing is asked before the person presses.
     pub fn about_mb(self) -> u32 {
-        1
+        match self {
+            // With the speech engine.
+            Kind::Voice if cfg!(windows) => 3,
+            Kind::Voice => 8,
+            _ => 1,
+        }
     }
 
     /// Whether this app's release has it: the same as IN_A_RELEASE in `scripts/pack-archives.mjs`.

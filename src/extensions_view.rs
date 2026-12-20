@@ -116,10 +116,23 @@ impl Shell {
         used
     }
 
+    /// Dictation runs by itself and not for an answer. Its program ends before its files change.
+    fn let_go_of_voice(&mut self, kind: Kind) {
+        if kind == Kind::Voice && self.extensions.doing.is_none() {
+            self.end_dictation();
+        }
+    }
+
+    /// Its files are changing: it cannot be started now.
+    pub(super) fn voice_is_changing(&self) -> bool {
+        self.extensions.doing.is_some_and(|(kind, _)| kind == Kind::Voice)
+    }
+
     pub(super) fn install_extension(&mut self, kind: Kind, cx: &mut Context<Self>) {
         if self.extension_is_used(kind, cx) {
             return;
         }
+        self.let_go_of_voice(kind);
         let done = move |this: &mut Shell| {
             if kind == Kind::Voice && !this.settings.voice.installed {
                 this.settings.voice.installed = true;
@@ -134,6 +147,7 @@ impl Shell {
         if self.extension_is_used(kind, cx) {
             return;
         }
+        self.let_go_of_voice(kind);
         let done = move |this: &mut Shell| {
             if kind == Kind::Voice {
                 this.settings.voice = Default::default();
@@ -156,6 +170,7 @@ impl Shell {
                 self.extensions.said = Some((kind, self.language().t("extensions.voice.no_model")));
             } else {
                 self.settings.voice.off ^= true;
+                self.let_go_of_voice(kind);
                 self.save_settings();
             }
             return cx.notify();
@@ -214,8 +229,10 @@ impl Shell {
         .detach();
     }
 
-    fn fetch_voice_model(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn fetch_voice_model(&mut self, cx: &mut Context<Self>) {
         let model = self.settings.voice.model;
+        // Another model goes when the new one is there.
+        self.let_go_of_voice(Kind::Voice);
         self.with_extension(Kind::Voice, Doing::Fetching, move |place, origin, progress| place.fetch_model(&*origin.net, model, progress), |_| {}, cx);
     }
 
@@ -341,7 +358,7 @@ impl Shell {
             .child(line("extensions.voice.model", self.drop_down(Popup::VoiceModel, voice_model(l, voice.model), cx)))
             .child(small("voice-model-state", l.t(if ready { "extensions.voice.ready" } else { "extensions.voice.from" })))
             .when(free && !ready, |d| d.child(div().flex().child(button("voice-fetch", l.t("extensions.voice.fetch"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.fetch_voice_model(cx))))))
-            .child(small("voice-soon", l.t("extensions.voice.soon")))
+            .when(voice.is_on() && ready, |d| d.child(small("voice-how", l.t("extensions.voice.how"))))
     }
 }
 

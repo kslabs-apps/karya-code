@@ -30,7 +30,11 @@ One thing at a time, with progress and Stop. An error leaves everything as it wa
 
 ## The Mac's permission for karya-computer
 
-[The trial](karya-computer.md#the-trial) showed that what Karya Code has, every program has that it starts, and that an app of its own keeps its own permission. So `Karya Computer.app` is started by macOS, and its own small program passes the lines on and checks the other end; the app has no part in this relay. The card says where the person allows it (System & App Protection Override, only the chosen apps, each with Ask First), and never to choose Bypass System Protections or to add Karya Code. "Check the permission", and turning it on, ask the program (`--permission`), which only looks. karya-voice brings its own relay (`client.rs` in its crate) with its microphone.
+[The trial](karya-computer.md#the-trial) showed that what Karya Code has, every program has that it starts, and that an app of its own keeps its own permission. So `Karya Computer.app` is started by macOS, and its own small program passes the lines on and checks the other end; the app has no part in this relay. The card says where the person allows it (System & App Protection Override, only the chosen apps, each with Ask First), and never to choose Bypass System Protections or to add Karya Code. "Check the permission", and turning it on, ask the program (`--permission`), which only looks. karya-voice has its own relay (`client.rs` in its crate).
+
+## Dictation runs by itself
+
+Its program is started by the button, not by an answer. So it is ended before it is installed, updated, turned off or uninstalled, and before another model is fetched, and it cannot be started until that is done. On Windows a program that just ended may hold its files for a moment; the app waits up to 2 seconds.
 
 ## DEV builds
 
@@ -55,5 +59,5 @@ node scripts/pack-archives.mjs dev macos <folder>
 
 ## Not there yet
 
-- **Dictation:** the microphone button, its key, the dictionary's page and the connection to the program. The archives have it without its engine, which needs CMake to build (feature `engine`).
+- **Dictation:** the page of its dictionary. A DEV build by release.yml has the speech engine (feature `engine`, needs CMake); production does not build it as long as it does not offer it. An archive packed elsewhere may be without it, and dictation then says that it stopped.
 - **Never run:** a download from a real release, the signature check with the real certificate, the steps of the card in a real Chrome, `reg.exe`, and anything of this on Windows.

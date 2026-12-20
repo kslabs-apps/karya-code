@@ -259,7 +259,7 @@ fn the_level_comes_about_ten_times_a_second() {
     r.microphone.hear(1.0, 0.25);
     r.say(Command::Stop { id: 1 });
     let all: Vec<Report> = std::iter::from_fn(|| r.from.recv_timeout(Duration::from_secs(20)).ok().filter(|r| !matches!(r, Report::Done { .. }))).collect();
-    let levels = all.iter().filter(|r| matches!(r, Report::Level { id: 1, percent: 25 })).count();
+    let levels = all.iter().filter(|r| matches!(r, Report::Level { id: 1, percent: 79 })).count();
     assert!((6..=10).contains(&levels), "{all:?}");
     r.end();
 }
@@ -287,6 +287,34 @@ fn speech_is_cut_at_pauses_and_before_it_is_too_long() {
     let (parts, end) = Cutter::default().push(&seconds(301.0, 0.9), speech);
     assert_eq!(end, Some(Why::Limit));
     assert_eq!(parts.iter().map(|p| p.len()).sum::<usize>(), 300 * RATE / FRAME * FRAME, "all of it, up to the limit");
+}
+
+#[test]
+fn soft_speech_is_made_louder_for_the_detector_alone() {
+    let mut most = 0f32;
+    let mut c = Cutter::default();
+    let soft = vec![0.015; 2 * RATE];
+    c.push(&soft, |f| {
+        most = most.max(f[0]);
+        1.0
+    });
+    assert!((0.29..0.31).contains(&most), "{most}");
+    assert!(c.take().unwrap().iter().all(|s| *s == 0.015));
+    let mut seen = 0f32;
+    Cutter::default().push(&vec![0.0001; RATE], |f| {
+        seen = seen.max(f[0]);
+        0.0
+    });
+    assert!(seen < 0.004, "nearly nothing stays nearly nothing: {seen}");
+}
+
+#[test]
+fn a_microphone_that_falls_silent_for_good_is_gone() {
+    let r = Running::loaded(Fake::default());
+    r.start(1);
+    assert_eq!(r.next(), Report::Problem { id: Some(1), what: Problem::NoMicrophone });
+    assert_eq!(r.next(), Report::Done { id: 1, why: Why::Failed });
+    r.end();
 }
 
 #[test]

@@ -79,8 +79,10 @@ float karya_engine_speech(void * engine, const float * sound, int count) {
     }
 }
 
-// language: "en", "hi" or null for the more likely of both. 0: done, 1: stopped, 2: failed.
-int karya_engine_text(void * engine, const float * sound, int count, const char * language, const char * words, int threads, karya_stop stop, karya_text text, void * user) {
+// language: "en", "hi" or null for the more likely of both. steps: how much of the sound's 30 s the engine looks at,
+// in 20 ms, or 0 for all of it. once: no second try when it is not sure. 0: done, 1: stopped, 2: failed, 3: there is
+// more in it than the engine writes at once.
+int karya_engine_text(void * engine, const float * sound, int count, const char * language, const char * words, int threads, int steps, bool once, karya_stop stop, karya_text text, void * user) {
     struct Call {
         karya_stop stop;
         void * user;
@@ -100,6 +102,8 @@ int karya_engine_text(void * engine, const float * sound, int count, const char 
         how.suppress_nst = true;
         how.language = language;
         how.initial_prompt = words;
+        how.audio_ctx = steps;
+        if (once) how.temperature_inc = 0;
         how.abort_callback = [](void * c) { return static_cast<Call *>(c)->stop(static_cast<Call *>(c)->user); };
         how.abort_callback_user_data = &call;
         how.encoder_begin_callback = [](whisper_context *, whisper_state *, void * c) { return !static_cast<Call *>(c)->stop(static_cast<Call *>(c)->user); };
@@ -108,7 +112,13 @@ int karya_engine_text(void * engine, const float * sound, int count, const char 
         if (stop(user)) return 1;
         if (failed) return 2;
         std::string all;
-        for (int i = 0; i < whisper_full_n_segments(model); i++) all += whisper_full_get_segment_text(model, i);
+        int tokens = 0;
+        for (int i = 0; i < whisper_full_n_segments(model); i++) {
+            all += whisper_full_get_segment_text(model, i);
+            tokens += whisper_full_n_tokens(model, i);
+        }
+        // It ends at half of its text's length, less a few. Then words are missing, or it repeated itself.
+        if (once && tokens >= whisper_n_text_ctx(model) / 2 - 12) return 3;
         text(user, all.data(), all.size());
         return 0;
     } catch (...) {

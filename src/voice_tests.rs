@@ -1,0 +1,243 @@
+use std::sync::mpsc::{Receiver, channel};
+
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use ks_code_core::provider::Fake;
+use ks_code_voice::protocol::Language as Spoken;
+
+use super::*;
+use crate::updates::tests::Answers;
+
+/// A window in a folder of its own with dictation installed, and a program that only notes what it is told. Files
+/// that are empty but as long as a model stand in for the models.
+struct Trial {
+    folder: PathBuf,
+    told: Receiver<Command>,
+    said: Arc<Mutex<Option<Said>>>,
+}
+
+impl Trial {
+    fn new<'a>(cx: &'a mut TestAppContext, name: &str) -> (Trial, Entity<Shell>, &'a mut VisualTestContext) {
+        let folder = std::env::temp_dir().join(format!("ks-code-dictation-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let models = voice::folder(&folder).join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        for f in [DETECTOR, Model::default().file()] {
+            std::fs::File::create(models.join(f.name)).unwrap().set_len(f.bytes).unwrap();
+        }
+        let program = program(&folder);
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "").unwrap();
+        cx.update(crate::app::bind_keys);
+        let mut settings = Settings::default();
+        settings.voice.installed = true;
+        let updater = Updater {
+            net: Arc::<Answers>::default(),
+            version: "0.0.0",
+            platform: None,
+            trust: crate::updates::trust(),
+            folder: folder.join("updates"),
+            install: crate::updates::install,
+            quit: |cx| cx.quit(),
+        };
+        let (ledger, path) = (Ledger::in_memory().unwrap(), folder.join("settings.toml"));
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+        let (shell, cx) = cx.add_window_view(|window, cx| Shell::new(ledger, providers, updater, settings, Some(path), Language::English, window, cx));
+        let (to, told) = channel();
+        let said: Arc<Mutex<Option<Said>>> = Arc::default();
+        let keep = said.clone();
+        shell.update(cx, |s, _| {
+            s.dictation.start = Some(Arc::new(move |_, said| {
+                *keep.lock().unwrap() = Some(said);
+                let to = to.clone();
+                Ok(Box::new(move |command: &Command| {
+                    to.send(serde_json::from_value(serde_json::to_value(command).unwrap()).unwrap()).map_err(io::Error::other)
+                }))
+            }));
+        });
+        cx.simulate_keystrokes("secondary-o");
+        cx.simulate_path_prompt_response(|_| Some(vec!["/work/demo".into()]));
+        cx.run_until_parked();
+        (Trial { folder, told, said }, shell, cx)
+    }
+
+    fn say(&self, cx: &mut VisualTestContext, report: Option<Report>) {
+        self.said.lock().unwrap().as_mut().unwrap()(report);
+        cx.run_until_parked();
+    }
+
+    /// Begins with the key, up to where it listens.
+    fn listen(&self, cx: &mut VisualTestContext, id: u64) -> String {
+        cx.simulate_keystrokes("ctrl-shift-space");
+        cx.run_until_parked();
+        let mut next = self.told.try_recv().unwrap();
+        if matches!(next, Command::Load { .. }) {
+            assert!(self.told.try_recv().is_err(), "it waits for the model");
+            self.say(cx, Some(Report::Ready));
+            next = self.told.try_recv().unwrap();
+        }
+        let Command::Start { id: started, language: Spoken::Auto, words } = next else { panic!("{next:?}") };
+        assert_eq!(started, id);
+        self.say(cx, Some(Report::Listening { id }));
+        words
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn written(shell: &Entity<Shell>, cx: &VisualTestContext) -> String {
+    shell.read_with(cx, |s, cx| s.composer.read(cx).text().to_owned())
+}
+
+fn stage(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<Stage> {
+    shell.read_with(cx, |s, _| s.dictation.now.as_ref().map(|n| n.stage))
+}
+
+#[gpui::test]
+fn what_is_said_is_written_and_only_the_person_sends_it(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "written");
+    assert!(shell.read_with(cx, |s, _| s.dictation.tell.is_none()), "nothing is started before it is asked for");
+    cx.simulate_input("Please");
+    assert_eq!(trial.listen(cx, 1), "demo");
+    assert_eq!(stage(&shell, cx), Some(Stage::Listening));
+    trial.say(cx, Some(Report::Level { id: 1, percent: 61 }));
+    trial.say(cx, Some(Report::Text { id: 1, text: "open the file.".into() }));
+    trial.say(cx, Some(Report::Text { id: 7, text: "of another one".into() }));
+    cx.simulate_keystrokes("ctrl-shift-space");
+    assert_eq!(trial.told.try_recv().unwrap(), Command::Stop { id: 1 });
+    trial.say(cx, Some(Report::Text { id: 1, text: "Now.".into() }));
+    trial.say(cx, Some(Report::Done { id: 1, why: Why::Stopped }));
+    assert_eq!((written(&shell, cx).as_str(), stage(&shell, cx)), ("Please open the file. Now.", None));
+    assert!(shell.read_with(cx, |s, _| s.entries.is_empty()));
+    // The second time the model is there already, and Escape throws away what comes.
+    trial.listen(cx, 2);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(trial.told.try_recv().unwrap(), Command::Cancel { id: 2 });
+    trial.say(cx, Some(Report::Text { id: 2, text: "late".into() }));
+    trial.say(cx, Some(Report::Done { id: 2, why: Why::Cancelled }));
+    assert_eq!(written(&shell, cx), "Please open the file. Now.");
+    // After five minutes without use it ends, which frees its memory.
+    cx.executor().advance_clock(RESTS + Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.dictation.tell.is_none()));
+}
+
+#[gpui::test]
+fn text_goes_to_the_thread_where_the_person_began(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "thread");
+    cx.simulate_input("First");
+    cx.simulate_keystrokes("enter");
+    trial.listen(cx, 1);
+    trial.say(cx, Some(Report::Text { id: 1, text: "one".into() }));
+    cx.simulate_keystrokes("secondary-n");
+    cx.run_until_parked();
+    assert_eq!(written(&shell, cx), "");
+    trial.say(cx, Some(Report::Text { id: 1, text: "two".into() }));
+    assert_eq!(written(&shell, cx), "");
+    shell.read_with(cx, |s, _| assert_eq!(s.drafts.values().filter(|d| !d.is_empty()).collect::<Vec<_>>(), ["one two"]));
+}
+
+#[gpui::test]
+fn corrections_are_learnt_when_sent_but_not_from_a_private_thread(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "learnt");
+    let learnt = |shell: &Entity<Shell>, cx: &VisualTestContext| shell.read_with(cx, |s, _| voice::words(&s.ledger, &trial.folder).unwrap().entries().len());
+    let round = |id, cx: &mut VisualTestContext| {
+        trial.listen(cx, id);
+        trial.say(cx, Some(Report::Text { id, text: "ask kubernetis".into() }));
+        trial.say(cx, Some(Report::Done { id, why: Why::Silence }));
+        cx.simulate_keystrokes("backspace backspace");
+        cx.simulate_input("es");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        while trial.told.try_recv().is_ok() {}
+    };
+    shell.update_in(cx, |s, _, cx| s.switch_private(cx));
+    round(1, cx);
+    assert_eq!(learnt(&shell, cx), 0);
+    shell.update_in(cx, |s, _, cx| s.switch_private(cx));
+    round(2, cx);
+    assert_eq!(learnt(&shell, cx), 1);
+    round(3, cx);
+    // Heard wrong twice in the same way: now it is put right by itself, and the engine is told to expect it.
+    let words = trial.listen(cx, 4);
+    assert!(words.contains("kubernetes"), "{words}");
+    trial.say(cx, Some(Report::Text { id: 4, text: "Ask kubernetis.".into() }));
+    assert_eq!(written(&shell, cx), "Ask kubernetes.");
+}
+
+#[gpui::test]
+fn what_goes_wrong_is_said_and_the_next_time_begins_anew(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "wrong");
+    let notice = |shell: &Entity<Shell>, cx: &VisualTestContext| shell.read_with(cx, |s, _| s.dictation.said);
+    trial.listen(cx, 1);
+    trial.say(cx, Some(Report::Problem { id: Some(1), what: Problem::NotAllowed }));
+    trial.say(cx, Some(Report::Done { id: 1, why: Why::Failed }));
+    assert_eq!((notice(&shell, cx), stage(&shell, cx)), (Some(Notice::Wrong(Problem::NotAllowed)), None));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(notice(&shell, cx), None);
+    trial.listen(cx, 2);
+    trial.say(cx, None);
+    assert_eq!((notice(&shell, cx), stage(&shell, cx)), (Some(Notice::Gone), None));
+    trial.listen(cx, 3);
+    cx.simulate_keystrokes("escape");
+    shell.update(cx, |s, _| s.end_dictation());
+    std::fs::remove_file(program(&trial.folder)).unwrap();
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    assert_eq!((notice(&shell, cx), stage(&shell, cx)), (Some(Notice::NotThere), None));
+    std::fs::remove_dir_all(voice::folder(&trial.folder)).unwrap();
+    cx.simulate_keystrokes("ctrl-shift-space");
+    assert_eq!(notice(&shell, cx), Some(Notice::NoModel));
+}
+
+#[gpui::test]
+fn without_it_there_is_no_button_and_the_key_does_nothing(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "off");
+    let shown = |shell: &Entity<Shell>, cx: &mut VisualTestContext| shell.update(cx, |s, cx| s.dictate_button(Language::English, Colors::new(false), cx).is_some());
+    assert!(shown(&shell, cx));
+    shell.update(cx, |s, _| s.settings.voice.off = true);
+    assert!(!shown(&shell, cx));
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    assert!(trial.said.lock().unwrap().is_none() && stage(&shell, cx).is_none());
+}
+
+/// Its files cannot go while its program runs, and it is not started again while they change.
+#[gpui::test]
+fn it_ends_before_it_is_turned_off_or_its_files_change(cx: &mut TestAppContext) {
+    use crate::extensions::{Chrome, Kind, Place};
+    let (trial, shell, cx) = Trial::new(cx, "ends");
+    cx.executor().allow_parking();
+    shell.update(cx, |s, _| s.extensions.place = Some(Place { data: trial.folder.clone(), chrome: Chrome::Folder(trial.folder.join("chrome")), look: |_, _| Ok(()), free: |_| None }));
+    let steps: [fn(&mut Shell, &mut Context<Shell>); 4] =
+        [|s, cx| s.switch_extension(Kind::Voice, cx), |s, cx| s.fetch_voice_model(cx), |s, cx| s.install_extension(Kind::Voice, cx), |s, cx| s.uninstall_extension(Kind::Voice, cx)];
+    for (n, step) in steps.into_iter().enumerate() {
+        trial.listen(cx, n as u64 + 1);
+        shell.update(cx, |s, cx| {
+            step(s, cx);
+            assert!(s.dictation.tell.is_none() && s.dictation.now.is_none(), "step {n}");
+        });
+        if n > 0 {
+            cx.simulate_keystrokes("ctrl-shift-space");
+            assert_eq!(stage(&shell, cx), None, "step {n}");
+        }
+        let began = std::time::Instant::now();
+        while shell.read_with(cx, |s, _| s.extensions.doing.is_some()) {
+            assert!(began.elapsed() < Duration::from_secs(10), "step {n}");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.update(cx, |s, _| s.settings.voice.off = false);
+    }
+    assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed) && !voice::folder(&trial.folder).exists());
+}
+
+#[test]
+fn words_do_not_stick_together() {
+    for (before, after, all) in [("", "", "a b"), ("x", "", " a b"), ("x ", "y", "a b "), ("x\n", ".", "a b"), ("है", "है", " a b ")] {
+        assert_eq!(between(before, "a b", after), all);
+    }
+}

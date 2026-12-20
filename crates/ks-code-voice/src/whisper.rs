@@ -1,6 +1,6 @@
 //! The engine: whisper.cpp behind the few functions of `engine/shim.cpp`.
 
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 
 use crate::program::{Engine, RATE};
@@ -14,11 +14,13 @@ unsafe extern "C" {
     fn karya_engine_free(engine: *mut c_void);
     fn karya_engine_begin(engine: *mut c_void);
     fn karya_engine_speech(engine: *mut c_void, sound: *const f32, count: c_int) -> f32;
-    fn karya_engine_text(engine: *mut c_void, sound: *const f32, count: c_int, language: *const c_char, words: *const c_char, threads: c_int, stop: Stop, text: Text, user: *mut c_void) -> c_int;
+    fn karya_engine_text(engine: *mut c_void, sound: *const f32, count: c_int, language: *const c_char, words: *const c_char, threads: c_int, steps: c_int, once: bool, stop: Stop, text: Text, user: *mut c_void) -> c_int;
 }
 
 /// Whisper takes nothing shorter.
 const SHORTEST: usize = RATE + RATE / 10;
+/// Nothing shorter is cut in two.
+const HALVED: usize = 4 * RATE;
 
 pub struct Whisper {
     /// Null until a model was loaded.
@@ -107,12 +109,32 @@ impl Engine for Whisper {
         if self.engine.is_null() {
             return Err(Problem::NoModel);
         }
+        let words = CString::new(words.replace('\0', "")).map_err(|_| Problem::Engine)?;
+        self.part(sound, language, &words, stopped)
+    }
+}
+
+impl Whisper {
+    /// The engine writes about 220 tokens at once and leaves out the rest without a word. Hindi gets there in some
+    /// 15 seconds. So what is too much is cut in two where it is most quiet.
+    fn part(&mut self, sound: &[f32], language: Language, words: &CStr, stopped: &dyn Fn() -> bool) -> Result<String, Problem> {
+        let can_halve = sound.len() >= HALVED;
+        if let Some(text) = self.once(sound, language, words, can_halve, stopped)? {
+            return Ok(text);
+        }
+        let (first, second) = sound.split_at(quietest(sound));
+        let first = self.part(first, language, words, stopped)?;
+        let second = self.part(second, language, words, stopped)?;
+        Ok(format!("{first} {second}").trim().to_owned())
+    }
+
+    /// None when there was too much in it.
+    fn once(&mut self, sound: &[f32], language: Language, words: &CStr, can_halve: bool, stopped: &dyn Fn() -> bool) -> Result<Option<String>, Problem> {
         let language = match language {
             Language::Auto => None,
             Language::English => Some(c"en"),
             Language::Hindi | Language::Hinglish => Some(c"hi"),
         };
-        let words = CString::new(words.replace('\0', "")).map_err(|_| Problem::Engine)?;
         let mut longer = zeroize::Zeroizing::new(Vec::new());
         let sound = if sound.len() < SHORTEST {
             longer.reserve_exact(SHORTEST);
@@ -123,16 +145,56 @@ impl Engine for Whisper {
             sound
         };
         let mut call = Call { stop: stopped, text: Vec::new() };
-        // SAFETY: a loaded engine; as many samples as it is told; texts with an end; `call` lives over the call, and
-        // both functions take exactly it.
+        // SAFETY: a loaded engine (`text` looked); as many samples as it is told; texts with an end; `call` lives over
+        // the call, and both functions take exactly it.
         let done = unsafe {
-            karya_engine_text(self.engine, sound.as_ptr(), sound.len() as c_int, language.map_or(std::ptr::null(), |l| l.as_ptr()), words.as_ptr(), self.threads, stop, take, (&raw mut call).cast())
+            let language = language.map_or(std::ptr::null(), |l| l.as_ptr());
+            karya_engine_text(self.engine, sound.as_ptr(), sound.len() as c_int, language, words.as_ptr(), self.threads, steps(sound.len()), can_halve, stop, take, (&raw mut call).cast())
         };
         match done {
             // A part of a letter at the end is left out.
-            0 => Ok(String::from_utf8_lossy(&call.text).replace('\u{fffd}', "").trim().to_owned()),
-            1 => Ok(String::new()),
+            0 => Ok(Some(String::from_utf8_lossy(&call.text).replace('\u{fffd}', "").trim().to_owned())),
+            1 => Ok(Some(String::new())),
+            3 => Ok(None),
             _ => Err(Problem::Engine),
         }
+    }
+}
+
+/// How much of its 30 s the engine looks at, in 50ths of a second; 0 is all of it. The model learnt from 30 s each time.
+/// With half of that it makes no more mistakes, in half the time. With less, it says short sentences several times over.
+fn steps(samples: usize) -> c_int {
+    const LEAST: usize = 768;
+    const MORE: usize = 128;
+    const ALL: usize = 1500;
+    let steps = (samples.div_ceil(RATE / 50) + MORE).max(LEAST);
+    if steps >= ALL { 0 } else { steps as c_int }
+}
+
+/// The middle of the softest fifth of a second in the middle third.
+fn quietest(sound: &[f32]) -> usize {
+    const WINDOW: usize = RATE / 5;
+    let third = sound.len() / 3;
+    let loud = |at: usize| sound[at..at + WINDOW].iter().map(|s| s * s).sum::<f32>();
+    let best = (third..2 * third - WINDOW).step_by(WINDOW / 4).min_by(|a, b| loud(*a).total_cmp(&loud(*b)));
+    best.unwrap_or(third) + WINDOW / 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_looks_at_half_or_as_much_as_there_is() {
+        assert_eq!([1, 4, 12, 20, 27, 28].map(|s| steps(s * RATE)), [768, 768, 768, 1128, 1478, 0]);
+    }
+
+    #[test]
+    fn it_is_cut_where_it_is_most_quiet() {
+        let mut sound = vec![0.5f32; 9 * RATE];
+        sound[4 * RATE..4 * RATE + RATE / 2].fill(0.01);
+        sound[RATE..2 * RATE].fill(0.0);
+        assert!((4 * RATE..4 * RATE + RATE / 2).contains(&quietest(&sound)));
+        assert!((HALVED / 3..HALVED * 2 / 3).contains(&quietest(&vec![0.0; HALVED])));
     }
 }

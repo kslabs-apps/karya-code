@@ -18,8 +18,8 @@ import { pack as packChrome } from "./pack-extension.mjs";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ALL = ["browser", "computer", "voice"];
 /**
- * What a release offers. The others are not ready for a person: karya-voice has no engine, karya-computer does nothing
- * on Windows yet, and on the Mac it waits for the trial of whose permission it uses (specs/karya-computer.md). The app
+ * What a release offers. The others are not ready for a person: nobody has used them, and the owner decides
+ * (specs/extensions.md). Who adds karya-voice also adds its feature `engine` in release.yml for production. The app
  * says of them that this version has none.
  */
 export const IN_A_RELEASE = { macos: ["browser"], windows: ["browser"] };
@@ -52,7 +52,11 @@ export function tar(entries) {
   return Buffer.concat([...blocks, Buffer.alloc(1024)]);
 }
 
-const plist = (name, id, program, version) => `<?xml version="1.0" encoding="UTF-8"?>
+/** What the system shows when karya-voice wants the microphone; the .lproj folders have it in each language. */
+const MICROPHONE = `
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>NSMicrophoneUsageDescription</key><string>Your speech is turned into text on this Mac, only while you dictate. It is not kept and not sent anywhere.</string>`;
+const plist = (name, id, program, version, more = "") => `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>${name}</string>
@@ -64,7 +68,7 @@ const plist = (name, id, program, version) => `<?xml version="1.0" encoding="UTF
   <key>CFBundleVersion</key><string>${version}</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>LSUIElement</key><true/>
+  <key>LSUIElement</key><true/>${more}
   <key>NSHumanReadableCopyright</key><string>Copyright (c) 2026 Kumar Sumit. MIT License.</string>
 </dict></plist>
 `;
@@ -79,6 +83,7 @@ function layOut(name, { dev, system, version, sign, programs, folder }) {
   const program = `karya-${name}`;
   const built = readFileSync(join(programs, program + (system === "windows" ? ".exe" : "")));
   if (name === "browser" && built.includes(DEV.id) !== dev) throw new Error(`${program} is not the ${dev ? "DEV" : "production"} variant`);
+  if (name === "voice" && !dev && !built.includes("ggml")) throw new Error(`${program} has no engine (feature ks-code-voice/engine)`);
   if (/vcruntime\d+\.dll/i.test(built.toString("latin1"))) throw new Error(`${program} needs the Visual C++ runtime`);
   const put = (path, bytes, runs = false) => {
     mkdirSync(dirname(join(folder, path)), { recursive: true });
@@ -91,9 +96,12 @@ function layOut(name, { dev, system, version, sign, programs, folder }) {
   else if (name === "computer") run("sh", "scripts/mac/make-computer-app.sh", folder, dev ? "dev" : "release", sign);
   else if (title) {
     put(`${title}.app/Contents/MacOS/${program}`, built, true);
-    put(`${title}.app/Contents/Info.plist`, plist(title, id, program, version));
+    const ours = "crates/ks-code-voice/mac";
+    const voice = name === "voice";
+    put(`${title}.app/Contents/Info.plist`, plist(title, id, program, version, voice ? MICROPHONE : ""));
+    if (voice) for (const l of ["en", "hi"]) put(`${title}.app/Contents/Resources/${l}.lproj/InfoPlist.strings`, readFileSync(join(root, ours, `${l}.lproj/InfoPlist.strings`)));
     run("plutil", "-lint", "-s", join(folder, `${title}.app/Contents/Info.plist`));
-    run("sh", "scripts/mac/sign-app.sh", join(folder, `${title}.app`), sign);
+    run("sh", "scripts/mac/sign-app.sh", join(folder, `${title}.app`), sign, ...(voice ? [`${ours}/entitlements.plist`] : []));
   } else {
     put(program, built, true);
     const own = sign === "-" ? [] : ["-r", `=designated => identifier "${id}" and certificate leaf = H"${sign.toLowerCase()}"`];

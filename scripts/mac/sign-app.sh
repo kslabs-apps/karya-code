@@ -3,14 +3,17 @@
 # app, whose designated requirement is the app's identifier and the certificate (never a cdhash),
 # so macOS keeps its privacy grants (Full Disk Access, folder access) across updates.
 #
-#   scripts/mac/sign-app.sh "<path>/Karya Code.app" [identity]
+#   scripts/mac/sign-app.sh "<path>/Karya Code.app" [identity] [entitlements.plist]
 #
 # identity: the certificate's SHA-1 (from scripts/mac/import-cert.sh) or "-" for an ad hoc
 # signature (the default; the grants then do not survive an update). Hardened runtime, no
-# entitlements, no timestamp server (a self-signed certificate has none).
+# timestamp server (a self-signed certificate has none), and no entitlements unless a file with them is
+# given: Karya Code has none, Karya Voice needs the one for the microphone.
+# Nested code never gets them.
 set -eu
 APP=${1:?app bundle}
 ID=${2:--}
+ENT=${3:-}
 [ -d "$APP/Contents" ] || { echo "not an app bundle: $APP" >&2; exit 1; }
 plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Contents/Info.plist"; }
 BID=$(plist CFBundleIdentifier)
@@ -36,13 +39,13 @@ while IFS= read -r f; do
 done < "$LIST"
 
 if [ "$ID" = "-" ]; then
-  sign -i "$BID" "$APP"
+  sign -i "$BID" ${ENT:+--entitlements "$ENT"} "$APP"
   echo "signed AD HOC (no certificate): $APP ($N nested). Privacy grants will not survive an update."
 else
   REQ=$(mktemp)
   trap 'rm -f "$LIST" "$REQ"' EXIT
   printf 'designated => identifier "%s" and certificate leaf = H"%s"\n' "$BID" "$(printf '%s' "$ID" | tr 'A-F' 'a-f')" > "$REQ"
-  sign -i "$BID" -r "$REQ" "$APP"
+  sign -i "$BID" -r "$REQ" ${ENT:+--entitlements "$ENT"} "$APP"
   echo "signed with the suite certificate: $APP ($N nested)"
 fi
 codesign --verify --deep --strict "$APP"

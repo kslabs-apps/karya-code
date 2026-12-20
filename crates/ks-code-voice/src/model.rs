@@ -25,15 +25,21 @@ pub const DETECTOR: File = File {
     sha256: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
 };
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Model {
-    #[default]
     Turbo,
-    /// The same with finer numbers: larger, perhaps faster without a graphics chip.
+    /// The same with finer numbers: larger, and a quarter faster where the processor alone works.
     Turbo8,
-    /// For a slow computer.
+    /// For a slow computer, and English alone: in Hindi it gets every second word wrong.
     Small,
+}
+
+/// Measured on 2026-12-20 (`specs/karya-voice.md`).
+impl Default for Model {
+    fn default() -> Model {
+        if cfg!(windows) { Model::Turbo8 } else { Model::Turbo }
+    }
 }
 
 impl Model {

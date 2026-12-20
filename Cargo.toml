@@ -39,8 +39,9 @@ ks-code-core = { path = "crates/ks-code-core", features = ["gemini"] }
 ks-code-cli = { path = "crates/ks-code-cli" }
 # Only what is said between the app and the log helper, which is a program of its own.
 ks-code-logs = { path = "crates/ks-code-logs" }
-# Only what the browser helper and the dictation are called and where their parts belong. They are programs of their own.
+# Only what the browser helper is called and where its parts belong. It is a program of its own.
 ks-code-browser = { path = "crates/ks-code-browser" }
+# Only what the app and the dictation say to each other. The engine and the microphone are in a program of its own.
 ks-code-voice = { path = "crates/ks-code-voice" }
 # First-party shared helpers (KS-Suite), pinned to a tag: atomic file writing and the theme choice.
 ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.33.1", features = ["signed-update"] }
