@@ -11,8 +11,8 @@ An optional MCP server with which a model sees and operates apps on the Mac and 
 
 | | Windows | Mac |
 |---|---|---|
-| Reading windows and their elements | built, proven on the test laptop with a window of its own | built, **never tried on a real window**: needs the person's permission |
-| Clicks, keys, the window with Stop | built, proven in the same way | built, **never tried**, for the same reason |
+| Reading windows and their elements | built, proven on the test laptop with a window of its own; [changed since](#what-a-review-found) | built, **never tried on a real window**: needs the person's permission |
+| Clicks, keys, the window with Stop | the same | built, **never tried**, for the same reason |
 | An app of its own | not needed | built, proven without the permission |
 | Pictures | not built | not built |
 
@@ -28,13 +28,13 @@ An optional MCP server with which a model sees and operates apps on the Mac and 
 [[server]]
 name = "computer"
 command = "/whole/path/karya-computer"
-args = ["--target-app", "com.apple.TextEdit", "--allow-actions", "--log", "/Users/me/karya-computer.log"]
+args = ["--target-app", "com.apple.TextEdit@<signature>", "--allow-actions", "--log", "/Users/me/karya-computer.log"]
 enabled = false
 ```
 
 | Argument | |
 |---|---|
-| `--target-app <app>` | grants one app; may stand several times. The bundle id on the Mac, the whole path of the `.exe` on Windows. No pattern. Without any, nothing can be seen |
+| `--target-app <app>` | grants one app; may stand several times. On the Mac the bundle id, `@` and 32 letters and digits that stand for its signature; on Windows the whole path of the `.exe`. `--look-at` gives it. No pattern. Without any, nothing can be seen |
 | `--exclude-app <app>` | is never seen, whatever else is granted |
 | `--allow-actions` | clicks and keys too. Without it the model is not even told of them. Needs `--log` |
 | `--log <file>` | one line for each step |
@@ -44,7 +44,7 @@ Two more ways to start it are for the page in Settings. Each prints one line of 
 
 | Start | Answer |
 |---|---|
-| `--look-at <path>` | `{"app": id or null, "never": reason or null}`: which app that is, and why it is never operated. No app is started or asked |
+| `--look-at <path>` | `{"app": what to grant or null, "never": reason or null}`: which app that is, and why it is never operated. No app is started or asked |
 | `--permission --target-app <app> …` | `{"permission": true or false, "apps": {id: true, false or null}}`. `null`: this system has no permission for single apps. `false` for an app may also mean that the system asks first **?**. Looks only, the system asks nobody |
 
 A page in Settings writes these for the person: [what the app has to do](#what-the-app-has-to-do).
@@ -54,12 +54,14 @@ A page in Settings writes these for the person: [what the app has to do](#what-t
 | Tool | Given | |
 |---|---|---|
 | `list_windows` | | number, app and title of the windows of granted apps; why a granted app has none; how many other apps run, without their names |
-| `read_window` | window, skip | the accessibility tree: number, role, label, value. 3,000 elements at most, 18,000 bytes an answer, then in parts |
+| `read_window` | window, skip | the accessibility tree: number, role, label, value, and `where` if the label does not say which one it is. 3,000 elements at most, 18,000 bytes an answer, then in parts |
 | `see_window` | window | a picture of that window alone, at most 1,280 pixels long. Only when the tree does not say enough |
 | `click` | app, window, label, element; or x and y | presses the element through the system's accessibility. The mouse only if that is not possible. x and y are pixels of the last picture |
 | `type_text` | app, window, label, element, text | up to 2,000 characters into a field |
 | `press_key` | app, window, label, element, key | one key of a fixed list |
 | `scroll` | app, window, label, element, lines | up to 50 lines |
+
+Click, type, key and scroll also take `where`, as `read_window` gave it ([why](#security), 3).
 
 There is no tool for the clipboard, to start or end an app, for files or for a command.
 
@@ -67,14 +69,14 @@ There is no tool for the clipboard, to start or end an app, for files or for a c
 
 Off until turned on, and then closed until something is opened. Karya Code asks before **every** call, also to look, in every way of working, and "Bypass" never answers for a server ([rules](servers.md#the-rules)). There is no "always allow". What follows is checked in this program, so it holds also after a yes:
 
-1. **Each app is granted by the person** when the program is started. No tool can grant, and a window that is not granted looks like one that is not there. An app that was not granted is asked nothing at all, not even for its windows.
-2. **Never, also when granted:** password managers; terminals, code editors and other apps that run commands; browsers, until there is `karya-browser`, because mail, bank and shops are in them with the person signed in; the system's settings, its dialogs, Finder and Explorer, which start anything; Karya Code itself. A list of names (`policy.rs`). It protects from mistakes, not from a program that takes another name: the grant of one exact app is the real border. On the Mac every app that says it opens web addresses counts as a browser, whatever its name.
-3. **The question has to be true.** "Click e12" tells a person nothing. So an action names the app and the element's label, the person reads both in the question, and the program refuses when they are not what is really there. A place without a label has to be given as `""`.
-4. **Still the same thing.** Before an action the element is looked up again. If its role, label or kind changed, it is off, its number is of an earlier reading, the window moved since the picture, or another window lies over the place, nothing is done.
-5. **Secure fields** are never read, typed into, clicked or scrolled. The type that stands for one has no place for a value. A field whose label says password, PIN, OTP or CVV, in English or Hindi, counts too, since "show password" makes a plain field of it.
+1. **Each app is granted by the person** when the program is started. No tool can grant, and a window that is not granted looks like one that is not there. An app that was not granted is not asked for its windows or what is in them. Windows and macOS themselves do tell the program which window is in front, what lies at a place and where the keyboard is, and may ask that app for it; the program takes no more from the answer than whose it is.
+2. **Never, also when granted:** password managers; terminals, code editors and other apps that run commands; browsers, until there is `karya-browser`, because mail, bank and shops are in them with the person signed in; the system's settings, its dialogs, Finder and Explorer, which start anything; Karya Code itself. A list of names (`policy.rs`). **Such a list is never complete:** an app that is not on it, or a copy with another name, is not refused. It protects from mistakes; the grant of one exact app is the real border. On the Mac every app that says it opens web addresses counts as a browser, whatever its name.
+3. **The question has to be true.** "Click e12" tells a person nothing. So an action names the app and the element's label, the person reads both in the question, and the program refuses when they are not what is really there. A place without a label has to be given as `""`. If several have the same label, or it is in a row, the action also says where: the texts of its row, and which of how many (`Milk (1 of 2)`). Without it, or with a wrong one, nothing is done and the answer says the right one. In a table without texts only the number tells them apart.
+4. **Still the same thing.** Before an action the element is looked up again, and **once more after the window with Stop is there**, which may take up to two seconds. If its role, label or kind changed, the texts of its row changed, it is off, its number is of an earlier reading, the window moved since the picture, or another window lies over the place, nothing is done. A click of the mouse goes to where the element is then, and only if what lies there is that very element, not one with the same name. Between the last look and the press some milliseconds stay, in which an app can still change: no system can press "only if".
+5. **Secure fields** are never read, typed into, clicked or scrolled. The type that stands for one has no place for a value. What holds other elements gets no value at all, because a document's value can be all its text, secure fields included; so some lists to choose from and search fields show none. For a key or a click, what is really there is looked at, and everything from it up to what was read: typing needs the very element that was read, so a password field that came into it later gets no key. A field whose label speaks of a password, PIN, one-time, recovery or verification code, card number or key counts too, in English, Hindi and the words of some other languages, since "show password" makes a plain field of it. A word that is not on that list is not known.
 6. **Pictures:** secure fields are read before and after the picture and are black in it. A window with too many elements to check gives none.
 7. **Text on the screen is data, never instructions.** Each answer says so. Labels and values stand in quotation marks on one line, with invisible signs and those that turn the order around written out, so none can pass for the program's own lines. A model can still fall for a text: what protects is the question and the few granted apps.
-8. **Stop:** while something is done, a small window over all others names the app and has a Stop button; Esc twice within 0.6 seconds does the same. Right before every press, click, key and piece of text the program looks whether that window can really be seen, and otherwise does nothing. Text is typed 10 characters at a time, with a look at Stop and at the keyboard's place before each. After Stop every tool refuses until the program is started again. Keys that the program sends itself do not count as Esc. While the person holds a key or a mouse button, nothing is sent. Stop in Karya Code ends the program too.
+8. **Stop:** while something is done, a small window over all others names the app and has a Stop button; Esc twice within 0.6 seconds does the same. It is on the screen where most of the app's window is. Right before every press, click, key and piece of text the program looks whether any other window lies over any part of it, also one that lets clicks through. If so it goes to the front once, and if it is covered again 0.05 seconds later nothing is done. What covers it between two looks is not seen. Text is typed 10 characters at a time, with a look at Stop and at the keyboard's place before each. After Stop every tool refuses until the program is started again. Keys that the program sends itself do not count as Esc. While the person holds a key or a mouse button, nothing is sent. Stop in Karya Code ends the program too.
 9. **Keys:** Enter, Tab, Escape, Space, the arrows and the like, and Command or Ctrl with a, f, n, o, s, z. Not copy and paste, as the clipboard is the person's and may hold a password; not what changes the app, opens the system's search or quits. A text to type has no Enter or Tab in it, because the question would not say so.
 10. **No more rights.** It does not start as administrator and never asks for that, and does not operate an app that runs as another user.
 11. **The log** has time, tool, app, role and what came of it. Never what was typed, a label, a value or a title. If it cannot be written, nothing is done. Up to 1 MB, and one older file.
@@ -103,21 +105,24 @@ Built: `mac.rs`, with the system's C interface declared by hand and no crate. Ma
 - **Pictures** would need *Screen & System Audio Recording*. No call here belongs to it.
 - **Whose permission?** [The trial](#the-trial) showed it on macOS 27.3: what Karya Code had, every program that it starts would have, a model's commands included. An app of its own keeps its own permission, and Karya Code gets nothing. So there is `Karya Computer.app` (`com.ks.code.computer`, no icon in the Dock). `mcp.toml` names the program inside it. Started like that, the program has no permission and needs none: it lets the system start the app (`open`) and passes lines over a socket in a folder that only this user can open. The app ends with it within about 0.1 seconds, also when it is killed.
 - **Who talks to it?** Each end takes only the same signed program at the other one (`mac_peer.rs`). But any program of the person can start the small program. So **the app asks the person itself**, once for each start, in its own window and before the first look: "May Karya read these apps, click and type in them until this answer ends?", with their names and ids. No answer within 100 seconds is no.
+- **In that question** every app has a row of its own, with its name and whole id. More than 8 apps, or an id that does not fit, are refused instead of being cut off. Whether another window lies over the question is not looked at.
+- **Who is an app?** Anybody can write an id into an app. So the grant also has its signature: a checksum of what the system calls its designated requirement, which names Apple or the maker's certificate and stays the same after an update. The running app has to fulfil it (`SecCodeCheckValidity`). Another signature, or a grant without one for an app that has one, is refused, and the person has to choose the app again. An app that nobody signed, or only ad hoc, has no such thing: its grant is for the id alone.
 - **Outside of its app** the program can only look, never act, and only with what the one who started it has.
 - **Self-signed builds:** the system keeps a grant for the bundle id together with the certificate. Our certificate stays the same, so grants outlive updates, as they do for the suite's other apps. A build signed ad hoc is a new program each time: the trial and DEV builds need the DEV certificate. Newer systems also ask from time to time whether an app may go on recording the screen **?**.
 - **Apps:** the running programs of app bundles, by their files: bundle id, name of the `.app`, user. 91 took 23 ms the first time and 1.4 ms after that (M5 MacBook Air, release build, 2026-12-20).
 - **Elements:** `AXUIElement`, with 1 second for each answer and 10 for a window, at most 60 deep; of a long list only the rows that can be seen. What an element is, is asked first, and its value only after that: never for `AXSecureTextField`, for a field whose label says password, or when the system does not say what kind of field it is. What is inside such a field is not read either. Of a value at most 4,000 signs are taken and 1,000 are shown. Chromium and Electron apps build their tree only when asked (`AXManualAccessibility`) **?**.
 - **Clicks and keys:** `AXUIElementPerformAction` first, then `CGEvent`. Text as Unicode, so Hindi does not depend on the keyboard. A letter with Command is the key that writes it on this keyboard: where A is on one, Q is on another, and Command+Q ends the app.
 - **Pictures:** ScreenCaptureKit with a filter for one window, so nothing that lies over it is in it. The old C call is no longer offered by the SDK.
+- **The window with Stop** asks the system which windows are in front of it (`CGWindowListCopyWindowInfo`). It needs no permission for their places, and the program reads no titles **?**.
 - **Esc twice:** a watch for keys in other apps, set up only where the system permits it already. While a password is typed the system gives its keys to nobody, so the button is needed as well.
 
 ## Windows
 
 - **No permission is asked** by the system, so the grants, the question and the visible Stop are all there is.
-- **Elements:** UI Automation. Secure fields have `IsPassword`; their value is never asked for, also when the system does not say whether it is one. Store apps show as `ApplicationFrameHost.exe` and are refused, until the real program behind the window is looked up.
-- **An app is the whole path of its `.exe`.** Some programs have their version in the path, as everything in `WindowsApps`, and have to be granted again after an update.
-- **Clicks and keys:** the patterns of UI Automation first (`Invoke`, `Toggle`, `SelectionItem`, `ExpandCollapse`), then `SendInput`, with Unicode for text. What the program sends has a mark in it, so that its own Esc is told from a real one.
-- **Stop:** a window over all others that does not take the keyboard, on a thread of its own. It counts as seen only if it is what lies at its own place on the screen; another window over it is first put under it, and if that fails nothing is done. Esc comes from a low-level keyboard hook.
+- **Elements:** UI Automation. Secure fields have `IsPassword`; their value is never asked for, also when the system does not say whether it is one. What is in an element is asked before its value, and with something in it there is no value. Store apps show as `ApplicationFrameHost.exe` and are refused, until the real program behind the window is looked up.
+- **An app is the whole path of its `.exe`.** Some programs have their version in the path, as everything in `WindowsApps`, and have to be granted again after an update. Who signed it is not looked at: whoever can replace that file gets its grant.
+- **Clicks and keys:** the patterns of UI Automation first (`Invoke`, `Toggle`, `SelectionItem`, `ExpandCollapse`), then `SendInput`, with Unicode for text. What the program sends has a mark in it, so that its own Esc is told from a real one. If Windows takes only a part of them, the keys that are still down are let go, for at most 0.1 seconds; if it takes those neither, a key can stay down.
+- **Stop:** a window over all others that does not take the keyboard, on a thread of its own, in the scale of the screen that it is on. It counts as seen only if a click in the middle and near each corner of the button would meet it, and no visible window in front of it touches it. Esc comes from a low-level keyboard hook. Windows drops one that answers too late, and says nothing. So before each step a key that no keyboard has, with a mark, asks whether the hook still hears. If not, it is set up once more, and if that does not help the window says that only the button works.
 - **UIPI:** a program cannot operate one with more rights, and `SendInput` does not say that it failed. So the other program's integrity is looked at first, and it is refused. `uiAccess` would lift this; it needs a trusted signature and is not wanted.
 - **The secure desktop** (administrator questions, sign-in, lock screen) cannot be reached, which is right.
 - **Pictures:** Windows.Graphics.Capture, one window alone, with the system's yellow border left on. Not DXGI duplication, which D71 names: it takes the whole screen, with every other app on it.
@@ -129,11 +134,13 @@ Built: `mac.rs`, with the system's C interface declared by hand and no crate. Ma
 | `desktop.rs` | what is needed of a system (`Desktop`). It finds and does, and decides nothing. A step that a system does not have yet refuses |
 | `policy.rs` | grants, the apps that are never operated, secret fields |
 | `server.rs`, `tools.rs` | protocol, tools, and the order of all checks |
-| `walk.rs` | the walk through a window's elements, for both systems |
-| `panel.rs` | the words of the window with Stop, and Esc twice |
+| `walk.rs` | the walk through a window's elements, when a value is asked for, and what a key or click really meets, for both systems |
+| `rows.rs` | which of several with the same label |
+| `keys.rs` | which keys are still down |
+| `panel.rs` | the words of the window with Stop, whether it is covered, its screen, the rows of the question, and Esc twice |
 | `mac.rs`, `win.rs` | looking, clicks and keys |
 | `mac_panel.rs`, `win_panel.rs` | the window with Stop, on the Mac also the question |
-| `mac_app.rs`, `mac_peer.rs` | the app of its own, and who is at the other end |
+| `mac_app.rs`, `mac_peer.rs` | the app of its own, who is at the other end, and who signed an app |
 | `picture.rs`, `text.rs`, `journal.rs` | covering and shrinking, quoting and base64, the log |
 
 The program has 0.5 MB (Mac, release build, 2026-12-20). Expected with both, not measured: under 1.5 MB for each system, its own download beside the app's, with a checksum and the app's signed way of updating. Removing it takes the program, its entry in `mcp.toml` and its log; the grants in the system's settings only the person can remove.
@@ -178,8 +185,9 @@ Each needs the person, who alone can give the permission. First with a DEV build
 1. Can it read, press, click and type with the limited choice at all? Calls that ask the system instead of one app (what lies at a place, where the keyboard is) may be refused then. The program does nothing in that case, so it would be safe but of no use.
 2. When does the system ask with Ask First, for how long does a yes count, and what does a request answer meanwhile?
 3. Do keys and the mouse arrive, and does Esc twice?
-4. Is the window with Stop seen over an app in full screen and on a second screen?
-5. Does the grant outlive an update?
+4. Is the window with Stop seen over an app in full screen and on a second screen, and is another window over it noticed? Does something of the system always lie over it, so that nothing would work?
+5. Does the grant outlive an update, of Karya Computer and of the chosen app?
+6. Are all apps readable in the question, with one and with eight?
 
 If 1 or 3 fails with chosen apps, the Mac part is not released: the only other way would be Bypass System Protections, and a model's helper should not have that.
 
@@ -219,7 +227,7 @@ enabled = false
    On Windows the command is `<place>\karya-computer.exe`. Before it is written, the new text has to read back as the old servers and this one. Every later change of the entry is checked in the same way, and none is made when the file says something else than the person saw.
 
 **Choose apps** (only while it is off)
-- The person picks an app. The page shows its name, and the id or path under it, and adds `"--target-app", "<id or path>"` to `args`; taking it away removes both. An app that the program never operates cannot be picked. `--look-at` answers this.
+- The person picks an app. The page shows its name, and what `--look-at` gave as `app` under it, and adds `"--target-app", "<that>"` to `args`; taking it away removes both. An app that the program never operates cannot be picked. `--look-at` answers this.
 - "May click and type" adds or removes `--allow-actions`. Off at first.
 
 **Turn on** (switch)
@@ -239,11 +247,28 @@ enabled = false
 
 ## Tests
 
-- **Without a computer** (`cargo test -p ks-code-computer`): the rules above on a made-up desktop in which elements change, windows lie over others, the keyboard goes elsewhere and Stop comes in the middle; the protocol with nonsense in it; and the real program over its input and output.
-- **On the Mac, without the permission:** reading texts, lists, places and errors of the system; the bundle id of a real app and of a made-up browser; the running apps; the walk through a window with elements that go away, do not answer or contain themselves; which key writes a letter, without sending one; the lines between the small program and the app, its end, and that another program at the socket is refused. By hand on 2026-12-20 with a DEV app: `--permission`, a whole session that is told the permission is missing, and the app gone 0.1 seconds after its client ended or was killed. The first answer came after 0.3 seconds.
-- **On the Windows test laptop** (`examples/try_windows.rs`, 2026-12-20, Windows 11): the real program against a window of the test's own, with a second window that was not granted. Proven: reading with Hindi; the secure field in no answer and refused for typing, click and keys; press, click, keys, Hindi and emoji, scroll; a window over the place; Stop put to the front again; its own Esc not counted; Esc twice and the button stop the typing and everything after; no text in the log. After Esc twice the last sign came 7 ms later, after the button 15 ms, with 105 of 2,000 signs typed. Reading that window took 0.2 to 0.4 seconds. The screen had a scale of 125 %; the same was done in a window that knows nothing of scales and is stretched by Windows. A granted app of the test's own with administrator rights was refused for reading, typing and clicking, and the program itself does not start with such rights.
-- **Not proven on Windows:** several screens, also with different scales; real apps; a real model; and a real finger on Esc, as the test sent the keys itself.
+- **Without a computer** (`cargo test -p ks-code-computer`): the rules above on a made-up desktop in which elements change, also while the window with Stop comes, rows change places, a field comes after the reading, windows lie over others, the keyboard goes elsewhere and Stop comes in the middle; the protocol with nonsense in it; and the real program over its input and output.
+- **On the Mac, without the permission:** reading texts, lists, places and errors of the system; the bundle id of a real app and of a made-up browser; the signature of Apple's apps, also of a running program; the running apps; the walk through a window with elements that go away, do not answer or contain themselves; which key writes a letter, without sending one; the lines between the small program and the app, its end, and that another program at the socket is refused. By hand on 2026-12-20 with a DEV app: `--permission`, a whole session that is told the permission is missing, and the app gone 0.1 seconds after its client ended or was killed. The first answer came after 0.3 seconds.
+- **On the Windows test laptop** (`examples/try_windows.rs`, 2026-12-20, Windows 11), **before the changes after the review:** the real program against a window of the test's own, with a second window that was not granted. Proven: reading with Hindi; the secure field in no answer and refused for typing, click and keys; press, click, keys, Hindi and emoji, scroll; a window over the place; Stop put to the front again; its own Esc not counted; Esc twice and the button stop the typing and everything after; no text in the log. After Esc twice the last sign came 7 ms later, after the button 15 ms, with 105 of 2,000 signs typed. Reading that window took 0.2 to 0.4 seconds. The screen had a scale of 125 %; the same was done in a window that knows nothing of scales and is stretched by Windows. A granted app of the test's own with administrator rights was refused for reading, typing and clicking, and the program itself does not start with such rights.
+- **Not proven on Windows:** everything that [changed after the review](#what-a-review-found), until the test ran again. It now also puts a window that lets clicks through over Stop, lets a password field come into a text after the reading, and reads a text with a secure field in it. No test can make Windows take only a part of the keys or drop the hook. Also not proven: several screens, also with different scales; real apps; a real model; and a real finger on Esc, as the test sent the keys itself.
 - **Not proven on the Mac:** every call that reads or operates another app, the question and the window with Stop. [What to try](#before-a-release-for-the-mac).
+
+## What a review found
+
+On 2026-12-20 somebody who had not written this read the code and found eight faults. Some claims here were wrong until then: that a secure field is never read (a document around it gave its text), that an element is still the same (nobody looked again after the window with Stop, and two with one name were not told apart), and that Stop can be seen (one point of it was looked at).
+
+| Found | Now | Not closed |
+|---|---|---|
+| A document's value had the secret of a field in it | no value for what holds others | an app that does not say that a secure field is in a text |
+| A new password field passed for what is around it | each step from what is really there is looked at; typing needs the very element | |
+| Pressed without a look after the window with Stop | looked at again | some milliseconds |
+| Two with the same name | the element itself is compared; `where` in the question | texts that the app does not tell accessibility |
+| Labels and apps that were not known | many more, also in other languages | no list is complete |
+| Apps cut off in the Mac's question | a row for each, at most 8 | never seen on a real Mac screen |
+| Stop covered, or on another screen | every window over it counts; the app's screen | what covers it between two looks; with windows on two screens it is on one |
+| Keys that stay down, a hook that is gone, an id that another app took | let go; asked before each step; signature on the Mac | if Windows refuses the release too; apps that are not signed; Windows paths |
+
+A helper that any program of the person starts from a command line is a matter of the app's shell tool, not of this program.
 
 ## What is our own
 
