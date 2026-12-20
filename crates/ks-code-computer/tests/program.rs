@@ -19,6 +19,13 @@ fn it_answers_line_by_line_and_ends_with_its_input() {
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_windows","arguments":{}}}"#, "\n",
     );
     let out = ask(&["--target-app", "com.example.notes"], said);
+    // A CI computer runs everything as administrator, and there it has to refuse.
+    #[cfg(windows)]
+    if ks_code_computer::win::elevated() {
+        let why = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.code() == Some(2) && out.stdout.is_empty() && why.contains("it does not run as administrator"), "{why}");
+        return;
+    }
     let text = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert!(out.status.success() && out.stderr.is_empty() && lines.len() == 3, "{text}");
