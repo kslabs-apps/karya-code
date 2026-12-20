@@ -1,5 +1,7 @@
 //! A test on a real Windows desktop, never shipped (`specs/karya-computer.md`, "Tests"). It opens small windows of
 //! its own, and lets the real `karya-computer.exe` beside it read and operate them. It touches no other window.
+//! With `admin` it also waits for a window "KaryaAdmin" of an `admin.exe`, a copy of this program that somebody started
+//! with administrator rights (`admin.exe window KaryaAdmin`), which has to be refused.
 //! It needs the desktop of a signed-in person, and takes keyboard and mouse for about ten seconds.
 
 #[cfg(not(windows))]
@@ -9,8 +11,8 @@ fn main() {}
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("window") => there::window(&args[1]),
-        _ => there::drive(),
+        Some("window") => there::window(&args[1], args.get(2).is_some_and(|a| a == "stretched")),
+        first => there::drive(first == Some("admin")),
     }
 }
 
@@ -23,7 +25,7 @@ mod there {
 
     use serde_json::{Value, json};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE, GetDpiForSystem, SetProcessDpiAwarenessContext};
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::{HSTRING, PCWSTR, w};
@@ -50,9 +52,10 @@ mod there {
         LRESULT(0)
     }
 
-    pub fn window(title: &str) {
+    /// `stretched`: as an old program that knows nothing of scales, and that Windows stretches on its own.
+    pub fn window(title: &str, stretched: bool) {
         unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = SetProcessDpiAwarenessContext(if stretched { DPI_AWARENESS_CONTEXT_UNAWARE } else { DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 });
             let class = WNDCLASSW { lpfnWndProc: Some(act), lpszClassName: w!("KaryaTry"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap(), ..Default::default() };
             RegisterClassW(&class);
             let it = CreateWindowExW(WINDOW_EX_STYLE(0), w!("KaryaTry"), &HSTRING::from(title), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 250, 700, 600, None, None, None, None).unwrap();
@@ -100,6 +103,7 @@ mod there {
         _program: Ended,
         to: ChildStdin,
         from: BufReader<ChildStdout>,
+        app: String,
         window: u64,
     }
 
@@ -107,7 +111,7 @@ mod there {
         fn new(program: &Path, grant: &Path, log: &Path) -> Session {
             let mut child = Command::new(program).arg("--target-app").arg(grant).args(["--allow-actions", "--log"]).arg(log).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
             let (to, from) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
-            Session { _program: Ended(child), to, from, window: 0 }
+            Session { _program: Ended(child), to, from, app: grant.file_stem().unwrap().to_str().unwrap().to_owned(), window: 0 }
         }
 
         fn call(&mut self, tool: &str, input: Value) -> (bool, String) {
@@ -118,6 +122,13 @@ mod there {
             (answer["result"]["isError"] == false, answer["result"]["content"][0]["text"].as_str().unwrap_or(&line).to_owned())
         }
 
+        /// Takes the window with this title, as it stands in the list.
+        fn take(&mut self, title: &str) -> String {
+            let said = self.call("list_windows", json!({})).1;
+            self.window = said.lines().find(|l| l.contains(title)).and_then(|l| l.split(' ').next()?.parse().ok()).unwrap_or(0);
+            said
+        }
+
         fn read(&mut self) -> String {
             self.call("read_window", json!({ "window": self.window })).1
         }
@@ -126,7 +137,7 @@ mod there {
         fn on(&mut self, tool: &str, role: &str, label: &str, more: Value) -> (bool, String) {
             let text = self.read();
             let Some(element) = text.lines().map(str::trim).find(|l| l.contains(&format!(" {role} \"{label}\""))).and_then(|l| l.split(' ').next()) else { return (false, format!("no {role} {label} in: {text}")) };
-            let mut input = json!({ "app": "try_windows", "window": self.window, "element": element, "label": label });
+            let mut input = json!({ "app": self.app, "window": self.window, "element": element, "label": label });
             input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             self.call(tool, input)
         }
@@ -149,7 +160,14 @@ mod there {
         unsafe { SendInput(&[one(KEYBD_EVENT_FLAGS(0)), one(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32) };
     }
 
-    pub fn drive() {
+    /// The part of that window that has the keyboard.
+    fn keyboard_in(window: HWND) -> HWND {
+        let mut it = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(window, None), &mut it) }.unwrap();
+        it.hwndFocus
+    }
+
+    pub fn drive(admin: bool) {
         let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let me = std::env::current_exe().unwrap();
         let folder = me.parent().unwrap();
@@ -274,13 +292,56 @@ mod there {
             check("a new start works again", good, &said);
         }
         drop(s);
+        drop((first, second));
+
+        // A window that Windows stretches: where things are is not where that program thinks.
+        let scale = unsafe { GetDpiForSystem() } * 100 / 96;
+        println!("INFO the screen's scale is {scale} %");
+        let stretched = folder.join("stretched.exe");
+        std::fs::copy(&me, &stretched).unwrap();
+        let old = Ended(Command::new(&stretched).args(["window", "KaryaStretched", "stretched"]).spawn().unwrap());
+        let window = find(w!("KaryaTry"), w!("KaryaStretched"));
+        let part = |id| unsafe { GetDlgItem(Some(window), id) }.unwrap();
+        let mut place = RECT::default();
+        unsafe { GetWindowRect(window, &mut place) }.unwrap();
+        println!("INFO the stretched window is {} wide, 700 to itself", place.right - place.left);
+        check("the window is stretched, so that this shows something", scale > 100 && place.right - place.left > 710, "the screen has a scale of 100 %");
+        let mut s = Session::new(&program, &stretched, &log);
+        s.take("KaryaStretched");
+        // First what brings it to the front: nothing is clicked in a window that lies behind another.
+        let (good, said) = s.on("type_text", "text area", "Text", json!({ "text": "दूध" }));
+        std::thread::sleep(Duration::from_millis(200));
+        check("stretched: text is typed", good && text_of(part(TEXT)) == "दूध", &said);
+        for (role, label, id) in [("field", "Title", TITLE), ("text area", "Text", TEXT)] {
+            let (good, said) = s.on("click", role, label, json!({}));
+            std::thread::sleep(Duration::from_millis(200));
+            check(&format!("stretched: the mouse meets {label}"), good && keyboard_in(window) == part(id), &said);
+        }
+        let (good, said) = s.on("scroll", "row", "row 1", json!({ "lines": 9 }));
+        std::thread::sleep(Duration::from_millis(400));
+        check("stretched: a list is scrolled", good && unsafe { SendMessageW(part(LIST), LB_GETTOPINDEX, None, None).0 } > 0, &said);
+        let (good, said) = s.on("click", "field", "Lock", json!({}));
+        check("stretched: the secure field refuses click", !good && said.contains("password field"), &said);
+        drop((s, old));
+
+        if admin {
+            let window = find(w!("KaryaTry"), w!("KaryaAdmin"));
+            let mut s = Session::new(&program, &folder.join("admin.exe"), &log);
+            let said = s.take("KaryaAdmin");
+            check("a granted app with administrator rights is refused", said.contains("No windows of admin: it runs with more rights"), &said);
+            s.window = window.0 as usize as u64;
+            let (good, said) = s.call("read_window", json!({ "window": s.window }));
+            check("its window is not read by its number", !good && !said.contains("Milk"), &said);
+            let (good, said) = s.call("type_text", json!({ "app": "admin", "window": s.window, "element": "e1", "label": "Title", "text": "x" }));
+            check("nothing is typed into it", !good && said.contains("no such window"), &said);
+            let (good, said) = s.call("click", json!({ "app": "admin", "window": s.window, "element": "e1", "label": "Count" }));
+            check("nothing is clicked in it", !good && said.contains("no such window"), &said);
+        }
         let log = std::fs::read_to_string(&log).unwrap();
         check("the log has the steps and no text", log.contains("\"stopped\"") && !["bread", "Title", "Karya try", SECRET].iter().any(|w| log.contains(w)), &log);
         let look = |path: &str| String::from_utf8(Command::new(&program).args(["--look-at", path]).output().unwrap().stdout).unwrap();
         check("what is never operated is said", look(r"C:\Windows\explorer.exe").contains("part of the system"), &look(r"C:\Windows\explorer.exe"));
         println!("{}", if bad == 0 { "ALL PASS".to_owned() } else { format!("{bad} FAILED") });
-        // An exit drops nothing, and these would stay open.
-        drop((first, second));
         std::process::exit(i32::from(bad > 0));
     }
 
