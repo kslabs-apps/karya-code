@@ -14,7 +14,8 @@ const US_ENGLISH: u16 = 0x0409;
 pub fn main() {
     // The app, and the small command in `crates/ks-code-cli`, which includes this file.
     let here = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let (root, programs) = if env::var("CARGO_PKG_NAME").as_deref() == Ok("ks-code-cli") { (here.join("../.."), &["karya"][..]) } else { (here, &["ks-code", "karya"][..]) };
+    let of_command = env::var("CARGO_PKG_NAME").as_deref() == Ok("ks-code-cli");
+    let root = if of_command { here.join("../..") } else { here };
     println!("cargo::rerun-if-changed={}", root.join("build.rs").display());
     println!("cargo::rerun-if-changed={}", root.join("desktop/windows").display());
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -25,18 +26,17 @@ pub fn main() {
     let name = if dev { "Karya Code DEV" } else { "Karya Code" };
     let number = |part: &str| env::var(format!("CARGO_PKG_VERSION_{part}")).unwrap().parse::<u16>().expect("a version number");
     // Only the app has the product's name: the release check starts the program that carries it.
-    for (program, product) in [("ks-code", name.to_string()), ("karya", format!("{name} command"))].into_iter().filter(|(p, _)| programs.contains(p)) {
-        let mut res = Vec::new();
-        // An empty entry marks the file as 32-bit resources.
-        entry(&mut res, 0, 0, 0, &[]);
-        add_icon(&mut res, &icon);
-        entry(&mut res, VERSION, 1, US_ENGLISH, &version(program, &product, [number("MAJOR"), number("MINOR"), number("PATCH"), 0]));
-        let file = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{program}.res"));
-        fs::write(&file, res).expect("the resource file");
-        // The GNU linker (only used to check the code from a Mac) does not read this format.
-        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-            println!("cargo::rustc-link-arg-bin={program}={}", file.display());
-        }
+    let (program, product) = if of_command { ("karya", format!("{name} command")) } else { ("ks-code", name.to_string()) };
+    let mut res = Vec::new();
+    // An empty entry marks the file as 32-bit resources.
+    entry(&mut res, 0, 0, 0, &[]);
+    add_icon(&mut res, &icon);
+    entry(&mut res, VERSION, 1, US_ENGLISH, &version(program, &product, [number("MAJOR"), number("MINOR"), number("PATCH"), 0]));
+    let file = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{program}.res"));
+    fs::write(&file, res).expect("the resource file");
+    // The GNU linker (only used to check the code from a Mac) does not read this format.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo::rustc-link-arg-bin={program}={}", file.display());
     }
 }
 
