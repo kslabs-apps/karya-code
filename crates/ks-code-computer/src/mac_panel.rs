@@ -262,12 +262,11 @@ impl Panel {
         from.recv_timeout(SOON).ok()
     }
 
-    /// In the front, without taking the keyboard.
+    /// What it says, and on which screen. `shown` brings it to the front: only there it is seen whether it stays there.
     pub fn show(&self, app: String, over: Rect) {
         Panel::there(move |w| {
             w.say(&w.language.using(&app, w.watch.is_some()), false);
             w.place(HIGH, Some(over));
-            w.panel.orderFrontRegardless();
         });
     }
 
@@ -276,7 +275,7 @@ impl Panel {
     pub fn shown(&self) -> bool {
         let seen = || Panel::there(|w| w.shown().then(|| w.panel.windowNumber())).flatten().and_then(|n| u32::try_from(n).ok()).is_some_and(uncovered);
         seen() || {
-            Panel::there(|w| w.shown().then(|| w.panel.orderFrontRegardless()));
+            Panel::there(|w| (!w.stop.isHidden()).then(|| w.panel.orderFrontRegardless()));
             // One that goes over it again and again is back by then.
             std::thread::sleep(Duration::from_millis(50));
             seen()

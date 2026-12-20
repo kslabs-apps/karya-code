@@ -322,8 +322,11 @@ mod there {
         find(w!("KaryaOverlay"), PCWSTR::null());
         std::thread::sleep(Duration::from_millis(300));
         let count = text_of(part(STATUS));
-        let (good, said) = s.on("click", "button", "Count", json!({}));
-        check("nothing is done while something lies over Stop, also when clicks go through it", !good && said.contains("Stop control") && text_of(part(STATUS)) == count, &said);
+        // More than once, as it and the window with Stop take turns at the front.
+        for _ in 0..5 {
+            let (good, said) = s.on("click", "button", "Count", json!({}));
+            check("nothing is done while something lies over Stop, also when clicks go through it", !good && said.contains("Stop control") && text_of(part(STATUS)) == count, &said);
+        }
         drop(overlay);
         std::thread::sleep(Duration::from_millis(300));
         let (good, said) = s.on("click", "button", "Count", json!({}));

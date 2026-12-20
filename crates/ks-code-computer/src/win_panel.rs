@@ -155,7 +155,7 @@ impl Panel {
         Ok(Panel { window, label, button, thread: Some(thread), language })
     }
 
-    /// In the front, without taking the keyboard.
+    /// What it says, and on which screen. `shown` brings it to the front: only there it is seen whether it stays there.
     pub fn show(&self, app: &str, over: HWND) {
         // SAFETY: only looks.
         self.tell(PLACE, unsafe { MonitorFromWindow(over, MONITOR_DEFAULTTONEAREST) }.0 as usize);
@@ -163,7 +163,6 @@ impl Panel {
         // SAFETY: windows of this program, whose thread answers.
         unsafe {
             let _ = SetWindowTextW(HWND(self.label as *mut _), &HSTRING::from(self.language.using(app, hears)));
-            self.front();
             let _ = UpdateWindow(HWND(self.window as *mut _));
         }
     }
