@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/ks-code-cli", "crates/ks-code-core", "crates/ks-code-logs"]
+members = [".", "crates/ks-code-browser", "crates/ks-code-cli", "crates/ks-code-core", "crates/ks-code-logs"]
 # What a plain `cargo build` makes: the app, its command (the small one, for Windows), and the log helper beside them.
 default-members = [".", "crates/ks-code-cli", "crates/ks-code-logs"]
 resolver = "3"

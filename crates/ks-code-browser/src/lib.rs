@@ -1,0 +1,46 @@
+//! Karya Code's browser helper (`specs/karya-browser.md`): the messages between it and its Chrome extension, and
+//! the rules that both keep. Only the parts without a program so far: nothing here opens, starts or listens to
+//! anything, and the app does not use it.
+
+pub mod frame;
+pub mod message;
+pub mod policy;
+
+/// The extension's ID, which the public `key` in `extensions/chrome/manifest.json` fixes.
+pub const EXTENSION_ID: &str = "ehlgbakgofnhhpojcepfiaphbcfkocaj";
+/// The name under which Chrome knows the program.
+pub const HOST_NAME: &str = "com.ks.code.browser";
+
+/// Whether Chrome started this program for our own extension. `args` is the whole command line. To be asked before
+/// anything is read: Chrome gives the caller's origin as the first argument, and on Windows a window after it.
+pub fn called_by_ours(args: &[String]) -> bool {
+    args.get(1).and_then(|a| a.strip_prefix("chrome-extension://")).and_then(|a| a.strip_suffix('/')) == Some(EXTENSION_ID)
+}
+
+/// The file that tells Chrome where the program is and that only our extension may start it.
+pub fn host_manifest(program: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": HOST_NAME,
+        "description": "Karya Code: browser helper",
+        "path": program,
+        "type": "stdio",
+        "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_our_extension_may_start_it() {
+        let ours = format!("chrome-extension://{EXTENSION_ID}/");
+        let called = |args: &[&str]| called_by_ours(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        assert!(called(&["karya-browser", &ours]) && called(&["karya-browser", &ours, "--parent-window=0"]));
+        let other = format!("chrome-extension://{}/", "a".repeat(32));
+        for args in [&["karya-browser"][..], &["karya-browser", &other], &["karya-browser", "--parent-window=0", &ours], &["karya-browser", &format!("{ours}x")], &["karya-browser", ours.trim_end_matches('/')], &[]] {
+            assert!(!called(args), "{args:?}");
+        }
+        assert_eq!(host_manifest("/x/karya-browser")["allowed_origins"], serde_json::json!([ours]));
+    }
+}

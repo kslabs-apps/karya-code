@@ -1,0 +1,326 @@
+{
+  "extension_id": "ehlgbakgofnhhpojcepfiaphbcfkocaj",
+  "sites": [
+    [
+      "https://example.com",
+      "https://example.com"
+    ],
+    [
+      "HTTPS://Example.COM/a?b#c",
+      "https://example.com"
+    ],
+    [
+      "https://example.com:443/",
+      "https://example.com"
+    ],
+    [
+      "https://example.com:8443/",
+      "https://example.com:8443"
+    ],
+    [
+      "https://example.com?x",
+      "https://example.com"
+    ],
+    [
+      "https://xn--bcher-kva.example/",
+      "https://xn--bcher-kva.example"
+    ],
+    [
+      "http://localhost:3000/x",
+      "http://localhost:3000"
+    ],
+    [
+      "http://127.0.0.1/",
+      "http://127.0.0.1"
+    ],
+    [
+      "https://localhost/",
+      "https://localhost"
+    ],
+    [
+      "http://example.com/",
+      null
+    ],
+    [
+      "https://example.com./",
+      null
+    ],
+    [
+      "https://example",
+      null
+    ],
+    [
+      "https://user@example.com/",
+      null
+    ],
+    [
+      "https://example.com:x/",
+      null
+    ],
+    [
+      "https://example.com:0/",
+      null
+    ],
+    [
+      "https://example.com:70000/",
+      null
+    ],
+    [
+      "https://example.com:/",
+      null
+    ],
+    [
+      "https://example.com\\@evil.example/",
+      null
+    ],
+    [
+      "https://bücher.example/",
+      null
+    ],
+    [
+      "https://exa%6dple.com/",
+      null
+    ],
+    [
+      "https:example.com/",
+      null
+    ],
+    [
+      "https:///example.com/",
+      null
+    ],
+    [
+      "https://10.0.0.1/",
+      null
+    ],
+    [
+      "https://0x7f.1/",
+      null
+    ],
+    [
+      "https://[::1]/",
+      null
+    ],
+    [
+      "https://-a.example/",
+      null
+    ],
+    [
+      "https://a..example/",
+      null
+    ],
+    [
+      " https://example.com/",
+      null
+    ],
+    [
+      "https://example.com/\n",
+      null
+    ],
+    [
+      "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      null
+    ],
+    [
+      "file:///etc/passwd",
+      null
+    ],
+    [
+      "chrome://settings/",
+      null
+    ],
+    [
+      "javascript:alert(1)",
+      null
+    ],
+    [
+      "data:text/html,x",
+      null
+    ],
+    [
+      "about:blank",
+      null
+    ],
+    [
+      "",
+      null
+    ]
+  ],
+  "refused_sites": [
+    "https://paypal.com",
+    "https://www.paypal.com",
+    "https://checkout.stripe.com",
+    "https://netbanking.hdfcbank.com",
+    "https://www.icicibank.com",
+    "https://hdfc.bank.in",
+    "https://my-bank.example",
+    "https://accounts.google.com",
+    "https://login.example.com",
+    "https://pay.google.com",
+    "https://www.onlinesbi.sbi",
+    "https://sso.example.com:8443"
+  ],
+  "other_sites": [
+    "https://example.com",
+    "https://notpaypal.com",
+    "https://github.com",
+    "https://paypal.com.example",
+    "https://payload.example",
+    "https://author.example",
+    "http://localhost:3000"
+  ],
+  "refused_pages": [
+    "https://example.com/login",
+    "https://example.com/en/Login?next=/",
+    "https://example.com/checkout#step",
+    "https://www.paypal.com/",
+    "http://example.com/"
+  ],
+  "other_pages": [
+    "https://example.com/",
+    "https://example.com",
+    "https://example.com/blog/a/login",
+    "https://example.com/?go=/login/",
+    "https://example.com/logins"
+  ],
+  "refused_fields": [
+    {
+      "type": "password"
+    },
+    {
+      "type": "PASSWORD"
+    },
+    {
+      "type": "hidden"
+    },
+    {
+      "type": "file"
+    },
+    {
+      "autocomplete": "section-a cc-number"
+    },
+    {
+      "autocomplete": "one-time-code"
+    },
+    {
+      "names": [
+        "cardNumber"
+      ]
+    },
+    {
+      "names": [
+        "user_pin"
+      ]
+    },
+    {
+      "names": [
+        "",
+        "Card number"
+      ]
+    },
+    {
+      "names": [
+        "Enter OTP"
+      ]
+    },
+    {
+      "names": [
+        "CVV"
+      ]
+    },
+    {
+      "names": [
+        "cardCVC"
+      ]
+    },
+    {
+      "names": [
+        "PIN code"
+      ]
+    },
+    {
+      "names": [
+        "API key"
+      ]
+    },
+    {
+      "names": [
+        "पासवर्ड डालें"
+      ]
+    },
+    {
+      "names": [
+        "अपना पिन"
+      ]
+    },
+    {
+      "type": "text",
+      "names": [
+        "passwd-field"
+      ]
+    }
+  ],
+  "other_fields": [
+    {},
+    {
+      "type": "text",
+      "names": [
+        "Search"
+      ]
+    },
+    {
+      "type": "email",
+      "autocomplete": "email"
+    },
+    {
+      "names": [
+        "Shipping note"
+      ]
+    },
+    {
+      "names": [
+        "opinion",
+        "pinned"
+      ]
+    },
+    {
+      "names": [
+        "company"
+      ]
+    },
+    {
+      "names": [
+        "टिप्पणी"
+      ]
+    }
+  ],
+  "refused_clicks": [
+    "Pay now",
+    "PAY ₹499",
+    "Buy it",
+    "Place your order",
+    "Donate",
+    "अभी भुगतान करें"
+  ],
+  "other_clicks": [
+    "Send",
+    "Payload",
+    "Buyer guide",
+    "Display",
+    "भेजें"
+  ],
+  "cards": [
+    "4111111111111111",
+    "card 4111 1111 1111 1111.",
+    "5500-0000-0000-0004",
+    "x378282246310005y"
+  ],
+  "no_cards": [
+    "",
+    "4111111111111112",
+    "411111111111",
+    "0000000000000000",
+    "+91 98765 43210",
+    "4111  1111  1111  1111"
+  ]
+}

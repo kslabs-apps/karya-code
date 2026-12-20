@@ -4,7 +4,7 @@ KOTLIN_PATHS='^$'
 KOTLIN_CMDS=()
 TS_PATHS='^$'
 TS_CMDS=()
-TAURI_PATHS='^(src|crates|tests|lang|scripts|desktop|specs|\.github|\.cargo)/|^(Cargo|package|ks-suite|selftest|build|CHANGELOG)'
+TAURI_PATHS='^(src|crates|tests|lang|scripts|desktop|extensions|specs|\.github|\.cargo)/|^(Cargo|package|ks-suite|selftest|build|CHANGELOG)'
 TAURI_CMDS=(
   "node node_modules/ks-utility/typescript/tools/suite-check.mjs ."
   "npm run test:lang"
