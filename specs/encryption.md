@@ -44,7 +44,7 @@ The associated data of a record are a format mark, the ledger's id, the event's 
 
 ## The key
 
-256 random bits, made at the first start, one per ledger. It is stored before anything is encrypted with it, and read back once. gpui's safe credential functions do the storing, so this needs no further crate and no `unsafe` of our own:
+256 random bits, made at the first start, one per ledger. It is stored before anything is encrypted with it, and read back once. gpui's safe credential functions do the storing, so this needs no further crate and no `unsafe` of our own. Only the small `karya` command on Windows reads the key itself (`CredReadW`, `CredFree`, `CredWriteW`, declared by hand in `crates/ks-code-cli/src/credentials.rs`, with the same name, user and bytes, and wiping what the system lent), so that it carries no window code; [the command](cli.md#how-it-gets-on-the-path):
 
 | System | Where | Protected by |
 |---|---|---|

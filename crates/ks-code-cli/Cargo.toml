@@ -1,0 +1,33 @@
+[package]
+name = "ks-code-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Karya Code's command and what it shares with the window, with no window in it"
+
+[lib]
+name = "ks_code_cli"
+
+# On Windows an app has no terminal, so the command is a program of its own: this one, without gpui. On macOS the
+# app's own program is the command.
+[[bin]]
+name = "karya"
+path = "src/main.rs"
+
+[features]
+default = []
+# The DEV variant: its own names and folder, and the test provider. Never in a release.
+dev = ["ks-code-core/fake-provider", "ks-code-core/codex"]
+
+[dependencies]
+ks-code-core = { path = "../ks-code-core", features = ["gemini"] }
+ks-code-logs = { path = "../ks-code-logs" }
+ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.33.1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+zeroize = "1.9"
+
+[dev-dependencies]
+ks-code-core = { path = "../ks-code-core", features = ["fake-provider"] }

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{App, AppContext, AsyncApp, Context, GraphicalEnvironment, KeyBinding, Menu, MenuItem, OsAction, QuitMode, Render, TitlebarOptions, Window, WindowOptions, WindowingRequest, actions, div, prelude::*, px, relative, size};
-use ks_code_core::ledger::{self, Ledger, LedgerError, Locked};
+use ks_code_core::ledger::{self, Ledger, Locked};
 use ks_code_core::provider::Providers;
 use ks_utility::app_update::confirm;
 
@@ -17,7 +17,7 @@ use crate::place;
 use crate::settings::{APP_ID, APP_NAME, Settings, data_folder};
 use crate::shell::updates_view::Updater;
 use crate::shell::{self, Look, Shell};
-use crate::strings::Language;
+use crate::strings::{Language, Texts};
 use crate::theme::{BODY_LINE, ui_font};
 
 actions!(app, [Quit]);
@@ -139,16 +139,7 @@ fn open(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App)
     .detach();
 }
 
-/// The text that says what is wrong with the ledger, and the reason.
-pub(crate) fn said(e: LedgerError) -> (&'static str, String) {
-    let key = match e {
-        LedgerError::InUse => "error.in_use",
-        LedgerError::TooNew { .. } => "error.too_new",
-        LedgerError::WrongKey => "error.wrong_key",
-        _ => "error.open",
-    };
-    (key, e.to_string())
-}
+pub(crate) use ks_code_cli::cli::said;
 
 /// The ledger, or the text that says what is wrong, and the reason. The system may ask the person before
 /// it gives the key, and a large ledger takes a moment to read: neither holds up this thread.

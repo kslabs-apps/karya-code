@@ -2,32 +2,10 @@
 //! moved, also after a display was taken away or got smaller.
 
 use gpui::{App, Bounds, DisplayId, Pixels, Window, WindowBounds, point, px, size};
-use serde::{Deserialize, Serialize};
+pub use ks_code_cli::place::{Place, Shape};
 
 pub const SMALLEST: (f32, f32) = (560.0, 420.0);
 const FIRST: (f32, f32) = (1080.0, 720.0);
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Shape {
-    #[default]
-    Window,
-    Maximized,
-    Fullscreen,
-}
-
-/// The size is that of the window without full screen, which it goes back to.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Place {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display: Option<String>,
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    #[serde(default)]
-    pub shape: Shape,
-}
 
 /// The part of `place` that fits into the usable area of a display. Not a number, or a size of
 /// nothing, gives a window in the middle.

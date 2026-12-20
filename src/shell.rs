@@ -27,7 +27,7 @@ use crate::field::{Field, FieldEvent};
 use crate::handoff;
 use crate::place;
 use crate::settings::{APP_NAME, Settings};
-use crate::strings::{Language, LanguageChoice};
+use crate::strings::{Language, LanguageChoice, Texts};
 use crate::theme::{BODY_LINE, COMPACT_LINE, Colors, code_font, ui_font};
 
 actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose]);

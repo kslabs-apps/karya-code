@@ -11,133 +11,18 @@ use std::time::{Duration, SystemTime};
 
 use ks_utility::app_update::confirm;
 use ks_utility::app_update::install::{self, INSTALL_QUIT_AFTER, Installation, InstallError, MAC_QUIT_AFTER, Opened, Trust};
-use ks_utility::app_update::manifest::{MANIFEST_URL, ManifestOutcome, Offer, read_manifest, safe_segment};
+use ks_utility::app_update::manifest::{MANIFEST_URL, ManifestOutcome, read_manifest, safe_segment};
 use ks_utility::app_update::signature::{self, Check};
-use ks_utility::app_update::{self, MANIFEST_MAX_BYTES, MAX_RESPONSE_BYTES, Platform, Repo};
+use ks_utility::app_update::{self, MANIFEST_MAX_BYTES, MAX_RESPONSE_BYTES, Platform};
 use ks_utility::sha256;
-use serde::{Deserialize, Serialize};
 
 use crate::settings::{APP_ID, APP_NAME};
 
-/// The version of this build: `0.0.0` unless a release made it.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const APP: &str = "karya-code";
-const REPO: &str = "kslabs-apps/karya-code";
+pub use ks_code_cli::updates::*;
+
 const MAX_SUMS_BYTES: usize = 64 * 1024;
 /// Larger than any installer of ours, so a wrong file cannot fill the disk.
 const MAX_INSTALLER_BYTES: usize = 500 << 20;
-
-fn repo() -> Repo {
-    Repo::parse(REPO).expect("a constant")
-}
-
-/// What is remembered between starts, in the settings file. Times are seconds since 1970.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Memory {
-    /// "Check for updates automatically".
-    pub automatic: bool,
-    /// The update waits to be shown at the next start, because the app was busy.
-    pub show_at_start: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_success: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_attempt: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    found: Option<Found>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    seen: Option<Seen>,
-}
-
-/// The state of the site's list that `found` comes from. An unchanged list gives the same answer only to the
-/// same version of the app, so another one asks for the list anew.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-struct Seen {
-    etag: String,
-    by: String,
-}
-
-impl Seen {
-    /// The settings file can be changed by hand, and this becomes part of a request.
-    fn is_good(&self) -> bool {
-        let quoted = self.etag.strip_prefix("W/").unwrap_or(&self.etag);
-        quoted.len() > 2 && self.etag.len() <= 200 && quoted.starts_with('"') && quoted.ends_with('"') && self.etag.bytes().all(|b| b.is_ascii_graphic())
-    }
-}
-
-/// The newer version the last check found.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Found {
-    pub version: String,
-    tag: String,
-    asset: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sha256: Option<String>,
-    pub summary: Vec<String>,
-}
-
-impl Found {
-    fn offer(&self) -> Offer {
-        Offer { version: self.version.clone(), tag: self.tag.clone(), asset: self.asset.clone(), sha256: self.sha256.clone(), summary: self.summary.clone() }
-    }
-
-    pub fn notes_url(&self) -> String {
-        self.offer().release_page_url(&repo())
-    }
-}
-
-impl From<Offer> for Found {
-    fn from(o: Offer) -> Found {
-        Found { version: o.version, tag: o.tag, asset: o.asset, sha256: o.sha256, summary: o.summary }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Answer {
-    Available,
-    UpToDate,
-    CouldNotCheck,
-}
-
-/// A build from source (a DEV build counts as one): it asks nobody and is never offered a production file.
-pub fn is_dev_build(version: &str) -> bool {
-    app_update::is_dev_build(version) || app_update::parse_version(version).is_none()
-}
-
-impl Memory {
-    /// The update the last check found, if it is still newer than the running version.
-    pub fn known(&self, version: &str) -> Option<&Found> {
-        // The file can be changed by hand, so the parts of an address are checked again.
-        self.found.as_ref().filter(|f| !is_dev_build(version) && app_update::is_newer(&f.version, version) && safe_segment(&f.tag) && safe_segment(&f.asset))
-    }
-
-    /// Whether the app asks by itself now, as it was opened.
-    pub fn is_due(&self, version: &str, now: SystemTime) -> bool {
-        let at = |s: Option<u64>| s.and_then(|s| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(s)));
-        !is_dev_build(version) && app_update::check_due_after(self.automatic, version, at(self.last_success), at(self.last_attempt), now)
-    }
-
-    /// Takes over what a check learned. The switch may have been moved meanwhile, so it stays.
-    pub fn learn(&mut self, learned: Learned) {
-        self.last_attempt = Some(learned.at);
-        if learned.answer != Answer::CouldNotCheck {
-            self.last_success = Some(learned.at);
-            self.found = learned.found;
-            self.seen = learned.seen;
-        }
-    }
-}
-
-/// The result of one check.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Learned {
-    pub answer: Answer,
-    at: u64,
-    found: Option<Found>,
-    seen: Option<Seen>,
-}
 
 /// How far a download is, and whether it goes on. Shared with the window.
 #[derive(Debug, Default)]

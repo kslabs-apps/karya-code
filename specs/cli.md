@@ -7,9 +7,9 @@ tags: [cli, terminal, hand-off, deep-link]
 
 # The `karya` command
 
-Code: `src/cli.rs` (the command), `src/handoff.rs` (links, showing a thread, opening a terminal), `src/shell.rs` (`may_write`, `look_around`, `continue_here`).
+Code: `crates/ks-code-cli` (the command in `cli.rs`; `handoff.rs`: links, showing a thread, opening a terminal; `credentials.rs`, `server.rs`; and what the window shares with it: `strings.rs`, `settings.rs`, `keys.rs`, `logs.rs`), `src/cli.rs` (macOS: the same command through the app's own program), `src/shell.rs` (`may_write`, `look_around`, `continue_here`).
 
-`karya` is the same library as the app: the same encrypted ledger, engines, ways of working and questions before a change. Nothing of it stays running. A DEV build calls it `karya-dev`.
+`karya` is the same code as the app (the part of it that has no window, in `ks-code-cli`): the same encrypted ledger, engines, ways of working and questions before a change. Nothing of it stays running. A DEV build calls it `karya-dev`.
 
 | | |
 |---|---|
@@ -42,5 +42,9 @@ There is one window at a time (`window.lock`). A second start, which is how Wind
 
 ## How it gets on the PATH
 
-- **Windows:** the installer puts `karya.exe` beside the app, its folder on the person's `PATH` and the link scheme under `HKCU\Software\Classes`. Uninstalling takes all of it away. The command is a program of its own, because a Windows app has no terminal.
-- **macOS:** the app's own program is the command when it is started by that name, so it has the same signature and the Keychain knows it. Settings has a line to copy that makes the link in `/usr/local/bin`; the app itself never asks for the administrator's password.
+- **Windows:** the installer puts `karya.exe` beside the app, its folder on the person's `PATH` and the link scheme under `HKCU\Software\Classes`. Uninstalling takes all of it away. The command is a program of its own, because a Windows app has no terminal, and it is the small one: `crates/ks-code-cli` has no gpui in it. It reads the ledger's key from the Credential Manager with `CredReadW` and `CredFree`, declared by hand, under the same target name, user and bytes that gpui writes (`zed:url=<name>`, the app's name, 32 bytes), and wipes the buffer that the system lent. For a ledger that has a key it never makes another; for a new ledger it makes the first key as the window does (`CredWriteW`) and reads it back. One test writes with gpui and reads with the command, and the other way round.
+- **macOS:** the app's own program is the command when it is started by that name, so it has the same signature and the Keychain knows it (a program of its own would make the Keychain ask again after every update, because without a paid team it ties an entry to the exact build). Settings has a line to copy that makes the link in `/usr/local/bin`; the app itself never asks for the administrator's password.
+
+## Starting a shared server on Windows
+
+`karya --start-server <names> <program> [arguments]` is not in the help. A provider's program starts a [shared server](servers.md) in the project's folder and with all its variables, and `python -m x` there would load a module that the project brings. `mcp.rs` therefore gives the program the small `karya.exe` beside the app instead of the server itself (as it gives `/bin/sh` on macOS). It goes to the home folder, starts the program with only the variables named in `<names>` (separated by spaces, compared without regard to case) and `PATH`, hands input, output and errors on unchanged, and ends with the program's exit code. The program is tied to a Job Object with "kill on close" (declared by hand), so it ends when `karya.exe` does, however that happens. The arguments are passed exactly as given and never read by a shell. Without the file beside the app the server is left out.

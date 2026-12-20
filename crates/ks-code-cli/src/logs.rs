@@ -89,14 +89,14 @@ pub fn has(log: &Log, words: &str) -> bool {
 /// What an answer says in words; nothing when there is nothing to say.
 pub fn said(l: Language, answer: &Answer) -> Option<String> {
     if let Some(word) = &answer.problem {
-        return Some(l.t(&format!("logs.problem.{word}")).into());
+        return Some(l.text(&format!("logs.problem.{word}")).into());
     }
     let mut said = Vec::new();
     if answer.changed > 0 {
-        said.push(l.with("logs.changed", "count", &answer.changed.to_string()).to_string());
+        said.push(l.text_with("logs.changed", "count", &answer.changed.to_string()).to_string());
     }
     if !answer.left.is_empty() {
-        said.push(l.with("logs.left", "places", &answer.left.iter().map(|g| format!("{}:{}", g.file, g.line)).collect::<Vec<_>>().join(", ")).to_string());
+        said.push(l.text_with("logs.left", "places", &answer.left.iter().map(|g| format!("{}:{}", g.file, g.line)).collect::<Vec<_>>().join(", ")).to_string());
     }
     (!said.is_empty()).then(|| said.join(" "))
 }
@@ -135,7 +135,7 @@ pub fn run(request: Request, words: &str) -> i32 {
     let settings = Settings::load(&data.join("settings.toml"));
     let l = settings.language.language(Language::of_system());
     if settings.logs != Extension::On {
-        eprintln!("{}", l.t("logs.is_off"));
+        eprintln!("{}", l.text("logs.is_off"));
         return 1;
     }
     let check = matches!(request, Request::Check);
@@ -144,17 +144,17 @@ pub fn run(request: Request, words: &str) -> i32 {
         Ok(answer) => {
             let shown: Vec<String> = answer.logs.iter().filter(|g| has(g, words)).map(line).collect();
             // The reader of a pipe may have gone.
-            let _ = writeln!(io::stdout(), "{}", if shown.is_empty() && list { l.t("logs.none").to_string() } else { shown.join("\n") });
+            let _ = writeln!(io::stdout(), "{}", if shown.is_empty() && list { l.text("logs.none").to_string() } else { shown.join("\n") });
             if let Some(said) = said(l, &answer) {
                 eprintln!("{said}");
             }
             if check && !shown.is_empty() {
-                eprintln!("{}", l.t("logs.staged"));
+                eprintln!("{}", l.text("logs.staged"));
             }
             i32::from(answer.problem.is_some() || (check && !shown.is_empty()))
         }
         Err(e) => {
-            eprintln!("{}", l.with("logs.broken", "reason", &e.to_string()));
+            eprintln!("{}", l.text_with("logs.broken", "reason", &e.to_string()));
             1
         }
     }

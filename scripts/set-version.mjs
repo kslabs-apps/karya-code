@@ -16,7 +16,7 @@ export function versionOf(tag) {
 
 const PLACES = {
   "Cargo.toml": [/^(\[workspace\.package\]\r?\nversion = ")0\.0\.0(")/m],
-  "Cargo.lock": ["ks-code", "ks-code-core", "ks-code-logs"].map((name) => new RegExp(`^(name = "${name}"\\r?\\nversion = ")0\\.0\\.0(")`, "m")),
+  "Cargo.lock": ["ks-code", "ks-code-cli", "ks-code-core", "ks-code-logs"].map((name) => new RegExp(`^(name = "${name}"\\r?\\nversion = ")0\\.0\\.0(")`, "m")),
 };
 
 export function setVersion(tag, root) {

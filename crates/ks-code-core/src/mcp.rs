@@ -211,16 +211,34 @@ const APART: &str = r#"cd "$0" || exit 1; keep=" $1 SHELLOPTS BASHOPTS PPID UID 
 for v in $(/usr/bin/env | /usr/bin/sed -n 's/^\([A-Za-z_][A-Za-z_0-9]*\)=.*/\1/p'); do case "$keep" in *" $v "*) ;; *) unset "$v" ;; esac; done
 exec "$@""#;
 
+/// The small `karya` beside the app, which starts a server on Windows as the shell above does on macOS (`karya
+/// --start-server`, `specs/cli.md`). None when it is not there: a server is not started without it.
+fn karya_beside() -> Option<PathBuf> {
+    let beside = std::env::current_exe().ok()?.canonicalize().ok()?;
+    ["karya.exe", "karya-dev.exe"].into_iter().map(|name| beside.with_file_name(name)).find(|p| p.is_file())
+}
+
 /// The servers as a program of a provider takes them, by their shared names. One whose program is not there
 /// is left out. `more` adds what only that program knows.
-pub(crate) fn given(servers: &[Server], mut more: impl FnMut(&Server, &mut Value)) -> Map<String, Value> {
+pub(crate) fn given(servers: &[Server], more: impl FnMut(&Server, &mut Value)) -> Map<String, Value> {
+    given_with(servers, karya_beside().as_deref(), more)
+}
+
+/// `karya` is the program that starts a server on Windows.
+fn given_with(servers: &[Server], karya: Option<&Path>, mut more: impl FnMut(&Server, &mut Value)) -> Map<String, Value> {
     let one = |s: &Server| {
         let program = s.program()?;
         let mut about = json!({ "command": program, "args": s.args, "env": { "PATH": path_for(&program).to_string_lossy() } });
+        let keep = USUAL.iter().copied().chain(s.pass_env.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
         if cfg!(unix) {
-            let keep = USUAL.iter().copied().chain(s.pass_env.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
             let begin = [json!("-c"), json!(APART), json!(place()), json!(keep), json!(program)];
             about["command"] = "/bin/sh".into();
+            about["args"] = begin.into_iter().chain(s.args.iter().map(|a| json!(a))).collect();
+        } else if cfg!(windows) {
+            // Without that program the server would start in the project, with every variable.
+            let karya = karya?;
+            let begin = [json!("--start-server"), json!(keep), json!(program)];
+            about["command"] = json!(karya);
             about["args"] = begin.into_iter().chain(s.args.iter().map(|a| json!(a))).collect();
         }
         more(s, &mut about);
@@ -308,7 +326,7 @@ mod tests {
         assert!(server("ks-code-no-such-program").program().is_none() && server("/nowhere/at/all").program().is_none());
         let all = [server("ks-code-no-such-program"), Server { name: "b".into(), ..server(here.to_str().unwrap()) }, Server { enabled: false, ..server(here.to_str().unwrap()) }];
         let mut passed = Vec::new();
-        let given = given(&all, |s, _| passed.extend(s.passed().cloned()));
+        let given = given_with(&all, Some(&here), |s, _| passed.extend(s.passed().cloned()));
         assert_eq!(given.keys().collect::<Vec<_>>(), ["shared-b"]);
         let args = given["shared-b"]["args"].as_array().unwrap();
         assert!(args.ends_with(&[json!("b c")]) && given["shared-b"].to_string().contains(&json!(here).to_string()));
@@ -316,6 +334,22 @@ mod tests {
         let path = path_for(&here);
         assert_eq!(std::env::split_paths(&path).next().as_deref(), here.parent());
         assert!(std::env::split_paths(&path).all(|p| p.is_absolute()));
+    }
+
+    /// On Windows a server is started by the small `karya`, with exactly the arguments it was written with.
+    #[cfg(windows)]
+    #[test]
+    fn a_server_is_started_by_the_small_command_and_not_without_it() {
+        let here = std::env::current_exe().unwrap();
+        let server = Server { name: "a".into(), command: here.to_str().unwrap().into(), args: vec!["-m".into(), "b c".into(), "\"; y".into()], pass_env: vec!["KEY".into()], enabled: true };
+        let karya = Path::new(r"C:\Apps\Karya Code\karya.exe");
+        let given = given_with(std::slice::from_ref(&server), Some(karya), |_, _| {});
+        let args: Vec<&str> = given["shared-a"]["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+        assert_eq!(given["shared-a"]["command"], json!(karya));
+        assert_eq!(args[0], "--start-server");
+        assert!(args[1].split(' ').all(|n| USUAL.contains(&n) || n == "KEY") && args[1].ends_with("KEY") && args[1].contains("PATH"), "{}", args[1]);
+        assert_eq!((args[2], &args[3..]), (here.to_str().unwrap(), &["-m", "b c", "\"; y"][..]));
+        assert!(given_with(&[server], None, |_, _| {}).is_empty(), "no server without the program that starts it");
     }
 
     /// As a provider's program starts it, from a project and with a key of something else among its variables.
