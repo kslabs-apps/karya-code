@@ -1276,3 +1276,101 @@ async fn an_update_stands_while_the_system_asks_for_the_key(cx: &mut TestAppCont
         assert_eq!(CONFIRMED.load(Ordering::Relaxed), usize::from(asked), "once at most");
     }
 }
+
+// ---- Extensions ----
+
+/// From nothing to installed, on, off and gone, as a person sees it. Nothing is read or asked before Settings open.
+#[gpui::test]
+fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAppContext) {
+    use crate::extensions::{Kind, Origin, tests as made};
+    cx.executor().allow_parking();
+    let net = Arc::new(Answers::default());
+    let (shell, cx) = open_at(cx, "2.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), Settings::default(), None);
+    let place = made::place("window");
+    let data = place.data.clone();
+    shell.update(cx, |s, _| {
+        s.settings_path = Some(data.join("settings.toml"));
+        s.extensions.place = Some(place.clone());
+    });
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.extensions.states.is_none()) && net.asked().is_empty());
+    let idle = |s: &Shell| s.extensions.doing.is_none() && s.extensions.states.is_some();
+    let again = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            s.settings_shown = true;
+            s.look_at_extensions(cx);
+        });
+        until(&shell, cx, "what is there was read", idle);
+        cx.run_until_parked();
+        spoken(cx)
+    };
+    let said = again(cx);
+    for name in ["Browser helper", "Computer helper", "Dictation", "Download: about 1 MB"] {
+        assert!(said.contains(name), "{name}: {said}");
+    }
+    assert!(!said.contains("Use: ") && net.asked().is_empty() && !data.join("extensions").exists());
+    // No release answers: a sentence, and nothing is there after it.
+    shell.update(cx, |s, cx| s.install_extension(Kind::Browser, cx));
+    until(&shell, cx, "the release was asked", idle);
+    let said = spoken(cx);
+    let asked = net.asked();
+    assert!(said.contains("The download did not work") && !said.contains("no answer"), "{said}");
+    assert!(!asked.is_empty() && asked.iter().all(|a| a.starts_with("https://github.com/kslabs-apps/karya-code/releases/download/v2.0.0/")), "{asked:?}");
+
+    let origin = Origin { net: net.clone(), version: "0.0.0", public_keys: Vec::new(), folder: Some(data.join("archives")) };
+    for kind in Kind::ALL {
+        made::dev_archive(&data.join("archives"), kind, "1.9.0", b"runs");
+        place.install(kind, &origin, &Default::default()).unwrap();
+    }
+    shell.update(cx, |s, _| (s.settings.voice.installed, s.settings.voice.off) = (true, true));
+    let said = again(cx);
+    for text in ["Use: Browser helper", "Load unpacked", "Choose at least one app first", "May click and type", "Speech model", "This is version 1.9.0"] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    // Their cards are the only place where they are shown.
+    assert!(!said.contains("Use the server"), "{said}");
+    let on = |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.extensions.states.as_ref().unwrap().iter().map(|s| s.is_on()).collect::<Vec<_>>());
+    for kind in Kind::ALL {
+        shell.update(cx, |s, cx| s.switch_extension(kind, cx));
+        until(&shell, cx, "it was switched", idle);
+    }
+    // Computer has no app and dictation no model yet: they stay off, and the page says why.
+    assert_eq!(on(cx), [true, false, false]);
+    assert!(shell.read_with(cx, |s, _| s.settings.voice.off) && spoken(cx).contains("Download the model first"));
+    assert_eq!(ks_code_core::mcp::enabled(&data).len(), 1);
+    // Off and gone, with a word on what only the person can remove.
+    for kind in Kind::ALL {
+        shell.update(cx, |s, cx| s.uninstall_extension(kind, cx));
+        until(&shell, cx, "it was uninstalled", idle);
+        if kind == Kind::Browser {
+            assert!(spoken(cx).contains("remove Karya Code in chrome://extensions too"));
+        }
+    }
+    assert!(!spoken(cx).contains("Use: ") && ks_code_core::mcp::load(&data).unwrap().is_empty());
+    assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed));
+    let _ = std::fs::remove_dir_all(data.parent().unwrap());
+}
+
+/// While an answer runs, what it may be using is not taken away.
+#[gpui::test]
+fn an_extension_that_an_answer_may_use_is_not_taken_away(cx: &mut TestAppContext) {
+    use crate::extensions::{Kind, Origin, tests as made};
+    cx.executor().allow_parking();
+    let (shell, cx) = demo(cx);
+    let place = made::place("window-busy");
+    let archives = place.data.join("archives");
+    made::dev_archive(&archives, Kind::Browser, "1.0.0", b"runs");
+    place.install(Kind::Browser, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives) }, &Default::default()).unwrap();
+    let seen = place.state(Kind::Browser).server.unwrap();
+    place.switch(Kind::Browser, &seen).unwrap();
+    shell.update(cx, |s, cx| {
+        s.extensions.place = Some(place.clone());
+        s.elsewhere = true;
+        s.settings_shown = true;
+        s.look_at_extensions(cx);
+    });
+    until(&shell, cx, "what is there was read", |s| s.extensions.states.is_some());
+    shell.update(cx, |s, cx| s.uninstall_extension(Kind::Browser, cx));
+    assert!(spoken(cx).contains("Stop the answer first") && place.state(Kind::Browser).version.is_some());
+    let _ = std::fs::remove_dir_all(place.data.parent().unwrap());
+}

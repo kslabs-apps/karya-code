@@ -16,9 +16,11 @@ use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, Pr
 use ks_code_core::provider::{Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
 use ks_code_core::workers::{AT_ONCE, HelperState};
+use ks_code_voice::model::Model;
 use ks_utility::theme::ThemeMode;
 
 use self::updates_view::{Updater, Updating};
+use extensions_view::{ExtensionsPage, VOICE_LANGUAGES, voice_language, voice_model};
 use files_view::Files;
 use logs_view::LogsPage;
 use models_view::OwnForm;
@@ -89,6 +91,8 @@ enum Popup {
     Theme,
     Helpers,
     Preset,
+    VoiceLanguage,
+    VoiceModel,
 }
 
 /// What the programs of a thread may do without a question. It is for one thread and never written down, so
@@ -178,6 +182,7 @@ pub struct Shell {
     hits: Option<Vec<Hit>>,
     settings_shown: bool,
     files: Files,
+    extensions: ExtensionsPage,
     logs_page: LogsPage,
     logs_filter: Entity<Field>,
     /// Where a log goes: file, line and name.
@@ -276,6 +281,7 @@ impl Shell {
             hits: None,
             settings_shown: false,
             files: Files::default(),
+            extensions: ExtensionsPage::default(),
             logs_page: LogsPage::default(),
             logs_filter,
             logs_place,
@@ -1018,6 +1024,7 @@ impl Shell {
 
     fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_shown = true;
+        self.look_at_extensions(cx);
         self.logs_page.shown = false;
         self.popup = None;
         self.focus_main(window, cx);
@@ -1063,6 +1070,8 @@ impl Shell {
             Popup::Theme => THEMES.map(|t| (theme_name(l, t), t == self.settings.theme)).to_vec(),
             Popup::Helpers => AT_ONCE.map(|n| (n.to_string().into(), n == self.settings.at_once())).to_vec(),
             Popup::Preset => PRESETS.iter().enumerate().map(|(n, p)| (p.name.into(), n == self.own.preset)).collect(),
+            Popup::VoiceLanguage => VOICE_LANGUAGES.map(|v| (voice_language(l, v), v == self.settings.voice.language)).to_vec(),
+            Popup::VoiceModel => Model::ALL.map(|m| (voice_model(l, m), m == self.settings.voice.model)).to_vec(),
         }
     }
 
@@ -1101,6 +1110,8 @@ impl Shell {
             Popup::Theme => self.settings.theme = THEMES[at],
             Popup::Helpers => self.settings.max_helpers = AT_ONCE[at],
             Popup::Preset => self.own.choose(at, cx),
+            Popup::VoiceLanguage => self.settings.voice.language = VOICE_LANGUAGES[at],
+            Popup::VoiceModel => self.settings.voice.model = Model::ALL[at],
         }
         self.save_settings();
         self.close_popup(window, cx);
@@ -1121,6 +1132,8 @@ impl Shell {
             Popup::Theme => ("theme", l.t("settings.theme"), false),
             Popup::Helpers => ("helpers-most", l.t("helpers.most"), false),
             Popup::Preset => ("preset", l.t("models.from"), false),
+            Popup::VoiceLanguage => ("voice-language", l.t("extensions.voice.language"), false),
+            Popup::VoiceModel => ("voice-model", l.t("extensions.voice.model"), false),
         };
         let open = self.popup.filter(|(p, _)| *p == popup).map(|(_, at)| at);
         let trigger = button(id, shown.clone(), c)
@@ -1933,6 +1946,8 @@ impl Render for Shell {
     }
 }
 
+#[path = "extensions_view.rs"]
+mod extensions_view;
 #[path = "files_view.rs"]
 mod files_view;
 #[path = "logs_view.rs"]

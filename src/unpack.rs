@@ -117,7 +117,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (file, to) = (dir.join("a.tar"), dir.join("to"));
-        let mut take = |bytes: &[u8]| {
+        let take = |bytes: &[u8]| {
             let _ = std::fs::remove_dir_all(&to);
             std::fs::write(&file, bytes).unwrap();
             unpack(&file, &to)
