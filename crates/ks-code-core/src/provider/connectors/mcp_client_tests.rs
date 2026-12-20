@@ -36,7 +36,7 @@ get; echo a remark; say '{{"protocolVersion":"{version}","capabilities":{{"tools
     }
 
     fn start(&self) -> Client {
-        Client::with(&self.server(), QUICK).unwrap()
+        Client::with(&self.server(), &Shared::default(), QUICK).unwrap()
     }
 
     fn read(&self, file: &str) -> String {
@@ -82,7 +82,7 @@ cat > /dev/null; echo ended > '/dev/null'"#
     assert_eq!(client.call("look", &json!({})), Err(Failed::Said("bad number".into())));
     assert_eq!(client.call("write", &json!({})), Ok((true, r#"{"a":1}"#.into())));
     assert_eq!(client.call("no good", &json!({})), Err(Failed::NoTool));
-    client.stop();
+    drop(client);
     let sent: Vec<Value> = stand.read("sent.txt").lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!((&sent[0]["method"], &sent[0]["params"]["protocolVersion"], &sent[0]["params"]["capabilities"]), (&json!("initialize"), &json!("2025-11-25"), &json!({})));
     assert_eq!(sent[1], json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
@@ -97,13 +97,13 @@ fn it_stands_apart_and_knows_only_the_variables_that_are_named() {
     // Cargo gives every test these.
     assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && std::env::var_os("CARGO_PKG_NAME").is_some());
     let stand = Stand::new("apart", "cat > /dev/null");
-    let client = Client::with(&Server { pass_env: vec!["CARGO_PKG_NAME".into(), "KS_CODE_NOT_SET".into()], ..stand.server() }, QUICK).unwrap();
+    let client = Client::with(&Server { pass_env: vec!["CARGO_PKG_NAME".into(), "KS_CODE_NOT_SET".into()], ..stand.server() }, &Shared::default(), QUICK).unwrap();
     let env = stand.read("env.txt");
     assert!(env.contains("CARGO_PKG_NAME=ks-code-core") && env.contains("HOME=") && !env.contains("CARGO_MANIFEST_DIR") && !env.contains("KS_CODE_NOT_SET"), "{env}");
     assert_eq!(PathBuf::from(stand.read("stood.txt").trim_end()).canonicalize().unwrap(), mcp::place().canonicalize().unwrap());
     drop(client);
-    assert_eq!(Client::start(&Server { enabled: false, ..stand.server() }).err(), Some(Failed::NoProgram), "one that is off never starts");
-    assert_eq!(Client::start(&Server { command: "/nowhere/x".into(), ..stand.server() }).err(), Some(Failed::NoProgram));
+    assert_eq!(Client::start_in(&Server { enabled: false, ..stand.server() }, &Shared::default()).err(), Some(Failed::NoProgram), "one that is off never starts");
+    assert_eq!(Client::start_in(&Server { command: "/nowhere/x".into(), ..stand.server() }, &Shared::default()).err(), Some(Failed::NoProgram));
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn a_late_answer_is_nobodys() {
 fn what_is_no_mcp_or_ends_is_said_so() {
     for (name, version, steps, failed) in [("version", "1999-01-01", "cat > /dev/null", Failed::Broken), ("gone", "2025-06-18", "echo a key >&2; exit 3", Failed::Ended)] {
         let stand = Stand::greets(name, version, steps);
-        let end = Client::with(&stand.server(), QUICK).and_then(|mut c| c.list().map(|_| ()));
+        let end = Client::with(&stand.server(), &Shared::default(), QUICK).and_then(|mut c| c.list().map(|_| ()));
         assert_eq!(end, Err(failed), "{name}");
     }
     let stand = Stand::new("strange", "get; say '{\"tools\":1}'; cat > /dev/null");
@@ -158,14 +158,15 @@ fn what_is_no_mcp_or_ends_is_said_so() {
 fn a_server_ends_with_what_it_started() {
     for stopped in [true, false] {
         let stand = Stand::new(&format!("ends-{stopped}"), &format!("sleep 300 & echo $! > \"$(dirname \"$log\")/child.txt\"\n{TOOLS}get; wait"));
-        let mut client = Client::with(&stand.server(), Limits { call: Duration::from_secs(100), ..QUICK }).unwrap();
+        let place = Shared::default();
+        let mut client = Client::with(&stand.server(), &place, Limits { call: Duration::from_secs(100), ..QUICK }).unwrap();
         client.list().unwrap();
         let child = stand.read("child.txt").trim().to_owned();
         let alive = || Command::new("/bin/kill").args(["-0", &child]).stderr(std::process::Stdio::null()).status().unwrap().success();
         assert!(alive());
         let began = Instant::now();
         if stopped {
-            let stopper = client.stopper();
+            let stopper = stopper_of(&place);
             let waiting = std::thread::spawn(move || client.call("look", &json!({})));
             std::thread::sleep(Duration::from_millis(100));
             stopper.stop();

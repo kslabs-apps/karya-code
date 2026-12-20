@@ -51,7 +51,12 @@ On macOS each program gets `/bin/sh` with a fixed text of the app as the command
 
 ## For models by API
 
-`Client`: `start`, `list`, `question`, `call`, `stop`, and `stopper` for Stop from another thread. The loop of the models by API asks `question` and calls after a yes.
+Code: `provider/web_servers.rs` (the servers of one answer), over the client. They start together when the answer does, and the question to the model waits for them; Stop counts at any moment, because all waiting is done beside the answer.
+
+- **Names:** the model sees `shared-tickets__look`, a dot becoming `_`. A name above 64 signs is left out, and so is what comes after 100 tools of all servers together.
+- **Every call asks** with exactly what is sent. A "no" calls nothing, and "Allow all file changes" is a yes for that one call only.
+- **One that does not start** is left out, and the model is told its name.
+
 
 - **Protocol** 2025-11-25 is asked for, and the versions since 2024-11-05 are taken. The server gets nothing of the app: no files, no model, no question to the person. `ping` is answered, anything else refused.
 - **Time:** 30 seconds to start, 15 to list, 120 for a call, also for a server that never stops talking. The late answer to a call is thrown away.

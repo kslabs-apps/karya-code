@@ -58,9 +58,9 @@ impl Provider {
         Ok(provider)
     }
 
-    /// The one model of an address that the person added.
-    pub(super) fn added(id: &str, name: &str, on_this_computer: bool, address: &str, model: Model) -> Provider {
-        Provider { format: FORMAT, id: id.into(), name: name.into(), on_this_computer, address: Some(address.into()), models: vec![model] }
+    /// The models of an address that the person added.
+    pub(super) fn added(id: &str, name: &str, on_this_computer: bool, address: &str, models: Vec<Model>) -> Provider {
+        Provider { format: FORMAT, id: id.into(), name: name.into(), on_this_computer, address: Some(address.into()), models }
     }
 
     /// What the person agrees to when they let a project's work go there. An address belongs to it: the settings

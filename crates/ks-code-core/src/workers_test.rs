@@ -278,3 +278,133 @@ fn only_files_of_the_copy_may_be_changed() {
         assert!(!may(&copy.join("out/x")) && !may(&copy.join("link.txt")));
     }
 }
+
+/// A program on this computer that speaks as a model by API does, to many at once. It says what `answer` makes of
+/// each question; nothing at all when that is none.
+fn models(answer: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let answer = Arc::new(answer);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let answer = answer.clone();
+            std::thread::spawn(move || {
+                let (mut read, mut length) = (BufReader::new(stream), 0);
+                let mut line = String::new();
+                while read.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                read.read_exact(&mut body).unwrap();
+                let Some(said) = answer(&serde_json::from_slice(&body).unwrap()) else {
+                    // Until the other side goes.
+                    let _ = read.read_to_end(&mut Vec::new());
+                    return;
+                };
+                let end = if said["tool_calls"].is_null() { "stop" } else { "tool_calls" };
+                let event = json!({ "choices": [{ "delta": said, "finish_reason": end }] });
+                let _ = write!(read.get_mut(), "HTTP/1.1 200 x\r\nConnection: close\r\n\r\ndata: {event}\n\n");
+            });
+        }
+    });
+    address
+}
+
+fn by_api(id: &str, address: &str) -> crate::provider::Web {
+    use crate::provider::{Kind, Source, Web};
+    Web::new(Source::new(id, Kind::OpenAi, address, "some-model", "32000", false).unwrap(), None)
+}
+
+fn uses(all: &[(&str, Value)]) -> Option<Value> {
+    let one = |(n, (name, input)): (usize, &(&str, Value))| json!({ "index": n, "id": format!("c{n}"), "function": { "name": name, "arguments": input.to_string() } });
+    Some(json!({ "tool_calls": all.iter().enumerate().map(one).collect::<Vec<_>>() }))
+}
+
+#[test]
+fn a_model_by_api_has_helpers_by_api_that_read_and_change_a_copy() {
+    let place = Place::new("api");
+    let shell = if cfg!(windows) { "PowerShell" } else { "Bash" };
+    let address = models(move |body| {
+        let messages = body["messages"].as_array().unwrap();
+        let done = messages.iter().filter(|m| m["role"] == "tool").count();
+        let last = messages.last().unwrap()["content"].as_str().unwrap();
+        let said = |text: String| Some(json!({ "content": text }));
+        let is_helper = messages[0]["content"].as_str().unwrap().starts_with("You are a helper");
+        assert_eq!(is_helper, !body["tools"].to_string().contains("spawn_worker"), "a helper has no helpers");
+        match (is_helper, messages[1]["content"].as_str().unwrap(), done) {
+            (false, _, 0) => uses(&[("spawn_worker", json!({ "title": "look", "task": "look" })), ("spawn_worker", json!({ "title": "write", "task": "write", "may_change": true }))]),
+            (false, _, 2) => uses(&[("wait_workers", json!({}))]),
+            (false, _, 3) => uses(&[("apply_worker", json!({ "id": "w2" }))]),
+            (true, "look", 0) => uses(&[("read_lines", json!({ "path": "a.txt" })), ("search_chats", json!({ "words": "x" }))]),
+            (true, "write", 0) => uses(&[("Write", json!({ "path": "helper.txt", "content": "by a helper\n" })), ("Write", json!({ "path": "../../out.txt", "content": "x" })), (shell, json!({ "command": "echo x > ran.txt" }))]),
+            _ => said(format!("the last word was: {last}")),
+        }
+    });
+    let mut ledger = Ledger::in_memory().unwrap();
+    let project = ledger.add_project("p", place.project().to_str()).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    let providers = Providers::default().with_own([by_api("own-1", &address)]).with_helpers(Some(place.helpers()));
+    let Some((mut turn, Next::Ask(adapter, request))) = Turn::start(&mut ledger, &providers, &thread, "go", &ModelRef::new("own-1", "model"), Mode::Quick).unwrap() else { panic!() };
+    let (mut answer, mut asked) = (adapter.ask(&request).unwrap(), Vec::new());
+    turn.listen(answer.replier());
+    while let Some(piece) = answer.next().unwrap() {
+        turn.add(&mut ledger, piece).unwrap();
+        while let Some(ask) = turn.asked().cloned() {
+            turn.decide(&ask.id, Reply::Allow);
+            asked.push(ask);
+        }
+    }
+    turn.finish(&mut ledger).unwrap();
+    let said = format!("{:?}", ledger.entries(&thread).unwrap());
+    assert_eq!(asked.iter().map(|a| a.kind).collect::<Vec<_>>(), [AskKind::TakeOver], "{said}");
+    assert!(said.contains("## w1 look") && said.contains("There is no such tool here."), "{said}");
+    assert!(asked[0].detail.contains("+by a helper") && !asked[0].what.contains("ran.txt") && said.contains("The person did not allow this."), "{:?} {said}", asked[0]);
+    assert_eq!(std::fs::read_to_string(place.project().join("helper.txt")).unwrap().trim_end(), "by a helper");
+    drop(turn);
+    place.clean();
+}
+
+#[test]
+fn a_helper_goes_to_nobody_the_person_does_not_know_of() {
+    let place = Place::new("agreed");
+    let other = by_api("own-2", "https://models.example/v1");
+    let known_as = crate::provider::Adapter::provider(&other).known_as();
+    let providers = Providers::default().with_own([by_api("own-1", "http://127.0.0.1:9/v1"), other]);
+    let chosen = |agreed: Vec<String>, tier: &str| {
+        let w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), false, "t", agreed);
+        w.choose(&call("spawn_worker", json!({ "title": "t", "task": "t", "tier": tier })), &providers).unwrap().0.provider
+    };
+    for tier in ["fast", "standard", "deep", "review"] {
+        assert_eq!(chosen(Vec::new(), tier), "own-1", "{tier}");
+        assert_eq!(chosen(vec!["own-2 https://another.example/v1".into()], tier), "own-1", "a yes for another address is none");
+    }
+    assert_eq!(chosen(vec![known_as], "review"), "own-2");
+}
+
+/// Measures; it has nothing to fail at. `cargo test --release -p ks-code-core light_helper -- --ignored --nocapture`
+#[cfg(unix)]
+#[test]
+#[ignore = "measures"]
+fn what_a_light_helper_weighs() {
+    let place = Place::new("weight");
+    let providers = Providers::default().with_own([by_api("own-1", &models(|_| None))]);
+    let ps = |what: &[&str]| String::from_utf8(Command::new("/bin/ps").args(what).output().unwrap().stdout).unwrap();
+    let mine = || ps(&["-o", "rss=", "-p", &std::process::id().to_string()]).trim().parse::<u64>().unwrap();
+    let mut w = Workers::new(Helpers { at_once: 12, ..place.helpers() }, place.project(), ModelRef::new("own-1", "model"), false, "t", Vec::new());
+    let before = mine();
+    for _ in 0..12 {
+        assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "t", "task": "wait" })), &providers, None), Wants::Said(true, _)));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let curls: Vec<u64> = ps(&["-axo", "ppid=,rss=,comm="]).lines().filter_map(|l| {
+        let mut l = l.split_whitespace();
+        (l.next()? == std::process::id().to_string()).then_some(())?;
+        let size = l.next()?.parse().ok()?;
+        l.next()?.ends_with("curl").then_some(size)
+    }).collect();
+    println!("12 helpers: {} KB each in the app (the test's own server included), and a curl of {} KB each ({})", (mine() - before) / 12, curls.iter().sum::<u64>() / curls.len().max(1) as u64, curls.len());
+}

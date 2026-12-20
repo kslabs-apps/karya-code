@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::context::{Message, Part, Request};
 use crate::git::{Change, Repository};
 use crate::ledger::{ModelRef, Role, lock};
+use crate::lookup;
 use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Providers, Replier, Reply, Stopper, Tier, plainly};
 use crate::tools::{Tool, Use};
 
@@ -200,7 +201,9 @@ impl Workers {
                 _ => return Err("The tiers are fast, standard, deep and review.".into()),
             };
             let of = |here: bool| all.iter().find(move |(m, about)| about.tier == tier && (m.provider == self.parent.provider) == here);
-            of(true).or_else(|| of(false)).or_else(|| all.iter().find(|(m, _)| *m == self.parent))
+            // A connection has many models of one tier: the parent's own, which the person chose, comes first.
+            let own = all.iter().find(|(m, about)| *m == self.parent && about.tier == tier);
+            own.or_else(|| of(true)).or_else(|| of(false)).or_else(|| all.iter().find(|(m, _)| *m == self.parent))
         };
         let (model, about) = found.ok_or("There is no model for a helper.")?;
         Ok((model.clone(), about, about.tier))
@@ -246,7 +249,7 @@ impl Workers {
                 may_change: changes,
                 // Nobody watches a helper: it gets no more than it needs.
                 connectors: false,
-                tools: Vec::new(),
+                tools: if adapter.reads_with_app() { lookup::FILES.iter().collect() } else { Vec::new() },
             },
             copy: repository.map(|(repository, room)| (repository, room.join(&id), format!("karya/{}-{id}", self.name))),
             title,
@@ -449,10 +452,12 @@ impl Job {
                         replier.reply(&ask, if allowed { Reply::Allow } else { Reply::Deny });
                     }
                 }
-                // A helper is offered none of the app's tools. A server may still ask for one, and would wait.
+                // At most the reading ones. A server may still ask for another, and would wait.
                 Some(Delta::Uses(call)) => {
+                    let folder = self.request.folder.as_deref().filter(|_| self.request.tools.iter().any(|t| t.name == call.name));
+                    let (good, said) = folder.map_or_else(|| (false, "There is no such tool here.".into()), |f| lookup::of_files(f, &call.name, &call.input));
                     if let Some(replier) = &replier {
-                        replier.result(&call.id, false, "There is no such tool here.");
+                        replier.result(&call.id, good, &said);
                     }
                 }
                 Some(_) => {}
@@ -468,6 +473,11 @@ fn is_change_in(copy: &Path, ask: &Ask) -> bool {
     ask.kind == AskKind::Change && std::iter::once(&ask.what).chain(&ask.also).all(|f| is_in(copy, &real, Path::new(f)))
 }
 
+/// Whether a file of this folder may be changed at all: it is in it, also behind links, and not in `.git`.
+pub(crate) fn may_be_changed(folder: &Path, file: &Path) -> bool {
+    folder.canonicalize().is_ok_and(|real| is_in(folder, &real, file))
+}
+
 /// `real` is the copy's folder as the system itself writes it.
 fn is_in(copy: &Path, real: &Path, file: &Path) -> bool {
     // A name with signs that cannot be seen comes written out (`plainly`), so this is not the real one.
@@ -477,18 +487,23 @@ fn is_in(copy: &Path, real: &Path, file: &Path) -> bool {
     let file = copy.join(file);
     // The way to the copy is the app's own, and may have a short name in it (`C:\Users\RUNNER~1`): only what comes after it is judged.
     let inside = file.strip_prefix(copy).or_else(|_| file.strip_prefix(real)).unwrap_or(&file);
-    if inside.components().any(|c| match c {
+    let is_bad = |c: std::path::Component| match c {
         std::path::Component::ParentDir => true,
         std::path::Component::Normal(name) => name.eq_ignore_ascii_case(".git") || (cfg!(windows) && has_other_spelling(&name.to_string_lossy())),
         _ => false,
-    }) {
+    };
+    if inside.components().any(is_bad) {
         return false;
     }
     // A file that is a link leads to where it points, also when nothing is there yet.
     if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
         return false;
     }
-    file.ancestors().skip(1).find(|f| f.exists()).and_then(|f| f.canonicalize().ok()).is_some_and(|f| f.starts_with(real))
+    // The nearest folder that is there, also as a link to nothing, which then leads nowhere good.
+    let there = file.ancestors().skip(1).find(|f| std::fs::symlink_metadata(f).is_ok());
+    // A link in the project may lead into its `.git`.
+    let behind = there.and_then(|f| f.canonicalize().ok());
+    behind.is_some_and(|f| f.strip_prefix(real).is_ok_and(|inside| !inside.components().any(is_bad)))
 }
 
 /// Windows opens the same file under other names: `.git.`, `.git::$DATA`, `GIT~1`.

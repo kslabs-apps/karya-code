@@ -62,9 +62,8 @@ pub struct Client {
     name: String,
     input: Sender<String>,
     lines: Receiver<String>,
-    /// Where the program runs. The stopper ends it when the client is dropped.
-    place: Shared,
-    stopper: Stopper,
+    /// Ends the program when the client is dropped.
+    _stopper: Stopper,
     limits: Limits,
     asked: u64,
     tools: Vec<Offer>,
@@ -72,20 +71,20 @@ pub struct Client {
 
 impl Client {
     /// Starts it and says hello. Waits, so it is called away from the window's thread.
-    pub fn start(server: &Server) -> Result<Client, Failed> {
-        Client::with(server, LIMITS)
+    /// A stopper of `place` ends it from elsewhere, also while it starts or is called.
+    pub fn start_in(server: &Server, place: &Shared) -> Result<Client, Failed> {
+        Client::with(server, place, LIMITS)
     }
 
-    fn with(server: &Server, limits: Limits) -> Result<Client, Failed> {
+    fn with(server: &Server, place: &Shared, limits: Limits) -> Result<Client, Failed> {
         let program = server.program().filter(|_| server.enabled).ok_or(Failed::NoProgram)?;
         let mut command = Command::new(&program);
         // The app's own variables may hold keys of something else.
         command.args(&server.args).current_dir(mcp::place()).env_clear();
         let named = mcp::USUAL.iter().copied().chain(server.pass_env.iter().map(String::as_str));
         command.envs(named.filter_map(|v| Some((v, std::env::var_os(v)?)))).env("PATH", mcp::path_for(&program));
-        let place = Shared::default();
-        let mut running = Running::start_in(&place, &mut command, String::new(), true).map_err(|_| Failed::NoProgram)?;
-        let (input, stopper) = (running.input().ok_or(Failed::Ended)?, stopper_of(&place));
+        let mut running = Running::start_in(place, &mut command, String::new(), true).map_err(|_| Failed::NoProgram)?;
+        let (input, stopper) = (running.input().ok_or(Failed::Ended)?, stopper_of(place));
         running.close_input();
         // One line waits at most: a server that floods the app waits too.
         let (heard, lines) = sync_channel(1);
@@ -96,7 +95,7 @@ impl Client {
                 }
             }
         });
-        let mut client = Client { name: server.shared_name(), input, lines, place, stopper, limits, asked: 0, tools: Vec::new() };
+        let mut client = Client { name: server.shared_name(), input, lines, _stopper: stopper, limits, asked: 0, tools: Vec::new() };
         let about = json!({ "name": "karya-code", "title": "Karya Code", "version": env!("CARGO_PKG_VERSION") });
         let hello = client.request("initialize", json!({ "protocolVersion": VERSIONS[0], "capabilities": {}, "clientInfo": about }), limits.start)?;
         if !hello["protocolVersion"].as_str().is_some_and(|v| VERSIONS.contains(&v)) {
@@ -147,15 +146,6 @@ impl Client {
         let input = if input.is_null() { json!({}) } else { input.clone() };
         let result = self.request("tools/call", json!({ "name": tool, "arguments": input }), self.limits.call)?;
         Ok((result["isError"] != true, text_of(&result)))
-    }
-
-    /// Ends it at once from here. From another thread, while a call waits: [`Client::stopper`].
-    pub fn stop(self) {
-        self.stopper.stop();
-    }
-
-    pub fn stopper(&self) -> Stopper {
-        stopper_of(&self.place)
     }
 
     fn send(&self, message: &Value) -> Result<(), Failed> {

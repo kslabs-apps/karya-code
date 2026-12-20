@@ -12,6 +12,9 @@ mod fake;
 mod gemini;
 mod program;
 mod web;
+mod web_list;
+mod web_servers;
+mod web_work;
 
 use std::fmt;
 use std::sync::Arc;
@@ -28,7 +31,8 @@ pub use codex::Codex;
 pub use connectors::Connectors;
 pub use description::{Model, Provider, Tier};
 pub use gemini::Gemini;
-pub use web::{Kind, PRESETS, Secret, Source, Web, Wrong};
+pub use web::{Kind, More, PRESETS, Secret, Source, Web, Wrong, address};
+pub use web_list::{Offered, offered};
 pub use program::{Stopper, share_terminal};
 pub(crate) use program::{find, no_window};
 #[cfg(any(test, feature = "fake-provider"))]
@@ -233,6 +237,10 @@ pub trait Adapter: Send + Sync {
     fn for_turn(&self, _servers: Vec<Server>) -> Option<Arc<dyn Adapter>> {
         None
     }
+    /// Whether it has no tools of its own to look at files: a helper is then given the app's reading tools.
+    fn reads_with_app(&self) -> bool {
+        false
+    }
     /// Sends the request. May wait, so it is called away from the window's thread.
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError>;
 }
@@ -296,6 +304,13 @@ impl Providers {
 
     pub fn add(&mut self, own: Web) {
         self.adapters.push(Arc::new(own));
+    }
+
+    /// The same connection with other models, in its place in the list. An answer that is arriving goes on.
+    pub fn replace(&mut self, own: Web) {
+        if let Some(at) = self.adapters.iter().position(|a| a.provider().id == own.provider().id) {
+            self.adapters[at] = Arc::new(own);
+        }
     }
 
     /// An answer that is arriving goes on.

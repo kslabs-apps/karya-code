@@ -116,6 +116,7 @@ fn openais_way_with_two_tools_and_a_second_round() {
     assert_eq!(ended(&all), ["seen हिन्दी", "seen nothing"]);
     let (head, body) = asked.recv().unwrap();
     assert!(head.starts_with("POST /v1/chat/completions ") && head.contains(&format!("Authorization: Bearer {KEY}\r\n")), "{head}");
+    assert!(head.contains("\r\nAccept: text/event-stream\r\n"), "{head}");
     assert_eq!(body["messages"][3]["content"], "look \"there\"\n\\ हाँ");
     assert!(body["messages"][0]["content"].as_str().unwrap().starts_with("Be short."));
     assert_eq!((&body["max_tokens"], &body["tools"][0]["function"]["name"]), (&json!(100), &json!("look")));
@@ -332,4 +333,254 @@ fn an_address_is_safe_or_refused() {
     assert!(PRESETS.iter().all(|p| Source::new("own-1", p.kind, p.address, "m", "32000", false).is_ok_and(|s| s.address == p.address)));
     assert!(Secret::new("two words").is_none() && Secret::new("a\r\nb").is_none() && Secret::new(" ").is_none());
     assert!(Secret::new(&"k".repeat(2560)).is_some() && Secret::new(&"k".repeat(2561)).is_none(), "Windows keeps no more");
+}
+
+/// An answer in OpenAI's way that calls these tools, or ends with a text.
+fn calls(all: &[(&str, Value)]) -> (u32, String) {
+    let all: Vec<Value> = all.iter().enumerate().map(|(n, (name, input))| json!({ "index": n, "id": "same", "function": { "name": name, "arguments": input.to_string() } })).collect();
+    (200, events(&[json!({ "choices": [{ "delta": { "tool_calls": all }, "finish_reason": "tool_calls" }] })]))
+}
+
+fn ends(text: &str) -> (u32, String) {
+    (200, events(&[json!({ "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }] })]))
+}
+
+struct Place(std::path::PathBuf);
+
+impl Place {
+    fn new(name: &str) -> Place {
+        let folder = std::env::temp_dir().join(format!("ks-code-web-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "one\n").unwrap();
+        Place(folder)
+    }
+
+    fn text(&self) -> String {
+        std::fs::read_to_string(self.0.join("a.txt")).unwrap()
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One whole turn as the window runs it, with what was asked and the results in the ledger.
+fn turn(place: &Place, address: &str, mode: crate::ledger::Mode, reply: impl Fn(&Ask) -> Reply) -> (Vec<Ask>, Vec<(String, crate::ledger::ToolStatus, String)>) {
+    use crate::ledger::{Body, Ledger};
+    use crate::turn::{Next, Turn};
+    let mut ledger = Ledger::in_memory().unwrap();
+    let project = ledger.add_project("p", place.0.to_str()).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    let providers = super::super::Providers::default().with_own([web(Kind::OpenAi, address, false)]);
+    let Some((mut turn, Next::Ask(adapter, request))) = Turn::start(&mut ledger, &providers, &thread, "do it", &ModelRef::new("own-1", "model"), mode).unwrap() else { panic!() };
+    let (mut answer, mut asked) = (adapter.ask(&request).unwrap(), Vec::new());
+    turn.listen(answer.replier());
+    while let Some(piece) = answer.next().unwrap() {
+        turn.add(&mut ledger, piece).unwrap();
+        while let Some(ask) = turn.asked().cloned() {
+            assert!(turn.decide(&ask.id, reply(&ask)));
+            asked.push(ask);
+        }
+    }
+    turn.finish(&mut ledger).unwrap();
+    let tool = |body| if let Body::Tool { name, result: Some((status, output)), .. } = body { Some((name, status, output)) } else { None };
+    (asked, ledger.entries(&thread).unwrap().into_iter().filter_map(|e| tool(e.body)).collect())
+}
+
+#[test]
+fn one_connection_has_many_models_and_the_old_ones_stay_what_they_are() {
+    // As 1.0 wrote it.
+    let old = "id = \"own-1\"\nkind = \"open-ai\"\naddress = \"http://127.0.0.1:1/v1\"\nmodel = \"one\"\nwindow = 32000\nkey = true\n";
+    let source: Source = toml::from_str(old).unwrap();
+    assert!(source.is_good() && toml::to_string(&source).unwrap() == old, "an older app reads what this one writes");
+    let ids = |s: &Source| Web::new(s.clone(), None).provider().models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+    let known_as = |s: &Source| Web::new(s.clone(), None).provider().known_as();
+    assert_eq!(ids(&source), ["model"]);
+    let more = |model: &str, window| More { model: model.into(), name: String::new(), window };
+    let both = source.with(more("model", 64_000)).unwrap();
+    assert_eq!((ids(&both), known_as(&both)), (vec!["model".to_owned(), "m:model".into()], known_as(&source)));
+    let back: Source = toml::from_str(&toml::to_string(&both).unwrap()).unwrap();
+    assert_eq!(back, both);
+    for no in [more("one", 64_000), more("model", 64_000), more("a b", 64_000), more("c", 1)] {
+        assert!(both.with(no).is_none());
+    }
+    // Without the first one the other keeps its id, and no thread gets another model under the old one.
+    let other = both.without("model").unwrap();
+    assert!(ids(&other) == ["m:model"] && other.is_good() && other.without("m:model").is_none());
+    assert_eq!(ids(&other.with(more("one", 16_000)).unwrap()), ["model", "m:model"]);
+    assert_eq!(both.without("m:model").unwrap(), source);
+    // One that passes everything on makes the person be told.
+    assert!(both.is_here() && !both.with(more("big-cloud", 64_000)).unwrap().is_here());
+    for bad in [Source { more: vec![more("one", 32_000)], ..source.clone() }, Source { more: vec![more("a\nb", 32_000)], ..source.clone() }, Source { first_gone: true, ..source.clone() }] {
+        assert!(!bad.is_good(), "{bad:?}");
+    }
+
+    let (address, heard) = server(vec![ends("two"), ends("one")]);
+    let source = Source::new("own-1", Kind::OpenAi, &address, "one", "32000", false).unwrap().with(more("two", 64_000)).unwrap();
+    let web = Web::new(source, None);
+    assert_eq!(web.provider().models.iter().map(|m| m.context_window).collect::<Vec<_>>(), [32_000, 64_000]);
+    for (id, model) in [("m:two", "two"), ("model", "one")] {
+        let mut answer = web.ask(&Request { model: ModelRef::new("own-1", id), ..question("q") }).unwrap();
+        while answer.next().unwrap().is_some() {}
+        assert_eq!(heard.recv().unwrap().1["model"], model);
+    }
+    let gone = web.ask(&Request { model: ModelRef::new("own-1", "m:three"), ..question("q") }).err().unwrap();
+    assert_eq!(gone.problem, Problem::NoModel);
+}
+
+#[cfg(not(windows))]
+const SHELL: &str = "Bash";
+#[cfg(windows)]
+const SHELL: &str = "PowerShell";
+
+#[test]
+fn each_change_and_command_asks_and_a_no_changes_nothing() {
+    use crate::ledger::{Mode, ToolStatus};
+    use crate::provider::AskKind;
+    let edit = |old: &str, new: &str| ("Edit", json!({ "path": "a.txt", "old_string": old, "new_string": new }));
+    let script = || vec![calls(&[("read_lines", json!({ "path": "a.txt" }))]), calls(&[edit("one", "two"), edit("two", "three"), (SHELL, json!({ "command": "echo said" }))]), ends("done")];
+
+    let place = Place::new("yes");
+    let (address, heard) = server(script());
+    let (asked, tools) = turn(&place, &address, Mode::Quick, |_| Reply::Allow);
+    assert_eq!(asked.iter().map(|a| (a.kind, a.what.as_str(), a.files)).collect::<Vec<_>>(), [(AskKind::Change, "a.txt", true), (AskKind::Change, "a.txt", true), (AskKind::Command, "echo said", false)]);
+    assert_eq!((place.text().as_str(), tools.len(), tools[3].2.as_str()), ("three\n", 4, "said"));
+    let (_, body) = heard.recv().unwrap();
+    let offered: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+    assert!(offered.ends_with(&["Edit", "Write", SHELL]) && body["messages"][0]["content"].as_str().unwrap().contains("Your tools change files"), "{offered:?}");
+
+    // A yes to all changes is for files only.
+    let place = Place::new("files");
+    let (asked, _) = turn(&place, &server(script()).0, Mode::Build, |a| if a.kind == AskKind::Change { Reply::AllowFiles } else { Reply::Deny });
+    assert_eq!((asked.len(), asked[1].kind, place.text().as_str()), (2, AskKind::Command, "three\n"));
+
+    let place = Place::new("no");
+    let (asked, tools) = turn(&place, &server(script()).0, Mode::Quick, |_| Reply::Deny);
+    // The second one does not fit the file that did not change, so there is nothing to ask about.
+    assert_eq!((asked.len(), place.text().as_str(), tools[1].1, tools[3].1), (2, "one\n", ToolStatus::Denied, ToolStatus::Denied));
+}
+
+#[test]
+fn where_nothing_may_change_nothing_is_offered_asked_or_done() {
+    use crate::ledger::{Mode, ToolStatus};
+    for mode in [Mode::Plan, Mode::Spec, Mode::Review] {
+        let place = Place::new(mode.word());
+        let wants = [("Write", json!({ "path": "new.txt", "content": "x" })), (SHELL, json!({ "command": "echo x > new.txt" })), ("write", json!({ "path": "new.txt", "content": "x" }))];
+        let (address, heard) = server(vec![calls(&wants), ends("a plan")]);
+        let (asked, tools) = turn(&place, &address, mode, |_| Reply::Allow);
+        assert!(asked.is_empty() && tools.len() == 3 && tools.iter().all(|t| t.1 == ToolStatus::Failed && t.2.contains("no such tool")), "{tools:?}");
+        assert!(!place.0.join("new.txt").exists());
+        let (_, body) = heard.recv().unwrap();
+        assert!(!body["tools"].to_string().contains("\"Edit\"") && body["messages"][0]["content"].as_str().unwrap().contains("You cannot change files"));
+    }
+}
+
+#[test]
+fn a_stop_while_the_person_thinks_does_nothing() {
+    let place = Place::new("thinks");
+    let (address, _heard) = server(vec![calls(&[("Write", json!({ "path": "new.txt", "content": "x" }))])]);
+    let request = Request { folder: Some(place.0.clone()), may_change: true, ..question("q") };
+    let mut answer = web(Kind::OpenAi, &address, false).ask(&request).unwrap();
+    let (replier, stopper) = (answer.replier().unwrap(), answer.stopper().unwrap());
+    let ask = loop {
+        if let Some(Delta::Asks(ask)) = answer.next().unwrap() {
+            break ask;
+        }
+    };
+    // The reply to another question is none to this one.
+    replier.reply(&Ask { id: "work:9:9".into(), ..ask }, Reply::Allow);
+    stopper.stop();
+    assert!(answer.next().is_err() && !place.0.join("new.txt").exists());
+}
+
+/// A server that says what it was called with, a script for the shell. `steps` run after its tools were listed.
+#[cfg(unix)]
+fn shared(place: &Place, name: &str, steps: &str) -> Server {
+    let script = format!(
+        r#"get() {{ read -r l || exit 0; printf '%s\n' "$l" >> '{0}/{name}.log'; id=$(printf '%s' "$l" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); }}
+say() {{ printf '%s\n' '{{"jsonrpc":"2.0","id":'$id',"result":'"$1"'}}'; }}
+get; say '{{"protocolVersion":"2025-06-18","capabilities":{{}}}}'; get
+get; say '{{"tools":[{{"name":"look.up","description":"Looks.","inputSchema":{{"type":"object"}}}}]}}'
+{steps}"#,
+        place.0.display()
+    );
+    let file = place.0.join(format!("{name}.sh"));
+    std::fs::write(&file, script).unwrap();
+    Server { name: name.into(), command: "/bin/sh".into(), args: vec![file.to_str().unwrap().into()], pass_env: Vec::new(), enabled: true }
+}
+
+#[cfg(unix)]
+#[test]
+fn each_call_of_a_shared_server_asks_and_a_no_calls_nothing() {
+    for may_change in [false, true] {
+        let place = Place::new(&format!("shared-{may_change}"));
+        let servers = vec![
+            shared(&place, "tickets", r#"get; say '{"content":[{"type":"text","text":"two tickets"}]}'; cat > /dev/null"#),
+            Server { command: "/nowhere/x".into(), ..shared(&place, "gone", "") },
+            Server { enabled: false, ..shared(&place, "off", "") },
+        ];
+        let name = "shared-tickets__look_up";
+        let wants = [(name, json!({ "at": 1 })), (name, json!({ "at": 2 })), ("shared-off__look_up", json!({}))];
+        let (address, heard) = server(vec![calls(&wants), ends("done")]);
+        let request = Request { folder: Some(place.0.clone()), may_change, ..question("q") };
+        let mut answer = web(Kind::OpenAi, &address, false).for_turn(servers).unwrap().ask(&request).unwrap();
+        let replier = answer.replier().unwrap();
+        let (mut asked, mut all) = (Vec::new(), Vec::new());
+        while let Some(piece) = answer.next().unwrap() {
+            if let Delta::Uses(call) = &piece {
+                replier.result(&call.id, false, "no such tool");
+            }
+            if let Delta::Asks(ask) = &piece {
+                let log = std::fs::read_to_string(place.0.join("tickets.log")).unwrap();
+                assert!(!log.contains("tools/call"), "nothing is called before a yes, nor after a no");
+                assert_eq!((ask.kind, &*ask.what, ask.files), (crate::provider::AskKind::Other, "shared-tickets: look.up", false));
+                // "All file changes" is a yes for this one only.
+                replier.reply(ask, if asked.is_empty() { Reply::Deny } else { Reply::AllowFiles });
+                asked.push(ask.detail.clone());
+            }
+            all.push(piece);
+        }
+        assert_eq!(asked, [r#"{"at":1}"#, r#"{"at":2}"#]);
+        let said = ended(&all);
+        assert!(said.len() == 3 && said[0].contains("did not allow") && said[1] == "two tickets" && said[2] == "no such tool", "{said:?}");
+        let log = std::fs::read_to_string(place.0.join("tickets.log")).unwrap();
+        assert!(log.matches("tools/call").count() == 1 && log.contains(r#""arguments":{"at":2}"#) && log.contains(r#""name":"look.up""#), "{log}");
+        let (_, body) = heard.recv().unwrap();
+        let (tools, system) = (body["tools"].to_string(), body["messages"][0]["content"].to_string());
+        assert!(tools.contains(name) && !tools.contains("shared-off") && system.contains("did not start, so their tools are not there: shared-gone."), "{system}");
+        assert!(!place.0.join("off.log").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_counts_while_a_shared_server_starts_or_is_called() {
+    for starting in [true, false] {
+        let place = Place::new(&format!("shared-stop-{starting}"));
+        let mut slow = shared(&place, "slow", "get; sleep 300");
+        if starting {
+            std::fs::write(&slow.args[0], "sleep 300").unwrap();
+        }
+        slow.args.push("here".into());
+        let (address, _heard) = server(vec![calls(&[("shared-slow__look_up", json!({}))])]);
+        let mut answer = web(Kind::OpenAi, &address, false).for_turn(vec![slow]).unwrap().ask(&question("q")).unwrap();
+        let (replier, stopper) = (answer.replier().unwrap(), answer.stopper().unwrap());
+        if !starting {
+            let ask = loop {
+                if let Some(Delta::Asks(ask)) = answer.next().unwrap() {
+                    break ask;
+                }
+            };
+            replier.reply(&ask, Reply::Allow);
+        }
+        let began = std::time::Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            stopper.stop();
+        });
+        assert!(answer.next().is_err() && began.elapsed() < Duration::from_secs(5));
+    }
 }

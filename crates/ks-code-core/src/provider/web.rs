@@ -5,11 +5,11 @@
 //! The system's own `curl` does the sending, as in the updates: no network code and no certificate list
 //! of ours. Address, key and conversation go through its input; its arguments say nothing about them.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -17,13 +17,18 @@ use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use super::program::{Running, Shared, Stopper, is_stopped, stopper_of};
-use super::{Adapter, Answer, Delta, Model, Problem, Provider, ProviderError, Replier, Said, Tier};
+use super::web_servers::{self, Servers};
+use super::web_work::{self, Seen, Step, Work};
+use super::{Adapter, Answer, Ask, Delta, Model, Problem, Provider, ProviderError, Replier, Reply, Said, Tier};
 use crate::context::Request;
 use crate::ledger::Role;
-use crate::tools::Use;
+use crate::mcp::Server;
+use crate::tools::{Tool, Use};
 
 /// How often one answer may use tools before the app ends it.
 const MOST_ROUNDS: usize = 25;
+/// And when it may also change files: each step of the work is a round.
+const MOST_ROUNDS_OF_WORK: usize = 100;
 /// What is kept of an answer that is no stream of events: it says what is wrong.
 const MOST_REST: usize = 64 << 10;
 /// Everything one answer may send, its signs and names included. The longest real ones stay far below.
@@ -33,9 +38,11 @@ const MOST_CALLS: usize = 100;
 /// `curl` takes no line of its settings above 10 MB.
 const MOST_ASKED: usize = 9 << 20;
 /// The line that `curl` writes last.
-const STATUS: &str = "karya-status:";
+pub(super) const STATUS: &str = "karya-status:";
 /// What every model of this kind has to know besides the app's own words.
 const ONLY_READS: &str = "You cannot change files or run commands here. Show a change as code, with its file.";
+/// The same for one that may ask to change something.
+const WORKS: &str = "Your tools change files and run commands in the project. Each use has to be allowed first, so do what is needed and no more, and check your work.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -46,8 +53,9 @@ pub enum Kind {
     Google,
 }
 
-/// A model that the person added. It is never changed, only added and removed: a key that was given for one
-/// address can then never go to another.
+/// A connection that the person added: an address, perhaps a key, and one or more models there. Its address is
+/// never changed, only added and removed: a key that was given for one address can then never go to another.
+/// Before 1.1 each had one model, so the first one stands here itself, and an older app still reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
     /// Its name in the settings, the ledger and the file of keys: `own-` and a random number.
@@ -63,7 +71,30 @@ pub struct Source {
     pub window: u32,
     /// Whether it has a key, kept encrypted apart from this.
     pub key: bool,
+    /// The first model was removed, and others are still there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_gone: bool,
+    /// The other models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<More>,
 }
+
+/// Another model of a connection. The fields are those of [`Source`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct More {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub window: u32,
+}
+
+/// The id of a connection's first model, in the ledger of every version.
+const FIRST: &str = "model";
+/// Before the name of another one: one could be called as the first.
+const OTHER: &str = "m:";
+
+/// How much a model may say it can look at, in tokens.
+pub(super) const WINDOWS: std::ops::RangeInclusive<u32> = 2_000..=10_000_000;
 
 /// A starting point for the person: they may change the address.
 pub struct Preset {
@@ -137,13 +168,10 @@ impl Source {
     /// What the person typed, checked and put in order. `id` names it from now on.
     pub fn new(id: &str, kind: Kind, address: &str, model: &str, window: &str, key: bool) -> Result<Source, Wrong> {
         let (address, _) = check(address)?;
-        let model = model.trim().trim_start_matches("models/");
-        if model.is_empty() || model.len() > 200 || !model.chars().all(|c| c.is_ascii_alphanumeric() || "-._:/@+".contains(c)) || model.contains("..") {
-            return Err(Wrong::Model);
-        }
+        let model = model_name(model).ok_or(Wrong::Model)?;
         let digits: String = window.chars().filter(|c| !matches!(c, ' ' | ',' | '.' | '_')).collect();
-        let window = digits.parse().ok().filter(|w| (2_000..=10_000_000).contains(w)).ok_or(Wrong::Window)?;
-        Ok(Source { id: id.into(), kind, address, model: model.into(), name: String::new(), window, key })
+        let window = digits.parse().ok().filter(|w| WINDOWS.contains(w)).ok_or(Wrong::Window)?;
+        Ok(Source { id: id.into(), kind, address, model: model.into(), name: String::new(), window, key, first_gone: false, more: Vec::new() })
     }
 
     /// The same with a name for the person to see.
@@ -160,9 +188,41 @@ impl Source {
         format!("{place}: {}", if self.name.is_empty() { short(&self.model) } else { self.name.clone() })
     }
 
-    /// Whether it is still as [`new`](Source::new) leaves it: the settings are a file that can be changed.
+    /// Each model by itself, with its id in the ledger.
+    pub fn models(&self) -> Vec<(String, Source)> {
+        let alone = |m: &More| Source { model: m.model.clone(), name: m.name.clone(), window: m.window, first_gone: false, more: Vec::new(), ..self.clone() };
+        let first = More { model: self.model.clone(), name: self.name.clone(), window: self.window };
+        let first = (!self.first_gone).then(|| (FIRST.to_owned(), alone(&first)));
+        first.into_iter().chain(self.more.iter().map(|m| (format!("{OTHER}{}", m.model), alone(m)))).collect()
+    }
+
+    /// The same with another model. None when it has that one already, or it is no good one.
+    pub fn with(&self, more: More) -> Option<Source> {
+        let mut new = self.clone();
+        if self.first_gone && self.model == more.model {
+            // Threads that were held with it find it again.
+            (new.first_gone, new.name, new.window) = (false, more.name, more.window);
+        } else {
+            new.more.push(more);
+        }
+        new.is_good().then_some(new)
+    }
+
+    /// The same without this model, by its id. None when no other one is left.
+    pub fn without(&self, id: &str) -> Option<Source> {
+        let mut new = self.clone();
+        new.first_gone |= id == FIRST;
+        new.more.retain(|m| id.strip_prefix(OTHER) != Some(&m.model));
+        (!new.first_gone || !new.more.is_empty()).then_some(new)
+    }
+
+    /// Whether it is still as [`new`](Source::new) and [`with`](Source::with) leave it: the settings are a file
+    /// that can be changed.
     pub fn is_good(&self) -> bool {
-        Source::new(&self.id, self.kind, &self.address, &self.model, &self.window.to_string(), self.key).map(|s| s.named(&self.name)).as_ref() == Ok(self)
+        let is_good = |m: &Source| Source::new(&m.id, m.kind, &m.address, &m.model, &m.window.to_string(), m.key).map(|s| s.named(&m.name)).as_ref() == Ok(m);
+        let all = self.models();
+        let names: HashSet<&str> = all.iter().map(|(_, m)| m.model.as_str()).collect();
+        !all.is_empty() && names.len() == all.len() && all.iter().all(|(_, m)| is_good(m))
     }
 
     /// The computer it is on, for the person to read.
@@ -170,10 +230,10 @@ impl Source {
         check(&self.address).map(|(_, host)| host).unwrap_or_default()
     }
 
-    /// Nothing leaves this computer: its address is here, and it is no name under which a local program
+    /// Nothing leaves this computer: its address is here, and no model has a name under which a local program
     /// only passes everything on.
     pub fn is_here(&self) -> bool {
-        is_loopback(&self.host()) && !self.model.to_ascii_lowercase().contains("cloud")
+        is_loopback(&self.host()) && !self.models().iter().any(|(_, m)| m.model.to_ascii_lowercase().contains("cloud"))
     }
 
     fn url(&self) -> String {
@@ -183,6 +243,18 @@ impl Source {
             Kind::Google => format!("{}/models/{}:streamGenerateContent?alt=sse", self.address, self.model),
         }
     }
+}
+
+/// A model's name as it is sent, when it can be one.
+pub(super) fn model_name(typed: &str) -> Option<&str> {
+    let model = typed.trim().trim_start_matches("models/");
+    let is_good = !model.is_empty() && model.len() <= 200 && model.chars().all(|c| c.is_ascii_alphanumeric() || "-._:/@+".contains(c)) && !model.contains("..");
+    is_good.then_some(model)
+}
+
+/// An address as it is saved.
+pub fn address(typed: &str) -> Result<String, Wrong> {
+    check(typed).map(|(address, _)| address)
 }
 
 /// A model's name without its maker, in words: `nvidia/nemotron-3.5-super-120b-a12b` is "Nemotron 3.5 Super 120B".
@@ -203,7 +275,7 @@ fn short(model: &str) -> String {
 }
 
 /// The address without what is too much at its end, and its host.
-fn check(typed: &str) -> Result<(String, String), Wrong> {
+pub(super) fn check(typed: &str) -> Result<(String, String), Wrong> {
     let mut address = typed.trim().trim_end_matches('/');
     // Until nothing is left to take away: what is saved has to pass here unchanged.
     while let Some(less) = ["/", "/chat/completions", "/messages", "/models"].iter().find_map(|end| address.strip_suffix(end)) {
@@ -240,13 +312,15 @@ pub struct Web {
     provider: Provider,
     source: Source,
     key: Option<Secret>,
+    /// Those that the person lets every model use. Only for one turn: see [`Adapter::for_turn`].
+    servers: Vec<Server>,
 }
 
 impl Web {
     pub fn new(source: Source, key: Option<Secret>) -> Web {
         let host = source.host();
-        let model = Model {
-            id: "model".into(),
+        let model = |(id, source): (String, Source)| Model {
+            id,
             name: source.title(),
             context_window: source.window,
             max_output: (source.window / 4).min(16_000),
@@ -254,12 +328,13 @@ impl Web {
             tools: false,
             tier: Tier::Standard,
         };
-        let provider = Provider::added(&source.id, &host, source.is_here(), &source.address, model);
-        Web { provider, source, key }
+        // When one of its models passes everything on, the person is told so for the whole connection.
+        let provider = Provider::added(&source.id, &host, source.is_here(), &source.address, source.models().into_iter().map(model).collect());
+        Web { provider, source, key, servers: Vec::new() }
     }
 }
 
-fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
+pub(super) fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
     ProviderError { problem, detail: detail.into() }
 }
 
@@ -272,18 +347,33 @@ impl Adapter for Web {
         true
     }
 
+    fn reads_with_app(&self) -> bool {
+        true
+    }
+
+    fn for_turn(&self, servers: Vec<Server>) -> Option<Arc<dyn Adapter>> {
+        Some(Arc::new(Web { provider: self.provider.clone(), source: self.source.clone(), key: self.key.clone(), servers }))
+    }
+
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
         if self.source.key && self.key.is_none() {
             return Err(error(Problem::NotAllowed, "the key of this model is not there any more"));
         }
+        let source = self.source.models().into_iter().find(|(id, _)| *id == request.model.model).map(|(_, s)| s);
+        let source = source.ok_or_else(|| error(Problem::NoModel, "it was removed"))?;
         let (send, replies) = channel();
+        let work = request.folder.clone().filter(|_| request.may_change).map(Work::new);
         let mut talk = Talk {
-            source: self.source.clone(),
+            source,
             key: self.key.clone(),
-            system: format!("{}\n\n{ONLY_READS}", request.system),
+            system: request.system.clone(),
             max_output: request.max_output,
             messages: request.messages.iter().map(|m| message(self.source.kind, m.role == Role::User, &super::text(&m.parts))).collect(),
-            tools: request.tools.iter().map(|t| (t.name, t.about, serde_json::from_str(t.input).unwrap_or_default())).collect(),
+            tools: request.tools.iter().copied().chain(work.iter().flat_map(|_| &web_work::TOOLS)).map(Offer::of).collect(),
+            work,
+            to_start: self.servers.iter().filter(|s| s.enabled).cloned().collect(),
+            servers: Servers::default(),
+            all_files: false,
             place: Shared::default(),
             running: None,
             heard: Heard::default(),
@@ -293,6 +383,7 @@ impl Adapter for Web {
             send: Mutex::new(Some(send)),
             replies,
             waits: None,
+            next: None,
             rounds: 0,
             bytes: 0,
             over: false,
@@ -301,7 +392,10 @@ impl Adapter for Web {
             // What was sent so far costs a tenth when the next round of this answer sends it again.
             last["content"][0]["cache_control"] = json!({ "type": "ephemeral" });
         }
-        talk.send_round()?;
+        // Servers take a while to start: that is done with the first piece, when Stop already counts.
+        if talk.to_start.is_empty() {
+            talk.send_round()?;
+        }
         Ok(Box::new(talk))
     }
 }
@@ -323,6 +417,40 @@ struct Call {
     input: String,
 }
 
+/// A tool as the model is told of it. What a name does when it is called is decided in [`Talk::begin`].
+struct Offer {
+    name: String,
+    about: String,
+    input: Value,
+}
+
+impl Offer {
+    fn of(tool: &Tool) -> Offer {
+        Offer { name: tool.name.into(), about: tool.about.into(), input: serde_json::from_str(tool.input).unwrap_or_default() }
+    }
+}
+
+/// What a call waits for.
+enum Waits {
+    /// The result of one of the app's own tools, and the file that it is about.
+    Result(Option<Seen>),
+    /// The person's reply to the question with this id.
+    Person(String, Act),
+}
+
+/// What is done when the person allows it.
+enum Act {
+    Work(Step),
+    /// Of one of the person's servers.
+    Server(web_servers::Call),
+}
+
+/// What comes back from outside.
+enum Back {
+    Result { id: String, good: bool, text: String },
+    Reply { id: String, reply: Reply },
+}
+
 /// One answer, with the rounds it takes while the model uses tools.
 struct Talk {
     source: Source,
@@ -330,7 +458,14 @@ struct Talk {
     system: String,
     max_output: u32,
     messages: Vec<Value>,
-    tools: Vec<(&'static str, &'static str, Value)>,
+    tools: Vec<Offer>,
+    /// Changes files and runs commands, when this answer may ask for that.
+    work: Option<Work>,
+    /// The person's servers that are not started yet.
+    to_start: Vec<Server>,
+    servers: Servers,
+    /// The person allowed every further change of a file.
+    all_files: bool,
     place: Shared,
     running: Option<Running>,
     heard: Heard,
@@ -338,9 +473,11 @@ struct Talk {
     calls: VecDeque<Call>,
     results: Vec<(Call, bool, String)>,
     /// Given away once: when whoever has it is gone, nobody waits here for a result any more.
-    send: Mutex<Option<Sender<(bool, String)>>>,
-    replies: Receiver<(bool, String)>,
-    waits: Option<Call>,
+    send: Mutex<Option<Sender<Back>>>,
+    replies: Receiver<Back>,
+    waits: Option<(Call, Waits)>,
+    /// What is done next, once everything before it was said.
+    next: Option<(Call, Act)>,
     rounds: usize,
     /// What has arrived in all rounds.
     bytes: usize,
@@ -349,28 +486,29 @@ struct Talk {
 
 impl Talk {
     fn body(&self) -> Value {
-        let tools = |one: &dyn Fn(&(&str, &str, Value)) -> Value| self.tools.iter().map(one).collect::<Vec<_>>();
+        let tools = |one: &dyn Fn(&Offer) -> Value| self.tools.iter().map(one).collect::<Vec<_>>();
+        let system = format!("{}\n\n{}", self.system, if self.work.is_some() { WORKS } else { ONLY_READS });
         let mut body = match self.source.kind {
             Kind::OpenAi => {
-                let messages: Vec<Value> = std::iter::once(json!({ "role": "system", "content": self.system })).chain(self.messages.iter().cloned()).collect();
+                let messages: Vec<Value> = std::iter::once(json!({ "role": "system", "content": system })).chain(self.messages.iter().cloned()).collect();
                 // OpenAI's own newer models refuse the older name, which is the only one that others know.
                 let most = if self.source.host() == "api.openai.com" { "max_completion_tokens" } else { "max_tokens" };
                 json!({ "model": self.source.model, "stream": true, "messages": messages, most: self.max_output })
             }
             Kind::Anthropic => json!({
                 "model": self.source.model, "stream": true, "max_tokens": self.max_output,
-                "system": [{ "type": "text", "text": self.system }], "messages": self.messages,
+                "system": [{ "type": "text", "text": system }], "messages": self.messages,
             }),
             Kind::Google => json!({
-                "systemInstruction": { "parts": [{ "text": self.system }] }, "contents": self.messages,
+                "systemInstruction": { "parts": [{ "text": system }] }, "contents": self.messages,
                 "generationConfig": { "maxOutputTokens": self.max_output },
             }),
         };
         if !self.tools.is_empty() {
             body["tools"] = match self.source.kind {
-                Kind::OpenAi => json!(tools(&|(name, about, input)| json!({ "type": "function", "function": { "name": name, "description": about, "parameters": input } }))),
-                Kind::Anthropic => json!(tools(&|(name, about, input)| json!({ "name": name, "description": about, "input_schema": input }))),
-                Kind::Google => json!([{ "functionDeclarations": tools(&|(name, about, input)| json!({ "name": name, "description": about, "parametersJsonSchema": input })) }]),
+                Kind::OpenAi => json!(tools(&|Offer { name, about, input }| json!({ "type": "function", "function": { "name": name, "description": about, "parameters": input } }))),
+                Kind::Anthropic => json!(tools(&|Offer { name, about, input }| json!({ "name": name, "description": about, "input_schema": input }))),
+                Kind::Google => json!([{ "functionDeclarations": tools(&|Offer { name, about, input }| json!({ "name": name, "description": about, "parametersJsonSchema": input })) }]),
             };
         }
         body
@@ -379,66 +517,34 @@ impl Talk {
     /// Sends everything so far.
     fn send_round(&mut self) -> Result<(), ProviderError> {
         self.rounds += 1;
-        if self.rounds > MOST_ROUNDS {
+        if self.rounds > if self.work.is_some() { MOST_ROUNDS_OF_WORK } else { MOST_ROUNDS } {
             return Err(error(Problem::Rejected, "the model used tools too often"));
         }
         // The one before has to be gone first: they share a place.
         self.running = None;
         self.heard = Heard::default();
-        let mut input = Zeroizing::new(format!("url = {}\n", quoted(&self.source.url())));
-        let mut header = |line: &str| input.push_str(&format!("header = {}\n", quoted(line)));
-        header("Content-Type: application/json");
+        let mut input = settings(&self.source.url(), self.source.kind, self.key.as_ref());
+        header(&mut input, "Content-Type: application/json");
         // Without it a large question waits a second for a word of the server.
-        header("Expect:");
-        if self.source.kind == Kind::Anthropic {
-            header("anthropic-version: 2023-06-01");
-        }
-        if let Some(key) = &self.key {
-            let line = Zeroizing::new(match self.source.kind {
-                Kind::OpenAi => format!("Authorization: Bearer {}", key.reveal()),
-                Kind::Anthropic => format!("x-api-key: {}", key.reveal()),
-                Kind::Google => format!("x-goog-api-key: {}", key.reveal()),
-            });
-            header(&line);
+        header(&mut input, "Expect:");
+        if self.source.kind == Kind::OpenAi {
+            // Some servers of this kind send no stream without it.
+            header(&mut input, "Accept: text/event-stream");
         }
         let body = quoted(&ascii(&self.body().to_string()));
         if body.len() > MOST_ASKED {
             return Err(error(Problem::Rejected, "the conversation is too long to be sent in one piece"));
         }
         input.push_str(&format!("data-raw = {body}\n"));
-        let mut command = Command::new(curl().map_err(|e| error(Problem::NoProgram, e.to_string()))?);
-        // No settings file, no other address after the first one, and only the kind of connection that was checked.
-        command.args(["--disable", "--silent", "--show-error", "--no-buffer", "--globoff", "--max-redirs", "0", "--connect-timeout", "15"]);
+        let mut command = sender(&self.source.host())?;
         // A model may think for long without a word.
         command.args(["--speed-limit", "1", "--speed-time", "900"]);
-        if is_loopback(&self.source.host()) {
-            command.args(["--proto", "=http,https", "--noproxy", "*"]);
-        } else {
-            command.args(["--proto", "=https"]);
-        }
-        command.args(["--write-out", &format!("\\n{STATUS}%{{http_code}}\\n"), "--config", "-"]);
         self.running = Some(Running::start_in(&self.place, &mut command, input.to_string(), false).map_err(|e| error(Problem::Unreachable, e.to_string()))?);
         Ok(())
     }
 
-    /// What was wrong, without the key and without anything that was sent.
     fn refusal(&self, status: u32, said: &str) -> ProviderError {
-        let problem = match status {
-            0 | 408 | 500.. => Problem::Unreachable,
-            401 | 403 => Problem::NotAllowed,
-            402 | 429 => Problem::LimitReached,
-            404 | 410 => Problem::NoModel,
-            _ => Problem::Rejected,
-        };
-        // Some say part of the key when they do not take it.
-        let mut detail = if problem == Problem::NotAllowed { String::new() } else { said.to_owned() };
-        // First the key, then the length: a key cut in two would not be found.
-        if let Some(key) = &self.key {
-            detail = detail.replace(key.reveal(), "…");
-        }
-        let detail: String = detail.chars().take(500).collect();
-        let status = if status == 0 { String::new() } else { format!("HTTP {status} ") };
-        error(problem, format!("{status}{detail}").trim())
+        refusal(self.key.as_ref(), status, said)
     }
 
     /// The model's own words of this round, so that it finds them again in the next one.
@@ -479,15 +585,101 @@ impl Talk {
         self.send_round()
     }
 
+    /// Starts the person's servers, tells the model of their tools, and sends the question.
+    fn start_servers(&mut self) -> Result<(), ProviderError> {
+        let (servers, offered, missing) = Servers::start(&std::mem::take(&mut self.to_start), &self.place).ok_or_else(|| error(Problem::Unreachable, "stopped"))?;
+        self.servers = servers;
+        self.tools.extend(offered.into_iter().map(|web_servers::Offered { name, about, input }| Offer { name, about, input }));
+        if !missing.is_empty() {
+            self.system.push_str(&format!("\n\nThese servers of the person did not start, so their tools are not there: {}.", missing.join(", ")));
+        }
+        self.send_round()
+    }
+
+    /// Says that a call has begun, and what it needs: the app, the person, or nothing.
+    fn begin(&mut self, call: Call) {
+        // What is no JSON is told to the tool as nothing: it says what it needs.
+        let input = serde_json::from_str(&call.input).unwrap_or_else(|_| json!({}));
+        self.ready.push_back(Delta::ToolStarted { id: call.id.clone(), name: call.name.clone(), input: call.input.clone() });
+        // Never the model's own name for the call: it could give two the same.
+        let id = format!("work:{}:{}", self.rounds, self.results.len());
+        if self.servers.has(&call.name) {
+            // Always a question, whatever was allowed before and in every way of working.
+            match self.servers.plan(&call.name, &call.input, &id, &call.id) {
+                Err(reason) => self.ended(call, false, reason),
+                Ok((ask, planned)) => {
+                    self.ready.push_back(Delta::Asks(ask));
+                    self.waits = Some((call, Waits::Person(id, Act::Server(planned))));
+                }
+            }
+            return;
+        }
+        let Some(work) = self.work.as_ref().filter(|_| web_work::is_one(&call.name)) else {
+            let seen = self.work.as_ref().and_then(|w| w.look(&call.name, &input));
+            self.ready.push_back(Delta::Uses(Use { id: call.id.clone(), name: call.name.clone(), input }));
+            self.waits = Some((call, Waits::Result(seen)));
+            return;
+        };
+        match work.plan(&call.name, &input) {
+            Err(reason) => self.ended(call, false, reason),
+            Ok((_, step)) if self.all_files && step.is_of_files() => self.next = Some((call, Act::Work(step))),
+            Ok((shown, step)) => {
+                let files = step.is_of_files();
+                self.ready.push_back(Delta::Asks(Ask { id: id.clone(), call: call.id.clone(), kind: shown.kind, what: shown.what, also: Vec::new(), detail: shown.detail, files }));
+                self.waits = Some((call, Waits::Person(id, Act::Work(step))));
+            }
+        }
+    }
+
+    fn ended(&mut self, call: Call, good: bool, output: String) {
+        self.ready.push_back(Delta::ToolEnded { id: call.id.clone(), good, output: output.clone() });
+        self.results.push((call, good, output));
+    }
+
+    /// Waits for what a call needs from outside.
+    fn wait(&mut self, call: Call, waits: Waits) -> Result<(), ProviderError> {
+        loop {
+            let back = match self.replies.recv_timeout(Duration::from_millis(100)) {
+                Ok(back) => back,
+                // Stop counts also while whoever could reply is still there.
+                Err(RecvTimeoutError::Timeout) if !is_stopped(&self.place) => continue,
+                Err(_) => return Err(error(Problem::Unreachable, "stopped")),
+            };
+            match (&waits, back) {
+                (Waits::Result(_), Back::Result { id, good, text }) if id == call.id => {
+                    if let (Waits::Result(seen), Some(work), true) = (waits, &mut self.work, good) {
+                        work.saw(seen);
+                    }
+                    self.ended(call, good, text);
+                    return Ok(());
+                }
+                (Waits::Person(asked, _), Back::Reply { id, reply }) if id == *asked => {
+                    let Waits::Person(_, act) = waits else { return Ok(()) };
+                    if reply == Reply::Deny {
+                        self.ended(call, false, "The person did not allow this. Go on without it, or say what you need and why.".into());
+                    } else {
+                        self.all_files |= reply == Reply::AllowFiles && matches!(&act, Act::Work(step) if step.is_of_files());
+                        self.next = Some((call, act));
+                    }
+                    return Ok(());
+                }
+                // Of something that is over.
+                _ => {}
+            }
+        }
+    }
+
     /// Reads one line; true when the round is at its end.
     fn read(&mut self, line: &str) -> Result<bool, ProviderError> {
         if let Some(status) = line.strip_prefix(STATUS) {
             let status = status.trim().parse().unwrap_or(0);
             if !(200..300).contains(&status) {
-                let said = self.heard.complaint();
+                let said = complaint_of(&self.heard.rest);
                 // Some models on this computer know no tools, and their program says so instead of answering.
                 if status == 400 && self.rounds == 1 && !self.tools.is_empty() && said.to_lowercase().contains("tool") {
                     self.tools.clear();
+                    self.work = None;
+                    self.servers = Servers::default();
                     self.rounds = 0;
                     self.send_round()?;
                     return Ok(false);
@@ -537,29 +729,30 @@ impl Talk {
 impl Answer for Talk {
     fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
         loop {
-            if let Some(call) = self.waits.take() {
-                let (good, text) = loop {
-                    match self.replies.recv_timeout(Duration::from_millis(100)) {
-                        Ok(said) => break said,
-                        // Stop counts also while whoever could reply is still there.
-                        Err(RecvTimeoutError::Timeout) if !is_stopped(&self.place) => {}
-                        Err(_) => return Err(error(Problem::Unreachable, "stopped")),
-                    }
-                };
-                self.results.push((call.clone(), good, text.clone()));
-                return Ok(Some(Delta::ToolEnded { id: call.id, good, output: text }));
-            }
             if let Some(piece) = self.ready.pop_front() {
-                if matches!(piece, Delta::Uses(_)) {
-                    self.waits = self.calls.pop_front();
-                }
                 return Ok(Some(piece));
             }
-            if let Some(call) = self.calls.front() {
-                // What is no JSON is told to the tool as nothing: it says what it needs.
-                let input = serde_json::from_str(&call.input).unwrap_or_else(|_| json!({}));
-                self.ready.push_back(Delta::ToolStarted { id: call.id.clone(), name: call.name.clone(), input: call.input.clone() });
-                self.ready.push_back(Delta::Uses(Use { id: call.id.clone(), name: call.name.clone(), input }));
+            if !self.to_start.is_empty() {
+                self.start_servers()?;
+                continue;
+            }
+            if let Some((call, waits)) = self.waits.take() {
+                self.wait(call, waits)?;
+                continue;
+            }
+            if let Some((call, act)) = self.next.take() {
+                // The round's own program has to be gone: they share a place.
+                self.running = None;
+                let done = match act {
+                    Act::Work(step) => self.work.as_mut().and_then(|w| w.carry_out(step, &self.place)),
+                    Act::Server(planned) => self.servers.call(planned, &self.place),
+                };
+                let (good, text) = done.ok_or_else(|| error(Problem::Unreachable, "stopped"))?;
+                self.ended(call, good, text);
+                continue;
+            }
+            if let Some(call) = self.calls.pop_front() {
+                self.begin(call);
                 continue;
             }
             if !self.results.is_empty() {
@@ -594,9 +787,10 @@ impl Answer for Talk {
     fn replier(&self) -> Option<Replier> {
         let send = self.send.lock().unwrap_or_else(PoisonError::into_inner).take()?;
         Some(Replier::new(move |said| {
-            if let Said::Result { good, text, .. } = said {
-                let _ = send.send((good, text.into()));
-            }
+            let _ = send.send(match said {
+                Said::Result { id, good, text } => Back::Result { id: id.into(), good, text: text.into() },
+                Said::Reply(ask, reply) => Back::Reply { id: ask.id.clone(), reply },
+            });
         }))
     }
 }
@@ -740,15 +934,70 @@ impl Heard {
         }
         calls
     }
+}
 
-    /// The sentence in an answer that says what is wrong.
-    fn complaint(&self) -> String {
-        match serde_json::from_str::<Value>(&self.rest) {
-            Ok(said) => complaint_in(if said.is_array() { &said[0] } else { &said }),
-            // A page for a browser helps nobody.
-            Err(_) if self.rest.trim_start().starts_with('<') => String::new(),
-            Err(_) => self.rest.trim().into(),
-        }
+/// What was wrong, without the key and without anything that was sent.
+pub(super) fn refusal(key: Option<&Secret>, status: u32, said: &str) -> ProviderError {
+    let problem = match status {
+        0 | 408 | 500.. => Problem::Unreachable,
+        401 | 403 => Problem::NotAllowed,
+        402 | 429 => Problem::LimitReached,
+        404 | 410 => Problem::NoModel,
+        _ => Problem::Rejected,
+    };
+    // Some say part of the key when they do not take it.
+    let mut detail = if problem == Problem::NotAllowed { String::new() } else { said.to_owned() };
+    // First the key, then the length: a key cut in two would not be found.
+    if let Some(key) = key {
+        detail = detail.replace(key.reveal(), "…");
+    }
+    let detail: String = detail.chars().take(500).collect();
+    let status = if status == 0 { String::new() } else { format!("HTTP {status} ") };
+    error(problem, format!("{status}{detail}").trim())
+}
+
+/// `curl` for one request to this host: no settings file, no other address after the first one, and only the
+/// kind of connection that was checked.
+pub(super) fn sender(host: &str) -> Result<Command, ProviderError> {
+    let mut command = Command::new(curl().map_err(|e| error(Problem::NoProgram, e.to_string()))?);
+    command.args(["--disable", "--silent", "--show-error", "--no-buffer", "--globoff", "--max-redirs", "0", "--connect-timeout", "15"]);
+    if is_loopback(host) {
+        command.args(["--proto", "=http,https", "--noproxy", "*"]);
+    } else {
+        command.args(["--proto", "=https"]);
+    }
+    command.args(["--write-out", &format!("\\n{STATUS}%{{http_code}}\\n"), "--config", "-"]);
+    Ok(command)
+}
+
+/// What `curl` reads from its input: where to, and the key.
+pub(super) fn settings(url: &str, kind: Kind, key: Option<&Secret>) -> Zeroizing<String> {
+    let mut input = Zeroizing::new(format!("url = {}\n", quoted(url)));
+    if kind == Kind::Anthropic {
+        header(&mut input, "anthropic-version: 2023-06-01");
+    }
+    if let Some(key) = key {
+        let line = Zeroizing::new(match kind {
+            Kind::OpenAi => format!("Authorization: Bearer {}", key.reveal()),
+            Kind::Anthropic => format!("x-api-key: {}", key.reveal()),
+            Kind::Google => format!("x-goog-api-key: {}", key.reveal()),
+        });
+        header(&mut input, &line);
+    }
+    input
+}
+
+fn header(input: &mut String, line: &str) {
+    input.push_str(&format!("header = {}\n", quoted(line)));
+}
+
+/// The sentence in an answer that says what is wrong.
+pub(super) fn complaint_of(text: &str) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(said) => complaint_in(if said.is_array() { &said[0] } else { &said }),
+        // A page for a browser helps nobody.
+        Err(_) if text.trim_start().starts_with('<') => String::new(),
+        Err(_) => text.trim().into(),
     }
 }
 

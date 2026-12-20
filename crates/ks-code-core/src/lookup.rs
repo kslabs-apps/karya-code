@@ -194,7 +194,7 @@ fn section(folder: &Path, path: &str, heading: &str) -> io::Result<String> {
 }
 
 /// Files that hold passwords or keys, by their usual names. They are not read out, also when git knows them.
-fn may_be_secret(name: &str) -> bool {
+pub(crate) fn may_be_secret(name: &str) -> bool {
     let name = name.to_lowercase();
     let end = name.rsplit_once('.').map_or("", |(_, end)| end);
     name.starts_with(".env") || name.starts_with("id_rsa") || name.starts_with("id_ed25519") || [".netrc", ".npmrc", ".pypirc", "keystore.properties"].contains(&name.as_str()) || ["pem", "key", "p12", "pfx", "jks", "keystore"].contains(&end)

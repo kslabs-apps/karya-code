@@ -7,11 +7,16 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 ### Added
 - Models can search the text of the project's files (`search_code`). What git ignores and files that may hold a password or key are left out.
 - Servers (MCP) of your own for every model, in one file, `mcp.toml`. There are none until you write it, and each is off until you turn it on in Settings. Every call asks, also with "Bypass".
+- Models of your own change files and run commands, each after your yes, and can give tasks to helpers.
+- One address, many models: press "Choose from its list" and tick them. They share one key.
 - A short profile of you and the notes that you pin are told to every model.
 
 ### Changed
 - Long conversations use fewer tokens, and Claude keeps up to 400,000 of them.
 - Less work while the window is behind another one: it reads the conversations every fifth second, and at once when it comes forward.
+
+### Fixed
+- Servers of your own models that stream only when they are asked to now do.
 
 ## [1.0.5] - 2026-12-20
 

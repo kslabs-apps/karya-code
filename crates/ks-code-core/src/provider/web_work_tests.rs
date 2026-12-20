@@ -1,0 +1,336 @@
+//! Real files in a folder of their own, and real commands.
+
+use super::*;
+use crate::provider::program::stopper_of;
+use serde_json::json;
+
+struct Place(PathBuf);
+
+impl Place {
+    fn new(name: &str) -> Place {
+        let place = Place(std::env::temp_dir().join(format!("ks-code-work-{name}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&place.0);
+        std::fs::create_dir_all(place.project()).unwrap();
+        place
+    }
+
+    fn project(&self) -> PathBuf {
+        self.0.join("project")
+    }
+
+    fn put(&self, file: &str, text: &str) {
+        std::fs::write(self.project().join(file), text).unwrap();
+    }
+
+    fn text(&self, file: &str) -> String {
+        std::fs::read_to_string(self.project().join(file)).unwrap()
+    }
+
+    /// The work of an answer that has read these files.
+    fn work(&self, read: &[&str]) -> Work {
+        let mut work = Work::new(self.project());
+        read.iter().for_each(|f| know(&mut work, f));
+        work
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn know(work: &mut Work, file: &str) {
+    let seen = work.look("read_lines", &json!({ "path": file }));
+    assert!(seen.is_some(), "{file}");
+    work.saw(seen);
+}
+
+fn edit(path: &str, old: &str, new: &str) -> Value {
+    json!({ "path": path, "old_string": old, "new_string": new })
+}
+
+/// Plans it and does it, as if the person had said yes.
+fn done(work: &mut Work, name: &str, input: &Value) -> Said {
+    match work.plan(name, input) {
+        Err(reason) => (false, reason),
+        Ok((_, step)) => work.carry_out(step, &Shared::default()).unwrap(),
+    }
+}
+
+fn refused(work: &Work, name: &str, input: &Value, why: &str) {
+    let said = work.plan(name, input).err().unwrap_or_else(|| panic!("{name} {input} was planned"));
+    assert!(said.contains(why), "{input}: {said}");
+}
+
+#[test]
+fn an_exact_text_is_replaced_and_shown_before() {
+    let place = Place::new("edit");
+    place.put("a.rs", "one\nदो\nthree\none\n");
+    let mut work = place.work(&["a.rs"]);
+    let (shown, step) = work.plan(EDIT, &edit("a.rs", "दो", "two")).unwrap();
+    assert_eq!((shown.kind, shown.what.as_str(), shown.detail.as_str()), (AskKind::Change, "a.rs", "  one\n- दो\n+ two\n  three\n  one\n"));
+    assert_eq!(place.text("a.rs"), "one\nदो\nthree\none\n", "nothing before the yes");
+    assert!(work.carry_out(step, &Shared::default()).unwrap().0);
+    assert_eq!(place.text("a.rs"), "one\ntwo\nthree\none\n");
+    refused(&work, EDIT, &edit("a.rs", "one", "1"), "more than once");
+    refused(&work, EDIT, &edit("a.rs", "One", "1"), "not in the file");
+    refused(&work, EDIT, &edit("a.rs", "", "1"), "empty");
+    refused(&work, EDIT, &edit("a.rs", "two", "two"), "changes nothing");
+    refused(&work, EDIT, &json!({ "path": "a.rs" }), "old_string is missing");
+    // Its own change is known to the model: it goes on without reading again.
+    let mut all = edit("a.rs", "one", "1");
+    all["replace_all"] = json!(true);
+    assert!(done(&mut work, EDIT, &all).0);
+    assert_eq!(place.text("a.rs"), "1\ntwo\nthree\n1\n");
+    assert!(std::fs::read_dir(place.project()).unwrap().count() == 1, "nothing is left beside it");
+}
+
+#[test]
+fn a_file_is_read_first_and_must_be_the_same_still() {
+    let place = Place::new("seen");
+    place.put("a.txt", "one\n");
+    let mut work = place.work(&[]);
+    refused(&work, EDIT, &edit("a.txt", "one", "two"), "read_lines first");
+    refused(&work, WRITE, &json!({ "path": "a.txt", "content": "x" }), "read_lines first");
+    assert!(work.look("read_section", &json!({ "path": "a.txt" })).is_none() && work.look("read_lines", &json!({ "path": "../x" })).is_none());
+    know(&mut work, "a.txt");
+    place.put("a.txt", "one, by the person\n");
+    refused(&work, EDIT, &edit("a.txt", "one", "two"), "changed since you read it");
+    know(&mut work, "a.txt");
+    // Between the question and the yes.
+    let (_, step) = work.plan(EDIT, &edit("a.txt", "one", "two")).unwrap();
+    place.put("a.txt", "one, once more\n");
+    let (good, why) = work.carry_out(step, &Shared::default()).unwrap();
+    assert!(!good && why.contains("changed meanwhile"), "{why}");
+    let (_, step) = work.plan(WRITE, &json!({ "path": "new.txt", "content": "model" })).unwrap();
+    place.put("new.txt", "person");
+    assert!(!work.carry_out(step, &Shared::default()).unwrap().0);
+    assert_eq!((place.text("a.txt").as_str(), place.text("new.txt").as_str()), ("one, once more\n", "person"));
+}
+
+#[test]
+fn a_new_file_gets_its_folders_and_an_old_one_is_shown_line_by_line() {
+    let place = Place::new("write");
+    let mut work = place.work(&[]);
+    let new = json!({ "path": "src/deep/b.txt", "content": "नया\n" });
+    let (shown, _) = work.plan(WRITE, &new).unwrap();
+    assert_eq!(shown.detail, "नया\n");
+    assert!(!place.project().join("src").exists(), "nothing before the yes");
+    assert!(done(&mut work, WRITE, &new).0);
+    assert_eq!(place.text("src/deep/b.txt"), "नया\n");
+    let (shown, step) = work.plan(WRITE, &json!({ "path": "src/deep/b.txt", "content": "new\n" })).unwrap();
+    assert_eq!(shown.detail, "- नया\n+ new\n");
+    assert!(work.carry_out(step, &Shared::default()).unwrap().0);
+    refused(&work, EDIT, &edit("none.txt", "a", "b"), "no such file");
+    place.put("empty.txt", "");
+    assert!(done(&mut work, WRITE, &json!({ "path": "empty.txt", "content": "x" })).0, "nothing is lost of an empty file");
+    let long = json!({ "path": "long.txt", "content": "x".repeat(MOST_SHOWN + 1) });
+    refused(&work, WRITE, &long, "too long to show");
+    std::fs::write(place.project().join("binary"), [0xFF, 0]).unwrap();
+    refused(&work, WRITE, &json!({ "path": "binary", "content": "x" }), "cannot be changed here");
+}
+
+#[test]
+fn the_line_ends_of_windows_stay() {
+    let place = Place::new("ends");
+    place.put("a.txt", "one\r\ntwo\r\nthree\r\n");
+    let mut work = place.work(&["a.txt"]);
+    assert!(done(&mut work, EDIT, &edit("a.txt", "one\ntwo", "1\n2")).0);
+    assert_eq!(place.text("a.txt"), "1\r\n2\r\nthree\r\n");
+    assert!(done(&mut work, WRITE, &json!({ "path": "a.txt", "content": "x\ny\n" })).0);
+    assert_eq!(place.text("a.txt"), "x\r\ny\r\n");
+    // A change that only ends of lines have is not shown as nothing.
+    place.put("b.txt", "a\nb\r\n");
+    know(&mut work, "b.txt");
+    let (shown, _) = work.plan(WRITE, &json!({ "path": "b.txt", "content": "a\nb\n" })).unwrap();
+    assert_eq!(shown.detail, "- a\n- b\n+ a\n+ b\n");
+}
+
+#[test]
+fn nothing_outside_the_project_no_git_and_no_key_is_touched() {
+    let place = Place::new("paths");
+    std::fs::create_dir_all(place.project().join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(place.project().join("sub")).unwrap();
+    std::fs::write(place.0.join("out.txt"), "person").unwrap();
+    for name in [".env", "server.PEM", "id_rsa"] {
+        place.put(name, "secret");
+    }
+    let work = place.work(&[]);
+    let out = place.0.join("out.txt");
+    let mut bad = vec!["", ".", "..", "sub", "sub/", "../out.txt", "sub/../../out.txt", "sub/../a.txt", ".git", ".git/config", ".GIT/hooks/pre-commit", "sub/.git/config", "/etc/hosts", ".env", ".env.local", "server.PEM", "new.key", "sub/id_rsa", "a\nb.txt", "a\u{200b}.txt", "a\u{202e}txt.exe", "a\0b", r"a\u{200b}.txt", out.to_str().unwrap()];
+    if cfg!(windows) {
+        bad.extend(["GIT~1/config", ".git./config", ".git::$DATA", "a.txt:b", "C:a.txt", r"\a.txt", r"\\server\share\a.txt", "a.txt."]);
+    }
+    for path in bad {
+        for name in [WRITE, EDIT] {
+            assert!(work.plan(name, &json!({ "path": path, "content": "x", "old_string": "secret", "new_string": "y" })).is_err(), "{path:?}");
+        }
+    }
+    let inside = place.project().join("sub/a.txt");
+    assert!(work.plan(WRITE, &json!({ "path": inside, "content": "x" })).is_ok(), "a whole path into the project is good");
+    assert!(work.plan(WRITE, &json!({ "path": "./sub/.gitignore", "content": "x" })).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_leads_nowhere_else_also_when_it_comes_after_the_question() {
+    use std::os::unix::fs::symlink;
+    let place = Place::new("links");
+    std::fs::create_dir_all(place.project().join(".git")).unwrap();
+    std::fs::create_dir_all(place.project().join("real")).unwrap();
+    std::fs::create_dir_all(place.0.join("outside")).unwrap();
+    place.put(".env", "secret\n");
+    for (to, link) in [(place.0.join("outside"), "out"), (place.project().join(".git"), "git"), (place.0.join("nothing"), "gone"), (place.project().join(".env"), "a.txt"), (place.0.join("none.txt"), "b.txt"), (place.project().join("real"), "same")] {
+        symlink(to, place.project().join(link)).unwrap();
+    }
+    let mut work = place.work(&[]);
+    for path in ["out/x", "git/config", "gone/x", "a.txt", "b.txt"] {
+        assert!(work.plan(WRITE, &json!({ "path": path, "content": "x" })).is_err(), "{path}");
+    }
+    assert!(done(&mut work, WRITE, &json!({ "path": "same/x", "content": "x" })).0);
+    // Known under one name, it is known under the other.
+    assert!(done(&mut work, EDIT, &edit("real/x", "x", "y")).0);
+    let (_, step) = work.plan(WRITE, &json!({ "path": "late/x", "content": "x" })).unwrap();
+    symlink(place.0.join("outside"), place.project().join("late")).unwrap();
+    assert!(!work.carry_out(step, &Shared::default()).unwrap().0);
+    let (_, step) = work.plan(EDIT, &edit("real/x", "y", "z")).unwrap();
+    std::fs::remove_file(place.project().join("real/x")).unwrap();
+    std::fs::write(place.0.join("outside/y"), "y").unwrap();
+    symlink(place.0.join("outside/y"), place.project().join("real/x")).unwrap();
+    assert!(!work.carry_out(step, &Shared::default()).unwrap().0);
+    assert_eq!(std::fs::read_dir(place.0.join("outside")).unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(place.0.join("outside/y")).unwrap(), "y");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_keeps_its_rights_and_a_protected_one_its_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new("rights");
+    place.put("run.sh", "one\n");
+    let file = place.project().join("run.sh");
+    std::fs::set_permissions(&file, PermissionsExt::from_mode(0o755)).unwrap();
+    let mut work = place.work(&["run.sh"]);
+    assert!(done(&mut work, EDIT, &edit("run.sh", "one", "two")).0);
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+    std::fs::set_permissions(&file, PermissionsExt::from_mode(0o555)).unwrap();
+    assert!(done(&mut work, EDIT, &edit("run.sh", "two", "three")).1.contains("write-protected"));
+    assert_eq!(place.text("run.sh"), "two\n");
+}
+
+fn command(text: &str, seconds: u64) -> Value {
+    json!({ "command": text, "seconds": seconds })
+}
+
+#[test]
+fn a_command_runs_in_the_project_and_says_how_it_ended() {
+    let place = Place::new("command");
+    place.put("here.txt", "नमस्ते\n");
+    let mut work = place.work(&[]);
+    let (shown, _) = work.plan(COMMAND, &command("echo a\u{202e}b", 5)).unwrap();
+    assert_eq!((shown.kind, shown.what.as_str()), (AskKind::Command, "echo a\\u{202e}b"));
+    let read = if cfg!(windows) { "Get-Content -Encoding UTF8 here.txt" } else { "cat here.txt" };
+    assert_eq!(done(&mut work, COMMAND, &command(read, 60)), (true, "नमस्ते".into()));
+    let (good, said) = done(&mut work, COMMAND, &command(if cfg!(windows) { "'before'; cmd /c exit 3" } else { "echo before; echo wrong >&2; exit 3" }, 60));
+    assert!(!good && said.starts_with("before") && said.ends_with("[It ended with the number 3.]"), "{said}");
+    #[cfg(unix)]
+    {
+        assert!(said.contains("wrong"), "{said}");
+        assert_eq!(done(&mut work, COMMAND, &command("cat; true", 60)), (true, "It is done and said nothing.".into()), "it has no input to wait for");
+    }
+    refused(&work, COMMAND, &command(" ", 1), "1 to");
+    refused(&work, COMMAND, &command(&"x".repeat(LONGEST_COMMAND + 1), 1), "1 to");
+    refused(&work, COMMAND, &json!({}), "command is missing");
+}
+
+#[test]
+fn a_long_output_keeps_its_two_ends() {
+    let mut output = Output::default();
+    for n in 0..100_000 {
+        output.add(&format!("पंक्ति {n}"));
+        assert!(output.first.len() + output.last.len() < 6 * END_OF_OUTPUT);
+    }
+    output.add("karya-exit:0");
+    assert_eq!(output.code, Some(0));
+    let text = output.text();
+    assert!(text.starts_with("पंक्ति 0\n") && text.ends_with("पंक्ति 99999") && text.contains("[A part was left out") && text.len() < 3 * END_OF_OUTPUT);
+}
+
+/// Whether any process has this word in its arguments.
+#[cfg(unix)]
+fn runs(word: &str) -> bool {
+    let all = Command::new("/bin/ps").args(["-axo", "command="]).output().unwrap();
+    String::from_utf8_lossy(&all.stdout).lines().any(|l| l.contains(word))
+}
+
+#[cfg(unix)]
+fn gone(word: &str) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while runs(word) {
+        assert!(Instant::now() < end, "{word} still runs");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A number of seconds that no other test or program sleeps.
+#[cfg(unix)]
+fn sleep(n: u32) -> String {
+    format!("sleep {}{n}", 10_000 + std::process::id())
+}
+
+#[cfg(unix)]
+#[test]
+fn what_takes_too_long_or_is_left_running_is_ended() {
+    let place = Place::new("long");
+    let mut work = place.work(&[]);
+    let (one, two) = (sleep(1), sleep(2));
+    let began = Instant::now();
+    // It does not listen to a kind word, and neither does what it started.
+    let (good, said) = done(&mut work, COMMAND, &command(&format!("echo begun; trap '' TERM; ({one}) & {two}"), 1));
+    assert!(!good && said.contains("begun") && said.contains("longer than 1 seconds") && began.elapsed() < Duration::from_secs(5), "{said}");
+    gone(&one);
+    gone(&two);
+    let three = sleep(3);
+    let began = Instant::now();
+    assert_eq!(done(&mut work, COMMAND, &command(&format!("{three} & echo ready"), 60)), (true, "ready".into()));
+    assert!(began.elapsed() < Duration::from_secs(5), "what is left does not hold it up");
+    gone(&three);
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_ends_everything_a_command_started() {
+    let place = Place::new("stop");
+    let work = place.work(&[]);
+    let (one, two, shared) = (sleep(4), sleep(5), Shared::default());
+    let (_, step) = work.plan(COMMAND, &command(&format!("{one} & {two}"), 600)).unwrap();
+    let (there, mut mine) = (shared.clone(), place.work(&[]));
+    let running = std::thread::spawn(move || mine.carry_out(step, &there).is_none());
+    let end = Instant::now() + Duration::from_secs(10);
+    while !(runs(&one) && runs(&two)) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stopper_of(&shared).stop();
+    assert!(running.join().unwrap());
+    gone(&one);
+    gone(&two);
+    let (_, step) = work.plan(COMMAND, &command("echo never > ran.txt", 5)).unwrap();
+    assert!(place.work(&[]).carry_out(step, &shared).is_none() && !place.project().join("ran.txt").exists(), "nothing starts after a stop");
+}
+
+/// Something that left the group cannot be ended, but it holds nothing up and the next program is not harmed.
+#[cfg(unix)]
+#[test]
+fn what_leaves_its_group_does_not_hold_the_answer_up() {
+    let place = Place::new("leaves");
+    let mut work = place.work(&[]);
+    let shared = Shared::default();
+    let (_, step) = work.plan(COMMAND, &command("perl -e 'use POSIX; exit if fork; POSIX::setsid(); sleep 5'; sleep 60", 1)).unwrap();
+    let began = Instant::now();
+    assert!(!work.carry_out(step, &shared).unwrap().0 && began.elapsed() < Duration::from_secs(5));
+    // This one runs while the other lets go of its output.
+    let (_, step) = work.plan(COMMAND, &command("sleep 5; echo whole", 30)).unwrap();
+    assert_eq!(work.carry_out(step, &shared).unwrap(), (true, "whole".into()));
+}

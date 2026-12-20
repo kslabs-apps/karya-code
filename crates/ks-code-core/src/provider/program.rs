@@ -83,7 +83,8 @@ pub(super) fn stopper_of(place: &Shared) -> Stopper {
     Stopper(place.clone())
 }
 
-fn end(shared: &Shared) {
+/// Ends the program that runs there, and not the answer: another one may start in its place.
+pub(super) fn end(shared: &Shared) {
     // Whoever takes the child out ends it, so this happens once, and before its number can belong to another.
     let Some(mut child) = shared.lock().unwrap_or_else(PoisonError::into_inner).child.take() else { return };
     if matches!(child.try_wait(), Ok(Some(_))) {

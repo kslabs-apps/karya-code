@@ -1,8 +1,6 @@
 //! The servers (MCP) and connectors that the person set up in a provider's own program (`specs/providers.md`,
 //! "Connectors"). They are off until the person turns them on, for each provider by itself.
 
-// Models by API call it from their loop; until that is joined, only the tests do.
-#[cfg_attr(not(all(test, unix)), allow(dead_code))]
 pub(super) mod mcp_client;
 
 use std::path::PathBuf;

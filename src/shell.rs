@@ -1531,8 +1531,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
         let mode = self.mode();
-        // A model of one's own changes nothing, so there is nothing to allow.
-        let asks = self.model().is_some_and(|m| !self.settings.own.iter().any(|o| o.id == m.provider));
+        let asks = self.model().is_some();
         let trust = asks.then(|| self.drop_down(Popup::Trust, l.t(&format!("trust.{}", self.trust().word())), cx));
         // Only when nothing runs: the command would have to cut it off. A thread without a question is still empty.
         let terminal = (self.open_turn().is_none() && !self.entries.is_empty() && self.settings_path.is_some())
