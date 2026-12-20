@@ -6,7 +6,7 @@ import rules from "../rules.js";
 import { AWAY, HOST, serve } from "../session.js";
 
 /** As much of Chrome as the worker uses. `pages`: what `look` finds in a tab. */
-function fake({ yes = true, open = {}, pages = {} } = {}) {
+function fake({ yes = true, open = {}, pages = {}, clock } = {}) {
   const listeners = {};
   const on = (name) => ({ addListener: (f) => (listeners[name] = f) });
   const seen = { asked: [], ports: [], badge: {}, bar: {}, groups: {}, named: [], timers: [], looked: 0, acted: [], went: [] };
@@ -45,7 +45,7 @@ function fake({ yes = true, open = {}, pages = {} } = {}) {
       },
     },
   };
-  serve(chrome, rules, (f, time) => (time < 1000 ? f() : seen.timers.push([f, time])));
+  serve(chrome, rules, clock ?? ((f, time) => (time < 1000 ? f() : seen.timers.push([f, time]))));
   const click = async (id) => (await listeners.click(open[id]), await soon());
   return { ...seen, count: () => seen.looked, job: () => seen.job, open, on: listeners, click };
 }
@@ -210,4 +210,32 @@ test("when the program ends, is not there or is taken, nothing is given any more
   assert.equal(c.ports[1].open, true, "the end of the old connection does not end the new one");
   c.ports[1].hear({ type: "busy" });
   assert.deepEqual([c.ports[1].open, c.badge[1]], [false, ""]);
+});
+
+test("with a clock: back within 15 minutes the tab is given again, after them it is not", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const c = fake({ open: tab(1, `${A}/`), clock: setTimeout });
+  const go = (url) => c.on.updated(1, { status: "loading" }, { id: 1, url });
+  const [minute, state] = [60_000, () => [c.badge[1], c.ports[0].open, c.ports[0].said.at(-1).tabs.length]];
+  c.on.click(c.open[1]);
+  return soon().then(soon).then(() => {
+    assert.deepEqual(state(), ["ON", true, 1]);
+    go("https://b.example/");
+    t.mock.timers.tick(15 * minute - 1);
+    assert.deepEqual(state(), ["…", true, 0]);
+    go(`${A}/in`);
+    assert.deepEqual(state(), ["ON", true, 1]);
+    t.mock.timers.tick(1); // the first absence would end now
+    assert.deepEqual(state(), ["ON", true, 1]);
+    // Another page elsewhere does not start the time again.
+    go("https://b.example/");
+    t.mock.timers.tick(10 * minute);
+    go("https://c.example/");
+    t.mock.timers.tick(5 * minute - 1);
+    assert.deepEqual(state(), ["…", true, 0]);
+    t.mock.timers.tick(1);
+    assert.deepEqual([c.badge[1], c.ports[0].open], ["", false]);
+    go(`${A}/`);
+    assert.deepEqual([c.badge[1], c.ports.length, c.count()], ["", 1, 0], "too late: only a click gives it again");
+  });
 });

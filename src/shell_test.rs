@@ -1375,3 +1375,123 @@ fn an_extension_that_an_answer_may_use_is_not_taken_away(cx: &mut TestAppContext
     assert!(spoken(cx).contains("Stop the answer first") && place.state(Kind::Browser).version.is_some());
     let _ = std::fs::remove_dir_all(place.data.parent().unwrap());
 }
+
+/// The browser helper as the person has it: its real program in `mcp.toml`, a model by API that calls each of its
+/// tools, and Bypass. This test is the model and the extension. Run with `--workspace`, which builds the program.
+#[cfg(unix)]
+#[gpui::test]
+fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+
+    use ks_code_core::ledger::ToolStatus;
+    use ks_code_core::provider::{Kind, Source, Web};
+    use serde_json::{Value, json};
+
+    let here = std::env::current_exe().unwrap();
+    let Some(program) = here.ancestors().map(|f| f.join("karya-browser")).find(|p| p.is_file()) else {
+        assert!(std::env::var_os("CI").is_none(), "karya-browser is not built");
+        return eprintln!("not tested: karya-browser is not built");
+    };
+    // Short: a socket is in it.
+    let home = PathBuf::from(format!("/tmp/kb-asks-{}", std::process::id()));
+    std::fs::create_dir(&home).unwrap();
+    let folder = home.join("data");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("mcp.toml"), format!("[[server]]\nname = \"browser\"\ncommand = \"/usr/bin/env\"\nargs = ['HOME={}', '{}', \"--mcp\"]\nenabled = true\n", home.display(), program.display())).unwrap();
+
+    // The extension, with one tab given. It writes down every call that reaches it.
+    let site = "https://a.example";
+    let cases: Value = serde_json::from_str(include_str!("../extensions/chrome/test/cases.json")).unwrap();
+    let mut host = Command::new(&program).arg(format!("chrome-extension://{}/", cases["extension_id"].as_str().unwrap())).env("HOME", &home).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let (mut to, mut from) = (host.stdin.take().unwrap(), host.stdout.take().unwrap());
+    let mut tell = move |m: Value| {
+        let body = m.to_string();
+        let _ = to.write_all(&[&(body.len() as u32).to_ne_bytes(), body.as_bytes()].concat());
+    };
+    tell(json!({ "type": "hello", "v": 1 }));
+    tell(json!({ "type": "state", "sites": [site], "tabs": [{ "id": 7, "site": site, "title": "A page" }], "stopped": false }));
+    let reached = Arc::new(Mutex::new(Vec::<String>::new()));
+    let heard = reached.clone();
+    std::thread::spawn(move || {
+        let mut length = [0; 4];
+        while from.read_exact(&mut length).is_ok() {
+            let mut body = vec![0; u32::from_ne_bytes(length) as usize];
+            from.read_exact(&mut body).unwrap();
+            let said: Value = serde_json::from_slice(&body).unwrap();
+            if said["type"] == "call" {
+                heard.lock().unwrap().push(said["call"]["tool"].as_str().unwrap().into());
+                tell(json!({ "type": "done", "id": said["id"], "result": { "text": "PAGE-WORDS", "cut": false, "away": false } }));
+            }
+        }
+    });
+
+    // The model: all tools in one answer, then an end. Twice.
+    let tools = [
+        ("tabs", json!({})),
+        ("read", json!({ "tab": 7, "site": site })),
+        ("click", json!({ "tab": 7, "site": site, "target": 1, "label": "Save" })),
+        ("fill", json!({ "tab": 7, "site": site, "target": 2, "label": "Name", "text": "x" })),
+        ("open", json!({ "tab": 7, "site": site, "url": format!("{site}/next") })),
+    ];
+    let calls: Vec<Value> = tools.iter().enumerate().map(|(n, (name, input))| json!({ "index": n, "id": format!("c{n}"), "function": { "name": format!("shared-browser__{name}"), "arguments": input.to_string() } })).collect();
+    let answers = [json!({ "delta": { "tool_calls": calls }, "finish_reason": "tool_calls" }), json!({ "delta": { "content": "That was all." }, "finish_reason": "stop" })];
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let offered = Arc::new(Mutex::new(Vec::<String>::new()));
+    let names = offered.clone();
+    std::thread::spawn(move || {
+        for answer in answers.iter().cycle() {
+            let Ok((stream, _)) = listener.accept() else { return };
+            let (mut read, mut length) = (BufReader::new(stream), 0);
+            for line in read.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty()) {
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            read.read_exact(&mut body).unwrap();
+            let asked: Value = serde_json::from_slice(&body).unwrap();
+            *names.lock().unwrap() = asked["tools"].as_array().into_iter().flatten().filter_map(|t| t["function"]["name"].as_str()?.strip_prefix("shared-browser__").map(str::to_owned)).collect();
+            let _ = write!(read.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\n", json!({ "choices": [answer] }));
+        }
+    });
+    let source = Source::new("own-1", Kind::OpenAi, &address, "some-model", "32000", false).unwrap();
+    let providers = Providers::default().with_own([Web::new(source.clone(), None)]);
+    let settings = Settings { own: vec![source], ..Settings::default() };
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), providers, settings, Some(folder.join("settings.toml")));
+    cx.simulate_keystrokes("secondary-o");
+    cx.simulate_path_prompt_response(|_| Some(vec!["/work/demo".into()]));
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        s.popup = Some((Popup::Trust, 2));
+        s.choose(window, cx);
+        assert!(s.trust() == Trust::All);
+    });
+
+    for allowed in [false, true] {
+        say(cx, "look at my page");
+        for (n, (name, input)) in tools.iter().enumerate() {
+            let what = format!("shared-browser: {name}");
+            until(&shell, cx, &what, |s| s.open_turn().and_then(Turn::asked).is_some_and(|a| a.what == what));
+            let ask = shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).cloned().unwrap());
+            assert!(ask.kind == AskKind::Other && !ask.files);
+            assert_eq!(serde_json::from_str::<Value>(&ask.detail).unwrap(), *input, "the person sees all that is sent");
+            // `tabs` is answered by the program, without the extension.
+            let before: Vec<_> = tools[..n].iter().map(|t| t.0).filter(|t| allowed && *t != "tabs").collect();
+            assert_eq!(*reached.lock().unwrap(), before, "nothing reaches the page before the yes to {name}");
+            shell.update(cx, |s, cx| s.reply(&ask.id, if allowed { Reply::Allow } else { Reply::Deny }, cx));
+        }
+        until(&shell, cx, "the end", |s| s.running.is_empty());
+        let ends = shell.read_with(cx, |s, _| s.entries.iter().filter_map(|e| if let Body::Tool { result, .. } = &e.body { result.as_ref().map(|r| (r.0, r.1.contains("PAGE-WORDS"))) } else { None }).collect::<Vec<_>>());
+        let ends = &ends[ends.len() - tools.len()..];
+        assert!(ends.iter().all(|e| e.0 == if allowed { ToolStatus::Done } else { ToolStatus::Denied }), "{ends:?}");
+        assert_eq!(ends.iter().filter(|e| e.1).count(), usize::from(allowed), "only what was read is told");
+    }
+    assert_eq!(*reached.lock().unwrap(), ["read", "click", "fill", "open"]);
+    assert_eq!(*offered.lock().unwrap(), tools.each_ref().map(|t| t.0), "there is no tool that was not tried here");
+    host.kill().unwrap();
+    host.wait().unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+}
