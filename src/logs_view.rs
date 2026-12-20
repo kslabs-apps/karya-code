@@ -182,7 +182,7 @@ impl Shell {
             .gap_2()
             .pt_6()
             .child(heading("extensions-title", l.t("extensions.title")))
-            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("extensions.text"))))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t(self.extensions_text()))))
             .children(self.extension_cards(l, c, cx))
             .child(div().pt_4())
             .child(
@@ -192,9 +192,9 @@ impl Shell {
             )
             .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("logs.about"))))
             .child(div().flex().child(if there {
-                button("logs-uninstall", l.t("extensions.remove"), c).border_color(c.border).on_click(set(|_| Extension::Removed))
+                card_button("logs-uninstall", l.t("extensions.remove"), c).on_click(set(|_| Extension::Removed))
             } else {
-                button("logs-install", l.t("extensions.install"), c).border_color(c.border).on_click(set(|_| Extension::On))
+                card_button("logs-install", l.t("extensions.install"), c).on_click(set(|_| Extension::On))
             }))
     }
 }

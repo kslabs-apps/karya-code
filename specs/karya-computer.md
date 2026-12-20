@@ -16,7 +16,7 @@ An optional MCP server with which a model sees and operates apps on the Mac and 
 | An app of its own | not needed | built, proven without the permission |
 | Pictures | not built | not built |
 
-**Recommendation: release Windows first, and the Mac only after [its open points](#before-a-release-for-the-mac) are proven.**
+**No release offers it yet, on either system** ([what a release offers](extensions.md#packing-and-releasing)). The owner decides; the Mac also waits for [its open points](#before-a-release-for-the-mac).
 
 ## A program of its own
 
@@ -174,7 +174,7 @@ The version and licence of `objc2-screen-capture-kit` were not looked up: it is 
 2. **Done:** [the trial](#the-trial).
 3. **Done:** Windows, all but pictures.
 4. **Built, not proven:** the Mac, all but pictures.
-5. Settings page, packaging, release for Windows.
+5. **Done:** settings page and packaging. A release for Windows waits for the owner.
 6. [The Mac's open points](#before-a-release-for-the-mac), then its release.
 7. Pictures on both.
 
@@ -227,7 +227,7 @@ enabled = false
    On Windows the command is `<place>\karya-computer.exe`. Before it is written, the new text has to read back as the old servers and this one. Every later change of the entry is checked in the same way, and none is made when the file says something else than the person saw.
 
 **Choose apps** (only while it is off)
-- The person picks an app. The page shows its name, and what `--look-at` gave as `app` under it, and adds `"--target-app", "<that>"` to `args`; taking it away removes both. An app that the program never operates cannot be picked. `--look-at` answers this.
+- The person picks an app. The page shows its name and under it only the id; the whole entry that `--look-at` gave as `app` goes into `mcp.toml`, as `"--target-app", "<that>"` in `args`; taking it away removes both. An app that the program never operates cannot be picked. `--look-at` answers this.
 - "May click and type" adds or removes `--allow-actions`. Off at first.
 
 **Turn on** (switch)
@@ -282,7 +282,7 @@ Open are the first two. The others were decided as recommended on 2026-12-20.
 
 | Question | Recommendation |
 |---|---|
-| Release the Mac part? | not now. Windows first; the Mac when [its points](#before-a-release-for-the-mac) are proven with chosen apps |
+| Release the Mac part? | not now, and Windows neither. The Mac when [its points](#before-a-release-for-the-mac) are proven with chosen apps |
 | `objc2-screen-capture-kit`, a new download? | not now. Decide with the pictures, after its version and licence are checked |
 | Code editors, Finder and Explorer are refused too, beyond what was asked for, because each can start any command | keep |
 | Ask also before looking? A task of ten steps asks about twenty times | yes for the first release, as for every server; look at it again after real use |

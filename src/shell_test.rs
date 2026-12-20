@@ -1305,9 +1305,12 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
         spoken(cx)
     };
     let said = again(cx);
-    for name in ["Browser helper", "Computer helper", "Dictation"] {
-        assert!(said.contains(name), "{name}: {said}");
+    // What a release does not offer has no card, and the section does not speak of it.
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation"]) {
+        assert_eq!(said.contains(name), kind.is_offered(), "{name}: {said}");
     }
+    let offers = Kind::ALL.into_iter().any(Kind::is_offered);
+    assert!(said.contains("Log helper") && said.contains("until you press Install") == offers && said.contains("You can turn it off or uninstall it") != offers, "{said}");
     assert_eq!(said.contains("Download: about 1 MB"), Kind::Browser.is_offered(), "{said}");
     assert!(!said.contains("Use: ") && net.asked().is_empty() && !data.join("extensions").exists());
     // No release answers: a sentence, and nothing is there after it.
@@ -1329,6 +1332,12 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
     for text in ["Use: Browser helper", "Load unpacked", "Choose at least one app first", "May click and type", "Speech model", "This is version 1.9.0"] {
         assert!(said.contains(text), "{text}: {said}");
     }
+    // One that came with an earlier version has its card also when this version does not offer it, but no Update.
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation"]) {
+        assert!(said.contains(&format!("Uninstall: {name}")), "{name}: {said}");
+        assert_eq!(said.contains(&format!("Update: {name}")), kind.is_offered(), "{name}: {said}");
+    }
+    assert!(said.contains("until you press Install") == offers && said.contains("it stays until you uninstall it") != offers, "{said}");
     // Their cards are the only place where they are shown.
     assert!(!said.contains("Use the server"), "{said}");
     let on = |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.extensions.states.as_ref().unwrap().iter().map(|s| s.is_on()).collect::<Vec<_>>());

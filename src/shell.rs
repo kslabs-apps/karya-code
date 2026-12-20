@@ -20,7 +20,7 @@ use ks_code_voice::model::Model;
 use ks_utility::theme::ThemeMode;
 
 use self::updates_view::{Updater, Updating};
-use extensions_view::{ExtensionsPage, VOICE_LANGUAGES, voice_language, voice_model};
+use extensions_view::{ExtensionsPage, VOICE_LANGUAGES, card_button, voice_language, voice_model};
 use files_view::Files;
 use logs_view::LogsPage;
 use models_view::OwnForm;

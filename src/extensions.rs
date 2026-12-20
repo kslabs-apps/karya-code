@@ -20,10 +20,13 @@ use crate::unpack::{MOST_BYTES, unpack};
 use crate::updates::{self, Found, Net, Progress};
 
 const DEV: bool = cfg!(feature = "dev");
+/// What a release offers, for example `&[Kind::Browser]`. A DEV build has all three. This is the one place to change:
+/// `scripts/pack-archives.mjs` reads these two lines, and its test names the texts that have to follow. Who adds
+/// `Kind::Voice` also gives production the feature `engine` in release.yml.
+pub const ON_THE_MAC: &[Kind] = &[];
 /// Chrome on Windows finds a program by a key in the person's registry, one for all its folders. No build writes it
-/// before the owner has said yes. Until then a release for Windows has no browser helper and the app does not offer it.
-/// This is the one place to change then: `scripts/pack-archives.mjs` reads it here, and its test names the two texts.
-pub const REGISTRY: bool = false;
+/// before the owner has said yes: `Kind::Browser` in this line is that yes, also for a DEV build.
+pub const ON_WINDOWS: &[Kind] = &[];
 /// The archive and what is in it, at most: there must be room for both.
 const ROOM: u64 = 2 * MOST_BYTES;
 /// What stays free after a speech model has come.
@@ -59,10 +62,9 @@ impl Kind {
         }
     }
 
-    /// Whether this app's release has it: the same as IN_A_RELEASE in `scripts/pack-archives.mjs`.
-    #[allow(clippy::nonminimal_bool, clippy::overly_complex_bool_expr)] // as long as REGISTRY is a fixed "no"
+    /// Whether this app's release has it.
     pub fn is_offered(self) -> bool {
-        DEV || (self == Kind::Browser && (REGISTRY || !cfg!(windows)))
+        DEV || if cfg!(windows) { ON_WINDOWS } else { ON_THE_MAC }.contains(&self)
     }
 
     fn folder(self) -> String {
@@ -138,7 +140,7 @@ impl Chrome {
     fn of_this_build(data: &Path) -> Chrome {
         let base = |var: &str| std::env::var_os(var).map(PathBuf::from).unwrap_or_default();
         if cfg!(windows) {
-            let reg = REGISTRY.then(|| base("SystemRoot").join("System32").join("reg.exe"));
+            let reg = ON_WINDOWS.contains(&Kind::Browser).then(|| base("SystemRoot").join("System32").join("reg.exe"));
             Chrome::Registry { chrome: base("LOCALAPPDATA").join("Google").join("Chrome"), key: format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}"), reg }
         } else if DEV {
             Chrome::Folder(data.join("chrome-for-tests"))
