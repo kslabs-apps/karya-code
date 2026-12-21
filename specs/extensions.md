@@ -49,7 +49,7 @@ On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome 
 ## Packing and releasing
 
 ```sh
-cargo build --release -p ks-code-browser -p ks-code-computer -p ks-code-voice --features ks-code-browser/dev
+cargo build --release -p ks-code-browser -p ks-code-computer -p ks-code-voice --features ks-code-browser/dev,ks-code-computer/dev
 node scripts/pack-archives.mjs dev macos <folder>
 ```
 

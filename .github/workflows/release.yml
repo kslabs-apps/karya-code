@@ -87,7 +87,7 @@ jobs:
       # A DEV build holds the self-test, run on real devices before the tag (specs/self-test.md); a production build never does.
       KSC_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-selftest' || '' }}
       # Dictation's engine takes minutes and CMake, and a release does not offer it yet (IN_A_RELEASE in pack-archives.mjs).
-      KSC_EXTENSION_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-code-browser/dev,ks-code-voice/engine' || '' }}
+      KSC_EXTENSION_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-code-browser/dev,ks-code-computer/dev,ks-code-voice/engine' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,7 +199,7 @@ jobs:
       # A DEV build holds the self-test, run on real devices before the tag (specs/self-test.md); a production build never does.
       KSC_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-selftest' || '' }}
       # Dictation's engine takes minutes and CMake, and a release does not offer it yet (IN_A_RELEASE in pack-archives.mjs).
-      KSC_EXTENSION_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-code-browser/dev,ks-code-voice/engine' || '' }}
+      KSC_EXTENSION_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-code-browser/dev,ks-code-computer/dev,ks-code-voice/engine' || '' }}
       KSC_NAME: ${{ needs.version.outputs.variant == 'dev' && 'Karya Code DEV' || 'Karya Code' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

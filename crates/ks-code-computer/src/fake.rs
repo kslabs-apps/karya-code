@@ -33,6 +33,9 @@ pub struct Screen {
     /// The panel is covered after so many pieces of typing.
     pub panel_gone: Option<usize>,
     pub not_agreed: bool,
+    /// How often the person was asked, and what was asked of the screen before the first time.
+    pub agree_asked: usize,
+    pub before_asking: usize,
     /// The system does not permit the app of this name, but others.
     pub not_permitted: Option<&'static str>,
     /// No app answers.
@@ -194,7 +197,12 @@ impl Desktop for Fake {
     }
 
     fn agree(&mut self, _: &[String], _: bool) -> Result<(), Fault> {
-        if self.0.borrow().not_agreed { Err(Fault::NotAgreed) } else { Ok(()) }
+        let mut screen = self.0.borrow_mut();
+        if screen.agree_asked == 0 {
+            screen.before_asking = screen.asked.len() + screen.done.len() + screen.typed;
+        }
+        screen.agree_asked += 1;
+        if screen.not_agreed { Err(Fault::NotAgreed) } else { Ok(()) }
     }
 
     fn stop_shown(&mut self) -> bool {

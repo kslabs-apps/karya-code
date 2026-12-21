@@ -15,6 +15,8 @@ pub mod mac;
 #[cfg(target_os = "macos")]
 pub mod mac_app;
 #[cfg(target_os = "macos")]
+mod mac_door;
+#[cfg(target_os = "macos")]
 mod mac_panel;
 #[cfg(target_os = "macos")]
 pub mod mac_peer;
