@@ -4,6 +4,9 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+### Added
+- The computer helper, for now only on the Mac: in Settings, Extensions, install it and choose the apps that a model may read, and, if you allow it, click and type in. It asks you once before it first looks, and a Stop button stays on the screen while it works.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

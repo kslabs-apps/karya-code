@@ -1311,7 +1311,7 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
     }
     let offers = Kind::ALL.into_iter().any(Kind::is_offered);
     assert!(said.contains("Log helper") && said.contains("until you press Install") == offers && said.contains("You can turn it off or uninstall it") != offers, "{said}");
-    assert_eq!(said.contains("Download: about 1 MB"), Kind::Browser.is_offered(), "{said}");
+    assert_eq!(said.contains("Download: about 1 MB"), Kind::Browser.is_offered() || Kind::Computer.is_offered(), "{said}");
     assert!(!said.contains("Use: ") && net.asked().is_empty() && !data.join("extensions").exists());
     // No release answers: a sentence, and nothing is there after it.
     shell.update(cx, |s, cx| s.install_extension(Kind::Browser, cx));
