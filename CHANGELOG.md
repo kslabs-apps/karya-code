@@ -4,6 +4,9 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+### Added
+- Dictation: speak into the prompt field in English, Hindi or both, turned into text on this computer. Install it in Settings, Extensions; your speech is not sent anywhere.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

@@ -23,10 +23,10 @@ const DEV: bool = cfg!(feature = "dev");
 /// What a release offers, for example `&[Kind::Browser]`. A DEV build has all three. This is the one place to change:
 /// `scripts/pack-archives.mjs` reads these two lines, and its test names the texts that have to follow. Who adds
 /// `Kind::Voice` also gives production the feature `engine` in release.yml.
-pub const ON_THE_MAC: &[Kind] = &[];
+pub const ON_THE_MAC: &[Kind] = &[Kind::Voice];
 /// Chrome on Windows finds a program by a key in the person's registry, one for all its folders. No build writes it
 /// before the owner has said yes: `Kind::Browser` in this line is that yes, also for a DEV build.
-pub const ON_WINDOWS: &[Kind] = &[];
+pub const ON_WINDOWS: &[Kind] = &[Kind::Voice];
 /// The archive and what is in it, at most: there must be room for both.
 const ROOM: u64 = 2 * MOST_BYTES;
 /// What stays free after a speech model has come.
