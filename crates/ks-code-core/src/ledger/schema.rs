@@ -84,6 +84,16 @@ pub(super) fn set_owner(conn: &Connection, number: i64) -> Result<()> {
     Ok(())
 }
 
+/// Who may write in threads that were passed on (`leases.rs`), encrypted. Not there before the first one.
+pub(super) fn leases(conn: &Connection) -> Result<Option<Vec<u8>>> {
+    meta(conn, "leases")
+}
+
+pub(super) fn set_leases(conn: &Connection, row: &[u8]) -> Result<()> {
+    conn.execute("INSERT OR REPLACE INTO disk.ledger_meta VALUES ('leases', ?1)", [row])?;
+    Ok(())
+}
+
 pub(super) fn head(conn: &Connection, seal: &Seal) -> Result<End> {
     let head = meta(conn, "head")?.ok_or(LedgerError::NotALedger)?;
     seal.open_head(&head).ok_or(LedgerError::WrongKey)

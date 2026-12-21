@@ -519,6 +519,7 @@ mod tests {
         });
         until(&shell, cx, |s| s.own.offers.is_some());
         cx.simulate_keystrokes("secondary-,");
+        shell.update(cx, |s, cx| s.choose_section(Section::Models, cx));
         cx.run_until_parked();
         cx.simulate_accessibility_activation();
         let spoken = cx.update(|window, cx| {

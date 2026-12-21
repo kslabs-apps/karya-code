@@ -2,7 +2,8 @@ use std::sync::mpsc::{Receiver, channel};
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use ks_code_core::provider::Fake;
-use ks_code_voice::protocol::Language as Spoken;
+use ks_code_voice_wire::exchange;
+use ks_code_voice_wire::protocol::Language as Spoken;
 
 use super::*;
 use crate::updates::tests::Answers;
@@ -76,7 +77,7 @@ impl Trial {
             self.say(cx, Some(Report::Ready));
             next = self.told.try_recv().unwrap();
         }
-        let Command::Start { id: started, language: Spoken::Auto, words } = next else { panic!("{next:?}") };
+        let Command::Start { id: started, language: Spoken::Auto, words, chime: true } = next else { panic!("{next:?}") };
         assert_eq!(started, id);
         self.say(cx, Some(Report::Listening { id }));
         words
@@ -360,4 +361,100 @@ fn words_do_not_stick_together() {
     for (before, after, all) in [("", "", "a b"), ("x", "", " a b"), ("x ", "y", "a b "), ("x\n", ".", "a b"), ("है", "है", " a b ")] {
         assert_eq!(between(before, "a b", after), all);
     }
+}
+
+// issue: CD-120
+/// The waveform moves only with the levels that come, the newest at the right; nothing else makes it move.
+#[gpui::test]
+fn the_waveform_follows_the_levels_and_nothing_else(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "wave");
+    let wave = |shell: &Entity<Shell>, cx: &VisualTestContext| shell.read_with(cx, |s, _| s.dictation.now.as_ref().map(|n| n.wave.heights()));
+    trial.listen(cx, 1);
+    let still = wave(&shell, cx).unwrap();
+    assert!(still.iter().all(|h| *h == still[0]), "silence is flat: {still:?}");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(wave(&shell, cx).unwrap(), still, "time alone moves nothing");
+    for percent in [20, 90] {
+        trial.say(cx, Some(Report::Level { id: 1, percent }));
+    }
+    let moved = wave(&shell, cx).unwrap();
+    assert!(moved[voice_settings::BARS - 1] > moved[voice_settings::BARS - 2] && moved[voice_settings::BARS - 2] > moved[0], "{moved:?}");
+    trial.say(cx, Some(Report::Level { id: 9, percent: 100 }));
+    assert_eq!(wave(&shell, cx).unwrap(), moved, "a level of another dictation counts for nothing");
+    assert!(shell.update(cx, |s, _| s.dictation_line(Language::English, Colors::new(false)).is_some()));
+    trial.say(cx, Some(Report::Done { id: 1, why: Why::Stopped }));
+    assert!(wave(&shell, cx).is_none());
+}
+
+// issue: CD-122
+#[gpui::test]
+fn the_chime_is_on_unless_the_person_turns_it_off(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "chime");
+    trial.listen(cx, 1);
+    trial.say(cx, Some(Report::Done { id: 1, why: Why::Stopped }));
+    shell.update(cx, |s, _| s.settings.voice.no_chime = true);
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    assert!(matches!(trial.told.try_recv().unwrap(), Command::Start { id: 2, chime: false, .. }));
+}
+
+// issue: CD-123
+/// Import shows first what a file brings and writes nothing; only the person's yes keeps it, encrypted.
+#[gpui::test]
+fn an_import_is_shown_first_and_kept_only_after_the_yes(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "import");
+    let words = voice::folder(&trial.folder).join("words");
+    let file = br#"{"format":"karya-voice-words","version":1,"words":["Karya","Karya","mail@example.org"],"corrections":[{"heard":"cargo tommel","word":"Cargo.toml","times":2}]}"#;
+    shell.update(cx, |s, cx| s.preview_voice_words(Ok(file.to_vec()), cx));
+    let pending = shell.read_with(cx, |s, _| s.dictation.page.import.as_ref().map(|p| p.tally));
+    assert_eq!(pending, Some(exchange::Tally { new: 2, duplicates: 1, invalid: 1, full: 0 }));
+    assert!(!words.exists(), "nothing is written before the yes");
+    shell.update(cx, |s, cx| s.import_voice_words(cx));
+    assert!(shell.read_with(cx, |s, _| s.dictation.page.import.is_none() && s.dictation.own.as_deref() == Some(&["Karya".to_owned()][..])));
+    let kept = std::fs::read(&words).unwrap();
+    assert!(!kept.windows(5).any(|w| w == b"Karya"), "kept encrypted");
+    // A file that is no words file is refused whole, and one that does not open is never written over.
+    shell.update(cx, |s, cx| s.preview_voice_words(Ok(b"{\"format\":\"other\"}".to_vec()), cx));
+    assert!(shell.read_with(cx, |s, _| s.dictation.page.import.is_none() && s.extensions.said.is_some()));
+    std::fs::write(&words, b"not sealed").unwrap();
+    shell.update(cx, |s, cx| s.preview_voice_words(Ok(file.to_vec()), cx));
+    assert!(shell.read_with(cx, |s, _| s.dictation.page.import.is_none()));
+    assert_eq!(std::fs::read(&words).unwrap(), b"not sealed");
+}
+
+// issue: CD-124
+/// The card after install recommends a model and has the words field; it is drawn only in Settings and goes for
+/// good when the person closes it.
+#[gpui::test]
+fn the_first_run_card_is_shown_once_in_settings(cx: &mut TestAppContext) {
+    let (_trial, shell, cx) = Trial::new(cx, "card");
+    let spoken = |cx: &mut VisualTestContext| {
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window.debug_a11y_tree_json().unwrap()
+        })
+    };
+    shell.update(cx, |s, _| s.voice_was_installed());
+    assert!(!spoken(cx).contains("Set up dictation"), "never outside Settings");
+    // On the page of dictation, as Configure in Extensions opens it (CD-101).
+    shell.update(cx, |s, cx| {
+        s.settings_shown = true;
+        s.settings_at = Section::Extensions;
+        s.extension_at = Some(settings_view::Page::Dictation);
+        s.look_at_extensions(cx);
+    });
+    cx.run_until_parked();
+    let page = spoken(cx);
+    for said in ["Set up dictation", "Recommended for this computer", "Words and names", "Export words", "Import words", "Soft tone when listening starts and stops"] {
+        assert!(page.contains(said), "{said}");
+    }
+    shell.update(cx, |s, cx| s.close_voice_card(cx));
+    assert!(!shell.read_with(cx, |s, _| s.settings.voice.first_run));
+    let page = spoken(cx);
+    assert!(!page.contains("Set up dictation") && page.contains("Words and names"), "the words field is back in its own place");
+    let saved = std::fs::read_to_string(shell.read_with(cx, |s, _| s.settings_path.clone().unwrap())).unwrap();
+    assert!(!saved.contains("first_run = true"), "{saved}");
 }

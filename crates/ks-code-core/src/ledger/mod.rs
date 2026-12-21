@@ -6,7 +6,9 @@
 //! owner. The others follow what it writes and can take over. A command is one transaction: all its
 //! events and their effect on the views are on the disk when it returns, or none of them.
 
+pub(crate) mod crash;
 mod event;
+mod leases;
 mod plain;
 mod schema;
 mod seal;
@@ -21,12 +23,16 @@ use std::time::Duration;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
 pub use event::{CallId, EVENT_VERSION, Event, MessageId, Mode, ModelRef, NoteId, ProjectId, Role, Seq, ThreadId, ToolStatus, TurnId, TurnOutcome};
+pub use leases::BEFORE_FIRST;
+pub(crate) use leases::{Entry as LeaseEntry, FIRST as FIRST_LEASE, Stored};
 pub use schema::APPLICATION_ID;
+pub(crate) use seal::End;
 pub use seal::Key;
 pub use search::Hit;
 
 use plain::Plain;
-use seal::{End, Place, Seal};
+use leases::Change;
+use seal::{Place, Seal};
 
 use crate::spec_file;
 
@@ -48,6 +54,8 @@ pub enum LedgerError {
     InUse,
     /// Another app writes now: this one only reads, until it takes over. Nothing was written.
     NotOwner,
+    /// The thread was passed on to another computer, or never was this one's. Nothing was written.
+    HeldElsewhere,
     /// The change makes no sense in this ledger (an unknown thread, a call that ended already).
     Refused(&'static str),
     /// An event that cannot be read.
@@ -67,6 +75,7 @@ impl fmt::Display for LedgerError {
             LedgerError::TooNew { found, newest } => write!(f, "the ledger has version {found}, this app knows {newest}"),
             LedgerError::InUse => f.write_str("the ledger is open in another app"),
             LedgerError::NotOwner => f.write_str("another app continues the conversations"),
+            LedgerError::HeldElsewhere => f.write_str("another computer continues this conversation"),
             LedgerError::Refused(why) => write!(f, "refused: {why}"),
             LedgerError::BadEvent { seq, reason } => write!(f, "event {seq} cannot be read: {reason}"),
             LedgerError::WrongKey => f.write_str("the key does not open the ledger"),
@@ -194,6 +203,8 @@ pub struct Ledger {
     plain_left: bool,
     clock: fn() -> i64,
     recovered: usize,
+    /// Another computer's threads ([`Ledger::open_replica`]).
+    replica: bool,
 }
 
 fn system_clock() -> i64 {
@@ -326,7 +337,11 @@ impl Locked {
     /// Opens the ledger: checks and reads every event. When no other app is the owner, this one becomes it:
     /// it moves a plain ledger into it and marks turns that a crash cut off as interrupted. With a wrong key
     /// nothing is changed.
-    pub fn unlock(mut self, key: &Key) -> Result<Ledger> {
+    pub fn unlock(self, key: &Key) -> Result<Ledger> {
+        self.unlock_as(key, false)
+    }
+
+    fn unlock_as(mut self, key: &Key, replica: bool) -> Result<Ledger> {
         if self.key.as_deref().is_some_and(|id| id != key.id()) {
             return Err(LedgerError::WrongKey);
         }
@@ -349,7 +364,7 @@ impl Locked {
         let first = in_memory || self.lock.is_some();
         let mut ledger = Ledger {
             conn: self.conn, seal, end, number: None, lock: self.lock, pen: None, folder: (!in_memory).then_some(self.folder),
-            seen, plain_left, clock: self.clock, recovered: 0,
+            seen, plain_left, clock: self.clock, recovered: 0, replica,
         };
         // The first lock may be free while the owner runs: it took over, and the one before has just let go.
         if first && !ledger.own(When::NoAnswerRuns)? {
@@ -389,6 +404,17 @@ impl Ledger {
     /// None when it was changed, or belongs to another ledger.
     pub fn open_words(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         self.seal.open_words(record)
+    }
+
+    /// Encrypts what the app keeps of Connected Computers (the paired computers, this computer's private key for
+    /// them) with this ledger's key.
+    pub fn close_computers(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_computers(text)
+    }
+
+    /// None when it was changed, or belongs to another ledger.
+    pub fn open_computers(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_computers(record)
     }
 
     /// Whether a plain ledger is still beside this one, because it has something in it that this one has
@@ -500,18 +526,23 @@ impl Ledger {
     }
 
     fn end_interrupted_turns(&mut self) -> Result<usize> {
+        if self.replica {
+            return Ok(0);
+        }
         let open: Vec<(String, String)> = {
             let mut q = self.conn.prepare("SELECT thread, id FROM turns WHERE outcome IS NULL ORDER BY seq")?;
             q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
         };
+        if open.is_empty() {
+            return Ok(0);
+        }
+        // Only an older app leaves one open in a thread that is another computer's.
+        let leases = self.leases()?;
         let events: Vec<Event> = open
             .into_iter()
-            .map(|(thread, turn)| Event::TurnEnded {
-                thread: ThreadId(thread),
-                turn: TurnId(turn),
-                outcome: TurnOutcome::Interrupted,
-                detail: String::new(),
-            })
+            .map(|(thread, turn)| (ThreadId(thread), TurnId(turn)))
+            .filter(|(thread, _)| leases.held(thread))
+            .map(|(thread, turn)| Event::TurnEnded { thread, turn, outcome: TurnOutcome::Interrupted, detail: String::new() })
             .collect();
         self.append(&events)?;
         Ok(events.len())
@@ -519,13 +550,18 @@ impl Ledger {
 
     /// Adds events in one transaction: all or none. Returns their places.
     pub fn append(&mut self, events: &[Event]) -> Result<Vec<Seq>> {
-        if events.is_empty() {
+        let at = (self.clock)();
+        self.append_at(&events.iter().map(|e| (at, e.clone())).collect::<Vec<_>>())
+    }
+
+    /// The one way anything is written: the events, each with its time, and `change`, all or nothing.
+    fn commit(&mut self, events: &[(i64, Event)], change: Change<'_>) -> Result<Vec<Seq>> {
+        if events.is_empty() && !matches!(change, Change::Entries(_)) {
             return Ok(Vec::new());
         }
         if self.number.is_none() {
             return Err(LedgerError::NotOwner);
         }
-        let at = (self.clock)();
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Nobody else can write until the end of this transaction. An app that slept, or was slow, finds here
         // that another one took over.
@@ -534,25 +570,30 @@ impl Ledger {
             (self.number, self.lock, self.pen) = (None, None, None);
             return Err(LedgerError::NotOwner);
         }
+        change.check(&tx, &self.seal, events)?;
         let mut places = Vec::with_capacity(events.len());
         let mut end = self.end;
-        for event in events {
+        for (at_ms, event) in events {
             let payload = event.encode().map_err(|reason| LedgerError::BadEvent { seq: 0, reason })?;
-            let place = Place { seq: end.seq + 1, at_ms: at, version: EVENT_VERSION };
+            let place = Place { seq: end.seq + 1, at_ms: *at_ms, version: EVENT_VERSION };
             let (record, next) = self.seal.close_event(&place, &end, &payload)?;
-            tx.prepare_cached("INSERT INTO disk.events VALUES (?1, ?2, ?3, ?4)")?.execute(params![place.seq, at, EVENT_VERSION, record])?;
+            leases::insert(&tx, &place, &record)?;
             views::apply(&tx, place.seq, event)?;
             places.push(place.seq);
             end = next;
         }
-        schema::set_head(&tx, &self.seal, &end)?;
+        if !events.is_empty() {
+            schema::set_head(&tx, &self.seal, &end)?;
+        }
+        crash::point()?;
         tx.commit()?;
         self.end = end;
+        crash::point()?;
         Ok(places)
     }
 
     /// A new id: 128 random bits from SQLite's generator, which the system's own seeds. No clock.
-    fn new_id(&self) -> Result<String> {
+    pub(crate) fn new_id(&self) -> Result<String> {
         Ok(self.conn.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?)
     }
 
@@ -614,9 +655,7 @@ impl Ledger {
     /// folder, if there is one: the result says where.
     pub fn lock_spec(&mut self, thread: &ThreadId) -> Result<Option<String>> {
         let text = self.standing(thread)?.draft.ok_or(LedgerError::Refused("no spec to lock"))?;
-        if self.number.is_none() {
-            return Err(LedgerError::NotOwner);
-        }
+        self.may_write(thread)?;
         let written = match self.place_of(thread)? {
             Some((folder, title)) => {
                 Some(spec_file::write(&folder, &text, &title, &self.today()?).map_err(LedgerError::File)?)
@@ -632,6 +671,14 @@ impl Ledger {
             return Err(e);
         }
         Ok(path)
+    }
+
+    /// Before a file is touched; [`Self::append`] looks again.
+    fn may_write(&self, thread: &ThreadId) -> Result<()> {
+        if self.number.is_none() {
+            return Err(LedgerError::NotOwner);
+        }
+        if self.holds(thread)? { Ok(()) } else { Err(LedgerError::HeldElsewhere) }
     }
 
     /// The present day here, as `YYYY-MM-DD`.
@@ -650,9 +697,7 @@ impl Ledger {
     /// The spec that [`Standing::draft`] shows takes the place of the locked one, also in its file. `seen` is what
     /// the person agreed to: when the file is another one by now, nothing is written.
     pub fn update_spec(&mut self, thread: &ThreadId, seen: &SpecChange) -> Result<()> {
-        if self.number.is_none() {
-            return Err(LedgerError::NotOwner);
-        }
+        self.may_write(thread)?;
         let now = self.spec_change(thread)?;
         let Some((folder, _)) = self.place_of(thread)?.filter(|_| now.as_ref() == Some(seen)) else {
             return Err(LedgerError::File(std::io::Error::other(format!("{} has changed since it was shown", seen.file))));

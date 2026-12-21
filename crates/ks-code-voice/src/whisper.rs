@@ -137,7 +137,7 @@ impl Engine for Whisper {
 }
 
 impl Whisper {
-    /// The more likely of English and Hindi, without any prompt.
+    /// The most likely of English, Hindi and Sanskrit, without any prompt.
     fn language(&mut self, sound: &[f32]) -> Result<Language, Problem> {
         let mut room = zeroize::Zeroizing::new(Vec::new());
         let sound = longer(sound, &mut room);
@@ -145,6 +145,7 @@ impl Whisper {
         match unsafe { karya_engine_language(self.engine, sound.as_ptr(), sound.len() as c_int, self.threads) } {
             0 => Ok(Language::English),
             1 => Ok(Language::Hindi),
+            2 => Ok(Language::Sanskrit),
             _ => Err(Problem::Engine),
         }
     }
@@ -169,6 +170,9 @@ impl Whisper {
             Language::Auto => return Err(Problem::Engine),
             Language::English => c"en",
             Language::Hindi | Language::Hinglish => c"hi",
+            Language::Sanskrit => c"sa",
+            // The engine finds it for each 30 s, among all it knows.
+            Language::Any => c"auto",
         };
         let mut room = zeroize::Zeroizing::new(Vec::new());
         let sound = longer(sound, &mut room);

@@ -4,6 +4,29 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-22
+
+### Added
+- Dictation: Sanskrit, and "Any language (99 languages)", in the list of languages. Automatic now chooses between English, Hindi and Sanskrit, and still never writes Hindi in Urdu script.
+- Dictation: while it listens, a live waveform of 11 bars above the prompt field shows your voice, in place of the flat level bar.
+- Dictation: a soft tone when listening starts and stops. It follows your computer's volume and mute, and can be turned off in Settings.
+- Dictation: after install, Settings, Extensions, Dictation shows a short setup card once, with the speech model recommended for this computer and a place for names and words that you often say.
+- Dictation: export your words and corrections to `karya-voice-words.v1.json`, and import them on another computer. Import first shows what is new, what is there already and what is left out; your voice and what you dictated never go into the file.
+- Connected Computers: two of your computers in the same network share threads, with no server in between. Pairing takes a PIN of 6 digits that works for 2 minutes, and both computers show the same signs before you agree. The connection is encrypted and each computer accepts only the other's own key. Up to 8 computers can be paired, and revoking one cuts it off at once. Only one computer writes in a thread at a time.
+- The words of dictation go to your paired computers too. Each computer merges them into its own list, keeps every word once, and keeps the list encrypted with its own key. A word you remove on one computer is removed on the others.
+- A page for Connected Computers in Settings: pair with a PIN, see your paired computers and who writes where, and revoke one.
+- Connected Computers: the threads of a paired computer are listed under their project with the computer's name beside them. Open one to read it, with the answer as it is being written there; Stop asks that computer to stop it, "Continue here" moves the thread to this computer (a running answer is stopped first, after a question), and "Continue a copy here" starts a new copy when the other computer is off, gone or said no. A revoked computer's threads disappear at once.
+- Connected Computers is an extension like the others, on the Mac and on Windows: install it in Settings, Extensions, turn it on, pair with the PIN, and choose for each paired computer which projects it gets. Private threads never go. The list of paired computers is kept encrypted on this computer. Nothing runs while it is off, and with nothing paired it runs only while you pair.
+
+### Changed
+- Settings are now in two panes: pick a section on the left (General, Models & Agents, Connectors & Servers, Project, Extensions, Updates & Support) and only that section is shown. In a narrow window the sections are a strip at the top. Project is there while a project is open. Everything that was in Settings before is still there.
+- Extensions open with an overview of all of them: install or uninstall each, turn it on or off, or press Configure for its own page. All extensions are free.
+- Dictation: where a speech model is downloaded from is now described without naming a company.
+- Dictation: what the app and the dictation program say to each other is now a small crate of its own (`ks-code-voice-wire`). The app no longer depends on the program's crate, so no part of the speech engine can get into it.
+
+### Fixed
+- Windows: the app now opens again by itself after an in-app update.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added

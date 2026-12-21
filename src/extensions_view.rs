@@ -1,11 +1,14 @@
 //! The window's part of [extensions](crate::extensions): one card for each on the page in Settings. What is on the
 //! disk is read when that page is opened and after each change, beside the window, and never at the app's start.
 
-use ks_code_voice::model::Model;
-
+use super::connected::wait_for_end;
+use super::connected_view::ConnectedAsk;
 use super::servers_view::said as said_of_file;
+use super::voice_settings::recommended;
 use super::*;
-use crate::extensions::{self, ACTIONS, Kind, Origin, Place, State, Trouble};
+use std::sync::mpsc::Receiver;
+
+use crate::extensions::{self, Kind, Origin, Place, State, Trouble};
 use crate::updates::{self, Progress};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +24,7 @@ pub(super) struct ExtensionsPage {
     pub states: Option<Vec<State>>,
     pub doing: Option<(Kind, Doing)>,
     pub said: Option<(Kind, SharedString)>,
-    progress: Arc<Progress>,
+    pub progress: Arc<Progress>,
     /// The tests have their own.
     pub place: Option<Place>,
 }
@@ -38,7 +41,7 @@ impl Shell {
         Origin { net: u.net.clone(), version: u.version, public_keys: u.trust.public_keys.clone(), folder }
     }
 
-    fn extension(&self, kind: Kind) -> Option<&State> {
+    pub(super) fn extension(&self, kind: Kind) -> Option<&State> {
         let at = Kind::ALL.iter().position(|k| *k == kind)?;
         self.extensions.states.as_ref()?.get(at)
     }
@@ -88,6 +91,9 @@ impl Shell {
                     Err(Trouble::Fetch(updates::Trouble::Stopped)) => {}
                     Err(why) => this.extensions.said = Some((kind, trouble(this.language(), &why))),
                 }
+                if kind == Kind::Connected {
+                    this.connected_after_change(cx);
+                }
                 cx.notify();
             });
         })
@@ -117,7 +123,11 @@ impl Shell {
             // A new install takes the model of today, unless one is on the disk already: settings that were
             // written before name the model of their day without anybody choosing it.
             if there && self.extension(Kind::Voice).is_some_and(|s| s.models.is_empty()) {
-                self.settings.voice.model = Model::default();
+                self.settings.voice.model = recommended();
+            }
+            // Just installed: Settings help to set it up, once (`voice_settings.rs`).
+            if there && !self.settings.voice.installed {
+                self.voice_was_installed();
             }
             self.settings.voice.installed = there;
             // One that comes is off until the person turns it on.
@@ -136,10 +146,17 @@ impl Shell {
         used
     }
 
-    /// Dictation runs by itself and not for an answer. Its program ends before its files change.
-    fn let_go_of_voice(&mut self, kind: Kind) {
-        if kind == Kind::Voice && self.extensions.doing.is_none() {
-            self.end_dictation();
+    /// Dictation and Connected Computers run by themselves and not for an answer. Their program ends before its
+    /// files change; what Connected Computers gives back is waited for beside the window, before they change.
+    fn let_go_of(&mut self, kind: Kind) -> Option<Receiver<()>> {
+        match kind {
+            _ if self.extensions.doing.is_some() => None,
+            Kind::Voice => {
+                self.end_dictation();
+                None
+            }
+            Kind::Connected => self.stop_connected(),
+            _ => None,
         }
     }
 
@@ -152,18 +169,27 @@ impl Shell {
         if self.extension_is_used(kind, cx) {
             return;
         }
-        self.let_go_of_voice(kind);
-        self.with_extension(kind, Doing::Fetching, move |place, origin, progress| place.install(kind, origin, progress), |_| {}, cx);
+        let ended = self.let_go_of(kind);
+        let job = move |place: &Place, origin: &Origin, progress: &Progress| {
+            wait_for_end(ended);
+            place.install(kind, origin, progress)
+        };
+        self.with_extension(kind, Doing::Fetching, job, |_| {}, cx);
     }
 
     pub(super) fn uninstall_extension(&mut self, kind: Kind, cx: &mut Context<Self>) {
         if self.extension_is_used(kind, cx) {
             return;
         }
-        self.let_go_of_voice(kind);
+        let ended = self.let_go_of(kind);
         let done = move |this: &mut Shell| {
             if kind == Kind::Voice {
                 this.settings.voice = Default::default();
+                this.save_settings();
+            }
+            // One that comes again is off until the person turns it on, as a new one.
+            if kind == Kind::Connected && this.settings.connected.on {
+                this.settings.connected.on = false;
                 this.save_settings();
             }
             let left = match kind {
@@ -173,7 +199,11 @@ impl Shell {
             };
             this.extensions.said = Some((kind, this.language().t(left)));
         };
-        self.with_extension(kind, Doing::Short, move |place, _, _| place.uninstall(kind), done, cx);
+        let job = move |place: &Place, _: &Origin, _: &Progress| {
+            wait_for_end(ended);
+            place.uninstall(kind)
+        };
+        self.with_extension(kind, Doing::Short, job, done, cx);
     }
 
     pub(super) fn switch_extension(&mut self, kind: Kind, cx: &mut Context<Self>) {
@@ -183,10 +213,14 @@ impl Shell {
                 self.extensions.said = Some((kind, self.language().t("extensions.voice.no_model")));
             } else {
                 self.settings.voice.off ^= true;
-                self.let_go_of_voice(kind);
+                self.let_go_of(kind);
                 self.save_settings();
             }
             return cx.notify();
+        }
+        if kind == Kind::Connected {
+            let on = self.settings.connected.on;
+            return self.connected_ask(ConnectedAsk::TurnOn(!on), cx);
         }
         let Some(seen) = self.extension(kind).filter(|s| s.version.is_some() && s.trouble.is_none()).map(|s| s.server.clone()) else { return };
         let language = if self.language() == Language::Hindi { "hi" } else { "en" };
@@ -214,7 +248,7 @@ impl Shell {
         self.with_extension(kind, Doing::Short, job, done, cx);
     }
 
-    fn check_permission(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn check_permission(&mut self, cx: &mut Context<Self>) {
         let Some(seen) = self.extension(Kind::Computer).and_then(|s| s.server.clone()) else { return };
         let (tell, told) = std::sync::mpsc::channel();
         let done = move |this: &mut Shell| this.extensions.said = told.try_recv().ok().map(|p| (Kind::Computer, permitted(this.language(), &p)));
@@ -223,7 +257,7 @@ impl Shell {
     }
 
     /// Other arguments for karya-computer.
-    fn choose_for_computer(&mut self, change: impl FnOnce(&[String]) -> Vec<String>, cx: &mut Context<Self>) {
+    pub(super) fn choose_for_computer(&mut self, change: impl FnOnce(&[String]) -> Vec<String>, cx: &mut Context<Self>) {
         let Some(seen) = self.extension(Kind::Computer).and_then(|s| s.server.clone()) else { return };
         let args = change(&seen.args);
         self.with_extension(Kind::Computer, Doing::Short, move |place, _, _| place.choose(&seen, &args), |_| {}, cx);
@@ -240,7 +274,7 @@ impl Shell {
         self.with_extension(Kind::Computer, Doing::Short, job, |_| {}, cx);
     }
 
-    fn pick_app(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pick_app(&mut self, cx: &mut Context<Self>) {
         // An app of the Mac is a folder that the system shows as a file.
         let answer = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(self.language().t("extensions.computer.choose")) });
         cx.spawn(async move |this, cx| {
@@ -253,7 +287,7 @@ impl Shell {
     pub(super) fn fetch_voice_model(&mut self, cx: &mut Context<Self>) {
         let model = self.settings.voice.model;
         // Another model goes when the new one is there.
-        self.let_go_of_voice(Kind::Voice);
+        self.let_go_of(Kind::Voice);
         self.with_extension(Kind::Voice, Doing::Fetching, move |place, origin, progress| place.fetch_model(&*origin.net, model, progress), |_| {}, cx);
     }
 
@@ -270,7 +304,7 @@ impl Shell {
     // ---- Drawing ----
 
     /// A card for what this version offers, and for what is here in any case or was just done with it.
-    fn has_card(&self, kind: Kind) -> bool {
+    pub(super) fn has_card(&self, kind: Kind) -> bool {
         let here = self.extension(kind).is_some_and(|s| s.version.is_some() || s.left);
         let word = self.extensions.doing.is_some_and(|(k, _)| k == kind) || self.extensions.said.as_ref().is_some_and(|(k, _)| *k == kind);
         kind.is_offered() || here || word
@@ -287,17 +321,13 @@ impl Shell {
         }
     }
 
-    pub(super) fn extension_cards(&self, l: Language, c: Colors, cx: &Context<Self>) -> Vec<Div> {
-        let Some(place) = self.place() else { return Vec::new() };
-        Kind::ALL.into_iter().filter(|kind| self.has_card(*kind)).map(|kind| self.extension_card(kind, &place, l, c, cx)).collect()
-    }
-
-    fn extension_card(&self, kind: Kind, place: &Place, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+    pub(super) fn extension_card(&self, kind: Kind, place: &Place, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         let word = kind.word();
         let (name, about) = match kind {
             Kind::Browser => (l.t("extensions.browser"), l.t("extensions.browser.about")),
             Kind::Computer => (l.t("extensions.computer"), l.t("extensions.computer.about")),
             Kind::Voice => (l.t("extensions.voice"), l.t("extensions.voice.about")),
+            Kind::Connected => (l.t("settings.extensions.connected"), l.t("connected.about")),
         };
         let id = |what: &str| ElementId::Name(format!("{word}-{what}").into());
         let small = |what: &str, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id(what), said));
@@ -308,6 +338,7 @@ impl Shell {
         let there = state.filter(|s| s.version.is_some());
         let on = match kind {
             Kind::Voice => self.settings.voice.is_on(),
+            Kind::Connected => self.settings.connected.on,
             _ => state.is_some_and(State::is_on),
         };
         let left = state.is_some_and(|s| s.left);
@@ -317,8 +348,10 @@ impl Shell {
             Kind::Browser => "extension-browser",
             Kind::Computer => "extension-computer",
             Kind::Voice => "extension-voice",
+            Kind::Connected => "extension-connected",
         };
-        let title = div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = id("name"), name.clone()))).when(there.is_some_and(|s| s.trouble.is_none()), |d| {
+        // It stands alone on its page, so its name is the page's heading.
+        let title = div().flex().items_center().justify_between().gap_4().child(heading(id("name"), name.clone()).flex_1().min_w_0()).when(there.is_some_and(|s| s.trouble.is_none()), |d| {
             d.child(switch(switch_id, l.with("extensions.use", "name", &name), on, c).when(free, |d| d.on_click(cx.listener(move |this, _, _, cx| this.switch_extension(kind, cx)))))
         });
         let size = match there {
@@ -337,7 +370,9 @@ impl Shell {
             None => body,
             Some(_) if kind == Kind::Browser => self.browser_choices(body, place, state, l, c, cx),
             Some(s) if kind == Kind::Computer => self.computer_choices(body, s, on, free, l, c, cx),
-            Some(s) => self.voice_choices(body, s, free, l, c, cx),
+            Some(s) if kind == Kind::Voice => self.dictation_settings(body, s, free, l, c, cx),
+            // Its page has the rest below the card (`connected_view.rs`).
+            Some(_) => body,
         };
         let body = body.children(version.as_ref().map(|v| small("version", l.with("extensions.version", "version", v))));
         let said = self.extensions.said.as_ref().filter(|(k, _)| *k == kind).map(|(_, said)| said.clone());
@@ -350,99 +385,11 @@ impl Shell {
         body.child(buttons).children(said.or(progress).map(|said| div().id(id("said")).role(Role::Status).aria_label(said.clone()).child(text!(id = id("said-text"), said))))
     }
 
-    fn browser_choices(&self, body: Div, place: &Place, state: Option<&State>, l: Language, c: Colors, _: &Context<Self>) -> Div {
-        if !place.chrome.may_be_told() {
-            return body; // Nothing that the person does in Chrome would help.
-        }
-        let small = |n: usize, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = ("browser-step", n), said));
-        let folder = place.for_chrome();
-        let path = folder.display().to_string();
-        let steps = ["extensions.browser.step1", "extensions.browser.step2", "extensions.browser.step3", "extensions.browser.step4"];
-        let steps = steps.into_iter().enumerate().map(|(n, key)| small(n + 1, l.t(key)));
-        body.when(state.is_some_and(|s| !s.chrome), |d| d.child(small(0, l.t("extensions.browser.no_chrome")).text_color(c.warning)))
-            .children(steps)
-            .when(cfg!(feature = "dev") && cfg!(not(windows)), |d| d.child(small(9, l.with("extensions.browser.dev", "folder", &place.data.join("chrome-for-tests").display().to_string()))))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(card_button("browser-folder", l.t("extensions.browser.folder"), c).on_click(move |_, _, cx| cx.reveal_path(&folder)))
-                    .child(card_button("browser-path", l.t("extensions.browser.path"), c).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())))),
-            )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn computer_choices(&self, body: Div, state: &State, on: bool, free: bool, l: Language, c: Colors, cx: &Context<Self>) -> Div {
-        let Some(server) = &state.server else { return body };
-        let small = |id: &'static str, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id, said));
-        let change = free && !on;
-        let apps = extensions::granted(&server.args);
-        let none = apps.is_empty();
-        let lines = apps.into_iter().enumerate().map(|(n, app)| {
-            let (whole, app) = (app.to_owned(), extensions::app_id(app));
-            div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = ("computer-app-name", n), app_name(app))).child(div().text_size(px(13.)).text_color(c.subtle).child(text!(id = ("computer-app", n), SharedString::from(app.to_owned()))))).when(change, |d| {
-                d.child(card_button(("computer-remove", n), l.t("extensions.computer.remove"), c).aria_label(l.with("extensions.computer.remove_app", "app", app)).on_click(cx.listener(move |this, _, _, cx| this.take_app_off(whole.clone(), cx))))
-            })
-        });
-        let may = server.args.iter().any(|a| a == ACTIONS);
-        let actions = switch("computer-actions", l.t("extensions.computer.actions"), may, c).when(change, |d| d.on_click(cx.listener(move |this, _, _, cx| this.choose_for_computer(move |args| extensions::with_actions(args, !may), cx))));
-        body.child(small("computer-warning", l.t("extensions.computer.warning")))
-            .when(none, |d| d.child(small("computer-none", l.t("extensions.computer.none"))))
-            .children(lines)
-            .child(div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(l.t("extensions.computer.actions"))).child(actions))
-            .when(on, |d| d.child(small("computer-first-off", l.t("extensions.computer.first_off"))))
-            .when(change, |d| d.child(div().flex().child(card_button("computer-choose", l.t("extensions.computer.choose"), c).on_click(cx.listener(|this, _, _, cx| this.pick_app(cx))))))
-            .when(cfg!(target_os = "macos"), |d| {
-                let app = Kind::Computer.bundle().unwrap_or_default();
-                d.child(small("computer-mac", l.with("extensions.computer.mac", "app", app))).child(small("computer-bypass", l.with("extensions.computer.bypass", "app", app))).child(
-                    div().flex().flex_wrap().items_center().gap_2().when(free, |d| d.child(card_button("computer-check", l.t("extensions.computer.check"), c).on_click(cx.listener(|this, _, _, cx| this.check_permission(cx))))).child(card_button("computer-settings", l.t("extensions.computer.settings"), c).on_click(|_, _, cx| cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))),
-                )
-            })
-    }
-
-    fn voice_choices(&self, body: Div, state: &State, free: bool, l: Language, c: Colors, cx: &Context<Self>) -> Div {
-        let small = |id: &'static str, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id, said));
-        let line = |key: &'static str, control: Div| div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = key, l.t(key)))).child(control);
-        let voice = self.settings.voice;
-        let ready = state.models.contains(&voice.model);
-        body.child(line("extensions.voice.language", self.drop_down(Popup::VoiceLanguage, voice_language(l, voice.language), cx)))
-            .child(line("extensions.voice.model", self.drop_down(Popup::VoiceModel, voice_model(l, voice.model), cx)))
-            .child(small("voice-model-state", l.t(if ready { "extensions.voice.ready" } else { "extensions.voice.from" })))
-            .when(free && !ready, |d| d.child(div().flex().child(card_button("voice-fetch", l.t("extensions.voice.fetch"), c).on_click(cx.listener(|this, _, _, cx| this.fetch_voice_model(cx))))))
-            .when(voice.is_on() && ready, |d| d.child(small("voice-how", l.t("extensions.voice.how"))))
-            .child(self.own_words(l, c, cx))
-    }
 }
 
 /// Its words stay in one line: a width that is rounded down would otherwise break Hindi words where there is room.
 pub(super) fn card_button(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
     button(id, label, c).whitespace_nowrap().border_color(c.border)
-}
-
-pub(super) const VOICE_LANGUAGES: [ks_code_voice::protocol::Language; 4] = {
-    use ks_code_voice::protocol::Language::*;
-    [Auto, English, Hindi, Hinglish]
-};
-
-pub(super) fn voice_language(l: Language, language: ks_code_voice::protocol::Language) -> SharedString {
-    use ks_code_voice::protocol::Language::*;
-    l.t(match language {
-        Auto => "extensions.voice.auto",
-        English => "extensions.voice.english",
-        Hindi => "extensions.voice.hindi",
-        Hinglish => "extensions.voice.hinglish",
-    })
-}
-
-pub(super) fn voice_model(l: Language, model: Model) -> SharedString {
-    let key = match model {
-        Model::Turbo => "extensions.voice.turbo",
-        Model::Turbo8 => "extensions.voice.turbo8",
-        Model::Small => "extensions.voice.small",
-    };
-    l.with(key, "size", &(model.file().bytes / 1_000_000).to_string())
 }
 
 fn permitted(l: Language, permission: &extensions::Permission) -> SharedString {
@@ -454,7 +401,7 @@ fn permitted(l: Language, permission: &extensions::Permission) -> SharedString {
 }
 
 /// What a person calls it, from its id or path.
-fn app_name(app: &str) -> SharedString {
+pub(super) fn app_name(app: &str) -> SharedString {
     let last = if app.contains(['\\', '/']) { app.rsplit(['\\', '/']).next().unwrap_or(app).trim_end_matches(".exe") } else { app.rsplit('.').next().unwrap_or(app) };
     SharedString::from(last.to_owned())
 }

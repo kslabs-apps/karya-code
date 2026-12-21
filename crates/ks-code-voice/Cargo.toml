@@ -17,6 +17,8 @@ default = []
 engine = []
 
 [dependencies]
+# What the app and this program say to each other, and the link.
+ks-code-voice-wire = { path = "../ks-code-voice-wire" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Wipes the sound from memory.

@@ -301,6 +301,108 @@ fn language_and_theme_change_at_once_and_are_kept(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+// issue: CD-101
+/// Settings show one section at a time, chosen in the rail; Project is there only while a project is open, and
+/// what was in the long page before is each in one of them.
+#[gpui::test]
+fn settings_show_one_section_at_a_time(cx: &mut TestAppContext) {
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), None);
+    cx.simulate_keystrokes("secondary-,");
+    let said = spoken(cx);
+    for tab in ["General", "Models & Agents", "Connectors & Servers", "Extensions", "Updates & Support"] {
+        assert!(said.contains(&format!("\"{tab}\"")), "{tab}: {said}");
+    }
+    assert!(!said.contains("\"Project\"") && said.contains("Command for the terminal") && !said.contains("Helpers"), "{said}");
+    let shows = |section: Section, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| s.choose_section(section, cx));
+        spoken(cx)
+    };
+    let said = shows(Section::Models, cx);
+    assert!(said.contains("Your own models") && said.contains("Helpers") && !said.contains("Command for the terminal"), "{said}");
+    let said = shows(Section::Connectors, cx);
+    assert!(said.contains("\"Connectors\"") && !said.contains("Your own models"), "{said}");
+    let said = shows(Section::Updates, cx);
+    assert!(said.contains("Check for updates") && said.contains("Report a problem"), "{said}");
+    // Project was chosen, but no project is open: General shows.
+    shell.update(cx, |s, cx| s.choose_section(Section::Project, cx));
+    assert_eq!(shell.read_with(cx, |s, _| s.settings_section()), Section::General);
+    shell.update_in(cx, |s, window, cx| s.add_folder("/work/demo".into(), window, cx));
+    cx.simulate_keystrokes("secondary-,");
+    assert_eq!(shell.read_with(cx, |s, _| s.settings_section()), Section::Project);
+    let said = spoken(cx);
+    assert!(said.contains("\"Project\"") && said.contains("Folder: /work/demo") && said.contains("No notes yet"), "{said}");
+    // The last section stays for the next time Settings open, while the app runs.
+    cx.simulate_keystrokes("escape");
+    shell.update(cx, |s, cx| s.choose_section(Section::Updates, cx));
+    cx.simulate_keystrokes("secondary-,");
+    assert_eq!(shell.read_with(cx, |s, _| s.settings_section()), Section::Updates);
+}
+
+// issue: CD-101
+/// A rail beside the section in a wide window, a strip above it in one narrower than 720.
+#[gpui::test]
+fn the_rail_becomes_a_strip_in_a_narrow_window(cx: &mut TestAppContext) {
+    let (_shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), None);
+    cx.simulate_keystrokes("secondary-,");
+    let place = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        (cx.debug_bounds("settings-nav").unwrap(), cx.debug_bounds("settings-page").unwrap())
+    };
+    cx.simulate_resize(gpui::size(px(1080.), px(720.)));
+    let (nav, page) = place(cx);
+    assert!(nav.size.width == px(settings_view::nav::RAIL_WIDTH) && nav.right() <= page.left() && nav.top() == page.top(), "{nav:?} {page:?}");
+    cx.simulate_resize(gpui::size(px(700.), px(720.)));
+    let (nav, page) = place(cx);
+    assert!(nav.bottom() <= page.top() && nav.size.width == page.size.width, "{nav:?} {page:?}");
+    let said = spoken(cx);
+    for tab in ["General", "Models & Agents", "Connectors & Servers", "Extensions", "Updates & Support", "Back"] {
+        assert!(said.contains(&format!("\"{tab}\"")), "{tab}: {said}");
+    }
+}
+
+// issue: CD-101
+/// The overview of Extensions has a card for each with Configure; that opens its page, and back again.
+#[gpui::test]
+fn configure_opens_the_page_of_an_extension_and_back(cx: &mut TestAppContext) {
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), None);
+    cx.simulate_keystrokes("secondary-,");
+    shell.update(cx, |s, cx| s.choose_section(Section::Extensions, cx));
+    let said = spoken(cx);
+    assert!(said.contains("Configure: Log helper") && said.contains("Configure: Connected Computers") && said.contains("Use: Log helper") && !said.contains("Puts debug logs"), "{said}");
+    // Connected Computers is an extension like the others now: its page is in `connected_computers_has_its_card_and_below_it_its_page`.
+    shell.update(cx, |s, cx| s.open_extension_page(Some(Page::Logs), cx));
+    let said = spoken(cx);
+    assert!(said.contains("Puts debug logs") && said.contains("All extensions") && !said.contains("Configure: "), "{said}");
+    shell.update(cx, |s, cx| s.open_extension_page(None, cx));
+    assert!(spoken(cx).contains("Configure: Log helper"));
+    // Off and uninstalled from the overview, and installed again: the log helper is free and stays so.
+    shell.update(cx, |s, cx| s.set_logs(crate::logs::Extension::Removed, cx));
+    let said = spoken(cx);
+    assert!(said.contains("Install: Log helper") && !said.contains("Use: Log helper"), "{said}");
+    shell.update(cx, |s, cx| s.set_logs(crate::logs::Extension::On, cx));
+    assert!(spoken(cx).contains("Uninstall: Log helper"));
+    // Another section and back: the overview, not the page.
+    shell.update(cx, |s, cx| s.open_extension_page(Some(Page::Logs), cx));
+    shell.update(cx, |s, cx| s.choose_section(Section::General, cx));
+    shell.update(cx, |s, cx| s.choose_section(Section::Extensions, cx));
+    assert_eq!(shell.read_with(cx, |s, _| s.extension_page()), None);
+}
+
+// issue: CD-027
+/// The fields in the sections still take a value set through accessibility.
+#[gpui::test]
+fn fields_in_settings_still_take_a_value_from_accessibility(cx: &mut TestAppContext) {
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), None);
+    cx.simulate_keystrokes("secondary-,");
+    shell.update(cx, |s, cx| s.choose_section(Section::Models, cx));
+    let tree = spoken(cx);
+    assert!(tree.contains("own-address") && (tree.contains("SetValue") || tree.contains("setValue")), "{tree}");
+}
+
 /// A build without a provider: said plainly, with no field that leads nowhere.
 #[gpui::test]
 fn without_a_provider_the_window_says_so(cx: &mut TestAppContext) {
@@ -434,6 +536,7 @@ fn with_the_switch_off_nothing_is_asked_until_a_person_asks(cx: &mut TestAppCont
     cx.run_until_parked();
     assert_eq!((net.asked().len(), step(&shell, cx)), (0, (Step::Idle, false)));
     cx.simulate_keystrokes("secondary-,");
+    shell.update(cx, |s, cx| s.choose_section(Section::Updates, cx));
     let said = spoken(cx);
     assert!(said.contains("Check for updates automatically") && said.contains("Report a problem"), "{said}");
     shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
@@ -550,6 +653,7 @@ fn check_for_updates_always_says_what_it_found(cx: &mut TestAppContext) {
     let released = list_changes(&net);
     let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), automatic(false), None);
     cx.simulate_keystrokes("secondary-,");
+    shell.update(cx, |s, cx| s.choose_section(Section::Updates, cx));
     shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
     cx.run_until_parked();
     assert_eq!(step(&shell, cx), (Step::UpToDate, false));
@@ -880,6 +984,7 @@ fn every_provider_with_a_program_has_its_own_connector_switch_and_all_are_off(cx
     shell.update(cx, |s, cx| {
         s.providers = Providers::of_this_build(&data);
         s.settings_shown = true;
+        s.settings_at = Section::Connectors;
         cx.notify();
     });
     let said = spoken(cx);
@@ -898,14 +1003,18 @@ fn servers_for_every_model_are_listed_switched_and_their_mistakes_are_said(cx: &
     shell.update(cx, |s, cx| {
         s.settings_path = Some(place.join("settings.toml"));
         s.settings_shown = true;
+        s.settings_at = Section::Models;
         cx.notify();
     });
+    // What every model is told about the person is with the models.
+    assert!(spoken(cx).contains("profile.md"));
+    shell.update(cx, |s, _| s.settings_at = Section::Connectors);
     let again = |cx: &mut VisualTestContext| {
         shell.update(cx, |_, cx| cx.notify());
         spoken(cx)
     };
     let said = again(cx);
-    assert!(said.contains("Servers for every model") && !said.contains("Use the server") && said.contains("profile.md"), "{said}");
+    assert!(said.contains("Servers for every model") && !said.contains("Use the server"), "{said}");
     let here = std::env::current_exe().unwrap();
     let text = format!("# mine\n[[server]]\nname = \"tickets\"\ncommand = '{}'\nargs = [\"one\"]\n\n[[server]]\nname = \"gone\"\ncommand = \"ks-code-no-such-program\"\n", here.display());
     std::fs::write(&file, &text).unwrap();
@@ -934,6 +1043,7 @@ fn only_the_person_pins_a_note(cx: &mut TestAppContext) {
         let (thread, project) = (open.id.clone(), open.project.clone());
         s.ledger.add_note(&thread, "The port is 4711.").unwrap();
         s.settings_shown = true;
+        s.settings_at = Section::Project;
         cx.notify();
         s.ledger.notes(&project).unwrap().remove(0).id.0
     });
@@ -1137,6 +1247,7 @@ fn notes_can_be_removed_and_a_thread_made_private(cx: &mut TestAppContext) {
     shell.update(cx, |s, cx| s.switch_private(cx));
     assert!(shell.read_with(cx, |s, _| s.open.as_ref().unwrap().private));
     cx.simulate_keystrokes("secondary-,");
+    shell.update(cx, |s, cx| s.choose_section(Section::Project, cx));
     let shown = spoken(cx);
     assert!(shown.contains("Notes of this project") && shown.contains("The test port is 4711."), "{shown}");
     shell.update(cx, |s, cx| {
@@ -1145,7 +1256,8 @@ fn notes_can_be_removed_and_a_thread_made_private(cx: &mut TestAppContext) {
         s.ledger.remove_note(&note.id).unwrap();
         cx.notify();
     });
-    assert!(!spoken(cx).contains("Notes of this project"));
+    let shown = spoken(cx);
+    assert!(!shown.contains("The test port is 4711.") && shown.contains("No notes yet"), "{shown}");
 }
 
 /// The log helper's page: what is shown is what a button acts on, every step can be taken back, and without
@@ -1275,6 +1387,7 @@ fn a_model_of_ones_own_is_added_chosen_and_removed(cx: &mut TestAppContext) {
 fn a_key_is_shown_as_stars_and_not_copied(cx: &mut TestAppContext) {
     let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), None);
     cx.simulate_keystrokes("secondary-,");
+    shell.update(cx, |s, cx| s.choose_section(Section::Models, cx));
     let field = shell.update_in(cx, |s, window, cx| {
         let field = s.own.key.clone();
         window.focus(&field.focus_handle(cx), cx);
@@ -1390,6 +1503,27 @@ async fn an_update_stands_while_the_system_asks_for_the_key(cx: &mut TestAppCont
 
 // ---- Extensions ----
 
+/// What a person reads in Extensions: the overview, and the page of each that has a card there, as Configure opens it.
+fn extension_pages(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
+    let pages: Vec<Page> = shell.read_with(cx, |s, _| Page::ALL.into_iter().filter(|p| p.kind().is_none_or(|k| s.has_card(k))).collect());
+    let mut said = String::new();
+    for page in std::iter::once(None).chain(pages.into_iter().map(Some)) {
+        shell.update(cx, |s, cx| {
+            s.settings_shown = true;
+            s.settings_at = Section::Extensions;
+            s.extension_at = page;
+            cx.notify();
+        });
+        said.push_str(&spoken(cx));
+    }
+    said
+}
+
+/// Whether one of the optional programs has a switch; the log helper's is always there.
+fn uses_one(said: &str) -> bool {
+    ["Browser helper", "Computer helper", "Dictation", "Connected Computers"].iter().any(|name| said.contains(&format!("Use: {name}")))
+}
+
 /// From nothing to installed, on, off and gone, as a person sees it. Nothing is read or asked before Settings open.
 #[gpui::test]
 fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAppContext) {
@@ -1413,21 +1547,21 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
         });
         until(&shell, cx, "what is there was read", idle);
         cx.run_until_parked();
-        spoken(cx)
+        extension_pages(&shell, cx)
     };
     let said = again(cx);
     // What a release does not offer has no card, and the section does not speak of it.
-    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation"]) {
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation", "Connected Computers"]) {
         assert_eq!(said.contains(name), kind.is_offered(), "{name}: {said}");
     }
     let offers = Kind::ALL.into_iter().any(Kind::is_offered);
     assert!(said.contains("Log helper") && said.contains("until you press Install") == offers && said.contains("You can turn it off or uninstall it") != offers, "{said}");
     assert_eq!(said.contains("Download: about 1 MB"), Kind::Browser.is_offered() || Kind::Computer.is_offered(), "{said}");
-    assert!(!said.contains("Use: ") && net.asked().is_empty() && !data.join("extensions").exists());
+    assert!(!uses_one(&said) && net.asked().is_empty() && !data.join("extensions").exists());
     // No release answers: a sentence, and nothing is there after it.
     shell.update(cx, |s, cx| s.install_extension(Kind::Browser, cx));
     until(&shell, cx, "the release was asked", idle);
-    let said = spoken(cx);
+    let said = extension_pages(&shell, cx);
     let asked = net.asked();
     let sentence = if cfg!(feature = "dev") { "its archive is not in the folder" } else { "The download did not work" };
     assert!(said.contains(sentence) && !said.contains("no answer"), "{said}");
@@ -1444,7 +1578,7 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
         assert!(said.contains(text), "{text}: {said}");
     }
     // One that came with an earlier version has its card also when this version does not offer it, but no Update.
-    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation"]) {
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation", "Connected Computers"]) {
         assert!(said.contains(&format!("Uninstall: {name}")), "{name}: {said}");
         assert_eq!(said.contains(&format!("Update: {name}")), kind.is_offered(), "{name}: {said}");
     }
@@ -1456,20 +1590,64 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
         shell.update(cx, |s, cx| s.switch_extension(kind, cx));
         until(&shell, cx, "it was switched", idle);
     }
-    // Computer has no app and dictation no model yet: they stay off, and the page says why.
-    assert_eq!(on(cx), [true, false, false]);
-    assert!(shell.read_with(cx, |s, _| s.settings.voice.off) && spoken(cx).contains("Download the model first"));
+    // Computer has no app and dictation no model yet: they stay off, and the page says why. Connected Computers has
+    // no entry: its switch is in the settings (CD-160).
+    assert_eq!(on(cx), [true, false, false, false]);
+    assert!(shell.read_with(cx, |s, _| s.settings.connected.on));
+    assert!(shell.read_with(cx, |s, _| s.settings.voice.off) && extension_pages(&shell, cx).contains("Download the model first"));
     assert_eq!(ks_code_core::mcp::enabled(&data).len(), 1);
     // Off and gone, with a word on what only the person can remove.
     for kind in Kind::ALL {
         shell.update(cx, |s, cx| s.uninstall_extension(kind, cx));
         until(&shell, cx, "it was uninstalled", idle);
         if kind == Kind::Browser {
-            assert!(spoken(cx).contains("remove Karya Code in chrome://extensions too"));
+            assert!(extension_pages(&shell, cx).contains("remove Karya Code in chrome://extensions too"));
         }
     }
-    assert!(!spoken(cx).contains("Use: ") && ks_code_core::mcp::load(&data).unwrap().is_empty());
-    assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed));
+    assert!(!uses_one(&extension_pages(&shell, cx)) && ks_code_core::mcp::load(&data).unwrap().is_empty());
+    assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed || s.settings.connected.on), "what comes again comes off");
+    let _ = std::fs::remove_dir_all(data.parent().unwrap());
+}
+
+// issue: CD-160
+/// Connected Computers is installed, turned on and uninstalled as the others. Its page has its card, and below it,
+/// once it is installed, pairing and the paired computers; the card's switch is the only one.
+#[gpui::test]
+fn connected_computers_has_its_card_and_below_it_its_page(cx: &mut TestAppContext) {
+    use crate::extensions::{Kind, Origin, tests as made};
+    cx.executor().allow_parking();
+    let (shell, cx) = demo(cx);
+    let place = made::place("window-connected");
+    let data = place.data.clone();
+    shell.update(cx, |s, _| {
+        s.settings_path = Some(data.join("settings.toml"));
+        s.extensions.place = Some(place.clone());
+    });
+    let idle = |s: &Shell| s.extensions.doing.is_none() && s.extensions.states.is_some();
+    let page = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            s.settings_shown = true;
+            s.settings_at = Section::Extensions;
+            s.extension_at = Some(Page::Connected);
+            s.look_at_extensions(cx);
+        });
+        until(&shell, cx, "what is there was read", idle);
+        cx.run_until_parked();
+        spoken(cx)
+    };
+    let said = page(cx);
+    assert!(said.contains("Install: Connected Computers") && said.contains("Share threads with your other computers") && !said.contains("Paired computers:"), "{said}");
+    let archives = data.join("archives");
+    made::dev_archive(&archives, Kind::Connected, "1.0.0", b"runs");
+    place.install(Kind::Connected, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives) }, &Default::default()).unwrap();
+    let said = page(cx);
+    assert!(said.contains("Use: Connected Computers") && said.contains("Uninstall: Connected Computers") && said.contains("Paired computers: 0 of 8") && !said.contains("Connect a computer"), "{said}");
+    shell.update(cx, |s, cx| s.switch_extension(Kind::Connected, cx));
+    assert!(shell.read_with(cx, |s, _| s.settings.connected.on) && spoken(cx).contains("Connect a computer"));
+    shell.update(cx, |s, cx| s.uninstall_extension(Kind::Connected, cx));
+    until(&shell, cx, "it was uninstalled", idle);
+    let said = page(cx);
+    assert!(said.contains("Install: Connected Computers") && !said.contains("Paired computers:") && !shell.read_with(cx, |s, _| s.settings.connected.on), "{said}");
     let _ = std::fs::remove_dir_all(data.parent().unwrap());
 }
 
@@ -1494,7 +1672,7 @@ fn an_app_for_karya_computer_is_shown_without_its_signature(cx: &mut TestAppCont
         s.look_at_extensions(cx);
     });
     until(&shell, cx, "what is there was read", idle);
-    let said = spoken(cx);
+    let said = extension_pages(&shell, cx);
     assert!(said.contains("Remove the app com.example.notes") && said.contains("\"com.example.notes\"") && said.contains("\"notes\"") && !said.contains(&signer), "{said}");
     shell.update(cx, |s, cx| s.take_app_off("com.example.notes".into(), cx));
     until(&shell, cx, "it was taken off", idle);
@@ -1520,7 +1698,7 @@ fn what_is_half_there_is_shown_and_can_be_put_right(cx: &mut TestAppContext) {
     }
     std::fs::write(place.data.join("mcp.toml"), "").unwrap();
     // Settings written before name the old default model, which nobody chose.
-    shell.update(cx, |s, _| s.settings.voice.model = ks_code_voice::model::Model::Turbo);
+    shell.update(cx, |s, _| s.settings.voice.model = ks_code_voice_wire::model::Model::Turbo);
     let idle = |s: &Shell| s.extensions.doing.is_none() && s.extensions.states.is_some();
     let look = |cx: &mut VisualTestContext, place: &crate::extensions::Place| {
         shell.update(cx, |s, cx| {
@@ -1531,13 +1709,14 @@ fn what_is_half_there_is_shown_and_can_be_put_right(cx: &mut TestAppContext) {
         });
         until(&shell, cx, "what is there was read", idle);
         cx.run_until_parked();
-        spoken(cx)
+        extension_pages(&shell, cx)
     };
     look(cx, &place);
     // The program of dictation is there, so it is installed, whatever the settings said; and off. Without a model on
     // the disk it takes the default of today.
-    assert!(shell.read_with(cx, |s, _| s.settings.voice.installed && s.settings.voice.off));
-    assert_eq!(shell.read_with(cx, |s, _| s.settings.voice.model), ks_code_voice::model::Model::Turbo8);
+    // It was just installed: the first-run card waits in Settings (CD-124).
+    assert!(shell.read_with(cx, |s, _| s.settings.voice.installed && s.settings.voice.off && s.settings.voice.first_run));
+    assert_eq!(shell.read_with(cx, |s, _| s.settings.voice.model), voice_settings::recommended());
     for kind in [Kind::Browser, Kind::Computer] {
         shell.update(cx, |s, cx| s.switch_extension(kind, cx));
         until(&shell, cx, "it was switched", idle);
@@ -1554,7 +1733,7 @@ fn what_is_half_there_is_shown_and_can_be_put_right(cx: &mut TestAppContext) {
     assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed));
     shell.update(cx, |s, cx| s.uninstall_extension(Kind::Browser, cx));
     until(&shell, cx, "it was uninstalled", idle);
-    assert!(!spoken(cx).contains("Uninstall: Browser helper"));
+    assert!(!extension_pages(&shell, cx).contains("Uninstall: Browser helper"));
 
     let chrome = place.data.parent().unwrap().join("Chrome");
     let silent = crate::extensions::Place { chrome: Chrome::Registry { chrome, key: "key".into(), reg: None }, ..place.clone() };
@@ -1586,7 +1765,7 @@ fn an_extension_that_an_answer_may_use_is_not_taken_away(cx: &mut TestAppContext
     });
     until(&shell, cx, "what is there was read", |s| s.extensions.states.is_some());
     shell.update(cx, |s, cx| s.uninstall_extension(Kind::Browser, cx));
-    assert!(spoken(cx).contains("Stop the answer first") && place.state(Kind::Browser).version.is_some());
+    assert!(extension_pages(&shell, cx).contains("Stop the answer first") && place.state(Kind::Browser).version.is_some());
     let _ = std::fs::remove_dir_all(place.data.parent().unwrap());
 }
 

@@ -241,6 +241,27 @@ pub enum Event {
 }
 
 impl Event {
+    /// The thread it belongs to. None for what is said of a project, and for a note that is taken away: that one
+    /// names only the note.
+    pub(crate) fn thread(&self) -> Option<&ThreadId> {
+        match self {
+            Event::ProjectAdded { .. } | Event::ProjectRenamed { .. } | Event::ProviderAgreed { .. } | Event::NoteRemoved { .. } => None,
+            Event::ThreadStarted { thread, .. }
+            | Event::ThreadBranched { thread, .. }
+            | Event::ThreadRenamed { thread, .. }
+            | Event::ThreadArchived { thread, .. }
+            | Event::ThreadPrivate { thread, .. }
+            | Event::NoteAdded { thread, .. }
+            | Event::ModelSwitched { thread, .. }
+            | Event::MessageAdded { thread, .. }
+            | Event::ToolCalled { thread, .. }
+            | Event::ToolFinished { thread, .. }
+            | Event::TurnStarted { thread, .. }
+            | Event::SpecFrozen { thread, .. }
+            | Event::TurnEnded { thread, .. } => Some(thread),
+        }
+    }
+
     pub(super) fn encode(&self) -> Result<String, String> {
         toml::to_string(self).map_err(|e| e.to_string())
     }

@@ -1,13 +1,16 @@
 //! The person's dictionary: words that the engine heard wrong and what they should be. It learns from what the
-//! person changes in a dictated text before sending it. It stays on this computer; the app keeps it encrypted.
+//! person changes in a dictated text before sending it. The app keeps it encrypted, and gives it only to the
+//! computers that the person paired, which merge it into theirs ([`Words::merge`], CD-141).
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 /// A wrong word is replaced by itself only when it was corrected this often.
 const SURE: u32 = 2;
-const MOST: usize = 500;
+pub const MOST: usize = 500;
 /// Words in one correction.
-const SPAN: usize = 3;
+pub(crate) const SPAN: usize = 3;
 /// Longer texts are not compared.
 const COMPARED: usize = 1500;
 /// Whisper takes 224 tokens and drops the first ones of more.
@@ -31,21 +34,177 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// An entry of another computer's dictionary, for [`Words::merge`].
+    pub fn new(heard: String, word: String, times: u32, stamp: u64) -> Entry {
+        Entry { heard, word, times, used: stamp }
+    }
+
+    /// When it was last changed or used, on the clock of all computers that share the dictionary.
+    pub fn stamp(&self) -> u64 {
+        self.used
+    }
+
     /// Whether the wrong word is replaced by itself.
     pub fn replaces(&self) -> bool {
         self.times >= SURE && !self.heard.is_empty() && !COMMON.contains(&self.heard.to_lowercase().as_str())
     }
 }
 
+/// An entry that was taken out, by the person or by a newer correction of the same word, and when. So a computer
+/// that still has it takes it out too, instead of bringing it back.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Gone {
+    pub heard: String,
+    pub word: String,
+    pub at: u64,
+}
+
+/// How far past this computer's clock another computer's stamp may be (CD-163). A logical clock, not a time: a
+/// person learns far fewer than this many words between two connections.
+pub const AHEAD: u64 = 10_000;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Words {
-    entries: Vec<Entry>,
+    pub(crate) entries: Vec<Entry>,
     clock: u64,
+    /// Older dictionaries have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gone: Vec<Gone>,
+}
+
+/// One entry of a merge: there, or taken out.
+enum State {
+    Kept(Entry),
+    Gone(Gone),
+}
+
+impl State {
+    fn stamp(&self) -> u64 {
+        match self {
+            State::Kept(e) => e.used,
+            State::Gone(g) => g.at,
+        }
+    }
+
+    /// The newer of the two wins, and taking out wins at the same time. Two that are both there count as often as
+    /// the one that counted more, never as both together: the same correction may be in both.
+    fn meet(&mut self, other: State) {
+        match (&mut *self, other) {
+            (State::Kept(a), State::Kept(b)) => {
+                a.times = a.times.max(b.times);
+                if (b.used, std::cmp::Reverse(&b.heard)) > (a.used, std::cmp::Reverse(&a.heard)) {
+                    (a.used, a.heard) = (b.used, b.heard);
+                }
+            }
+            (_, other) => {
+                let newer = other.stamp() > self.stamp() || other.stamp() == self.stamp() && matches!(other, State::Gone(_));
+                if newer {
+                    *self = other;
+                }
+            }
+        }
+    }
+}
+
+fn key(heard: &str, word: &str) -> (String, String) {
+    (heard.to_lowercase(), word.to_owned())
 }
 
 impl Words {
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// What was taken out, for the other computers.
+    pub fn gone(&self) -> &[Gone] {
+        &self.gone
+    }
+
+    /// Takes another computer's dictionary in: each entry once, in the state of its newest change there or here.
+    /// Entries that this computer would not have learnt are left out. True when this one changed. Two computers
+    /// that merged each other's have the same entries.
+    pub fn merge(&mut self, entries: impl IntoIterator<Item = Entry>, gone: impl IntoIterator<Item = Gone>) -> bool {
+        let before = self.clone();
+        let mut all: BTreeMap<(String, String), State> = BTreeMap::new();
+        let mut put = |state: State| {
+            let (heard, word) = match &state {
+                State::Kept(e) => (&e.heard, &e.word),
+                State::Gone(g) => (&g.heard, &g.word),
+            };
+            match all.entry(key(heard, word)) {
+                std::collections::btree_map::Entry::Vacant(v) => drop(v.insert(state)),
+                std::collections::btree_map::Entry::Occupied(mut o) => o.get_mut().meet(state),
+            }
+        };
+        // Another computer's stamps count at most `AHEAD` past this one's clock (CD-163): one that was taken over
+        // cannot set the clock so far that newer changes here never win again, even after it was revoked.
+        let most = self.clock.saturating_add(AHEAD);
+        let theirs: Vec<Entry> = entries.into_iter().filter(could_be_learnt).map(|e| Entry { used: e.used.min(most), ..e }).collect();
+        let gone: Vec<Gone> = gone.into_iter().map(|g| Gone { at: g.at.min(most), ..g }).collect();
+        let order: Vec<(String, String)> = self.entries.iter().chain(&theirs).map(|e| key(&e.heard, &e.word)).collect();
+        self.entries.drain(..).map(State::Kept).for_each(&mut put);
+        self.gone.drain(..).map(State::Gone).for_each(&mut put);
+        theirs.into_iter().map(State::Kept).for_each(&mut put);
+        gone.into_iter().filter(|g| g.word.chars().count() <= 100 && g.heard.chars().count() <= 100).map(State::Gone).for_each(&mut put);
+
+        // As in learning, the newest correction of a word counts.
+        let mut newest: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        for ((heard, word), state) in &all {
+            if let State::Kept(e) = state
+                && !heard.is_empty()
+            {
+                let best = newest.entry(heard.clone()).or_insert((e.used, word.clone()));
+                *best = (*best).clone().max((e.used, word.clone()));
+            }
+        }
+        for ((heard, word), state) in &mut all {
+            if let State::Kept(e) = state
+                && let Some((at, best)) = newest.get(heard)
+                && best != word
+            {
+                *state = State::Gone(Gone { heard: e.heard.clone(), word: e.word.clone(), at: *at });
+            }
+        }
+
+        self.clock = self.clock.max(all.values().map(State::stamp).max().unwrap_or(0));
+        for at in &order {
+            if let Some(State::Kept(_)) = all.get(at)
+                && let Some(State::Kept(e)) = all.remove(at)
+            {
+                self.entries.push(e);
+            }
+        }
+        self.gone = all.into_values().filter_map(|s| if let State::Gone(g) = s { Some(g) } else { None }).collect();
+        while self.entries.len() > MOST {
+            let oldest = self.entries.iter().enumerate().min_by_key(|(_, e)| (e.used, key(&e.heard, &e.word))).map(|(n, _)| n);
+            oldest.map(|n| self.entries.remove(n));
+        }
+        self.trim_gone();
+        *self != before
+    }
+
+    /// Notes that an entry was taken out here.
+    fn bury(&mut self, heard: &str, word: &str) {
+        self.clock = self.clock.saturating_add(1);
+        self.gone.retain(|g| key(&g.heard, &g.word) != key(heard, word));
+        self.gone.push(Gone { heard: heard.into(), word: word.into(), at: self.clock });
+        self.trim_gone();
+    }
+
+    fn trim_gone(&mut self) {
+        while self.gone.len() > MOST {
+            let oldest = self.gone.iter().enumerate().min_by_key(|(_, g)| (g.at, key(&g.heard, &g.word))).map(|(n, _)| n);
+            oldest.map(|n| self.gone.remove(n));
+        }
+    }
+
+    /// Takes out the entries that `out` says, each noted as gone.
+    fn take_out(&mut self, out: impl Fn(&Entry) -> bool) {
+        let (taken, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.entries).into_iter().partition(|e| out(e));
+        self.entries = kept;
+        for e in taken {
+            self.bury(&e.heard, &e.word);
+        }
     }
 
     /// A word that the person wrote into the list. False when it cannot be one.
@@ -71,20 +230,21 @@ impl Words {
 
     /// Takes one of the person's own words out, and with it what was learnt to become it.
     pub fn remove_own(&mut self, word: &str) {
-        self.entries.retain(|e| e.word != word);
+        self.take_out(|e| e.word == word);
     }
 
     pub fn remove(&mut self, entry: &Entry) {
-        self.entries.retain(|e| (&e.heard, &e.word) != (&entry.heard, &entry.word));
+        self.take_out(|e| (&e.heard, &e.word) == (&entry.heard, &entry.word));
     }
 
-    fn note(&mut self, heard: &str, word: &str) {
-        self.clock += 1;
-        let clock = self.clock;
+    pub(crate) fn note(&mut self, heard: &str, word: &str) {
         // The newest correction of a word counts: an earlier one was wrong, or is not wanted any more.
         if !heard.is_empty() {
-            self.entries.retain(|e| !same(&e.heard, heard) || e.word == word);
+            self.take_out(|e| same(&e.heard, heard) && e.word != word);
         }
+        self.gone.retain(|g| key(&g.heard, &g.word) != key(heard, word));
+        self.clock = self.clock.saturating_add(1);
+        let clock = self.clock;
         match self.entries.iter_mut().find(|e| same(&e.heard, heard) && e.word == word) {
             Some(e) => (e.times, e.used) = (e.times.saturating_add(1), clock),
             None => self.entries.push(Entry { heard: heard.into(), word: word.into(), times: 1, used: clock }),
@@ -116,7 +276,7 @@ impl Words {
             out.push_str(&text[copied..words[at].start]);
             out.push_str(&self.entries[e].word);
             copied = words[at + n - 1].end();
-            self.clock += 1;
+            self.clock = self.clock.saturating_add(1);
             self.entries[e].used = self.clock;
             at += n;
         }
@@ -139,7 +299,7 @@ impl Words {
             let (heard, word) = (joined(&old), joined(&new));
             // The person took a replacement of ours back.
             let before = self.entries.len();
-            self.entries.retain(|e| !(e.replaces() && e.word == heard && same(&e.heard, &word)));
+            self.take_out(|e| e.replaces() && e.word == heard && same(&e.heard, &word));
             // A correction to one of the person's own words, or to a word of one, is sure at once: they said that
             // they want it.
             let own = self.entries.iter().any(|e| e.heard.is_empty() && (e.word == word || e.word.split_whitespace().any(|w| w == word)));
@@ -239,19 +399,26 @@ fn plain(s: &str) -> String {
     s.chars().filter(|c| is_letter(*c) || c.is_numeric()).flat_map(char::to_lowercase).collect()
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
 /// Whether it may be kept: a word, and nothing that could be a key, a number, an address or a whole sentence.
-fn fit(word: &str) -> bool {
+pub(crate) fn fit(word: &str) -> bool {
     let digits = word.chars().filter(|c| c.is_numeric()).count();
     let letters = word.chars().filter(|c| is_letter(*c)).count();
     letters >= 2 && digits < 4 && word.chars().count() <= 40 && !word.contains(['@', '\\']) && !word.contains("//") && !word.chars().any(char::is_control) && !(digits > 1 && letters + digits >= 16)
 }
 
+/// Whether this computer could have the entry itself: a word that the person may add, or a correction that it
+/// could have learnt. Another computer's dictionary brings nothing else.
+fn could_be_learnt(e: &Entry) -> bool {
+    let word = fit(&e.word) && e.word.split_whitespace().count() <= SPAN;
+    word && (e.heard.is_empty() || fit(&e.heard) && e.heard.split_whitespace().count() <= SPAN && alike(&e.heard, &e.word))
+}
+
 /// Whether one could be the other heard wrong.
-fn alike(heard: &str, word: &str) -> bool {
+pub(crate) fn alike(heard: &str, word: &str) -> bool {
     let plain = |s: &str| s.chars().filter(|c| is_letter(*c) || c.is_numeric()).flat_map(char::to_lowercase).collect::<Vec<char>>();
     let (a, b) = (plain(heard), plain(word));
     if a == b {
@@ -307,3 +474,7 @@ fn changes<'a>(old: &[Word<'a>], new: &[Word<'a>]) -> Vec<(Vec<Word<'a>>, Vec<Wo
     found.retain(|(a, b)| !a.is_empty() && !b.is_empty());
     found
 }
+
+#[cfg(test)]
+#[path = "words_merge_test.rs"]
+mod merge_tests;

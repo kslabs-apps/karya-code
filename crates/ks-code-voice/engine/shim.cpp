@@ -20,12 +20,17 @@ struct Engine {
 
 void silent(ggml_log_level, const char *, void *) {}
 
-// The more likely of English and Hindi. Hindi is often taken for Urdu, which is the same when spoken.
-const char * hindi_or_english(whisper_context * model, const float * sound, int count, int threads) {
+// The most likely of English, Hindi and Sanskrit. Hindi is often taken for Urdu, which is the same when spoken, so
+// Urdu counts for Hindi and is never written in its own script. Sanskrit has to be more likely than both.
+const char * of_three(whisper_context * model, const float * sound, int count, int threads) {
     std::vector<float> likely(whisper_lang_max_id() + 1);
     if (whisper_pcm_to_mel(model, sound, count, threads) != 0) return nullptr;
     if (whisper_lang_auto_detect(model, 0, threads, likely.data()) < 0) return nullptr;
-    return likely[whisper_lang_id("hi")] + likely[whisper_lang_id("ur")] > likely[whisper_lang_id("en")] ? "hi" : "en";
+    const float english = likely[whisper_lang_id("en")];
+    const float hindi = likely[whisper_lang_id("hi")] + likely[whisper_lang_id("ur")];
+    const float sanskrit = likely[whisper_lang_id("sa")];
+    if (sanskrit > hindi && sanskrit > english) return "sa";
+    return hindi > english ? "hi" : "en";
 }
 } // namespace
 
@@ -79,17 +84,18 @@ float karya_engine_speech(void * engine, const float * sound, int count) {
     }
 }
 
-// The more likely of English and Hindi in these samples, found without any prompt: 0 English, 1 Hindi, -1 failed.
+// The most likely of English, Hindi and Sanskrit in these samples, found without any prompt: 0 English, 1 Hindi,
+// 2 Sanskrit, -1 failed.
 int karya_engine_language(void * engine, const float * sound, int count, int threads) {
     try {
-        const char * language = hindi_or_english(static_cast<Engine *>(engine)->model, sound, count, threads);
-        return language ? (language[0] == 'h' ? 1 : 0) : -1;
+        const char * language = of_three(static_cast<Engine *>(engine)->model, sound, count, threads);
+        return language ? (language[0] == 'h' ? 1 : language[0] == 's' ? 2 : 0) : -1;
     } catch (...) {
         return -1;
     }
 }
 
-// language: "en" or "hi"; the program found it before, without the words. steps: how much of the sound's 30 s the engine looks at,
+// language: "en", "hi" or "sa", which the program found before without the words, or "auto" for any. steps: how much of the sound's 30 s the engine looks at,
 // in 20 ms, or 0 for all of it. once: no second try when it is not sure. 0: done, 1: stopped, 2: failed, 3: there is
 // more in it than the engine writes at once.
 int karya_engine_text(void * engine, const float * sound, int count, const char * language, const char * words, int threads, int steps, bool once, karya_stop stop, karya_text text, void * user) {

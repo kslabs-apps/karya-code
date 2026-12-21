@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use ks_code_browser::{HOST_NAME, host_manifest};
 use ks_code_cli::{space, voice};
 use ks_code_core::mcp::{self, Server, Wrong};
-use ks_code_voice::model::{DETECTOR, Model};
+use ks_code_voice_wire::model::{DETECTOR, Model};
 use ks_utility::app_update::install::running_bundle;
 use ks_utility::app_update::signature;
 use ks_utility::atomic::{temp_path, write_atomic};
@@ -20,13 +20,13 @@ use crate::unpack::{MOST_BYTES, unpack};
 use crate::updates::{self, Found, Net, Progress};
 
 const DEV: bool = cfg!(feature = "dev");
-/// What a release offers, for example `&[Kind::Browser]`. A DEV build has all three. This is the one place to change:
+/// What a release offers, for example `&[Kind::Browser]`. A DEV build has all of them. This is the one place to change:
 /// `scripts/pack-archives.mjs` reads these two lines, and its test names the texts that have to follow. Who adds
 /// `Kind::Voice` also gives production the feature `engine` in release.yml.
-pub const ON_THE_MAC: &[Kind] = &[Kind::Browser, Kind::Voice, Kind::Computer];
+pub const ON_THE_MAC: &[Kind] = &[Kind::Browser, Kind::Voice, Kind::Computer, Kind::Connected];
 /// Chrome on Windows finds a program by a key in the person's registry, one for all its folders. No build writes it
 /// before the owner has said yes: `Kind::Browser` in this line is that yes, also for a DEV build.
-pub const ON_WINDOWS: &[Kind] = &[Kind::Computer];
+pub const ON_WINDOWS: &[Kind] = &[Kind::Computer, Kind::Connected];
 /// The archive and what is in it, at most: there must be room for both.
 const ROOM: u64 = 2 * MOST_BYTES;
 /// What stays free after a speech model has come.
@@ -38,10 +38,12 @@ pub enum Kind {
     Computer,
     Browser,
     Voice,
+    /// Connected Computers (`specs/connected-computers.md`): no entry for a model, as dictation.
+    Connected,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Browser, Kind::Computer, Kind::Voice];
+    pub const ALL: [Kind; 4] = [Kind::Browser, Kind::Computer, Kind::Voice, Kind::Connected];
 
     /// Also the name of its server in `mcp.toml`.
     pub fn word(self) -> &'static str {
@@ -49,7 +51,13 @@ impl Kind {
             Kind::Computer => "computer",
             Kind::Browser => "browser",
             Kind::Voice => "voice",
+            Kind::Connected => "connected",
         }
+    }
+
+    /// Whether a model gets it through `mcp.toml`. Dictation and Connected Computers are for the person.
+    fn has_entry(self) -> bool {
+        matches!(self, Kind::Computer | Kind::Browser)
     }
 
     /// What is fetched for it, about, in MB. Without the speech model. Nothing is asked before the person presses.
@@ -58,6 +66,9 @@ impl Kind {
             // With the speech engine.
             Kind::Voice if cfg!(windows) => 3,
             Kind::Voice => 8,
+            // With TLS: 1.9 MB on the Mac, 2.4 MB on Windows.
+            Kind::Connected if cfg!(windows) => 3,
+            Kind::Connected => 2,
             _ => 1,
         }
     }
@@ -76,7 +87,7 @@ impl Kind {
         match self {
             Kind::Computer => Some(if DEV { "Karya Computer (DEV)" } else { "Karya Computer" }),
             Kind::Voice => Some(if DEV { "Karya Voice DEV" } else { "Karya Voice" }),
-            Kind::Browser => None,
+            Kind::Browser | Kind::Connected => None,
         }
     }
 
@@ -344,15 +355,15 @@ impl Place {
 
     /// Whether a server in the file is one of these, which have their cards on the page.
     pub fn is_ours(&self, server: &Server) -> bool {
-        Kind::ALL.iter().any(|k| server.name == k.word()) && Path::new(&server.command).starts_with(self.extensions())
+        Kind::ALL.iter().any(|k| k.has_entry() && server.name == k.word()) && Path::new(&server.command).starts_with(self.extensions())
     }
 
-    /// The entry for a model, off. The dictation is for the person, so it has none.
+    /// The entry for a model, off. Dictation and Connected Computers are for the person, so they have none.
     fn entry(&self, kind: Kind) -> Option<Server> {
         let args = match kind {
             Kind::Computer => vec!["--log".into(), self.log().to_str()?.into()],
             Kind::Browser => vec!["--mcp".into()],
-            Kind::Voice => return None,
+            Kind::Voice | Kind::Connected => return None,
         };
         Some(Server { name: kind.word().into(), command: self.program(kind).to_str()?.into(), args, pass_env: Vec::new(), enabled: false })
     }
@@ -408,12 +419,13 @@ impl Place {
         }
         match kind {
             Kind::Voice => {
-                let there = |f: &ks_code_voice::model::File| std::fs::metadata(self.models().join(f.name)).is_ok_and(|m| m.len() == f.bytes);
+                let there = |f: &ks_code_voice_wire::model::File| std::fs::metadata(self.models().join(f.name)).is_ok_and(|m| m.len() == f.bytes);
                 if there(&DETECTOR) {
                     state.models = Model::ALL.into_iter().filter(|m| there(&m.file())).collect();
                 }
                 state.bytes += size_of(&self.models());
             }
+            Kind::Connected => {}
             _ => match self.server(kind) {
                 Ok(server) => state.server = server,
                 Err(trouble) => state.trouble = Some(trouble),
@@ -430,6 +442,8 @@ impl Place {
             Kind::Browser => vec![self.host_file(), temp_path(&self.host_file()), self.data.join("browser")],
             Kind::Computer => vec![self.log(), self.log().with_extension("old")],
             Kind::Voice => vec![voice::folder(&self.data)],
+            // The paired computers, sealed: this computer's key for them and their tokens.
+            Kind::Connected => vec![self.data.join("connected")],
         }
     }
 
@@ -512,12 +526,12 @@ impl Place {
     }
 
     fn server_for(&self, kind: Kind) -> Result<Option<Server>, Trouble> {
-        if kind == Kind::Voice { Ok(None) } else { self.server(kind) }
+        if kind.has_entry() { self.server(kind) } else { Ok(None) }
     }
 
     /// Nothing is written for it into `mcp.toml`: it has no entry, or it is installed and has one.
     fn keeps_entry(&self, kind: Kind) -> Result<bool, Trouble> {
-        Ok(kind == Kind::Voice || (about(kind, &self.of(kind)).is_some() && self.server(kind)?.is_some()))
+        Ok(!kind.has_entry() || (about(kind, &self.of(kind)).is_some() && self.server(kind)?.is_some()))
     }
 
     /// Writes its entry, off, before it is put in place. Not when it is there and has one. Whether the file was changed.
@@ -872,6 +886,8 @@ fn look_at_new(kind: Kind, folder: &Path) -> Result<(), Trouble> {
         // Inside its app bundle it takes no commands on its input (only over the app's checked socket), so it is asked
         // only whether it runs here.
         Kind::Voice => run(&program, &["--check".as_ref()], "").is_some_and(|s| s.starts_with("karya-voice ")),
+        // Without it, it waits for the app's first line.
+        Kind::Connected => run(&program, &["--check".as_ref()], "").is_some_and(|s| s.starts_with("karya-connected ")),
         // Anything else would make the system start Karya Computer as an app on the Mac.
         Kind::Computer => run(&program, &["--look-at".as_ref(), folder.as_os_str()], "").is_some_and(|s| s.contains("\"never\"")),
         Kind::Browser => {
@@ -884,7 +900,7 @@ fn look_at_new(kind: Kind, folder: &Path) -> Result<(), Trouble> {
 
 /// What its signature has to say. A released app that does not know its own certificate takes nothing: a name alone
 /// can be in anybody's signature. A DEV build may be signed with none.
-fn wanted(id: &str, leaf: Option<&str>, dev: bool) -> Option<String> {
+pub(crate) fn wanted(id: &str, leaf: Option<&str>, dev: bool) -> Option<String> {
     match leaf {
         Some(leaf) => Some(format!("-R=identifier \"{id}\" and certificate leaf = H\"{leaf}\"")),
         None => dev.then(|| format!("-R=identifier \"{id}\"")),
@@ -892,7 +908,7 @@ fn wanted(id: &str, leaf: Option<&str>, dev: bool) -> Option<String> {
 }
 
 /// The certificate that signed the running app. None for one that was not signed with any.
-fn own_certificate() -> Option<String> {
+pub(crate) fn own_certificate() -> Option<String> {
     let app = running_bundle(&std::env::current_exe().ok()?)?;
     let said = quiet("/usr/bin/codesign".as_ref()).args(["--display", "--requirements", "-"]).arg(app).stdin(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&said.stdout).into_owned();

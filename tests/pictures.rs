@@ -9,6 +9,7 @@ use ks_code::extensions::{Chrome, Kind, Place};
 use ks_code::settings::Settings;
 use ks_code::shell::updates_view::Updater;
 use ks_code::shell::Shell;
+use ks_code::shell::settings_view::{Page, Section};
 use ks_code::strings::{Language, LanguageChoice};
 use ks_code_core::ledger::{Ledger, Mode, ModelRef, ToolStatus, TurnOutcome};
 use ks_code_core::provider::Providers;
@@ -50,7 +51,8 @@ fn extensions(base: &std::path::Path, installed: bool) -> Place {
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
         std::fs::write(program, "runs").unwrap();
         std::fs::write(place.of(*kind).join("about.json"), format!("{{\"name\":\"karya-{}\",\"version\":\"1.0.0\"}}", kind.word())).unwrap();
-        if *kind != Kind::Voice {
+        // Dictation and Connected Computers have no entry for a model.
+        if !matches!(kind, Kind::Voice | Kind::Connected) {
             place.enter(*kind).unwrap();
         }
     }
@@ -97,7 +99,7 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("en-light-settings", Language::English, ThemeMode::Light, (1080., 900.), "cmd-,"),
         ("hi-dark-settings-tall", Language::Hindi, ThemeMode::Dark, (1080., 1500.), "cmd-,"),
         ("hi-light-settings", Language::Hindi, ThemeMode::Light, (1080., 720.), "cmd-, tab"),
-        // A DEV build has all three cards, a production build what it offers.
+        // A DEV build has all four cards, a production build what it offers.
         ("en-light-extensions", Language::English, ThemeMode::Light, (1080., 1800.), "extensions"),
         ("hi-dark-extensions", Language::Hindi, ThemeMode::Dark, (1080., 1800.), "extensions"),
         ("hi-light-extensions-small", Language::Hindi, ThemeMode::Light, (560., 2000.), "extensions"),
@@ -106,6 +108,16 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("hi-dark-installed", Language::Hindi, ThemeMode::Dark, (1080., 2900.), "installed"),
         ("hi-light-installed-small", Language::Hindi, ThemeMode::Light, (560., 3400.), "installed"),
         ("en-dark-installed-small", Language::English, ThemeMode::Dark, (560., 3400.), "installed"),
+        // The page of each, as Configure opens it.
+        ("en-light-installed-voice-page", Language::English, ThemeMode::Light, (1080., 1400.), "installed"),
+        ("hi-dark-installed-computer-page", Language::Hindi, ThemeMode::Dark, (1080., 1400.), "installed"),
+        ("hi-light-installed-browser-page-small", Language::Hindi, ThemeMode::Light, (560., 1600.), "installed"),
+        ("en-dark-installed-connected-page", Language::English, ThemeMode::Dark, (1080., 1000.), "installed"),
+        ("hi-light-installed-connected-page-small", Language::Hindi, ThemeMode::Light, (560., 1400.), "installed"),
+        // Other sections, and the strip of a narrow window.
+        ("en-light-models", Language::English, ThemeMode::Light, (1080., 1200.), "models"),
+        ("hi-dark-models-small", Language::Hindi, ThemeMode::Dark, (560., 1400.), "models"),
+        ("hi-light-updates-small", Language::Hindi, ThemeMode::Light, (560., 720.), "updates"),
         ("en-dark-first", Language::English, ThemeMode::Dark, (1080., 720.), "first"),
         ("hi-light-none", Language::Hindi, ThemeMode::Light, (1080., 720.), "none"),
         // The microphone on the prompt field, and while it listens.
@@ -180,17 +192,18 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
             let base = place.join(name);
             let at = extensions(&base, keys == "installed");
             window.update(&mut cx, |s, _, _| s.set_extensions_place(at)).unwrap();
-            cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
-                window.dispatch_keystroke(gpui::Keystroke::parse("cmd-,").unwrap(), cx);
-            })
-            .unwrap();
+            let page = [("browser", Page::Browser), ("computer", Page::Computer), ("voice", Page::Dictation), ("connected", Page::Connected)].into_iter().find(|(word, _)| name.contains(&format!("-{word}-page"))).map(|(_, page)| page);
+            window.update(&mut cx, |s, window, cx| s.show_settings_at(Section::Extensions, page, window, cx)).unwrap();
             let begun = std::time::Instant::now();
             while !window.update(&mut cx, |s, _, _| s.extensions_ready()).unwrap() {
                 assert!(begun.elapsed().as_secs() < 20, "the extensions are never read");
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 cx.run_until_parked();
             }
+        }
+        if let Some(section) = [("models", Section::Models), ("updates", Section::Updates)].into_iter().find(|(word, _)| *word == keys).map(|(_, section)| section) {
+            window.update(&mut cx, |s, window, cx| s.show_settings_at(section, None, window, cx)).unwrap();
+            cx.run_until_parked();
         }
         if ["ask", "helper", "leaves"].contains(&keys) {
             cx.update_window(window.into(), |_, window, cx| {
@@ -242,7 +255,7 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 cx.run_until_parked();
             }
         }
-        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "spec", "locked", "changes", "revised", "helper", "leaves", "logs", "files", "extensions", "installed", "mic", "listening"].contains(k)) {
+        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "spec", "locked", "changes", "revised", "helper", "leaves", "logs", "files", "extensions", "installed", "models", "updates", "mic", "listening"].contains(k)) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let keystroke = gpui::Keystroke::parse(key).unwrap();

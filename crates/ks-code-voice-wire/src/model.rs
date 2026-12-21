@@ -46,6 +46,14 @@ impl Default for Model {
 impl Model {
     pub const ALL: [Model; 3] = [Model::Turbo, Model::Turbo8, Model::Small];
 
+    /// What the first-run card offers (1.3.0, CD-124): the default, which was measured as the best on both systems and,
+    /// where the processor alone works, faster than [`Model::Turbo`]. Only a computer with fewer than four threads
+    /// and no Mac's graphics chip gets [`Model::Small`]: the default would take many seconds for each part there,
+    /// and it is good for English alone, which the card says. `threads` is what the system says it can run at once.
+    pub fn recommended(threads: usize, mac: bool) -> Model {
+        if !mac && threads < 4 { Model::Small } else { Model::default() }
+    }
+
     pub const fn file(self) -> File {
         match self {
             Model::Turbo => whisper!("ggml-large-v3-turbo-q5_0.bin", 574_041_195, "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
