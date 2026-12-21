@@ -1,0 +1,167 @@
+//! Extensions: a small card for each in a grid, with Install or Uninstall, its switch and Configure. Configure opens
+//! the page of that one, which has its own file here. Every extension is free.
+
+use super::*;
+use crate::extensions::{Kind, State};
+use crate::logs::Extension;
+
+/// The width of a card; two stand side by side in the section, one in a narrow window.
+const CARD_WIDTH: f32 = 250.;
+
+impl Shell {
+    pub(in crate::shell) fn extensions_overview(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let cards = Page::ALL.into_iter().filter(|page| page.kind().is_none_or(|kind| self.has_card(kind))).map(|page| self.overview_card(page, l, c, cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_heading(Section::Extensions, l))
+            .child(hint(l.t(self.extensions_text()), c))
+            .child(div().id("extensions-grid").role(Role::List).aria_label(l.t("settings.section.extensions")).flex().flex_wrap().gap_3().children(cards))
+    }
+
+    /// Its name, what it is doing or whether it is on, and its buttons.
+    fn overview_card(&self, page: Page, l: Language, c: Colors, cx: &Context<Self>) -> Stateful<Div> {
+        let word = page.word();
+        let id = |what: &str| ElementId::Name(format!("overview-{word}-{what}").into());
+        let name = page_name(page, l);
+        let act = |what: &str, key: &str| card_button(id(what), l.t(key), c).aria_label(SharedString::from(format!("{}: {name}", l.t(key))));
+        let free = self.extensions.doing.is_none();
+        let (status, on, buttons) = match page.kind() {
+            Some(kind) => {
+                let state = self.extension(kind);
+                let there = state.is_some_and(|s| s.version.is_some());
+                let left = state.is_some_and(|s| s.left);
+                let trouble = state.is_some_and(|s| s.trouble.is_some());
+                let on = match kind {
+                    Kind::Voice => self.settings.voice.is_on(),
+                    _ => state.is_some_and(State::is_on),
+                };
+                let doing = self.extensions.doing.filter(|(k, _)| *k == kind).map(|(_, d)| d);
+                let said = self.extensions.said.as_ref().filter(|(k, _)| *k == kind).map(|(_, said)| said.clone());
+                let status = said.or_else(|| doing.map(|d| if d == Doing::Fetching { l.with("extensions.fetching", "percent", &self.extensions.progress.percent().to_string()) } else { l.t("extensions.moment") })).or_else(|| {
+                    state.map(|_| {
+                        l.t(match () {
+                            _ if trouble => "settings.extensions.trouble",
+                            _ if there && on => "settings.extensions.on",
+                            _ if there => "settings.extensions.off",
+                            _ if left => "settings.extensions.left",
+                            _ => "settings.extensions.not_installed",
+                        })
+                    })
+                });
+                let buttons = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .when(free && state.is_some() && !there && kind.is_offered(), |d| d.child(act("install", "extensions.install").on_click(cx.listener(move |this, _, _, cx| this.install_extension(kind, cx)))))
+                    .when(free && (there || left), |d| d.child(act("uninstall", "extensions.remove").on_click(cx.listener(move |this, _, _, cx| this.uninstall_extension(kind, cx)))));
+                (status, (there && !trouble).then_some((on, free)), buttons)
+            }
+            None if page == Page::Logs => {
+                let state = self.settings.logs;
+                let there = state != Extension::Removed;
+                let status = l.t(match state {
+                    Extension::On => "settings.extensions.on",
+                    Extension::Off => "settings.extensions.off",
+                    Extension::Removed => "settings.extensions.not_installed",
+                });
+                let buttons = div().flex().flex_wrap().items_center().gap_2().child(if there {
+                    act("uninstall", "extensions.remove").on_click(cx.listener(|this, _, _, cx| this.set_logs(Extension::Removed, cx)))
+                } else {
+                    act("install", "extensions.install").on_click(cx.listener(|this, _, _, cx| this.set_logs(Extension::On, cx)))
+                });
+                (Some(status), there.then_some((state == Extension::On, true)), buttons)
+            }
+            None => (Some(l.t("settings.extensions.connected.later")), None, div().flex().flex_wrap().items_center().gap_2()),
+        };
+        let toggle = on.map(|(on, may)| {
+            switch_for(page, l.with("extensions.use", "name", &name), on, c).when(may, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| match page.kind() {
+                    Some(kind) => this.switch_extension(kind, cx),
+                    None => this.set_logs(if this.settings.logs == Extension::On { Extension::Off } else { Extension::On }, cx),
+                }))
+            })
+        });
+        let configure = card_button(id("configure"), l.t("settings.extensions.configure"), c)
+            .aria_label(l.with("settings.extensions.configure_of", "name", &name))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_extension_page(Some(page), cx)));
+        div()
+            .id(id("card"))
+            .role(Role::ListItem)
+            .aria_label(name.clone())
+            .w(px(CARD_WIDTH))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c.border)
+            .bg(c.surface)
+            .child(div().flex().items_center().justify_between().gap_2().child(div().flex_1().min_w_0().child(text!(id = id("name"), name.clone()))).children(toggle))
+            .children(status.map(|said| div().id(id("status")).role(Role::Status).aria_label(said.clone()).text_size(px(13.)).text_color(c.subtle).child(text!(id = id("status-text"), said))))
+            .child(buttons.child(configure))
+    }
+
+    /// The page of one extension, under a way back to all of them.
+    pub(in crate::shell) fn extension_layout(&self, page: Page, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let back = card_button("extensions-overview", l.t("settings.extensions.all"), c).on_click(cx.listener(|this, _, _, cx| this.open_extension_page(None, cx)));
+        let body = match page {
+            Page::Logs => self.logs_layout(l, c, cx),
+            Page::Dictation => self.dictation_layout(l, c, cx),
+            Page::Browser => self.browser_layout(l, c, cx),
+            Page::Computer => self.computer_layout(l, c, cx),
+            Page::Connected => self.connected_layout(l, c, cx),
+        };
+        div().flex().flex_col().gap_2().child(div().flex().child(back)).child(body)
+    }
+
+    /// The card of an optional program, as it was before, on its page.
+    pub(in crate::shell) fn program_page(&self, kind: Kind, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        match self.place() {
+            Some(place) => self.extension_card(kind, &place, l, c, cx),
+            None => div(),
+        }
+    }
+}
+
+/// What a person calls it.
+pub(in crate::shell) fn page_name(page: Page, l: Language) -> SharedString {
+    l.t(match page {
+        Page::Logs => "logs.helper",
+        Page::Dictation => "extensions.voice",
+        Page::Browser => "extensions.browser",
+        Page::Computer => "extensions.computer",
+        Page::Connected => "settings.extensions.connected",
+    })
+}
+
+/// The heading of an extension's page, with its switch when it has one.
+pub(in crate::shell) fn page_title(page: Page, l: Language, control: Option<Stateful<Div>>) -> Div {
+    let name = page_name(page, l);
+    div().flex().items_center().justify_between().gap_4().child(heading(page_heading(page), name).flex_1().min_w_0()).children(control)
+}
+
+fn page_heading(page: Page) -> &'static str {
+    match page {
+        Page::Logs => "logs-page-title",
+        Page::Dictation => "voice-page-title",
+        Page::Browser => "browser-page-title",
+        Page::Computer => "computer-page-title",
+        Page::Connected => "connected-page-title",
+    }
+}
+
+fn switch_for(page: Page, label: SharedString, on: bool, c: Colors) -> Stateful<Div> {
+    let id = match page {
+        Page::Logs => "overview-logs-on",
+        Page::Dictation => "overview-voice-on",
+        Page::Browser => "overview-browser-on",
+        Page::Computer => "overview-computer-on",
+        Page::Connected => "overview-connected-on",
+    };
+    switch(id, label, on, c)
+}

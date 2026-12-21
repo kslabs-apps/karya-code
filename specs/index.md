@@ -24,6 +24,7 @@ okf_version: "0.2"
 * [karya-computer](karya-computer.md) - The optional program that lets a model see and operate the apps a person granted: rules, what is built and proven, the trial and the permission on the Mac, what the app has to do, open questions.
 * [Updates](updates.md) - Looking for a newer version, what is checked before it is installed, and "Report a problem".
 * [Window](shell.md) - The gpui window, its keys, text field, settings and how it is tested without taking the screen.
+* [Settings](settings.md) - The two panes, the six sections and what is in each, the narrow window, and the overview and pages of Extensions.
 * [Files view](files.md) - The project's files in the sidebar, the preview, where git stands, and what is read when.
 * [Self-test](self-test.md) - The built-in self-test of a DEV build, what it leaves unproven, and the proof that production has none.
 * [Building and releasing](release.md) - CI, the macOS disk image, the Windows installer, the release workflow, and what of it has never run.

@@ -4,6 +4,12 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.3.0] - unreleased
+
+### Changed
+- Settings are now in two panes: pick a section on the left (General, Models & Agents, Connectors & Servers, Project, Extensions, Updates & Support) and only that section is shown. In a narrow window the sections are a strip at the top. Project is there while a project is open. Everything that was in Settings before is still there.
+- Extensions open with an overview of all of them: install or uninstall each, turn it on or off, or press Configure for its own page. All extensions are free. Connected Computers has its place there already and comes in a later version.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added

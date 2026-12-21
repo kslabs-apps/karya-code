@@ -22,6 +22,7 @@ use ks_utility::theme::ThemeMode;
 use self::updates_view::{Updater, Updating};
 use extensions_view::{ExtensionsPage, VOICE_LANGUAGES, card_button, voice_language, voice_model};
 use files_view::Files;
+use settings_view::{Page, Section};
 use logs_view::LogsPage;
 use models_view::OwnForm;
 use voice_view::Dictation;
@@ -193,6 +194,10 @@ pub struct Shell {
     search: Entity<Field>,
     hits: Option<Vec<Hit>>,
     settings_shown: bool,
+    /// The section of Settings chosen last. Not stored.
+    settings_at: Section,
+    /// The page of an extension that Configure opened, or None for their overview.
+    extension_at: Option<Page>,
     files: Files,
     extensions: ExtensionsPage,
     dictation: Dictation,
@@ -301,6 +306,8 @@ impl Shell {
             search,
             hits: None,
             settings_shown: false,
+            settings_at: Section::default(),
+            extension_at: None,
             files: Files::default(),
             extensions: ExtensionsPage::default(),
             dictation: Dictation::default(),
@@ -1324,108 +1331,6 @@ impl Shell {
             )
     }
 
-    fn settings_page(&self, l: Language, c: Colors, cx: &Context<Self>) -> impl IntoElement {
-        let setting = |name: &str, control: Div| {
-            div().flex().items_center().justify_between().gap_4().py_2().border_b_1().border_color(c.hairline).child(div().child(l.t(name))).child(control)
-        };
-        let language = self.drop_down(Popup::Language, l.t(&format!("settings.language.{}", self.settings.language.word())), cx);
-        let theme = self.drop_down(Popup::Theme, theme_name(l, self.settings.theme), cx);
-        div().id("settings-page").overflow_y_scroll().flex().flex_col().size_full().items_center().p_6().child(
-            div()
-                .flex_none()
-                .w_full()
-                .max_w(px(560.))
-                .child(heading("settings-title", l.t("settings.title")))
-                .child(setting("settings.language", language))
-                .child(setting("settings.theme", theme))
-                .child(self.own_section(l, c, cx))
-                .child(self.helpers_section(l, c, cx))
-                .child(self.connectors_section(l, c, cx))
-                .children(self.servers_section(l, c, cx))
-                .children(self.profile_section(l, c))
-                .children(self.notes_section(l, c, cx))
-                .child(self.extensions_section(l, c, cx))
-                .child(self.updates_section(l, c, cx))
-                .child(self.command_section(l, c))
-                .child(self.problem_section(l, c))
-                .child(div().flex().pt_4().child(button("back", l.t("settings.back"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))))),
-        )
-    }
-
-    /// For each provider of this build whether the person's own servers and connectors may be used.
-    fn connectors_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
-        let line = |provider: &'static str| {
-            let label = l.t(&format!("connectors.{provider}"));
-            let change = switch(provider, label.clone(), self.settings.connectors.of(provider), c).on_click(cx.listener(move |this, _, _, cx| {
-                this.settings.connectors.switch(provider);
-                this.save_settings();
-                cx.notify();
-            }));
-            div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(label)).child(change)
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pt_6()
-            .child(heading("connectors-title", l.t("connectors.title")))
-            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("connectors.text"))))
-            .children(Connectors::PROVIDERS.into_iter().filter(|p| self.providers.has(p)).map(line))
-    }
-
-    /// Whether a model may give tasks to others, and when the person is asked.
-    fn helpers_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
-        let (on, ask) = (!self.settings.no_helpers, !self.settings.helpers_unasked);
-        let line = |label: SharedString, control: AnyElement| div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(label)).child(control);
-        let most = self.drop_down(Popup::Helpers, self.settings.at_once().to_string().into(), cx);
-        let first = switch("helpers-on", l.t("helpers.on"), on, c).on_click(cx.listener(|this, _, _, cx| {
-            this.settings.no_helpers ^= true;
-            this.save_settings();
-            cx.notify();
-        }));
-        let second = switch("helpers-ask", l.t("helpers.ask"), ask, c).on_click(cx.listener(|this, _, _, cx| {
-            this.settings.helpers_unasked ^= true;
-            this.save_settings();
-            cx.notify();
-        }));
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pt_6()
-            .child(heading("helpers-title", l.t("helpers.title")))
-            .child(line(l.t("helpers.on"), first.into_any_element()))
-            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("helpers.text"))))
-            .when(on, |d| d.child(line(l.t("helpers.most"), most.into_any_element())).child(line(l.t("helpers.ask"), second.into_any_element())))
-    }
-
-    /// What models noted for the open thread's project.
-    fn notes_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Div> {
-        let notes = self.ledger.notes(&self.open.as_ref()?.project).ok().filter(|n| !n.is_empty())?;
-        let lines = notes.into_iter().enumerate().map(|(n, note)| {
-            let pin = self.pin_button(n, &note, l, c, cx);
-            let label = l.with("notes.remove", "note", &note.text);
-            let remove = button(("note-remove", n), l.t("notes.remove_short"), c).aria_label(label).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| {
-                if this.may_write() {
-                    let done = this.ledger.remove_note(&note.id);
-                    this.ok(done);
-                }
-                cx.notify();
-            }));
-            div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = ("note-text", n), SharedString::from(note.text)))).child(pin).child(remove)
-        });
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .pt_6()
-                .child(heading("notes-title", l.t("notes.title")))
-                .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("notes.text"))))
-                .children(lines),
-        )
-    }
-
     /// The helpers of the open thread's answer, one line each.
     fn helpers_line(&self, l: Language, c: Colors) -> Option<Stateful<Div>> {
         let all = self.open_turn()?.helpers();
@@ -1440,34 +1345,6 @@ impl Shell {
         });
         let lines: Vec<_> = said.collect();
         (!lines.is_empty()).then(|| div().id("helpers").role(Role::Status).aria_label(l.t("helpers.title")).max_h(px(120.)).overflow_y_scroll().flex().flex_col().text_size(px(13.)).text_color(c.subtle).children(lines))
-    }
-
-    /// How to have the command in a terminal.
-    fn command_section(&self, l: Language, c: Colors) -> Div {
-        let part = div().flex().flex_col().gap_2().pt_6().child(heading("command-title", l.t("command.title")));
-        let note = |text: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(text));
-        match handoff::setup_line() {
-            // The installer put it on the PATH.
-            _ if cfg!(windows) => part.child(note(l.with("command.windows", "command", handoff::COMMAND))),
-            Ok(line) => part
-                .child(note(l.with("command.macos", "command", handoff::COMMAND)))
-                .child(div().flex().child(button("command-copy", l.t("command.copy"), c).border_color(c.border).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(line.clone()))))),
-            Err(_) => part,
-        }
-    }
-
-    /// Opens GitHub's form with the version and the system filled in. The person reads it and sends it;
-    /// nothing of a thread is in it.
-    fn problem_section(&self, l: Language, c: Colors) -> Div {
-        let url = problem_url(crate::updates::VERSION);
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pt_6()
-            .child(heading("problem-title", l.t("problem_report.title")))
-            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("problem_report.text"))))
-            .child(div().flex().child(button("problem-report", l.t("problem_report.button"), c).border_color(c.border).on_click(move |_, _, cx| cx.open_url(&url))))
     }
 
     fn entry(&mut self, n: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1831,7 +1708,7 @@ fn row(id: impl Into<ElementId>, label: SharedString, chosen: bool, c: Colors) -
         .focus_visible(|s| s.border_color(c.accent))
 }
 
-fn heading(id: &'static str, label: SharedString) -> Stateful<Div> {
+fn heading(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
     div().id(id).role(Role::Heading).aria_label(label.clone()).text_size(px(20.)).child(label)
 }
 
@@ -1886,7 +1763,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Look { language: l, colors: c } = *cx.global::<Look>();
         let main = if self.settings_shown {
-            div().size_full().child(self.settings_page(l, c, cx))
+            self.settings_page(settings_view::nav::is_narrow(f32::from(window.viewport_size().width)), l, c, cx)
         } else if self.logs_page.shown {
             div().size_full().child(self.logs_page(l, c, cx))
         } else {
@@ -1985,6 +1862,8 @@ mod logs_view;
 mod models_view;
 #[path = "servers_view.rs"]
 mod servers_view;
+#[path = "settings_view/mod.rs"]
+pub mod settings_view;
 #[path = "updates_view.rs"]
 pub mod updates_view;
 #[path = "voice_view.rs"]

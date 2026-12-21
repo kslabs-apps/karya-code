@@ -18,7 +18,7 @@ pub(super) struct LogsPage {
 }
 
 impl Shell {
-    fn logs(&self) -> Option<Logs> {
+    pub(super) fn logs(&self) -> Option<Logs> {
         self.settings_path.as_deref().and_then(Path::parent).map(Logs::new)
     }
 
@@ -156,45 +156,5 @@ impl Shell {
                 .children(rows)
                 .children(empty.map(|said| div().text_color(c.subtle).child(text!(said)))),
         )
-    }
-
-    /// The optional programs, and the log helper, which comes with the app.
-    pub(super) fn extensions_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
-        let state = self.settings.logs;
-        let set = |to: fn(Extension) -> Extension| {
-            cx.listener(move |this: &mut Shell, _: &gpui::ClickEvent, _, cx| {
-                this.settings.logs = to(this.settings.logs);
-                this.logs_page = LogsPage::default();
-                if this.settings.logs == Extension::Removed
-                    && let Some(Err(e)) = this.logs().map(|g| g.forget())
-                {
-                    this.error = Some(this.language().with("logs.broken", "reason", &e.to_string()));
-                }
-                this.save_settings();
-                cx.notify();
-            })
-        };
-        let there = state != Extension::Removed;
-        let name = l.t("logs.helper");
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pt_6()
-            .child(heading("extensions-title", l.t("extensions.title")))
-            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t(self.extensions_text()))))
-            .children(self.extension_cards(l, c, cx))
-            .child(div().pt_4())
-            .child(
-                div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(name.clone())).when(there, |d| {
-                    d.child(switch("logs-on", name, state == Extension::On, c).on_click(set(|now| if now == Extension::On { Extension::Off } else { Extension::On })))
-                }),
-            )
-            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("logs.about"))))
-            .child(div().flex().child(if there {
-                card_button("logs-uninstall", l.t("extensions.remove"), c).on_click(set(|_| Extension::Removed))
-            } else {
-                card_button("logs-install", l.t("extensions.install"), c).on_click(set(|_| Extension::On))
-            }))
     }
 }

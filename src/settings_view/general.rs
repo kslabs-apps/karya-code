@@ -1,0 +1,32 @@
+//! General: language, theme, and the command for the terminal.
+
+use super::*;
+
+impl Shell {
+    pub(in crate::shell) fn general_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let setting = |name: &str, control: Div| {
+            div().flex().items_center().justify_between().gap_4().py_2().border_b_1().border_color(c.hairline).child(div().child(l.t(name))).child(control)
+        };
+        let language = self.drop_down(Popup::Language, l.t(&format!("settings.language.{}", self.settings.language.word())), cx);
+        let theme = self.drop_down(Popup::Theme, theme_name(l, self.settings.theme), cx);
+        div()
+            .child(section_heading(Section::General, l))
+            .child(setting("settings.language", language))
+            .child(setting("settings.theme", theme))
+            .child(self.command_section(l, c))
+    }
+
+    /// How to have the command in a terminal.
+    fn command_section(&self, l: Language, c: Colors) -> Div {
+        let part = div().flex().flex_col().gap_2().pt_6().child(heading("command-title", l.t("command.title")));
+        let note = |text: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(text));
+        match handoff::setup_line() {
+            // The installer put it on the PATH.
+            _ if cfg!(windows) => part.child(note(l.with("command.windows", "command", handoff::COMMAND))),
+            Ok(line) => part
+                .child(note(l.with("command.macos", "command", handoff::COMMAND)))
+                .child(div().flex().child(button("command-copy", l.t("command.copy"), c).border_color(c.border).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(line.clone()))))),
+            Err(_) => part,
+        }
+    }
+}

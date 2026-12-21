@@ -12,7 +12,8 @@ Code: `src/`. What is stored and what a model is asked is in `crates/ks-code-cor
 | File | What it does |
 |---|---|
 | `app.rs` | start, keys, macOS menu bar, the window when the ledger cannot be opened |
-| `shell.rs` | sidebar, conversation, composer, settings page, running turns |
+| `shell.rs` | sidebar, conversation, composer, running turns |
+| `settings_view/` | the Settings page: a rail of sections and the one that is shown ([settings](settings.md)) |
 | `files_view.rs` | the project's files, the preview and git's line ([files](files.md)) |
 | `field.rs` | the text field; what is typed is in `ks-code-core/src/edit.rs`, which knows no window |
 | `place.rs` | where the window was and where it opens |
