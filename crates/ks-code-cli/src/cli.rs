@@ -739,15 +739,20 @@ mod tests {
     fn the_browser_helper_is_refused_here_also_after_a_yes() {
         let data = std::env::temp_dir().join(format!("ks-code-cli-window-{}", std::process::id()));
         std::fs::create_dir_all(&data).unwrap();
-        for (program, refused) in [("karya-browser", true), ("other", false)] {
-            std::fs::write(data.join("mcp.toml"), format!("[[server]]\nname = \"x\"\ncommand = \"/nowhere/{program}\"\nargs = [\"--mcp\"]\nenabled = true\n")).unwrap();
+        // A whole path on this system, with a space, as each system writes it. The name goes by no case and no `.exe`.
+        let at = |name: &str| data.join("no where").join(name).to_string_lossy().into_owned();
+        for (command, refused) in [
+            (at("karya-browser"), true), (at("KARYA-BROWSER.EXE"), true), (at("Karya-Browser.exe").replace('\\', "/"), true), (at("other"), false), (at("karya-browser-other.exe"), false),
+        ] {
+            std::fs::write(data.join("mcp.toml"), format!("[[server]]\nname = \"x\"\ncommand = '{command}'\nargs = [\"--mcp\"]\nenabled = true\n")).unwrap();
+            assert_eq!(ks_code_core::mcp::enabled(&data).len(), 1, "{command}");
             let mut talk = Talk {
                 ledger: Ledger::in_memory().unwrap(), providers: Providers::new(vec![Arc::new(Fake::instant())]).with_kept(&data, Default::default()), l: Language::English, data: data.clone(), here: "/work/demo".into(),
                 model: None, person: true, input: Cursor::new("y\n".to_owned()), out: Vec::new(),
             };
             let Ok(code) = talk.run(wish("/server")) else { panic!() };
             let said = String::from_utf8(talk.out).unwrap();
-            assert_eq!((code, said.contains("only from the window of Karya Code"), talk.input.position() == 0), (0, refused, refused), "{said}");
+            assert_eq!((code, said.contains("only from the window of Karya Code"), talk.input.position() == 0), (0, refused, refused), "{command}: {said}");
         }
         std::fs::remove_dir_all(&data).unwrap();
     }

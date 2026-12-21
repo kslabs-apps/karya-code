@@ -72,7 +72,7 @@ pub type Approver = dyn Fn(&str, &ServerCall) -> Option<Box<Hold>> + Send + Sync
 pub type Hold = dyn FnOnce(&dyn Fn() -> bool) + Send;
 
 /// The helpers for the browser and the computer, and the app's data folder with their keys and the list of servers.
-const OWN: [&str; 4] = ["karya-browser", "karya-computer", "karya computer", "com.ks.code"];
+const OWN: [&str; 4] = [mcp::BROWSER, "karya-computer", "karya computer", "com.ks.code"];
 
 impl Ask {
     /// A command or a file that names a helper of the app is asked about as the helper's tools are: each time, whatever

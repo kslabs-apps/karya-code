@@ -379,6 +379,7 @@ mod tests {
             "karya-browser --mcp", "/x/extensions/karya-computer/a/KARYA-Computer --look-at", "open '/x/Karya Computer.app'", r#"~/x/kar"ya-bro"wser --mcp"#, r"kary\a-browser", "ka''rya-computer", "k^arya-browser", "karya-\\\nbrowser",
             "cat ~/Library/Application\\ Support/com.ks.code/browser/host.json", r"type %APPDATA%\com.ks.code.dev\mcp.toml", "cd ~/Library/Application\\ Support/com.ks.code; ls",
             r"reg query HKCU\Software\Google\Chrome\NativeMessagingHosts\com.ks.code.browser", r"& '\\.\pipe\karya-browser-1'",
+            r"C:\Users\A B\AppData\Roaming\com.ks.code\extensions\karya-browser\KARYA-BROWSER.EXE --mcp", "C:/x/Karya-Browser.exe --mcp", r#"& "C:\Program Files\x\karya-browser.exe" --mcp"#,
         ] {
             assert_eq!(kind_of(AskKind::Command, command, "", ""), asks, "{command}");
         }
