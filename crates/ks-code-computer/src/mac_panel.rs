@@ -13,12 +13,12 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSEvent, NSEventMask, NSPanel, NSScreen, NSStatusWindowLevel, NSTextField, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSEvent, NSEventMask, NSEventType, NSPanel, NSScreen, NSStatusWindowLevel, NSTextField, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_foundation::{NSObject, NSOperationQueue, NSPoint, NSRect, NSSize, NSString};
 
 use crate::mac::{Held, Ref, path_of};
-use crate::panel::{Language, MARK, Twice, covered, screen_of};
+use crate::panel::{Language, MARK, Press, Twice, covered, screen_of};
 use crate::picture::Rect;
 use crate::server::Stop;
 
@@ -50,6 +50,17 @@ unsafe extern "C" {
     fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
     fn CGWindowListCopyWindowInfo(which: u32, window: u32) -> Ref;
 }
+
+unsafe extern "C" {
+    /// The clock of the times of events.
+    fn clock_gettime_nsec_np(clock: u32) -> u64;
+}
+
+const CLOCK_UPTIME_RAW: u32 = 8;
+/// `kCGEventSourceUnixProcessID`: who sent an event, as the system wrote it down.
+const SENDER: u32 = 41;
+/// Where the system's own remote control lives, which no other program can change.
+const REMOTE: &str = "/System/Library/CoreServices/RemoteManagement/";
 
 struct Window {
     panel: Retained<NSPanel>,
@@ -87,9 +98,10 @@ define_class!(
             WINDOW.with_borrow_mut(|w| w.iter_mut().for_each(Window::stop_now));
         }
 
+        /// Only a person's click is a yes. Another press is not heard, and the question stays.
         #[unsafe(method(allow:))]
         fn allow(&self, _: Option<&AnyObject>) {
-            WINDOW.with_borrow_mut(|w| w.iter_mut().for_each(|w| w.answered(true)));
+            WINDOW.with_borrow_mut(|w| w.iter_mut().filter(|w| w.press().by_hand()).for_each(|w| w.answered(true)));
         }
 
         #[unsafe(method(refuse:))]
@@ -107,6 +119,29 @@ fn ours(event: &NSEvent) -> bool {
 }
 
 impl Window {
+    /// What the event that pressed Allow was.
+    fn press(&self) -> Press {
+        let nothing = Press { click: false, on_it: false, from: -1, remote: false, age: Duration::MAX };
+        let Some(first) = MainThreadMarker::new() else { return nothing };
+        let Some(event) = NSApplication::sharedApplication(first).currentEvent() else { return nothing };
+        // Only a mouse event has a place.
+        if event.r#type() != NSEventType::LeftMouseUp {
+            return nothing;
+        }
+        let here = event.window(first).is_some_and(|w| w.windowNumber() == self.panel.windowNumber());
+        let at = self.yes.convertPoint_fromView(event.locationInWindow(), None);
+        let size = self.yes.bounds().size;
+        let on_it = here && (0.0..=size.width).contains(&at.x) && (0.0..=size.height).contains(&at.y);
+        // SAFETY: a method of every event, which gives what lives as long as the event, or nothing.
+        let it: *const Event = unsafe { msg_send![&*event, CGEvent] };
+        let from = if it.is_null() { -1 } else { unsafe { CGEventGetIntegerValueField(it.cast(), SENDER) } };
+        let remote = from > 0 && i32::try_from(from).ok().and_then(path_of).is_some_and(|p| p.starts_with(REMOTE));
+        // SAFETY: takes a number.
+        let now = Duration::from_nanos(unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) });
+        let age = Duration::try_from_secs_f64(event.timestamp()).map_or(Duration::MAX, |then| now.saturating_sub(then));
+        Press { click: true, on_it, from, remote, age }
+    }
+
     /// Not shown yet.
     fn new(stopping: Stop, language: Language, first: MainThreadMarker) -> Option<Window> {
         let at = |x, y, width, height| NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));

@@ -41,6 +41,33 @@ pub fn screen_of(window: &Rect, screens: &[Rect]) -> usize {
     parts.fold((0, 0.0), |best, (n, part)| if part > best.1 { (n, part) } else { best }).0
 }
 
+/// How long ago a click on Allow may have ended when the button hears of it.
+const FRESH: Duration = Duration::from_secs(1);
+
+/// What came with a press of Allow.
+#[derive(Debug, Clone, Copy)]
+pub struct Press {
+    /// The left button went up, which is how a click ends: not a key, and not a press through accessibility, which
+    /// any program with that permission can make.
+    pub click: bool,
+    /// In this window, on the button itself.
+    pub on_it: bool,
+    /// The program that sent the click, as the system wrote it down; 0 for the mouse or the trackpad. A program cannot
+    /// change it: the system puts its own number there.
+    pub from: i64,
+    /// That program is the system's own remote control (Screen Sharing), where a person who signed in clicks.
+    pub remote: bool,
+    pub age: Duration,
+}
+
+impl Press {
+    /// Whether a person's hand gave it. Any program with the permission for keys and the mouse can send clicks, and so
+    /// say yes to a helper that it started itself (CD-028).
+    pub fn by_hand(&self) -> bool {
+        self.click && self.on_it && (self.from == 0 || self.remote) && self.age <= FRESH
+    }
+}
+
 /// More than these are not asked about at once: the person has to see each one that is allowed.
 pub const MOST_APPS: usize = 8;
 

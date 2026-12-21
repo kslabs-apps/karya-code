@@ -26,6 +26,8 @@ pub mod policy;
 pub mod rows;
 pub mod server;
 #[cfg(test)]
+mod panel_test;
+#[cfg(test)]
 mod tests;
 pub mod text;
 pub mod tools;
