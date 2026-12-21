@@ -164,7 +164,8 @@ impl Shell {
         }
     }
 
-    /// The whole page. The settings' own layout puts it where Extensions, Connected Computers is.
+    /// Pairing and the paired computers. On the page of Connected Computers in Settings it stands below the
+    /// extension's card (`settings_view/ext_connected.rs`), which has its name, what it does and its switch.
     pub(super) fn connected_computers_page(&self, l: Language, c: Colors, cx: &Context<Self>) -> Stateful<Div> {
         let page = &self.connected;
         let full = page.computers.len() >= MOST_COMPUTERS;
@@ -271,39 +272,25 @@ impl Shell {
                 })
         });
 
-        let use_it = if installed {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(div().flex_1().min_w_0().child(text!(id = "connected-use-text", l.t("connected.use"))))
-                .child(switch("connected-use", l.t("connected.use"), on, c).on_click(cx.listener(move |this, _, _, cx| this.connected_ask(ConnectedAsk::TurnOn(!on), cx))))
-        } else {
-            div().child(small(ElementId::from("connected-not-installed"), l.t("connected.not_installed")))
-        };
         div()
             .id("connected-page")
             .flex()
             .flex_col()
             .gap_3()
-            .child(heading("connected-title", l.t("connected.title")))
-            .child(small(ElementId::from("connected-about"), l.t("connected.about")))
-            .child(use_it)
             .when(on && installed, |d| d.child(pairing))
             .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .pt_4()
-                .child(div().child(text!(l.with("connected.count", "count", &page.computers.len().to_string()))))
-                .when(page.computers.is_empty(), |d| d.child(small(ElementId::from("connected-none"), l.t("connected.none"))))
-                .children(computers)
-                .when(!page.computers.is_empty(), |d| d.child(small(ElementId::from("connected-share-note"), l.t("connected.share.note"))))
-                .child(small(ElementId::from("connected-words"), l.t("connected.words")))
-                .children(page.said.clone().map(|said| div().id("connected-said").role(Role::Status).aria_label(said.clone()).child(text!(said)))),
-        )
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_4()
+                    .child(div().child(text!(l.with("connected.count", "count", &page.computers.len().to_string()))))
+                    .when(page.computers.is_empty(), |d| d.child(small(ElementId::from("connected-none"), l.t("connected.none"))))
+                    .children(computers)
+                    .when(!page.computers.is_empty(), |d| d.child(small(ElementId::from("connected-share-note"), l.t("connected.share.note"))))
+                    .child(small(ElementId::from("connected-words"), l.t("connected.words")))
+                    .children(page.said.clone().map(|said| div().id("connected-said").role(Role::Status).aria_label(said.clone()).child(text!(said)))),
+            )
     }
 }
 

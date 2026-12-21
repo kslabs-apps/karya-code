@@ -439,8 +439,11 @@ fn the_first_run_card_is_shown_once_in_settings(cx: &mut TestAppContext) {
     };
     shell.update(cx, |s, _| s.voice_was_installed());
     assert!(!spoken(cx).contains("Set up dictation"), "never outside Settings");
+    // On the page of dictation, as Configure in Extensions opens it (CD-101).
     shell.update(cx, |s, cx| {
         s.settings_shown = true;
+        s.settings_at = Section::Extensions;
+        s.extension_at = Some(settings_view::Page::Dictation);
         s.look_at_extensions(cx);
     });
     cx.run_until_parked();

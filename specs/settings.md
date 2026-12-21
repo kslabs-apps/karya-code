@@ -43,7 +43,7 @@ Nothing was lost: every control, its id and its words are the ones the long page
 | Dictation | `ext_dictation.rs` | the card of dictation as before: language, speech model and its download, own words. A later version adds its own parts in a module beside it, called from `dictation_layout` |
 | Browser | `ext_browser.rs` | the card as before, with the steps in Chrome |
 | Computer | `ext_computer.rs` | the card as before: the apps, acting in them, the system's permission |
-| Connected Computers | `ext_connected.rs` | not in this version: a page that says so, for a later version to fill |
+| Connected Computers | `ext_connected.rs` | its card (Install, Update, Uninstall, the switch), and below it, once installed, pairing and the paired computers (`connected_view.rs`, [Connected Computers](connected-computers.md)) |
 
 The cards of the pages are drawn by the same code as before (`extension_card` in `extensions_view.rs`), and every button of the overview calls the same function as the one on the page. **Every extension is free**, and each can be installed and uninstalled; the log helper comes with the app and can be turned off, uninstalled and installed again.
 

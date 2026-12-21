@@ -72,7 +72,6 @@ pub enum Page {
     Dictation,
     Browser,
     Computer,
-    /// Not in this version: a page that says so, for a later one to fill.
     Connected,
 }
 
@@ -90,13 +89,14 @@ impl Page {
         }
     }
 
-    /// The optional program behind it; the log helper comes with the app, and Connected Computers is not here yet.
+    /// The optional program behind it; the log helper comes with the app.
     pub fn kind(self) -> Option<Kind> {
         match self {
             Page::Dictation => Some(Kind::Voice),
             Page::Browser => Some(Kind::Browser),
             Page::Computer => Some(Kind::Computer),
-            Page::Logs | Page::Connected => None,
+            Page::Connected => Some(Kind::Connected),
+            Page::Logs => None,
         }
     }
 }

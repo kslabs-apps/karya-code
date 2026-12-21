@@ -35,6 +35,7 @@ impl Shell {
                 let trouble = state.is_some_and(|s| s.trouble.is_some());
                 let on = match kind {
                     Kind::Voice => self.settings.voice.is_on(),
+                    Kind::Connected => self.settings.connected.on,
                     _ => state.is_some_and(State::is_on),
                 };
                 let doing = self.extensions.doing.filter(|(k, _)| *k == kind).map(|(_, d)| d);
@@ -59,7 +60,8 @@ impl Shell {
                     .when(free && (there || left), |d| d.child(act("uninstall", "extensions.remove").on_click(cx.listener(move |this, _, _, cx| this.uninstall_extension(kind, cx)))));
                 (status, (there && !trouble).then_some((on, free)), buttons)
             }
-            None if page == Page::Logs => {
+            // The log helper comes with the app.
+            None => {
                 let state = self.settings.logs;
                 let there = state != Extension::Removed;
                 let status = l.t(match state {
@@ -74,7 +76,6 @@ impl Shell {
                 });
                 (Some(status), there.then_some((state == Extension::On, true)), buttons)
             }
-            None => (Some(l.t("settings.extensions.connected.later")), None, div().flex().flex_wrap().items_center().gap_2()),
         };
         let toggle = on.map(|(on, may)| {
             switch_for(page, l.with("extensions.use", "name", &name), on, c).when(may, |d| {

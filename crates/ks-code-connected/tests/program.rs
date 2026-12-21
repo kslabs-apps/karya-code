@@ -42,3 +42,11 @@ fn what_makes_no_sense_ends_it_with_a_reason() {
         assert_eq!((&said[before]["is"], &said[before]["why"]), (&"failed".into(), &why.into()), "{input}");
     }
 }
+
+/// The app's look at a program it has just installed: its name, without waiting for a first line.
+#[test]
+fn check_says_its_name_and_reads_nothing() {
+    let said = Command::new(env!("CARGO_BIN_EXE_karya-connected")).arg("--check").stdin(Stdio::piped()).output().unwrap();
+    assert!(said.status.success());
+    assert_eq!(String::from_utf8(said.stdout).unwrap(), format!("karya-connected {}\n", env!("CARGO_PKG_VERSION")));
+}

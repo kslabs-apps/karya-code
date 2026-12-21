@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { allowed, notices, TARGETS } from "../licences.mjs";
 import { notes } from "../release-notes.mjs";
-import { setVersion, versionOf } from "../set-version.mjs";
+import { CRATES, setVersion, versionOf } from "../set-version.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const read = (file) => readFileSync(join(root, file), "utf8");
@@ -24,13 +24,21 @@ test("the version goes into this repository's files, once, with either line endi
       setVersion("mac-v3.2.1", folder);
       assert.match(readFileSync(join(folder, "Cargo.toml"), "utf8"), /^version = "3\.2\.1"\r?$/m);
       const lock = readFileSync(join(folder, "Cargo.lock"), "utf8").split(/\r?\n/);
-      for (const name of ["ks-code", "ks-code-browser", "ks-code-cli", "ks-code-computer", "ks-code-core", "ks-code-logs", "ks-code-voice", "ks-code-voice-wire"]) assert.equal(lock[lock.indexOf(`name = "${name}"`) + 1], 'version = "3.2.1"');
+      for (const name of CRATES) assert.equal(lock[lock.indexOf(`name = "${name}"`) + 1], 'version = "3.2.1"');
       assert.equal(lock[lock.indexOf('name = "ks-utility"') + 1], 'version = "0.0.0"');
       assert.throws(() => setVersion("v3.2.2", folder), /no placeholder/);
     } finally {
       rmSync(folder, { recursive: true });
     }
   }
+});
+
+// issue: CD-161
+// A crate of the workspace that kept 0.0.0 makes `cargo build --locked` refuse the lock file after the version is written.
+test("every crate of the workspace gets the version", () => {
+  const members = JSON.parse(/^members = (\[[^\]]*\])/m.exec(read("Cargo.toml"))[1]);
+  const names = members.map((m) => /^name = "([^"]+)"/m.exec(read(join(m, "Cargo.toml")))[1]);
+  assert.deepEqual([...CRATES].sort(), names.sort());
 });
 
 test("the notes are the tag's section and only its files", () => {

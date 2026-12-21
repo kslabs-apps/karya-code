@@ -39,7 +39,7 @@ test("what a release has, the app, the changelog and the spec say alike", () => 
   assert.ok(read("src/extensions.rs").includes("DEV || if cfg!(windows) { ON_WINDOWS } else { ON_THE_MAC }.contains(&self)"));
   const news = read("CHANGELOG.md");
   const newest = news.split(/^## /m)[1];
-  for (const [kind, name] of [["browser", "browser helper"], ["computer", "computer helper"], ["voice", "dictation"]]) {
+  for (const [kind, name] of [["browser", "browser helper"], ["computer", "computer helper"], ["voice", "dictation"], ["connected", "connected computers"]]) {
     const [onMac, onWindows] = [mac.includes(kind), windows.includes(kind)];
     const line = newest.split("\n").find((l) => l.toLowerCase().includes(name));
     if (line) {

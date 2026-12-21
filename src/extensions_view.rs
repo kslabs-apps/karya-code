@@ -1,9 +1,13 @@
 //! The window's part of [extensions](crate::extensions): one card for each on the page in Settings. What is on the
 //! disk is read when that page is opened and after each change, beside the window, and never at the app's start.
 
+use super::connected::wait_for_end;
+use super::connected_view::ConnectedAsk;
 use super::servers_view::said as said_of_file;
 use super::voice_settings::recommended;
 use super::*;
+use std::sync::mpsc::Receiver;
+
 use crate::extensions::{self, Kind, Origin, Place, State, Trouble};
 use crate::updates::{self, Progress};
 
@@ -87,6 +91,9 @@ impl Shell {
                     Err(Trouble::Fetch(updates::Trouble::Stopped)) => {}
                     Err(why) => this.extensions.said = Some((kind, trouble(this.language(), &why))),
                 }
+                if kind == Kind::Connected {
+                    this.connected_after_change(cx);
+                }
                 cx.notify();
             });
         })
@@ -139,10 +146,17 @@ impl Shell {
         used
     }
 
-    /// Dictation runs by itself and not for an answer. Its program ends before its files change.
-    fn let_go_of_voice(&mut self, kind: Kind) {
-        if kind == Kind::Voice && self.extensions.doing.is_none() {
-            self.end_dictation();
+    /// Dictation and Connected Computers run by themselves and not for an answer. Their program ends before its
+    /// files change; what Connected Computers gives back is waited for beside the window, before they change.
+    fn let_go_of(&mut self, kind: Kind) -> Option<Receiver<()>> {
+        match kind {
+            _ if self.extensions.doing.is_some() => None,
+            Kind::Voice => {
+                self.end_dictation();
+                None
+            }
+            Kind::Connected => self.stop_connected(),
+            _ => None,
         }
     }
 
@@ -155,18 +169,27 @@ impl Shell {
         if self.extension_is_used(kind, cx) {
             return;
         }
-        self.let_go_of_voice(kind);
-        self.with_extension(kind, Doing::Fetching, move |place, origin, progress| place.install(kind, origin, progress), |_| {}, cx);
+        let ended = self.let_go_of(kind);
+        let job = move |place: &Place, origin: &Origin, progress: &Progress| {
+            wait_for_end(ended);
+            place.install(kind, origin, progress)
+        };
+        self.with_extension(kind, Doing::Fetching, job, |_| {}, cx);
     }
 
     pub(super) fn uninstall_extension(&mut self, kind: Kind, cx: &mut Context<Self>) {
         if self.extension_is_used(kind, cx) {
             return;
         }
-        self.let_go_of_voice(kind);
+        let ended = self.let_go_of(kind);
         let done = move |this: &mut Shell| {
             if kind == Kind::Voice {
                 this.settings.voice = Default::default();
+                this.save_settings();
+            }
+            // One that comes again is off until the person turns it on, as a new one.
+            if kind == Kind::Connected && this.settings.connected.on {
+                this.settings.connected.on = false;
                 this.save_settings();
             }
             let left = match kind {
@@ -176,7 +199,11 @@ impl Shell {
             };
             this.extensions.said = Some((kind, this.language().t(left)));
         };
-        self.with_extension(kind, Doing::Short, move |place, _, _| place.uninstall(kind), done, cx);
+        let job = move |place: &Place, _: &Origin, _: &Progress| {
+            wait_for_end(ended);
+            place.uninstall(kind)
+        };
+        self.with_extension(kind, Doing::Short, job, done, cx);
     }
 
     pub(super) fn switch_extension(&mut self, kind: Kind, cx: &mut Context<Self>) {
@@ -186,10 +213,14 @@ impl Shell {
                 self.extensions.said = Some((kind, self.language().t("extensions.voice.no_model")));
             } else {
                 self.settings.voice.off ^= true;
-                self.let_go_of_voice(kind);
+                self.let_go_of(kind);
                 self.save_settings();
             }
             return cx.notify();
+        }
+        if kind == Kind::Connected {
+            let on = self.settings.connected.on;
+            return self.connected_ask(ConnectedAsk::TurnOn(!on), cx);
         }
         let Some(seen) = self.extension(kind).filter(|s| s.version.is_some() && s.trouble.is_none()).map(|s| s.server.clone()) else { return };
         let language = if self.language() == Language::Hindi { "hi" } else { "en" };
@@ -256,7 +287,7 @@ impl Shell {
     pub(super) fn fetch_voice_model(&mut self, cx: &mut Context<Self>) {
         let model = self.settings.voice.model;
         // Another model goes when the new one is there.
-        self.let_go_of_voice(Kind::Voice);
+        self.let_go_of(Kind::Voice);
         self.with_extension(Kind::Voice, Doing::Fetching, move |place, origin, progress| place.fetch_model(&*origin.net, model, progress), |_| {}, cx);
     }
 
@@ -296,6 +327,7 @@ impl Shell {
             Kind::Browser => (l.t("extensions.browser"), l.t("extensions.browser.about")),
             Kind::Computer => (l.t("extensions.computer"), l.t("extensions.computer.about")),
             Kind::Voice => (l.t("extensions.voice"), l.t("extensions.voice.about")),
+            Kind::Connected => (l.t("settings.extensions.connected"), l.t("connected.about")),
         };
         let id = |what: &str| ElementId::Name(format!("{word}-{what}").into());
         let small = |what: &str, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id(what), said));
@@ -306,6 +338,7 @@ impl Shell {
         let there = state.filter(|s| s.version.is_some());
         let on = match kind {
             Kind::Voice => self.settings.voice.is_on(),
+            Kind::Connected => self.settings.connected.on,
             _ => state.is_some_and(State::is_on),
         };
         let left = state.is_some_and(|s| s.left);
@@ -315,6 +348,7 @@ impl Shell {
             Kind::Browser => "extension-browser",
             Kind::Computer => "extension-computer",
             Kind::Voice => "extension-voice",
+            Kind::Connected => "extension-connected",
         };
         // It stands alone on its page, so its name is the page's heading.
         let title = div().flex().items_center().justify_between().gap_4().child(heading(id("name"), name.clone()).flex_1().min_w_0()).when(there.is_some_and(|s| s.trouble.is_none()), |d| {
@@ -336,7 +370,9 @@ impl Shell {
             None => body,
             Some(_) if kind == Kind::Browser => self.browser_choices(body, place, state, l, c, cx),
             Some(s) if kind == Kind::Computer => self.computer_choices(body, s, on, free, l, c, cx),
-            Some(s) => self.dictation_settings(body, s, free, l, c, cx),
+            Some(s) if kind == Kind::Voice => self.dictation_settings(body, s, free, l, c, cx),
+            // Its page has the rest below the card (`connected_view.rs`).
+            Some(_) => body,
         };
         let body = body.children(version.as_ref().map(|v| small("version", l.with("extensions.version", "version", v))));
         let said = self.extensions.said.as_ref().filter(|(k, _)| *k == kind).map(|(_, said)| said.clone());

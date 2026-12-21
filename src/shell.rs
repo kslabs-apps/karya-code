@@ -1862,9 +1862,6 @@ impl Render for Shell {
     }
 }
 
-// Until the new layout of Settings shows it (`specs/connected-computers.md#130-the-page-the-dictionary-and-the-budgets`).
-// `expect` fails the build once it is shown, so this line goes then.
-#[cfg_attr(not(test), expect(dead_code, reason = "the settings track calls connected_computers_page"))]
 #[path = "connected_view.rs"]
 mod connected_view;
 #[path = "connected.rs"]

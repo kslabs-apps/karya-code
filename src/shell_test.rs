@@ -373,13 +373,12 @@ fn configure_opens_the_page_of_an_extension_and_back(cx: &mut TestAppContext) {
     shell.update(cx, |s, cx| s.choose_section(Section::Extensions, cx));
     let said = spoken(cx);
     assert!(said.contains("Configure: Log helper") && said.contains("Configure: Connected Computers") && said.contains("Use: Log helper") && !said.contains("Puts debug logs"), "{said}");
-    for (page, text) in [(Page::Logs, "Puts debug logs"), (Page::Connected, "Not in this version yet")] {
-        shell.update(cx, |s, cx| s.open_extension_page(Some(page), cx));
-        let said = spoken(cx);
-        assert!(said.contains(text) && said.contains("All extensions") && !said.contains("Configure: "), "{said}");
-        shell.update(cx, |s, cx| s.open_extension_page(None, cx));
-        assert!(spoken(cx).contains("Configure: Log helper"));
-    }
+    // Connected Computers is an extension like the others now: its page is in `connected_computers_has_its_card_and_below_it_its_page`.
+    shell.update(cx, |s, cx| s.open_extension_page(Some(Page::Logs), cx));
+    let said = spoken(cx);
+    assert!(said.contains("Puts debug logs") && said.contains("All extensions") && !said.contains("Configure: "), "{said}");
+    shell.update(cx, |s, cx| s.open_extension_page(None, cx));
+    assert!(spoken(cx).contains("Configure: Log helper"));
     // Off and uninstalled from the overview, and installed again: the log helper is free and stays so.
     shell.update(cx, |s, cx| s.set_logs(crate::logs::Extension::Removed, cx));
     let said = spoken(cx);
@@ -1522,7 +1521,7 @@ fn extension_pages(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String 
 
 /// Whether one of the optional programs has a switch; the log helper's is always there.
 fn uses_one(said: &str) -> bool {
-    ["Browser helper", "Computer helper", "Dictation"].iter().any(|name| said.contains(&format!("Use: {name}")))
+    ["Browser helper", "Computer helper", "Dictation", "Connected Computers"].iter().any(|name| said.contains(&format!("Use: {name}")))
 }
 
 /// From nothing to installed, on, off and gone, as a person sees it. Nothing is read or asked before Settings open.
@@ -1552,7 +1551,7 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
     };
     let said = again(cx);
     // What a release does not offer has no card, and the section does not speak of it.
-    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation"]) {
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation", "Connected Computers"]) {
         assert_eq!(said.contains(name), kind.is_offered(), "{name}: {said}");
     }
     let offers = Kind::ALL.into_iter().any(Kind::is_offered);
@@ -1579,7 +1578,7 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
         assert!(said.contains(text), "{text}: {said}");
     }
     // One that came with an earlier version has its card also when this version does not offer it, but no Update.
-    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation"]) {
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation", "Connected Computers"]) {
         assert!(said.contains(&format!("Uninstall: {name}")), "{name}: {said}");
         assert_eq!(said.contains(&format!("Update: {name}")), kind.is_offered(), "{name}: {said}");
     }
@@ -1591,8 +1590,10 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
         shell.update(cx, |s, cx| s.switch_extension(kind, cx));
         until(&shell, cx, "it was switched", idle);
     }
-    // Computer has no app and dictation no model yet: they stay off, and the page says why.
-    assert_eq!(on(cx), [true, false, false]);
+    // Computer has no app and dictation no model yet: they stay off, and the page says why. Connected Computers has
+    // no entry: its switch is in the settings (CD-160).
+    assert_eq!(on(cx), [true, false, false, false]);
+    assert!(shell.read_with(cx, |s, _| s.settings.connected.on));
     assert!(shell.read_with(cx, |s, _| s.settings.voice.off) && extension_pages(&shell, cx).contains("Download the model first"));
     assert_eq!(ks_code_core::mcp::enabled(&data).len(), 1);
     // Off and gone, with a word on what only the person can remove.
@@ -1604,7 +1605,49 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
         }
     }
     assert!(!uses_one(&extension_pages(&shell, cx)) && ks_code_core::mcp::load(&data).unwrap().is_empty());
-    assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed));
+    assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed || s.settings.connected.on), "what comes again comes off");
+    let _ = std::fs::remove_dir_all(data.parent().unwrap());
+}
+
+// issue: CD-160
+/// Connected Computers is installed, turned on and uninstalled as the others. Its page has its card, and below it,
+/// once it is installed, pairing and the paired computers; the card's switch is the only one.
+#[gpui::test]
+fn connected_computers_has_its_card_and_below_it_its_page(cx: &mut TestAppContext) {
+    use crate::extensions::{Kind, Origin, tests as made};
+    cx.executor().allow_parking();
+    let (shell, cx) = demo(cx);
+    let place = made::place("window-connected");
+    let data = place.data.clone();
+    shell.update(cx, |s, _| {
+        s.settings_path = Some(data.join("settings.toml"));
+        s.extensions.place = Some(place.clone());
+    });
+    let idle = |s: &Shell| s.extensions.doing.is_none() && s.extensions.states.is_some();
+    let page = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            s.settings_shown = true;
+            s.settings_at = Section::Extensions;
+            s.extension_at = Some(Page::Connected);
+            s.look_at_extensions(cx);
+        });
+        until(&shell, cx, "what is there was read", idle);
+        cx.run_until_parked();
+        spoken(cx)
+    };
+    let said = page(cx);
+    assert!(said.contains("Install: Connected Computers") && said.contains("Share threads with your other computers") && !said.contains("Paired computers:"), "{said}");
+    let archives = data.join("archives");
+    made::dev_archive(&archives, Kind::Connected, "1.0.0", b"runs");
+    place.install(Kind::Connected, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives) }, &Default::default()).unwrap();
+    let said = page(cx);
+    assert!(said.contains("Use: Connected Computers") && said.contains("Uninstall: Connected Computers") && said.contains("Paired computers: 0 of 8") && !said.contains("Connect a computer"), "{said}");
+    shell.update(cx, |s, cx| s.switch_extension(Kind::Connected, cx));
+    assert!(shell.read_with(cx, |s, _| s.settings.connected.on) && spoken(cx).contains("Connect a computer"));
+    shell.update(cx, |s, cx| s.uninstall_extension(Kind::Connected, cx));
+    until(&shell, cx, "it was uninstalled", idle);
+    let said = page(cx);
+    assert!(said.contains("Install: Connected Computers") && !said.contains("Paired computers:") && !shell.read_with(cx, |s, _| s.settings.connected.on), "{said}");
     let _ = std::fs::remove_dir_all(data.parent().unwrap());
 }
 

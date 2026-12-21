@@ -908,9 +908,23 @@ impl Shell {
 
     /// The app quits: the program is ended, and given a moment for it.
     pub(super) fn end_connected(&mut self) {
-        if let Some(ended) = self.stop_connected() {
-            let _ = ended.recv_timeout(ENDS + Duration::from_millis(500));
+        wait_for_end(self.stop_connected());
+    }
+
+    /// Its files changed in Extensions (installed, another version, uninstalled): the page reads them again, and
+    /// a program that was ended for it starts again if it is still wanted.
+    pub(super) fn connected_after_change(&mut self, cx: &mut Context<Self>) {
+        self.look_at_connected();
+        if self.connected.running.runner.is_none() {
+            self.connected_at_start(cx);
         }
+    }
+}
+
+/// Waits a moment for a program that was told to end: Windows keeps the file of one that runs.
+pub(super) fn wait_for_end(ended: Option<Receiver<()>>) {
+    if let Some(ended) = ended {
+        let _ = ended.recv_timeout(ENDS + Duration::from_millis(500));
     }
 }
 

@@ -1,16 +1,12 @@
-//! The page of Connected Computers. It is not in this version: the page says so, and a later one fills it here.
+//! The page of Connected Computers: its card, to install, turn on and uninstall it, and below it, once it is
+//! installed, pairing and the paired computers (`connected_view.rs`).
 
 use super::*;
+use crate::extensions::Kind;
 
 impl Shell {
-    pub(in crate::shell) fn connected_layout(&self, l: Language, c: Colors, _: &Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pt_4()
-            .child(page_title(Page::Connected, l, None))
-            .child(hint(l.t("settings.extensions.connected.about"), c))
-            .child(div().id("connected-later").role(Role::Status).aria_label(l.t("settings.extensions.connected.later")).child(text!(id = "connected-later-text", l.t("settings.extensions.connected.later"))))
+    pub(in crate::shell) fn connected_layout(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let installed = self.extension(Kind::Connected).is_some_and(|s| s.version.is_some());
+        self.program_page(Kind::Connected, l, c, cx).when(installed, |d| d.child(self.connected_computers_page(l, c, cx)))
     }
 }

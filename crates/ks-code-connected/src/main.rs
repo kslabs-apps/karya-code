@@ -47,6 +47,11 @@ fn run() -> Result<(), Trouble> {
 }
 
 fn main() -> ExitCode {
+    // The app's look at a program it has just installed (src/extensions.rs): its name and version, and nothing else.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--check") {
+        println!("karya-connected {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
