@@ -393,6 +393,14 @@ mod tests {
         assert_eq!(kind_of(AskKind::Change, "a.txt", "x", ""), (AskKind::Change, true));
     }
 
+    /// The browser helper and another server in `mcp.toml`, each by a whole path of this system: `/x/b` is none on Windows.
+    fn two_servers(data: &std::path::Path) {
+        let at = |name: &str| data.join("x").join(name).to_string_lossy().into_owned();
+        let (browser, b) = (at("karya-browser"), at("b"));
+        std::fs::write(data.join(crate::mcp::FILE), format!("[[server]]\nname = \"browser\"\ncommand = '{browser}'\nargs = [\"--mcp\"]\nenabled = true\n[[server]]\nname = \"b\"\ncommand = '{b}'\nargs = [\"--mcp\"]\nenabled = true\n")).unwrap();
+        assert_eq!(crate::mcp::enabled(data).len(), 2, "both are read on this system");
+    }
+
     /// Only the person's yes in the window is told to the browser helper, for this answer, before the program goes on.
     #[test]
     fn the_browser_helper_is_told_of_a_yes_for_one_call_and_of_nothing_else() {
@@ -401,7 +409,7 @@ mod tests {
         let (mut ledger, plain, thread) = setup(Arc::new(Fake::instant()));
         let data = std::env::temp_dir().join(format!("ks-code-approver-{}", std::process::id()));
         std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join(crate::mcp::FILE), "[[server]]\nname = \"browser\"\ncommand = \"/x/karya-browser\"\nargs = [\"--mcp\"]\nenabled = true\n[[server]]\nname = \"b\"\ncommand = \"/x/b\"\nargs = [\"--mcp\"]\nenabled = true\n").unwrap();
+        two_servers(&data);
         let (say, said) = channel();
         let told = say.clone();
         let approver = move |answer: &str, call: &ServerCall| {
@@ -499,7 +507,7 @@ mod tests {
         let (mut ledger, plain, thread) = setup(Arc::new(Args(Fake::instant().provider().clone(), Arc::clone(&args))));
         let data = std::env::temp_dir().join(format!("ks-code-answer-{}", std::process::id()));
         std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join(crate::mcp::FILE), "[[server]]\nname = \"browser\"\ncommand = \"/x/karya-browser\"\nargs = [\"--mcp\"]\nenabled = true\n[[server]]\nname = \"b\"\ncommand = \"/x/b\"\nargs = [\"--mcp\"]\nenabled = true\n").unwrap();
+        two_servers(&data);
         let (turn, _) = Turn::start(&mut ledger, &plain.with_kept(&data, Default::default()), &thread, "q", &fake("wide"), Mode::Build).unwrap().unwrap();
         assert_eq!(*args.lock().unwrap(), [vec!["--mcp", "--answer", turn.id.as_str()], vec!["--mcp"]]);
         std::fs::remove_dir_all(&data).unwrap();
