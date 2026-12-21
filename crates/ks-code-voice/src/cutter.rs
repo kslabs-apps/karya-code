@@ -20,6 +20,9 @@ const PAUSE: usize = frames(700);
 /// much at once, which is little in Hindi.
 const LONG: usize = frames(10_000);
 const SHORT_PAUSE: usize = frames(220);
+/// What is kept of the silence after the last speech: the end of a word is often too soft for the detector. More
+/// of it only gives Whisper room to make up words, as "मैं कर दो" after the owner had stopped speaking.
+const AFTER: usize = frames(250);
 /// The engine works on 30 s at a time.
 const PART: usize = frames(28_000);
 const SILENCE: usize = frames(30_000);
@@ -96,8 +99,12 @@ impl Cutter {
     }
 
     /// The part that is not at its end yet; none when nobody spoke.
+    /// The silence at its end is left out but for [`AFTER`].
     pub fn take(&mut self) -> Option<Sound> {
-        let part = std::mem::replace(&mut self.part, room());
+        let mut part = std::mem::replace(&mut self.part, room());
+        let silent = self.quiet.saturating_sub(AFTER) * FRAME;
+        let kept = part.len().saturating_sub(silent);
+        part.truncate(kept);
         std::mem::take(&mut self.speaking).then_some(part)
     }
 }

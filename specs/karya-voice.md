@@ -66,7 +66,7 @@ One JSON object in each line, at most 64 KB, over input and output; on the Mac o
 
 The app counts the number up with each dictation, so nothing of an earlier one is taken for the present. When the input ends, the program stops listening and ends.
 
-**Cutting:** a part ends after 0.7 s without speech; from 10 s on after 0.22 s, as between two sentences; and after 28 s at the latest, since the engine works on 30 s at a time. 0.3 s from before the speech is kept. Listening ends after 30 s without speech and after 5 minutes in all.
+**Cutting:** a part ends after 0.7 s without speech; from 10 s on after 0.22 s, as between two sentences; and after 28 s at the latest, since the engine works on 30 s at a time. 0.3 s from before the speech is kept, and 0.25 s of the silence after it: more of it gave Whisper room to make up words, as "मैं कर दो" after the owner had stopped speaking (CD-024). Listening ends after 30 s without speech and after 5 minutes in all.
 
 **Two limits of Whisper that lose words without saying so** (both found by measuring):
 
@@ -79,7 +79,7 @@ The app counts the number up with each dictation, so nothing of an earlier one i
 
 | Way | For | Against |
 |---|---|---|
-| **whisper.cpp 1.9.6 in our tree, with a small C++ file of our own** (advised) | newest version; one process; no binding crate; we expose five functions instead of a struct with about 50 fields that must match byte for byte | we take over updates; CMake is needed to build |
+| **whisper.cpp 1.9.6 in our tree, with a small C++ file of our own** (advised) | newest version; one process; no binding crate; we expose six functions instead of a struct with about 50 fields that must match byte for byte | we take over updates; CMake is needed to build |
 | `whisper-rs` 0.16.0 with `whisper-rs-sys` 0.15.0 (both Unlicense) | ready-made | brings `bindgen` and the `cmake` crate and their trees, still needs CMake, follows whisper.cpp months later, one author |
 | whisper.cpp's own `whisper-server` or `whisper-cli` | no binding at all | the server opens a port on the computer for any program; the command loads the model for each sentence; neither has the microphone |
 
@@ -177,11 +177,13 @@ Whisper decides for one language in each 30 s and knows no Hinglish.
 | Hinglish | `hi`, with a prompt in mixed text. Common English words mostly come in Latin letters ("इस file को open करो"), some in Devanagari |
 | Automatic (default) | the more likely of English and Hindi only, so that Hindi is never taken for Urdu and written in its script |
 
+**One language for each stretch, found without the words** (CD-024). Whisper writes one language for all it is given, and the words in the prompt pull it into their script: with "कुमार सुमित, बैकएंड" among the own words, an English sentence followed by a Hindi one came out all in Devanagari. So the language is found first, with no prompt, and the engine is then told only the words written in that language's script: Latin for English, Devanagari for Hindi, both for Hinglish (`languages.rs`). Automatic finds it for each stretch of a part between its pauses: a quarter second or more much quieter than the speech, the longest first, each stretch at least 2 s, at most six. Neighbours of the same language are joined again and written in one go. Each stretch costs one pass of the engine's encoder more: on the Mac, a part of 4.5 s in two stretches took 0.7 s instead of 0.5 s; on Windows it is not measured **?**. The app's corrections still use all words.
+
 Always the task "transcribe", never "translate". Published tests of the larger large-v3 give about 30% wrong words for mixed Hindi and English speech. **Hinglish will be the weakest part,** and the dictionary repairs words, not sentences.
 
 ## Words
 
-**Prompt.** Whisper takes at most 224 tokens, and Devanagari needs many for a word. So in this order until it is full: the person's own words from Settings, then the dictionary's words used last, then names as code has them (`loadThreads`, `cargo_toml`) from the last 20 messages of the thread, then the project's name. Made anew at each start of listening, on the app's side, in memory. Everything that looks like a key is left out. Names of files and of the code itself can come later. It stays on the computer.
+**Prompt.** Only the words in the script of the language found go to the engine (see Languages). Whisper takes at most 224 tokens, and Devanagari needs many for a word. So in this order until it is full: the person's own words from Settings, then the dictionary's words used last, then names as code has them (`loadThreads`, `cargo_toml`) from the last 20 messages of the thread, then the project's name. Made anew at each start of listening, on the app's side, in memory. Everything that looks like a key is left out. Names of files and of the code itself can come later. It stays on the computer.
 
 **Learning.** The app remembers what was put in, and compares it with what the person sends, word by word:
 

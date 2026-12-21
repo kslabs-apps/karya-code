@@ -3,6 +3,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 
+use crate::languages::{pieces, runs, words_for};
 use crate::program::{Engine, RATE};
 use crate::protocol::{Language, Problem};
 
@@ -14,6 +15,7 @@ unsafe extern "C" {
     fn karya_engine_free(engine: *mut c_void);
     fn karya_engine_begin(engine: *mut c_void);
     fn karya_engine_speech(engine: *mut c_void, sound: *const f32, count: c_int) -> f32;
+    fn karya_engine_language(engine: *mut c_void, sound: *const f32, count: c_int, threads: c_int) -> c_int;
     fn karya_engine_text(engine: *mut c_void, sound: *const f32, count: c_int, language: *const c_char, words: *const c_char, threads: c_int, steps: c_int, once: bool, stop: Stop, text: Text, user: *mut c_void) -> c_int;
 }
 
@@ -109,12 +111,44 @@ impl Engine for Whisper {
         if self.engine.is_null() {
             return Err(Problem::NoModel);
         }
-        let words = CString::new(words.replace('\0', "")).map_err(|_| Problem::Engine)?;
-        self.part(sound, language, &words, stopped)
+        // Words of the other script would pull the engine into it, so it is told the language first and then only
+        // the words written as that language is (`languages.rs`). Automatic finds it for each stretch between pauses.
+        let found = if language == Language::Auto {
+            let mut found = Vec::new();
+            for piece in pieces(sound) {
+                if stopped() {
+                    return Ok(String::new());
+                }
+                let language = self.language(&sound[piece.clone()])?;
+                found.push((piece, language));
+            }
+            runs(found)
+        } else {
+            vec![(0..sound.len(), language)]
+        };
+        let mut all = String::new();
+        for (run, language) in found {
+            let words = CString::new(words_for(words, language).replace('\0', "")).map_err(|_| Problem::Engine)?;
+            let text = self.part(&sound[run], language, &words, stopped)?;
+            all = format!("{all} {text}").trim().to_owned();
+        }
+        Ok(all)
     }
 }
 
 impl Whisper {
+    /// The more likely of English and Hindi, without any prompt.
+    fn language(&mut self, sound: &[f32]) -> Result<Language, Problem> {
+        let mut room = zeroize::Zeroizing::new(Vec::new());
+        let sound = longer(sound, &mut room);
+        // SAFETY: a loaded engine (`text` looked), and as many samples as it is told.
+        match unsafe { karya_engine_language(self.engine, sound.as_ptr(), sound.len() as c_int, self.threads) } {
+            0 => Ok(Language::English),
+            1 => Ok(Language::Hindi),
+            _ => Err(Problem::Engine),
+        }
+    }
+
     /// The engine writes about 220 tokens at once and leaves out the rest without a word. Hindi gets there in some
     /// 15 seconds. So what is too much is cut in two where it is most quiet.
     fn part(&mut self, sound: &[f32], language: Language, words: &CStr, stopped: &dyn Fn() -> bool) -> Result<String, Problem> {
@@ -131,24 +165,18 @@ impl Whisper {
     /// None when there was too much in it.
     fn once(&mut self, sound: &[f32], language: Language, words: &CStr, can_halve: bool, stopped: &dyn Fn() -> bool) -> Result<Option<String>, Problem> {
         let language = match language {
-            Language::Auto => None,
-            Language::English => Some(c"en"),
-            Language::Hindi | Language::Hinglish => Some(c"hi"),
+            // `text` decided it before.
+            Language::Auto => return Err(Problem::Engine),
+            Language::English => c"en",
+            Language::Hindi | Language::Hinglish => c"hi",
         };
-        let mut longer = zeroize::Zeroizing::new(Vec::new());
-        let sound = if sound.len() < SHORTEST {
-            longer.reserve_exact(SHORTEST);
-            longer.extend_from_slice(sound);
-            longer.resize(SHORTEST, 0.0);
-            &longer[..]
-        } else {
-            sound
-        };
+        let mut room = zeroize::Zeroizing::new(Vec::new());
+        let sound = longer(sound, &mut room);
         let mut call = Call { stop: stopped, text: Vec::new() };
         // SAFETY: a loaded engine (`text` looked); as many samples as it is told; texts with an end; `call` lives over
         // the call, and both functions take exactly it.
         let done = unsafe {
-            let language = language.map_or(std::ptr::null(), |l| l.as_ptr());
+            let language = language.as_ptr();
             karya_engine_text(self.engine, sound.as_ptr(), sound.len() as c_int, language, words.as_ptr(), self.threads, steps(sound.len()), can_halve, stop, take, (&raw mut call).cast())
         };
         match done {
@@ -159,6 +187,17 @@ impl Whisper {
             _ => Err(Problem::Engine),
         }
     }
+}
+
+/// Whisper takes nothing shorter than [`SHORTEST`]: silence is put after it, in `room`, which wipes it.
+fn longer<'a>(sound: &'a [f32], room: &'a mut zeroize::Zeroizing<Vec<f32>>) -> &'a [f32] {
+    if sound.len() >= SHORTEST {
+        return sound;
+    }
+    room.reserve_exact(SHORTEST);
+    room.extend_from_slice(sound);
+    room.resize(SHORTEST, 0.0);
+    &room[..]
 }
 
 /// How much of its 30 s the engine looks at, in 50ths of a second; 0 is all of it. The model learnt from 30 s each time.

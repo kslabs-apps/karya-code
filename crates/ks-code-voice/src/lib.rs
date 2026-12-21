@@ -6,6 +6,9 @@
 
 pub mod client;
 mod cutter;
+pub mod languages;
+#[cfg(test)]
+mod languages_test;
 #[cfg(target_os = "macos")]
 pub mod door;
 pub mod model;

@@ -355,7 +355,7 @@ fn speech_is_cut_at_pauses_and_before_it_is_too_long() {
     let (parts, end) = c.push(&[seconds(1.0, 0.9), seconds(0.4, 0.0), seconds(1.0, 0.9), seconds(1.0, 0.0)].concat(), speech);
     assert_eq!((parts.len(), end), (1, None));
     let length = parts[0].len() as f32 / RATE as f32;
-    assert!((3.2..3.5).contains(&length), "with a little before and the pause: {length}");
+    assert!((2.85..3.05).contains(&length), "with a little before, the short pause, and a quarter second after: {length}");
     assert_eq!(parts[0][0], 0.0);
     // Without any pause.
     let mut c = Cutter::default();
