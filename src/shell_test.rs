@@ -1325,9 +1325,12 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
         spoken(cx)
     };
     let said = again(cx);
-    for name in ["Browser helper", "Computer helper", "Dictation"] {
-        assert!(said.contains(name), "{name}: {said}");
+    // What a release does not offer has no card, and the section does not speak of it.
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation"]) {
+        assert_eq!(said.contains(name), kind.is_offered(), "{name}: {said}");
     }
+    let offers = Kind::ALL.into_iter().any(Kind::is_offered);
+    assert!(said.contains("Log helper") && said.contains("until you press Install") == offers && said.contains("You can turn it off or uninstall it") != offers, "{said}");
     assert_eq!(said.contains("Download: about 1 MB"), Kind::Browser.is_offered(), "{said}");
     assert!(!said.contains("Use: ") && net.asked().is_empty() && !data.join("extensions").exists());
     // No release answers: a sentence, and nothing is there after it.
@@ -1349,6 +1352,12 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
     for text in ["Use: Browser helper", "Load unpacked", "Choose at least one app first", "May click and type", "Speech model", "This is version 1.9.0"] {
         assert!(said.contains(text), "{text}: {said}");
     }
+    // One that came with an earlier version has its card also when this version does not offer it, but no Update.
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation"]) {
+        assert!(said.contains(&format!("Uninstall: {name}")), "{name}: {said}");
+        assert_eq!(said.contains(&format!("Update: {name}")), kind.is_offered(), "{name}: {said}");
+    }
+    assert!(said.contains("until you press Install") == offers && said.contains("it stays until you uninstall it") != offers, "{said}");
     // Their cards are the only place where they are shown.
     assert!(!said.contains("Use the server"), "{said}");
     let on = |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.extensions.states.as_ref().unwrap().iter().map(|s| s.is_on()).collect::<Vec<_>>());
@@ -1371,6 +1380,38 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
     assert!(!spoken(cx).contains("Use: ") && ks_code_core::mcp::load(&data).unwrap().is_empty());
     assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed));
     let _ = std::fs::remove_dir_all(data.parent().unwrap());
+}
+
+/// Its signature stands in the file and is nothing to read. What is taken off is the entry whose button it was.
+#[gpui::test]
+fn an_app_for_karya_computer_is_shown_without_its_signature(cx: &mut TestAppContext) {
+    use crate::extensions::{Kind, Origin, granted, tests as made};
+    cx.executor().allow_parking();
+    let (shell, cx) = demo(cx);
+    let place = made::place("window-apps");
+    let archives = place.data.join("archives");
+    made::dev_archive(&archives, Kind::Computer, "1.0.0", b"runs");
+    place.install(Kind::Computer, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives) }, &Default::default()).unwrap();
+    let signer = "0a".repeat(16);
+    let signed = format!("com.example.notes@{signer}");
+    let seen = || place.state(Kind::Computer).server.unwrap();
+    place.choose(&seen(), &["--target-app", "com.example.notes", "--target-app", &signed].map(String::from)).unwrap();
+    let idle = |s: &Shell| s.extensions.doing.is_none() && s.extensions.states.is_some();
+    shell.update(cx, |s, cx| {
+        s.extensions.place = Some(place.clone());
+        s.settings_shown = true;
+        s.look_at_extensions(cx);
+    });
+    until(&shell, cx, "what is there was read", idle);
+    let said = spoken(cx);
+    assert!(said.contains("Remove the app com.example.notes") && said.contains("\"com.example.notes\"") && said.contains("\"notes\"") && !said.contains(&signer), "{said}");
+    shell.update(cx, |s, cx| s.take_app_off("com.example.notes".into(), cx));
+    until(&shell, cx, "it was taken off", idle);
+    assert_eq!(granted(&seen().args), [signed.as_str()]);
+    shell.update(cx, |s, cx| s.take_app_off(signed.clone(), cx));
+    until(&shell, cx, "it was taken off", idle);
+    assert!(granted(&seen().args).is_empty());
+    let _ = std::fs::remove_dir_all(place.data.parent().unwrap());
 }
 
 /// Its entry is gone from the file, or an uninstalling did not end: each has a way on. And where Chrome cannot be told

@@ -5,7 +5,8 @@
 //   node scripts/pack-archives.mjs prod|dev macos|windows <folder> [--sign <identity>] [--only browser,voice]
 //
 // It prints the names of the archives. A DEV run packs all and writes SHA256SUMS beside them: that folder's files go
-// into `archives` in the DEV app's data folder. A production run packs what IN_A_RELEASE names.
+// into `archives` in the DEV app's data folder. A production run packs what src/extensions.rs
+// offers, which may be nothing: it then prints an empty line.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -17,14 +18,12 @@ import { pack as packChrome } from "./pack-extension.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ALL = ["browser", "computer", "voice"];
-/**
- * What a release offers. The others are not ready for a person: nobody has used them, and the owner decides
- * (specs/extensions.md). Who adds karya-voice also adds its feature `engine` in release.yml for production. The app
- * says of them that this version has none. On Windows Chrome finds the browser helper only by a key in the registry:
- * REGISTRY in src/extensions.rs is the owner's yes to that, for the app and for this script.
- */
-const REGISTRY = /^pub const REGISTRY: bool = (true|false);$/m.exec(readFileSync(join(root, "src/extensions.rs"), "utf8"))[1] === "true";
-export const IN_A_RELEASE = { macos: ["browser"], windows: REGISTRY ? ["browser"] : [] };
+/** What a release offers: the two lines of the app, which says why (src/extensions.rs). */
+const offered = (line) => {
+  const [, list] = new RegExp(`^pub const ${line}: &\\[Kind\\] = &\\[(.*)\\];$`, "m").exec(readFileSync(join(root, "src/extensions.rs"), "utf8"));
+  return list.split(",").filter((kind) => kind.trim()).map((kind) => kind.trim().replace(/^Kind::/, "").toLowerCase());
+};
+export const IN_A_RELEASE = { macos: offered("ON_THE_MAC"), windows: offered("ON_WINDOWS") };
 const SYSTEMS = { macos: "macos-arm64", windows: "windows-x64" };
 /** On the Mac this one is an app of its own, as it needs a permission of the system. So is karya-computer, which
  *  scripts/mac/make-computer-app.sh makes and signs. */
@@ -161,6 +160,6 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const version = /^version = "(.+)"$/m.exec(readFileSync(join(root, "Cargo.toml"), "utf8"))[1];
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`"${version}" is no version`);
   const made = pack({ dev: variant === "dev", system, out, version, sign: options["--sign"] || "-", only: options["--only"]?.split(",") });
-  console.error(made.map((f) => `${basename(f)}: ${statSync(join(out, f)).size} bytes`).join("\n"));
+  console.error(made.length === 0 ? "This release offers no extensions." : made.map((f) => `${basename(f)}: ${statSync(join(out, f)).size} bytes`).join("\n"));
   console.log(made.join(" "));
 }

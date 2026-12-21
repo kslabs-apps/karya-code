@@ -20,10 +20,13 @@ use crate::unpack::{MOST_BYTES, unpack};
 use crate::updates::{self, Found, Net, Progress};
 
 const DEV: bool = cfg!(feature = "dev");
+/// What a release offers, for example `&[Kind::Browser]`. A DEV build has all three. This is the one place to change:
+/// `scripts/pack-archives.mjs` reads these two lines, and its test names the texts that have to follow. Who adds
+/// `Kind::Voice` also gives production the feature `engine` in release.yml.
+pub const ON_THE_MAC: &[Kind] = &[];
 /// Chrome on Windows finds a program by a key in the person's registry, one for all its folders. No build writes it
-/// before the owner has said yes. Until then a release for Windows has no browser helper and the app does not offer it.
-/// This is the one place to change then: `scripts/pack-archives.mjs` reads it here, and its test names the two texts.
-pub const REGISTRY: bool = false;
+/// before the owner has said yes: `Kind::Browser` in this line is that yes, also for a DEV build.
+pub const ON_WINDOWS: &[Kind] = &[];
 /// The archive and what is in it, at most: there must be room for both.
 const ROOM: u64 = 2 * MOST_BYTES;
 /// What stays free after a speech model has come.
@@ -59,10 +62,9 @@ impl Kind {
         }
     }
 
-    /// Whether this app's release has it: the same as IN_A_RELEASE in `scripts/pack-archives.mjs`.
-    #[allow(clippy::nonminimal_bool, clippy::overly_complex_bool_expr)] // as long as REGISTRY is a fixed "no"
+    /// Whether this app's release has it.
     pub fn is_offered(self) -> bool {
-        DEV || (self == Kind::Browser && (REGISTRY || !cfg!(windows)))
+        DEV || if cfg!(windows) { ON_WINDOWS } else { ON_THE_MAC }.contains(&self)
     }
 
     fn folder(self) -> String {
@@ -138,7 +140,7 @@ impl Chrome {
     fn of_this_build(data: &Path) -> Chrome {
         let base = |var: &str| std::env::var_os(var).map(PathBuf::from).unwrap_or_default();
         if cfg!(windows) {
-            let reg = REGISTRY.then(|| base("SystemRoot").join("System32").join("reg.exe"));
+            let reg = ON_WINDOWS.contains(&Kind::Browser).then(|| base("SystemRoot").join("System32").join("reg.exe"));
             Chrome::Registry { chrome: base("LOCALAPPDATA").join("Google").join("Chrome"), key: format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}"), reg }
         } else if DEV {
             Chrome::Folder(data.join("chrome-for-tests"))
@@ -188,7 +190,7 @@ pub struct Permission {
 impl Permission {
     /// The apps that it may not use yet, or that the system asks about first. None when it has no permission at all.
     pub fn missing(&self) -> Option<Vec<&str>> {
-        self.permission.then(|| self.apps.iter().filter(|(_, may)| **may == Some(false)).map(|(app, _)| app.as_str()).collect())
+        self.permission.then(|| self.apps.iter().filter(|(_, may)| **may == Some(false)).map(|(app, _)| app_id(app)).collect())
     }
 }
 
@@ -260,10 +262,20 @@ fn is_there(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// An error when the person's `mcp.toml` is there and may not be written. A new file in its place would go around that.
+fn may_write(data: &Path) -> io::Result<()> {
+    let file = data.join(mcp::FILE);
+    if !is_there(&file) {
+        return Ok(());
+    }
+    std::fs::OpenOptions::new().write(true).open(file).map(drop).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", mcp::FILE)))
+}
+
 /// Writes the person's `mcp.toml`. It may be a link to where they keep such files, and closed to others: both stay.
 pub fn save_servers(data: &Path, text: &str) -> io::Result<()> {
     let mut file = data.join(mcp::FILE);
     if is_there(&file) {
+        may_write(data)?;
         file = std::fs::canonicalize(&file)?;
         // The new one gets its mode before there is a word in it. What writes it keeps the file that it finds.
         let new = temp_path(&file);
@@ -415,7 +427,7 @@ impl Place {
     /// What it has outside its own folder, but for its entry and the key for Chrome on Windows.
     fn made(&self, kind: Kind) -> Vec<PathBuf> {
         match kind {
-            Kind::Browser => vec![self.host_file(), self.data.join("browser")],
+            Kind::Browser => vec![self.host_file(), temp_path(&self.host_file()), self.data.join("browser")],
             Kind::Computer => vec![self.log(), self.log().with_extension("old")],
             Kind::Voice => vec![voice::folder(&self.data)],
         }
@@ -436,6 +448,9 @@ impl Place {
     pub fn install(&self, kind: Kind, origin: &Origin, progress: &Progress) -> Result<(), Trouble> {
         // Before anything is fetched: a file with a mistake, or a name that is taken, would only show at the end.
         self.server_for(kind)?;
+        if !self.keeps_entry(kind)? {
+            may_write(&self.data)?;
+        }
         self.room(ROOM)?;
         let extensions = self.extensions();
         if !is_folder(&extensions)? {
@@ -500,13 +515,18 @@ impl Place {
         if kind == Kind::Voice { Ok(None) } else { self.server(kind) }
     }
 
+    /// Nothing is written for it into `mcp.toml`: it has no entry, or it is installed and has one.
+    fn keeps_entry(&self, kind: Kind) -> Result<bool, Trouble> {
+        Ok(kind == Kind::Voice || (about(kind, &self.of(kind)).is_some() && self.server(kind)?.is_some()))
+    }
+
     /// Writes its entry, off, before it is put in place. Not when it is there and has one. Whether the file was changed.
     fn enter_new(&self, kind: Kind) -> Result<bool, Trouble> {
-        let Some(new) = self.entry(kind) else { return Ok(false) };
-        let listed = self.server(kind)?.is_some();
-        if listed && about(kind, &self.of(kind)).is_some() {
+        if self.keeps_entry(kind)? {
             return Ok(false);
         }
+        let new = self.entry(kind).ok_or(Trouble::Changed)?;
+        let listed = self.server(kind)?.is_some();
         self.change(|text| if listed { mcp::added(&mcp::removed(text, &new.name)?, &new) } else { mcp::added(text, &new) })?;
         Ok(true)
     }
@@ -682,7 +702,8 @@ impl Place {
 
     fn forget_chrome(&self) -> Result<(), Trouble> {
         match &self.chrome {
-            Chrome::Folder(_) => remove(&self.host_file()),
+            // A crash while it was written leaves a half one.
+            Chrome::Folder(_) => [self.host_file(), temp_path(&self.host_file())].iter().try_for_each(|p| remove(p)),
             // Nothing was written.
             Chrome::Registry { reg: None, .. } => Ok(()),
             Chrome::Registry { key, reg: Some(reg), .. } => {
@@ -708,15 +729,29 @@ pub fn granted(args: &[String]) -> Vec<&str> {
     args.windows(2).filter(|w| w[0] == "--target-app").map(|w| w[1].as_str()).collect()
 }
 
+/// The id or path of an app, without what `--look-at` adds on the Mac: `@` and 32 letters and digits for its signature.
+pub fn app_id(app: &str) -> &str {
+    match app.rsplit_once('@') {
+        Some((id, signer)) if signer.len() == 32 && signer.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => id,
+        _ => app,
+    }
+}
+
+/// In place of every entry that the app had: one without a signature would still let in whoever says it has this id.
 pub fn with_app(args: &[String], app: &str) -> Vec<String> {
-    let mut all = without_app(args, app);
+    let mut all = without(args, |a| app_id(a).eq_ignore_ascii_case(app_id(app)));
     all.extend(["--target-app".into(), app.into()]);
     all
 }
 
+/// Without exactly this entry.
 pub fn without_app(args: &[String], app: &str) -> Vec<String> {
+    without(args, |a| a == app)
+}
+
+fn without(args: &[String], gone: impl Fn(&str) -> bool) -> Vec<String> {
     let mut all = args.to_vec();
-    while let Some(at) = all.windows(2).position(|w| w[0] == "--target-app" && w[1].eq_ignore_ascii_case(app)) {
+    while let Some(at) = all.windows(2).position(|w| w[0] == "--target-app" && gone(&w[1])) {
         all.drain(at..at + 2);
     }
     all

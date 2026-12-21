@@ -17,7 +17,7 @@ tags: [extension, settings, security, updates, release]
 
 One thing at a time, with progress and Stop. An error leaves everything as it was: also the text of `mcp.toml` and, after a first install, no file for Chrome.
 
-1. `mcp.toml` is read first. With a mistake in it, or a server of the person's own with the name, it ends there and says so.
+1. `mcp.toml` is read first. With a mistake in it, when it has to be changed and may only be read, or a server of the person's own with the name, it ends there and says so.
 2. The list of checksums and its signature come from the release of **this app's version** (`v…`, else `mac-v…` or `windows-v…`), checked with the suite's keys by the same code as [updates](updates.md). If the release or the archive is not there, the card says that this version does not come with it yet.
 3. There has to be room on the disk: twice the largest archive, 135 MB, and for a speech model what is missing of it and 500 MB more. Then the archive, at most 64 MB, with the system's `curl`, then its SHA-256.
 4. Unpacked beside the place (`src/unpack.rs`): a plain tar without compression, so no package is needed. Only files and folders with simple names; a link, a way out, a name twice, or anything else is refused, and nothing is written over.
@@ -34,6 +34,8 @@ One thing at a time, with progress and Stop. An error leaves everything as it wa
 
 [The trial](karya-computer.md#the-trial) showed that what Karya Code has, every program has that it starts, and that an app of its own keeps its own permission. So `Karya Computer.app` is started by macOS, and its own small program passes the lines on and checks the other end; the app has no part in this relay. The card says where the person allows it (System & App Protection Override, only the chosen apps, each with Ask First), and never to choose Bypass System Protections or to add Karya Code. "Check the permission", and turning it on, ask the program (`--permission`), which only looks. karya-voice has its own relay (`client.rs` in its crate).
 
+`--look-at` gives an app as `com.apple.TextEdit@<32 characters>`, which stand for its signature. The whole entry goes into `mcp.toml`; a person reads only the id. Choosing an app again takes the place of every entry with that id, above all of one without a signature, which would let in any unsigned app that says it has this id. Remove takes away exactly the entry on whose line it stands.
+
 ## Dictation runs by itself
 
 Its program is started by the button, not by an answer. So it is ended before it is installed, updated, turned off or uninstalled, and before another model is fetched, and it cannot be started until that is done. On Windows a program that just ended may hold its files for a moment; the app waits up to 2 seconds.
@@ -42,7 +44,7 @@ Its program is started by the button, not by an answer. So it is ended before it
 
 A DEV build has its own data folder, names (`Karya Computer (DEV).app`, `com.ks.code.dev.browser`) and Chrome extension ID (`extensions/chrome/dev.json`). It never asks a release: it takes the archives in `<data>/archives`, with the `SHA256SUMS` beside them and no signature. That code is in no released app's way, as the feature `dev` decides it.
 
-On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome started with `--user-data-dir` there, never into the person's. **On Windows Chrome finds a program by a key in the person's registry, one for all its folders. No build writes it yet,** DEV or released (`REGISTRY` in `extensions.rs`): the owner is asked first. The step is built, and tested with a script in place of `reg.exe`: the one place that Chrome documents, for this user only ([which](karya-browser.md)), written by Install and Update, never by turning on or at a start, and removed by Uninstall. Who installs Chrome later installs the helper once more. Until then a release for Windows does not offer it, and a DEV build says before Install that it does not work with Chrome there. The yes is that one constant: the script reads it, and a test names the two texts that have to follow (this page and the changelog).
+On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome started with `--user-data-dir` there, never into the person's. **On Windows Chrome finds a program by a key in the person's registry, one for all its folders. No build writes it yet,** DEV or released (`ON_WINDOWS` in `extensions.rs`): the owner is asked first. The step is built, and tested with a script in place of `reg.exe`: the one place that Chrome documents, for this user only ([which](karya-browser.md)), written by Install and Update, never by turning on or at a start, and removed by Uninstall. Who installs Chrome later installs the helper once more. Until then a release for Windows does not offer it, and a DEV build says before Install that it does not work with Chrome there. The yes is `Kind::Browser` in that line.
 
 ## Packing and releasing
 
@@ -57,7 +59,9 @@ node scripts/pack-archives.mjs dev macos <folder>
 | In it | the program (on the Mac an app bundle for computer and voice), `about.json`, the licences of exactly its crates; for the browser `browser-extension/`, the folder that Chrome loads, made by `scripts/pack-extension.mjs`. `Karya Computer.app` is made by `scripts/mac/make-computer-app.sh` |
 | Refused | a browser program of the other variant, a program that needs the Visual C++ runtime |
 
-`release.yml` builds them with the app, before the signing key is there, since a build script of any crate could use it. While it is there they are only signed and packed. It hands their names to the shared publish step, which sums, signs and attests them with the installers. A DEV rehearsal packs all three. **A production release packs only what `IN_A_RELEASE` in the script names: today the browser helper, for the Mac,** until the owner decides on more. The cards of the others say that this version does not come with them, and have no Install (`Kind::is_offered`, which a test compares with the script).
+`release.yml` builds them with the app, before the signing key is there, since a build script of any crate could use it. While it is there they are only signed and packed. It hands their names to the shared publish step, which sums, signs and attests them with the installers. A DEV rehearsal packs all three. **A production release packs only what two lines in `src/extensions.rs` name, `ON_THE_MAC` and `ON_WINDOWS`. On the Mac: none. On Windows: none.** The owner decides on more. The script reads the same lines; with none it packs nothing, and the release has the disk image and the installer alone. A test names what has to follow a change there: this page and the changelog.
+
+What a release does not offer has no card, and the section does not speak of it. One that is installed from another version keeps its card, with its switch and Uninstall and without Update.
 
 ## Not there yet
 

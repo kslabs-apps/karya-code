@@ -329,6 +329,36 @@ fn the_arguments_of_karya_computer() {
     assert_eq!(granted(&args), ["a", "B"]);
     assert_eq!(with_app(&args, "b"), ["--log", "x", "--target-app", "a", "--target-app", "b"], "once");
     assert_eq!(without_app(&args, "a"), ["--log", "x", "--target-app", "B"]);
+    // Chosen again: the grant for the id alone is gone, which also let in an unsigned app that says it has this id, and
+    // the one for an older signature. Another app stays.
+    let (old, new) = (format!("com.example.notes@{}", "0a".repeat(16)), format!("com.example.notes@{}", "f9".repeat(16)));
+    let both = |one: &str, two: &str| ["--target-app", one, "--target-app", two].map(String::from).to_vec();
+    let next = "com.example.notes2";
+    assert_eq!(with_app(&both("com.example.notes", next), &new), both(next, &new));
+    assert_eq!(with_app(&both(&old, next), &new), both(next, &new));
+    assert_eq!(with_app(&both(&old, next), "Com.Example.Notes"), both(next, "Com.Example.Notes"));
+    // Taken off: the entry that was shown and no other, also when a person wrote two for one app.
+    for (gone, left) in [("com.example.notes", &new), (&new, &"com.example.notes".to_owned())] {
+        assert_eq!(without_app(&both("com.example.notes", &new), gone), ["--target-app", left]);
+    }
+    assert_eq!(without_app(&args, "b"), args, "not what was shown");
+}
+
+#[test]
+fn the_id_of_an_app_is_told_from_its_signature() {
+    let signed = format!("com.example.notes@{}", "0a".repeat(16));
+    assert_eq!(app_id(&signed), "com.example.notes");
+    // A path on Windows may have such a sign in it too.
+    for whole in ["com.example.notes", r"C:\me@home\notes.exe", "a@0a0a", &format!("a@{}", "0A".repeat(16)), &format!("a@{}", "é".repeat(16))] {
+        assert_eq!(app_id(whole), whole);
+    }
+    let said = format!(r#"{{"permission":true,"apps":{{"{signed}":false}}}}"#);
+    assert_eq!(serde_json::from_str::<Permission>(&said).unwrap().missing(), Some(vec!["com.example.notes"]), "what a person reads");
+}
+
+#[test]
+fn the_actions_and_the_language_of_karya_computer() {
+    let args: Vec<String> = ["--log", "x"].map(String::from).into();
     let on = with_actions(&args, true);
     assert_eq!((with_actions(&on, true), with_actions(&on, false)), (on.clone(), args));
     assert_eq!(with_language(&with_language(&on, "hi"), "en")[on.len()..], ["--language", "en"], "once");
@@ -344,20 +374,36 @@ fn what_macos_says_of_the_permission() {
 
 /// The archives that `scripts/pack-archives.mjs dev` made, with their real programs, in a folder of their own:
 /// `KS_CODE_ARCHIVES=<folder> cargo test --features ks-selftest --lib -- --ignored the_real_archives`.
+/// Archives of any version are taken, also those that GitHub made. With `KS_CODE_ARCHIVES_VERSION=1.0.5` they have to be of that one.
 #[cfg(feature = "dev")]
 #[test]
 #[ignore = "needs packed archives"]
 fn the_real_archives_are_installed_started_and_removed() {
     let place = Place { look: look_at_new, ..place("real") };
     let origin = Origin { folder: Some(std::env::var_os("KS_CODE_ARCHIVES").unwrap().into()), ..dev(&place) };
+    let version = std::env::var("KS_CODE_ARCHIVES_VERSION").ok();
     for kind in Kind::ALL {
         let begun = Instant::now();
         place.install(kind, &origin, &Progress::default()).unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
-        eprintln!("{}: {} bytes, {} ms", kind.folder(), place.state(kind).bytes, begun.elapsed().as_millis());
+        let state = place.state(kind);
+        assert!(version.is_none() || state.version == version, "{kind:?} is {:?}", state.version);
+        eprintln!("{} {}: {} bytes, {} ms", kind.folder(), state.version.unwrap(), state.bytes, begun.elapsed().as_millis());
     }
     if cfg!(target_os = "macos") {
         let look = |path: &str| place.app_at(Path::new(path));
-        assert_eq!(look("/System/Applications/TextEdit.app").unwrap(), "com.apple.TextEdit");
+        // With who signed it, the same each time, and another one for another app. It takes the place of the id alone.
+        let edit = look("/System/Applications/TextEdit.app").unwrap();
+        assert!(edit.starts_with("com.apple.TextEdit@") && app_id(&edit) == "com.apple.TextEdit", "{edit}");
+        assert_eq!(look("/System/Applications/TextEdit.app").unwrap(), edit);
+        let sum = look("/System/Applications/Calculator.app").unwrap();
+        assert!(app_id(&sum).eq_ignore_ascii_case("com.apple.calculator") && sum[app_id(&sum).len()..] != edit[app_id(&edit).len()..], "{sum}");
+        let seen = || place.state(Kind::Computer).server.unwrap();
+        for app in ["com.apple.TextEdit", &sum, &edit] {
+            place.choose(&seen(), &with_app(&seen().args, app)).unwrap();
+        }
+        assert_eq!(granted(&seen().args), [&sum, &edit]);
+        place.choose(&seen(), &without_app(&seen().args, &sum)).unwrap();
+        assert_eq!(granted(&seen().args), [&edit]);
         assert_eq!((look("/System/Library/CoreServices/Finder.app"), look("/System")), (Err(Trouble::Never), Err(Trouble::NotAnApp)));
         // One byte of a program is another: its signature does not hold.
         let program = place.program(Kind::Browser);
@@ -570,4 +616,61 @@ fn a_released_app_that_does_not_know_its_certificate_takes_nothing() {
         assert_eq!(wanted("a.b", Some(leaf), dev).unwrap(), format!("-R=identifier \"a.b\" and certificate leaf = H\"{leaf}\""));
     }
     assert_eq!((wanted("a.b", None, false), wanted("a.b", None, true).as_deref()), (None, Some("-R=identifier \"a.b\"")));
+}
+
+/// A crash while Chrome's file is written leaves a half one beside it, in the person's own folder.
+#[test]
+fn a_half_written_file_for_chrome_goes_too() {
+    let place = place("half-host");
+    let origin = dev(&place);
+    dev_archive(origin.folder.as_ref().unwrap(), Kind::Browser, "1.0.0", b"runs");
+    place.install(Kind::Browser, &origin, &Progress::default()).unwrap();
+    let hosts = place.host_file().parent().unwrap().to_owned();
+    let others = ["com.example.other.json", "com.example.other.json.tmp"];
+    for name in others.into_iter().chain([&*format!("{HOST_NAME}.json.tmp")]) {
+        std::fs::write(hosts.join(name), "{").unwrap();
+    }
+    place.uninstall(Kind::Browser).unwrap();
+    assert_eq!(all(&hosts), others, "those of others stay");
+    // Alone it is a part that is left, and can go.
+    std::fs::write(hosts.join(format!("{HOST_NAME}.json.tmp")), "{").unwrap();
+    assert!(place.state(Kind::Browser).left);
+    place.uninstall(Kind::Browser).unwrap();
+    assert!(!place.state(Kind::Browser).left && all(&hosts) == others);
+    away(&place);
+}
+
+/// A file that may not be written stops it before anything is fetched, and no half file stays beside it.
+#[test]
+fn a_file_that_may_only_be_read_is_said_before_the_download() {
+    let place = place("read-only");
+    let file = place.data.join(mcp::FILE);
+    let only_read = |yes: bool| {
+        let mut mode = std::fs::metadata(&file).unwrap().permissions();
+        #[cfg(unix)]
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, if yes { 0o400 } else { 0o600 });
+        #[cfg(windows)]
+        mode.set_readonly(yes);
+        std::fs::set_permissions(&file, mode).unwrap();
+    };
+    std::fs::write(&file, "# mine\n").unwrap();
+    only_read(true);
+    let net = Arc::new(Shelf::release("v2.0.0"));
+    let origin = Origin { net: net.clone(), ..from(Shelf::default()) };
+    let install = || place.install(Kind::Browser, &origin, &Progress::default());
+    assert!(matches!(install(), Err(Trouble::Files(why)) if why.starts_with("mcp.toml: ")));
+    assert!(net.asked.lock().unwrap().is_empty() && all(&place.data) == ["mcp.toml"]);
+    // Once it is there: an update writes nothing into the file, and the switch says why it does nothing.
+    only_read(false);
+    install().unwrap();
+    only_read(true);
+    install().unwrap();
+    let seen = place.state(Kind::Browser).server.unwrap();
+    assert!(matches!(place.switch(Kind::Browser, &seen, "en"), Err(Trouble::Files(_))));
+    assert!(matches!(place.uninstall(Kind::Browser), Err(Trouble::Files(_))) && place.state(Kind::Browser).version.is_some());
+    assert_eq!(all(&place.data), ["extensions", "mcp.toml"]);
+    only_read(false);
+    place.uninstall(Kind::Browser).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\n");
+    away(&place);
 }

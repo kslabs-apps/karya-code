@@ -11,6 +11,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+/** The programs in the disk image and the installer: the app, its command and the log helper (`default-members`). */
+export const APP = ["ks-code", "ks-code-cli", "ks-code-logs"];
 export const TARGETS = { macos: "aarch64-apple-darwin", windows: "x86_64-pc-windows-msvc" };
 const ALLOWED = new Set(["0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Unlicense", "Zlib"]);
 /** MPL-2.0 asks only that its own files stay open; both crates are used unchanged. */
@@ -66,11 +68,18 @@ function check() {
 /** The texts to give along with the app: each crate, its licence and its own licence files. */
 export function notices(target, names = []) {
   const known = packages();
+  const of = names.length ? names : APP;
   const texts = new Map();
   const list = [];
-  for (const key of [...crates("normal", target, [], names.length ? names.flatMap((n) => ["--package", n]) : undefined)].sort()) {
+  for (const key of [...crates("normal", target, [], of.flatMap((n) => ["--package", n]))].sort()) {
     const p = known.get(key);
     const folder = dirname(p.manifest_path);
+    // A crate of this workspace that is only a dependency here brings its name, not the notes of its own
+    // program: the app speaks to the dictation helper, whose engine and models are not in the app.
+    if (p.source == null && folder !== root && !of.includes(p.name)) {
+      list.push(`${key}\n    Licence: ${p.license}`);
+      continue;
+    }
     list.push(`${key}\n    Licence: ${p.license}\n    Source: ${p.repository ?? `https://crates.io/crates/${p.name}`}`);
     for (const file of readdirSync(folder).filter((f) => /^(licen[cs]e|copying|unlicense|notice)/i.test(f)).sort()) {
       let text;

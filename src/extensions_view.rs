@@ -223,6 +223,11 @@ impl Shell {
         self.with_extension(Kind::Computer, Doing::Short, move |place, _, _| place.choose(&seen, &args), |_| {}, cx);
     }
 
+    /// `app` is its whole entry, not what is shown of it.
+    pub(super) fn take_app_off(&mut self, app: String, cx: &mut Context<Self>) {
+        self.choose_for_computer(|args| extensions::without_app(args, &app), cx);
+    }
+
     pub(super) fn grant_app(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let Some(seen) = self.extension(Kind::Computer).and_then(|s| s.server.clone()) else { return };
         let job = move |place: &Place, _: &Origin, _: &Progress| place.choose(&seen, &extensions::with_app(&seen.args, &place.app_at(&path)?));
@@ -246,11 +251,39 @@ impl Shell {
         self.with_extension(Kind::Voice, Doing::Fetching, move |place, origin, progress| place.fetch_model(&*origin.net, model, progress), |_| {}, cx);
     }
 
+    /// For the pictures: files that are not this computer's.
+    pub fn set_extensions_place(&mut self, place: Place) {
+        self.extensions.place = Some(place);
+    }
+
+    /// What is on the disk was read.
+    pub fn extensions_ready(&self) -> bool {
+        self.extensions.states.is_some() && self.extensions.doing.is_none()
+    }
+
     // ---- Drawing ----
+
+    /// A card for what this version offers, and for what is here in any case or was just done with it.
+    fn has_card(&self, kind: Kind) -> bool {
+        let here = self.extension(kind).is_some_and(|s| s.version.is_some() || s.left);
+        let word = self.extensions.doing.is_some_and(|(k, _)| k == kind) || self.extensions.said.as_ref().is_some_and(|(k, _)| *k == kind);
+        kind.is_offered() || here || word
+    }
+
+    /// What the section says of the cards that it has.
+    pub(super) fn extensions_text(&self) -> &'static str {
+        if Kind::ALL.into_iter().any(Kind::is_offered) {
+            "extensions.text"
+        } else if Kind::ALL.into_iter().any(|kind| self.has_card(kind)) {
+            "extensions.text.installed"
+        } else {
+            "extensions.text.none"
+        }
+    }
 
     pub(super) fn extension_cards(&self, l: Language, c: Colors, cx: &Context<Self>) -> Vec<Div> {
         let Some(place) = self.place() else { return Vec::new() };
-        Kind::ALL.into_iter().map(|kind| self.extension_card(kind, &place, l, c, cx)).collect()
+        Kind::ALL.into_iter().filter(|kind| self.has_card(*kind)).map(|kind| self.extension_card(kind, &place, l, c, cx)).collect()
     }
 
     fn extension_card(&self, kind: Kind, place: &Place, l: Language, c: Colors, cx: &Context<Self>) -> Div {
@@ -263,7 +296,7 @@ impl Shell {
         let id = |what: &str| ElementId::Name(format!("{word}-{what}").into());
         let small = |what: &str, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id(what), said));
         // Three cards have the same words on their buttons: a screen reader also says whose they are.
-        let act = |what: &str, key: &str| button(id(what), l.t(key), c).aria_label(SharedString::from(format!("{}: {name}", l.t(key)))).border_color(c.border);
+        let act = |what: &str, key: &str| card_button(id(what), l.t(key), c).aria_label(SharedString::from(format!("{}: {name}", l.t(key))));
         let row = || div().flex().flex_wrap().items_center().gap_2();
         let state = self.extension(kind);
         let there = state.filter(|s| s.version.is_some());
@@ -305,7 +338,7 @@ impl Shell {
         let progress = doing.map(|d| if d == Doing::Fetching { l.with("extensions.fetching", "percent", &self.extensions.progress.percent().to_string()) } else { l.t("extensions.moment") });
         let buttons = row()
             .when(free && state.is_some() && there.is_none() && kind.is_offered(), |d| d.child(act("install", "extensions.install").on_click(cx.listener(move |this, _, _, cx| this.install_extension(kind, cx)))))
-            .when(free && version.is_some(), |d| d.child(act("update", "extensions.update").on_click(cx.listener(move |this, _, _, cx| this.install_extension(kind, cx)))))
+            .when(free && version.is_some() && kind.is_offered(), |d| d.child(act("update", "extensions.update").on_click(cx.listener(move |this, _, _, cx| this.install_extension(kind, cx)))))
             .when(free && (there.is_some() || left), |d| d.child(act("uninstall", "extensions.remove").on_click(cx.listener(move |this, _, _, cx| this.uninstall_extension(kind, cx)))))
             .when(doing == Some(Doing::Fetching), |d| d.child(act("stop", "extensions.stop").on_click(cx.listener(|this, _, _, _| this.extensions.progress.stop()))));
         body.child(buttons).children(said.or(progress).map(|said| div().id(id("said")).role(Role::Status).aria_label(said.clone()).child(text!(id = id("said-text"), said))))
@@ -327,9 +360,10 @@ impl Shell {
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap_2()
-                    .child(button("browser-folder", l.t("extensions.browser.folder"), c).border_color(c.border).on_click(move |_, _, cx| cx.reveal_path(&folder)))
-                    .child(button("browser-path", l.t("extensions.browser.path"), c).border_color(c.border).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())))),
+                    .child(card_button("browser-folder", l.t("extensions.browser.folder"), c).on_click(move |_, _, cx| cx.reveal_path(&folder)))
+                    .child(card_button("browser-path", l.t("extensions.browser.path"), c).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())))),
             )
     }
 
@@ -341,12 +375,9 @@ impl Shell {
         let apps = extensions::granted(&server.args);
         let none = apps.is_empty();
         let lines = apps.into_iter().enumerate().map(|(n, app)| {
-            let gone = app.to_owned();
+            let (whole, app) = (app.to_owned(), extensions::app_id(app));
             div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = ("computer-app-name", n), app_name(app))).child(div().text_size(px(13.)).text_color(c.subtle).child(text!(id = ("computer-app", n), SharedString::from(app.to_owned()))))).when(change, |d| {
-                d.child(button(("computer-remove", n), l.t("extensions.computer.remove"), c).aria_label(l.with("extensions.computer.remove_app", "app", app)).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| {
-                    let gone = gone.clone();
-                    this.choose_for_computer(move |args| extensions::without_app(args, &gone), cx);
-                })))
+                d.child(card_button(("computer-remove", n), l.t("extensions.computer.remove"), c).aria_label(l.with("extensions.computer.remove_app", "app", app)).on_click(cx.listener(move |this, _, _, cx| this.take_app_off(whole.clone(), cx))))
             })
         });
         let may = server.args.iter().any(|a| a == ACTIONS);
@@ -356,11 +387,11 @@ impl Shell {
             .children(lines)
             .child(div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(l.t("extensions.computer.actions"))).child(actions))
             .when(on, |d| d.child(small("computer-first-off", l.t("extensions.computer.first_off"))))
-            .when(change, |d| d.child(div().flex().child(button("computer-choose", l.t("extensions.computer.choose"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.pick_app(cx))))))
+            .when(change, |d| d.child(div().flex().child(card_button("computer-choose", l.t("extensions.computer.choose"), c).on_click(cx.listener(|this, _, _, cx| this.pick_app(cx))))))
             .when(cfg!(target_os = "macos"), |d| {
                 let app = Kind::Computer.bundle().unwrap_or_default();
                 d.child(small("computer-mac", l.with("extensions.computer.mac", "app", app))).child(small("computer-bypass", l.with("extensions.computer.bypass", "app", app))).child(
-                    div().flex().flex_wrap().gap_2().when(free, |d| d.child(button("computer-check", l.t("extensions.computer.check"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.check_permission(cx))))).child(button("computer-settings", l.t("extensions.computer.settings"), c).border_color(c.border).on_click(|_, _, cx| cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))),
+                    div().flex().flex_wrap().items_center().gap_2().when(free, |d| d.child(card_button("computer-check", l.t("extensions.computer.check"), c).on_click(cx.listener(|this, _, _, cx| this.check_permission(cx))))).child(card_button("computer-settings", l.t("extensions.computer.settings"), c).on_click(|_, _, cx| cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))),
                 )
             })
     }
@@ -373,9 +404,14 @@ impl Shell {
         body.child(line("extensions.voice.language", self.drop_down(Popup::VoiceLanguage, voice_language(l, voice.language), cx)))
             .child(line("extensions.voice.model", self.drop_down(Popup::VoiceModel, voice_model(l, voice.model), cx)))
             .child(small("voice-model-state", l.t(if ready { "extensions.voice.ready" } else { "extensions.voice.from" })))
-            .when(free && !ready, |d| d.child(div().flex().child(button("voice-fetch", l.t("extensions.voice.fetch"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.fetch_voice_model(cx))))))
+            .when(free && !ready, |d| d.child(div().flex().child(card_button("voice-fetch", l.t("extensions.voice.fetch"), c).on_click(cx.listener(|this, _, _, cx| this.fetch_voice_model(cx))))))
             .when(voice.is_on() && ready, |d| d.child(small("voice-how", l.t("extensions.voice.how"))))
     }
+}
+
+/// Its words stay in one line: a width that is rounded down would otherwise break Hindi words where there is room.
+pub(super) fn card_button(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
+    button(id, label, c).whitespace_nowrap().border_color(c.border)
 }
 
 pub(super) const VOICE_LANGUAGES: [ks_code_voice::protocol::Language; 4] = {

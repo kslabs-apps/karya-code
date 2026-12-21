@@ -4,8 +4,9 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
 ### Added
-- Extensions in Settings: optional programs that are downloaded only when you press Install, checked, and off until you turn them on. The first is the browser helper, for now only on the Mac: a model reads the Chrome tabs that you give it.
 - Models can search the text of the project's files (`search_code`). What git ignores and files that may hold a password or key are left out.
 - Servers (MCP) of your own for every model, in one file, `mcp.toml`. There are none until you write it, and each is off until you turn it on in Settings. Every call asks, also with "Bypass".
 - Models of your own change files and run commands, each after your yes, and can give tasks to helpers.
