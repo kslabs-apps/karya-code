@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::journal::Journal;
 use crate::mac::{Mac, elevated, trusted, trusted_with};
-use crate::mac_peer::same_program;
+use crate::mac_door::meet;
 use crate::mac_panel;
 use crate::policy::{Policy, parted};
 use crate::server::{Server, Stop};
@@ -103,7 +103,7 @@ fn pass_on(app: &Path, args: &[String]) -> io::Result<()> {
     }
     let other = accept(&listener, START)?;
     drop(meeting);
-    if !same_program(&other) {
+    if meet(&other).is_err() {
         return Err(io::Error::other("another program answered"));
     }
     between(other, io::stdin(), io::stdout())
@@ -147,7 +147,7 @@ fn between(app: UnixStream, mut input: impl Read + Send + 'static, mut output: i
 // ---- As the app ----
 
 fn session(mut other: UnixStream, args: &[String]) -> Result<(), String> {
-    if !same_program(&other) {
+    if meet(&other).is_err() {
         return Err("it was not started by its own program".into());
     }
     if args.first().is_some_and(|a| a == PERMISSION) {

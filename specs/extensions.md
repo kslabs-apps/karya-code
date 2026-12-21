@@ -49,7 +49,7 @@ On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome 
 ## Packing and releasing
 
 ```sh
-cargo build --release -p ks-code-browser -p ks-code-computer -p ks-code-voice --features ks-code-browser/dev
+cargo build --release -p ks-code-browser -p ks-code-computer -p ks-code-voice --features ks-code-browser/dev,ks-code-computer/dev
 node scripts/pack-archives.mjs dev macos <folder>
 ```
 
@@ -59,7 +59,7 @@ node scripts/pack-archives.mjs dev macos <folder>
 | In it | the program (on the Mac an app bundle for computer and voice), `about.json`, the licences of exactly its crates; for the browser `browser-extension/`, the folder that Chrome loads, made by `scripts/pack-extension.mjs`. `Karya Computer.app` is made by `scripts/mac/make-computer-app.sh` |
 | Refused | a browser program of the other variant, a program that needs the Visual C++ runtime |
 
-`release.yml` builds them with the app, before the signing key is there, since a build script of any crate could use it. While it is there they are only signed and packed. It hands their names to the shared publish step, which sums, signs and attests them with the installers. A DEV rehearsal packs all three. **A production release packs only what two lines in `src/extensions.rs` name, `ON_THE_MAC` and `ON_WINDOWS`. On the Mac: browser and voice. On Windows: none.** The owner decides on more. The script reads the same lines; with none it packs nothing, and the release has the disk image and the installer alone. A test names what has to follow a change there: this page and the changelog.
+`release.yml` builds them with the app, before the signing key is there, since a build script of any crate could use it. While it is there they are only signed and packed. It hands their names to the shared publish step, which sums, signs and attests them with the installers. A DEV rehearsal packs all three. **A production release packs only what two lines in `src/extensions.rs` name, `ON_THE_MAC` and `ON_WINDOWS`. On the Mac: browser, voice and computer. On Windows: computer.** The owner decides on more. The script reads the same lines; with none it packs nothing, and the release has the disk image and the installer alone. A test names what has to follow a change there: this page and the changelog.
 
 What a release does not offer has no card, and the section does not speak of it. One that is installed from another version keeps its card, with its switch and Uninstall and without Update.
 

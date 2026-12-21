@@ -1,7 +1,7 @@
 // Packs the optional programs (specs/extensions.md), each as one archive for one system, beside the disk image and
 // the installer and never in them. The programs are built before:
 //
-//   cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-voice [--features ks-code-browser/dev]
+//   cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-voice [--features ks-code-browser/dev,ks-code-computer/dev]
 //   node scripts/pack-archives.mjs prod|dev macos|windows <folder> [--sign <identity>] [--only browser,voice]
 //
 // It prints the names of the archives. A DEV run packs all and writes SHA256SUMS beside them: that folder's files go

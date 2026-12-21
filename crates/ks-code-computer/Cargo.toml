@@ -10,6 +10,12 @@ description = "karya-computer: an optional MCP server that sees and operates the
 name = "karya-computer"
 path = "src/main.rs"
 
+[features]
+default = []
+# The DEV variant: signed with no certificate, it believes a program that says its name (src/mac_door.rs). Never in a
+# release.
+dev = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

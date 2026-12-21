@@ -434,6 +434,31 @@ fn nothing_is_seen_when_the_person_does_not_agree() {
     assert!(s.fake.0.borrow().asked.is_empty());
 }
 
+/// specs/karya-computer.md, "Who talks to it?": the person is asked once, before the first look and the first click,
+/// whichever comes first; a no holds for the whole session.
+#[test]
+fn the_person_is_asked_once_before_the_first_look_or_click() {
+    for first in ["list_windows", "read_window", "see_window", "click", "type_text", "press_key", "scroll"] {
+        let mut s = session(ALL);
+        s.call(first, json!({ "window": 3, "element": 14, "text": "a", "key": "enter", "lines": 1 }));
+        let (asked, before) = (s.fake.0.borrow().agree_asked, s.fake.0.borrow().before_asking);
+        assert_eq!((asked, before), (1, 0), "{first}");
+        s.call("list_windows", json!({}));
+        assert!(s.on("click", "Save", json!({})).0, "{first}");
+        assert_eq!(s.fake.0.borrow().agree_asked, 1, "{first}");
+    }
+    let mut s = session(ALL);
+    s.fake.0.borrow_mut().not_agreed = true;
+    for tool in ["click", "list_windows", "click"] {
+        assert!(s.call(tool, json!({ "window": 3, "element": 14 })).1.contains("did not allow"), "{tool}");
+    }
+    assert!(s.fake.done().is_empty() && s.fake.0.borrow().asked.is_empty());
+    // Nothing that looks or acts is asked for before: the list of tools needs no yes.
+    let mut s = session(ALL);
+    s.say(&format!("{}\n", json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })));
+    assert_eq!(s.fake.0.borrow().agree_asked, 0);
+}
+
 #[test]
 fn the_log_says_what_was_done_and_never_a_text() {
     let mut s = session(ALL);
