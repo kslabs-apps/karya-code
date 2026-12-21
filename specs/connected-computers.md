@@ -226,7 +226,7 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 | 3 | `crates/ks-code-core/src/connected/{share,replica}.rs`, `ledger/*` (nobody else touches it). Built | 0 |
 | 4 | `…/connected/lease.rs`, `mod.rs`. Built, with 3 | 0 |
 | 5 | `…/connected/commands.rs`, `provider/web_work.rs` | 0, last |
-| 6 | `src/connected.rs`, `src/connected_view.rs`, `lang/*`; small hooks in `shell.rs` | 0; hooks after 3 and 4. The page (`connected_view.rs`) is built, 1.3.0; `src/connected.rs`, which runs the program, is not |
+| 6 | `src/connected.rs`, `src/connected_view.rs`, `lang/*`; small hooks in `shell.rs` | 0; hooks after 3 and 4. Built, 1.3.0 (CD-142, CD-143) |
 | 7 | the dictionary of dictation: `Message::Words`, `Connected::tell_words`, `Words::merge`, `voice::take_words` | 3. Built, 1.3.0 |
 
 ## Tests
@@ -239,13 +239,13 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 
 ## State
 
-2026-12-20, parts 0 to 4. 0, 1 and 2 after the fixes of [two looks](connected-computers-review.md#the-first-independent-review) at them; 3 and 4 not reviewed. The app does not use any of it yet.
+2026-12-20, parts 0 to 4. 0, 1 and 2 after the fixes of [two looks](connected-computers-review.md#the-first-independent-review) at them; 3 and 4 not reviewed. 2026-12-21: the app runs the program (`src/connected.rs`, CD-143); its page is shown once the new Settings have it.
 
 | Shown | How |
 |---|---|
 | Wrong PIN, replay, neutral and malformed elements, reflected messages, three wrong tries, closing the window at any moment | 66 tests of the program's library |
 | Foreign or missing key, key without its private half, missing purpose; limits of size, time and number | the same |
-| What is shared and what never is, branches, damaged copies, one writer whatever is lost, doubled, in another order or killed, "Continue here" there and back, copies | 41 tests with two computers in one process and made-up threads, also with random order from fixed seeds. The program and the app's side have not been run together |
+| What is shared and what never is, branches, damaged copies, one writer whatever is lost, doubled, in another order or killed, "Continue here" there and back, copies | 41 tests with two computers in one process and made-up threads, also with random order from fixed seeds. The program and the app's side together: two real programs on 127.0.0.1 pair with the PIN (a wrong one first), sync a thread and the dictionary, and one revokes the other (`two_programs_pair_with_the_pin_sync_a_thread_and_words_and_revoke`) |
 | The program begins and ends with its input, and refuses nonsense with a reason | 2 tests of the program |
 | Mac and Windows 11 in one real network: wrong PIN, pairing, 300 messages each way at once, 7.5 MB in one message, 50 s without a word, new start of either side, revoking | `tests/two_computers.py`, run before and after the fixes |
 | Pairing with the Mac's `.local` name typed on Windows; a Mac that falls silent is noticed after 45 s and connected again when it wakes | the name by hand, once, before the fixes; the silence in the script. Silent means that the process was stopped, not that the Mac slept |
@@ -264,15 +264,30 @@ Measured twice, the memory once before the fixes: 11.6 MB of memory on Windows a
 
 ## 1.3.0: the page, the dictionary and the budgets
 
-**The page.** `src/connected_view.rs` has one way in, `Shell::connected_computers_page(l, c, cx)`, for the two-pane Settings, under Extensions, Connected Computers. It shows `Shell::connected` (`ConnectedPage`): where pairing stands, the paired computers (at most 8) with whether each is connected and who writes in how many threads, and revoking with a second click. What the person asks for goes into `ConnectedPage::asks`, in order, for the part that runs the program (not built). Revoking takes the computer off the page at once. The page has no timer: the end of a PIN is the program's `TimeOver`. `shell.rs` got three lines: the module, the field and its default.
+**The page.** `src/connected_view.rs` has one way in, `Shell::connected_computers_page(l, c, cx)`, for the two-pane Settings, under Extensions, Connected Computers. It shows `Shell::connected` (`ConnectedPage`): where pairing stands, the paired computers (at most 8) with whether each is connected and who writes in how many threads, and revoking with a second click. What the person asks for goes into `ConnectedPage::asks`, in order, and `src/connected.rs` takes it at once. Revoking takes the computer off the page at once. The page has no timer: the end of a PIN is the program's `TimeOver`. `shell.rs` got three lines: the module, the field and its default.
 
 **Budgets.**
 
 | | How it is kept | Proof |
 |---|---|---|
-| Start time: nothing | `ConnectedPage::default()` is empty; nothing of this is read, started or listened on at start. The program is started only when the extension is on and a computer is paired, by a part that does not exist yet | the page's tests open a window with nothing paired; no thread, socket or file is made |
+| Start time: nothing | `ConnectedPage::default()` is empty; nothing of this is read, started or listened on at start. The program is started only when the extension is installed and on, and then only for a computer that is paired (after the first frame) or for what the person asked | the page's tests open a window with nothing paired; no thread, socket or file is made. `nothing_starts_while_it_is_off`, `on_with_nothing_paired_it_starts_only_when_asked…` |
 | Idle CPU: nothing | no timer in the page, in `Connected` or in the dictionary. `Connected::next_look` gives a time only while "Continue here" waits for an answer; the program's ping every 15 s runs only while a link is up | the code: `grep` finds no timer in `connected_view.rs` and `connected/` |
 | No new crate from outside | the page, the dictionary and the tests use crates that are there. The app depends on `ks-code-connected-wire` (our own, no network crate) | `Cargo.lock`: the list in [Dependencies](#dependencies) is unchanged |
+
+## 1.3.0: running the program (CD-143)
+
+`src/connected.rs`. What the app keeps of it is in `<data>/connected/computers`: its private key, the paired computers with their tokens (the listening side only a token's hash) and the projects that each may have, as JSON sealed with the ledger's key (`Ledger::close_computers`, bound to "ks-code connected computers 1" and the ledger), written atomically, `0600`. One that does not open is never written over.
+
+- **Installed and on.** Installed is that `<data>/extensions/karya-connected/karya-connected` and its `about.json` are there, as for the other extensions; on is `[connected] on = true` in `settings.toml`, which is not written while it is off. The page has the switch. How the program gets there (a card in Extensions, packing, the release) is not built.
+- **When it runs.** Off or not installed: never. On: after the first frame, if a computer is paired; else only when the person asks to pair. It ends when it is turned off, when Settings find its files gone, when nothing needs it any more (nothing paired and no pairing on its way), and when the app quits (its input ends; after 2 s it is ended). On the Mac it listens at port 47531 (DEV 47532) on every address; elsewhere only for a computer that comes to it, or to show a PIN, and it is started anew for that.
+- **Its identity.** Before each start, as it gets the private key: on the Mac its signature has to be whole, with the identifier `com.ks.code.connected` (`.dev`) and the certificate that signed the app, as at the install of an extension. Windows has no such check, as for the others.
+- **No timer.** What it says is read on a thread of its own, which wakes the window; what goes to it is written on another. New events go out when the window looks at its ledger anyway, and when the program says that a message went out (at most 8 MB wait for each computer).
+- **Who listens, which address.** The PIN shows this computer's address in its network and the port; a typed address without a port gets 47531.
+- **Sharing.** For each paired computer the page lists the projects, each with a switch; none at first, and it says that paths and keys in shared threads go along.
+- **Revoking** changes the kept file at once, with the program or without, and tells the program. The copy of that computer's threads stays on the disk.
+- **Words.** After every change of the dictionary here and after a merge that changed it, `Connected::tell_words`; on `Notice::Words`, `voice::take_words`.
+
+Not done: the threads of the other computer are not shown anywhere yet, nor "Continue here", Stop or the live text (so `Connected::next_look` is not used, and no timer is needed); a computer that breaks the rules is ignored until the program starts again, since the program has no word to end one connection; an address that changes (DHCP) has to be paired again; "Remove that computer's threads" has no button.
 
 ## For the owner to decide
 
