@@ -21,6 +21,8 @@ okf_version: "0.2"
 * [The karya command](cli.md) - The same threads in a terminal, sharing them with the window, links, and installing it.
 * [Changes and commands of models by API](cloud-tools.md) - What a model without its own program may do, what is refused, and how a command ends.
 * [Servers for every model](servers.md) - The person's own MCP servers for all models, and the app's client.
+* [Connected Computers](connected-computers.md) - Design: two computers share threads in the same network; pairing, sync, who may write, threats, and what is open.
+* [Security review of Connected Computers](connected-computers-review.md) - What was chosen, where it is in the code, and what a reviewer must look at.
 * [karya-computer](karya-computer.md) - The optional program that lets a model see and operate the apps a person granted: rules, what is built and proven, the trial and the permission on the Mac, what the app has to do, open questions.
 * [Updates](updates.md) - Looking for a newer version, what is checked before it is installed, and "Report a problem".
 * [Window](shell.md) - The gpui window, its keys, text field, settings and how it is tested without taking the screen.

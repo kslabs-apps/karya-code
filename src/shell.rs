@@ -203,6 +203,7 @@ pub struct Shell {
     extensions: ExtensionsPage,
     dictation: Dictation,
     logs_page: LogsPage,
+    connected: connected_view::ConnectedPage,
     logs_filter: Entity<Field>,
     /// Where a log goes: file, line and name.
     logs_place: Entity<Field>,
@@ -313,6 +314,7 @@ impl Shell {
             extensions: ExtensionsPage::default(),
             dictation: Dictation::default(),
             logs_page: LogsPage::default(),
+            connected: connected_view::ConnectedPage::default(),
             logs_filter,
             logs_place,
             voice_words,
@@ -343,6 +345,10 @@ impl Shell {
         shell.updates_at_start(window, cx);
         if shell.ledger.plain_left() {
             shell.error = Some(shell.language().t("error.plain_left"));
+        }
+        // Off: nothing of Connected Computers is read or started. On: only after the first frame.
+        if shell.settings.connected.on {
+            cx.on_next_frame(window, |this, _, cx| this.connected_at_start(cx));
         }
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -460,6 +466,7 @@ impl Shell {
             self.read_along();
             cx.notify();
         }
+        self.connected_look(cx);
         // Helpers come to an end without a word to the window.
         if self.open_turn().is_some_and(|t| !t.helpers().is_empty()) {
             cx.notify();
@@ -719,7 +726,7 @@ impl Shell {
             cx.notify();
             return false;
         };
-        self.learn_words(question);
+        self.learn_words(question, cx);
         if let Next::Ask(..) = next {
             let task = self.ask(thread.clone(), next, cx);
             self.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: task });
@@ -1002,6 +1009,7 @@ impl Shell {
             return;
         }
         self.end_dictation();
+        self.end_connected();
         for (_, mut running) in self.running.drain() {
             // If this cannot be written, the next start marks the turn as interrupted.
             let _ = running.turn.cancel(&mut self.ledger);
@@ -1061,6 +1069,7 @@ impl Shell {
     fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_shown = true;
         self.look_at_extensions(cx);
+        self.look_at_connected();
         self.logs_page.shown = false;
         self.popup = None;
         self.focus_main(window, cx);
@@ -1853,6 +1862,13 @@ impl Render for Shell {
     }
 }
 
+// Until the new layout of Settings shows it (`specs/connected-computers.md#130-the-page-the-dictionary-and-the-budgets`).
+// `expect` fails the build once it is shown, so this line goes then.
+#[cfg_attr(not(test), expect(dead_code, reason = "the settings track calls connected_computers_page"))]
+#[path = "connected_view.rs"]
+mod connected_view;
+#[path = "connected.rs"]
+mod connected;
 #[path = "extensions_view.rs"]
 mod extensions_view;
 #[path = "files_view.rs"]

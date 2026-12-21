@@ -4,11 +4,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use ks_code_core::connected::{WordEntry, WordGone};
 use ks_code_core::ledger::Ledger;
 use ks_code_voice_wire::exchange::{Refused, Tally};
 use ks_code_voice_wire::model::Model;
 use ks_code_voice_wire::protocol::Language;
-use ks_code_voice_wire::words::Words;
+use ks_code_voice_wire::words::{Entry, Gone, Words};
 use ks_utility::atomic::write_atomic;
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +84,35 @@ pub fn import_words(ledger: &Ledger, data: &Path, file: &[u8]) -> io::Result<Res
         keep_words(ledger, data, &all)?;
     }
     Ok(tally)
+}
+
+/// What this computer gives the computers it is paired with of its dictionary (CD-141,
+/// `specs/connected-computers.md#the-dictionary-of-dictation`). Open, as it goes only through their pinned TLS
+/// connection; each of them seals it again with its own key.
+pub fn words_to_send(words: &Words) -> (Vec<WordEntry>, Vec<WordGone>) {
+    let entries = words.entries().iter().map(|e| WordEntry { heard: e.heard.clone(), word: e.word.clone(), times: e.times, stamp: e.stamp() }).collect();
+    let gone = words.gone().iter().map(|g| WordGone { heard: g.heard.clone(), word: g.word.clone(), stamp: g.at }).collect();
+    (entries, gone)
+}
+
+/// Merges a paired computer's dictionary into this one's and seals the result with this ledger's key. `Some`: the
+/// dictionary changed, and is to be told to the paired computers again. `None`: nothing was written, because
+/// nothing changed, dictation is not installed here, or the person wants the dictionary to stay as it is.
+///
+/// A dictionary here that does not open (another ledger's, damaged, or its key not given yet) is an error, and
+/// is never written over: what came is dropped, and comes again at the next connection.
+pub fn take_words(ledger: &Ledger, data: &Path, voice: Voice, entries: Vec<WordEntry>, gone: Vec<WordGone>) -> io::Result<Option<Words>> {
+    if !voice.installed || voice.no_learning {
+        return Ok(None);
+    }
+    let mut all = words(ledger, data)?;
+    let entries = entries.into_iter().map(|e| Entry::new(e.heard, e.word, e.times, e.stamp));
+    let gone = gone.into_iter().map(|g| Gone { heard: g.heard, word: g.word, at: g.stamp });
+    if !all.merge(entries, gone) {
+        return Ok(None);
+    }
+    keep_words(ledger, data, &all)?;
+    Ok(Some(all))
 }
 
 /// Removes the dictionary alone.
@@ -166,6 +196,50 @@ mod tests {
         forget_words(&data).unwrap();
         assert!(!folder(&data).exists() && data.exists());
         drop((ledger, foreign));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // issue: CD-141
+    #[test]
+    fn a_dictionary_from_another_computer_is_merged_and_sealed_with_this_ones_key() {
+        let dir = std::env::temp_dir().join(format!("ks-code-voice-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let [mac_data, pc_data] = ["mac", "pc"].map(|n| dir.join(n));
+        for d in [&mac_data, &pc_data] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (mac, pc) = (Ledger::open(&mac_data, &Key::generate().unwrap()).unwrap(), Ledger::open(&pc_data, &Key::generate().unwrap()).unwrap());
+        let on = Voice { installed: true, ..Voice::default() };
+        let mut theirs = Words::default();
+        assert!(theirs.add("सुमित") && theirs.add("Karya"));
+        keep_words(&pc, &pc_data, &theirs).unwrap();
+        let mut ours = Words::default();
+        assert!(ours.add("Karya") && ours.add("rustls"));
+        keep_words(&mac, &mac_data, &ours).unwrap();
+
+        let (entries, gone) = words_to_send(&words(&pc, &pc_data).unwrap());
+        let merged = take_words(&mac, &mac_data, on, entries.clone(), gone.clone()).unwrap().expect("it changed");
+        assert_eq!(merged.own(), vec!["Karya", "rustls", "सुमित"]);
+        assert_eq!(words(&mac, &mac_data).unwrap(), merged, "sealed with the Mac's own key");
+        assert!(words(&pc, &mac_data).is_err(), "not with the other's");
+        assert_eq!(take_words(&mac, &mac_data, on, entries.clone(), gone.clone()).unwrap(), None, "twice changes nothing");
+
+        // Not installed, or to stay as it is: nothing is written, no folder made.
+        let fresh = dir.join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        let other = Ledger::open(&fresh, &Key::generate().unwrap()).unwrap();
+        assert_eq!(take_words(&other, &fresh, Voice::default(), entries.clone(), gone.clone()).unwrap(), None);
+        assert_eq!(take_words(&mac, &mac_data, Voice { no_learning: true, ..on }, entries.clone(), vec![]).unwrap(), None);
+        assert!(!folder(&fresh).exists());
+
+        // A dictionary that does not open here is never written over.
+        let locked = std::fs::read(file(&mac_data)).unwrap();
+        assert!(take_words(&pc, &mac_data, on, entries.clone(), gone.clone()).is_err(), "another ledger's");
+        assert_eq!(std::fs::read(file(&mac_data)).unwrap(), locked);
+        std::fs::write(file(&mac_data), &locked[..locked.len() - 1]).unwrap();
+        assert!(take_words(&mac, &mac_data, on, entries, gone).is_err());
+        assert_eq!(std::fs::read(file(&mac_data)).unwrap(), &locked[..locked.len() - 1], "left as it was");
+        drop((mac, pc, other));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

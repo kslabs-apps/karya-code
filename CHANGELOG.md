@@ -12,6 +12,10 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 - Dictation: a soft tone when listening starts and stops. It follows your computer's volume and mute, and can be turned off in Settings.
 - Dictation: after install, Settings, Extensions, Dictation shows a short setup card once, with the speech model recommended for this computer and a place for names and words that you often say.
 - Dictation: export your words and corrections to `karya-voice-words.v1.json`, and import them on another computer. Import first shows what is new, what is there already and what is left out; your voice and what you dictated never go into the file.
+- Connected Computers, built but not yet in the app: two of your computers in the same network share threads, with no server in between. Pairing takes a PIN of 6 digits that works for 2 minutes, and both computers show the same signs before you agree. The connection is encrypted and each computer accepts only the other's own key. Up to 8 computers can be paired, and revoking one cuts it off at once. Only one computer writes in a thread at a time.
+- The words of dictation go to your paired computers too. Each computer merges them into its own list, keeps every word once, and keeps the list encrypted with its own key. A word you remove on one computer is removed on the others.
+- A page for Connected Computers in Settings: pair with a PIN, see your paired computers and who writes where, and revoke one.
+- Connected Computers now runs: turn it on in Settings, pair with the PIN, and choose for each paired computer which projects it gets. Private threads never go. The list of paired computers is kept encrypted on this computer. Nothing runs while it is off, and with nothing paired it runs only while you pair.
 
 ### Changed
 - Settings are now in two panes: pick a section on the left (General, Models & Agents, Connectors & Servers, Project, Extensions, Updates & Support) and only that section is shown. In a narrow window the sections are a strip at the top. Project is there while a project is open. Everything that was in Settings before is still there.

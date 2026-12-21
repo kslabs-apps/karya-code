@@ -337,7 +337,7 @@ impl Shell {
     }
 
     /// A question was sent: what the person changed in the dictated words is learnt. Nothing of a private thread.
-    pub(super) fn learn_words(&mut self, sent: &str) {
+    pub(super) fn learn_words(&mut self, sent: &str, cx: &mut Context<Self>) {
         let Some((thread, private)) = self.open.as_ref().map(|t| (t.id.0.clone(), t.private)) else { return };
         let Some(heard) = self.dictation.heard.remove(&thread) else { return };
         if private || self.settings.voice.no_learning || !self.settings.voice.is_on() {
@@ -349,7 +349,9 @@ impl Shell {
             && words.learn(&heard, sent) > 0
         {
             let kept = voice::keep_words(&self.ledger, &data, &words);
-            self.ok(kept);
+            if self.ok(kept).is_some() {
+                self.connected_words(cx);
+            }
         }
     }
 
@@ -423,7 +425,10 @@ impl Shell {
             Ok(mut words) => {
                 let said = change(&mut words);
                 match voice::keep_words(&self.ledger, &data, &words) {
-                    Ok(()) => said,
+                    Ok(()) => {
+                        self.connected_words(cx);
+                        said
+                    }
                     Err(e) => Some(l.with("error.save", "reason", &e.to_string())),
                 }
             }

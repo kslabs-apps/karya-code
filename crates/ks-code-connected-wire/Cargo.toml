@@ -1,0 +1,13 @@
+[package]
+name = "ks-code-connected-wire"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Connected Computers: what the app, its network program and the other computer say to each other"
+
+# The app has this crate and not the program's, so that no network code or cryptography of it gets into the app.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1.9"

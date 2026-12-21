@@ -6,6 +6,7 @@ use std::fmt;
 
 use chacha20poly1305::aead::{Aead, Generate, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use ks_code_connected_wire::Bytes32;
 use zeroize::Zeroizing;
 
 use super::{LedgerError, Result, Seq};
@@ -56,9 +57,17 @@ pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
 
 /// The last event of the ledger: the next one is bound to it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct End {
+pub(crate) struct End {
     pub seq: Seq,
     tag: [u8; TAG],
+}
+
+impl End {
+    /// The end behind a record as it lies in the file. Whether the record is whole shows only when it, or the one
+    /// after it, is opened.
+    pub(super) fn of(seq: Seq, record: &[u8]) -> Option<End> {
+        Some(End { seq, tag: *record.last_chunk()? })
+    }
 }
 
 /// What is readable beside an encrypted event.
@@ -130,6 +139,35 @@ impl Seal {
         self.open(record, &self.secret_bound(model, address))
     }
 
+    fn leases_bound(&self) -> Vec<u8> {
+        [b"ks-code leases 1\0", &self.ledger[..]].concat()
+    }
+
+    /// Who may write in the threads that were passed on.
+    pub fn close_leases(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.leases_bound())
+    }
+
+    pub fn open_leases(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.leases_bound())
+    }
+
+    /// Bound to this ledger and to the computer whose threads are in the replica.
+    fn replica_bound(&self, computer: &Bytes32) -> Vec<u8> {
+        [b"ks-code replica key 1\0", &self.ledger[..], &computer.0].concat()
+    }
+
+    pub fn close_replica_key(&self, computer: &Bytes32, key: &Key) -> Result<Vec<u8>> {
+        let text = Zeroizing::new([&key.secret()[..], key.id().as_bytes()].concat());
+        self.close(&text, &self.replica_bound(computer))
+    }
+
+    pub fn open_replica_key(&self, computer: &Bytes32, record: &[u8]) -> Option<Key> {
+        let text = self.open(record, &self.replica_bound(computer))?;
+        let (secret, id) = text.split_at_checked(32)?;
+        Key::new(std::str::from_utf8(id).ok()?, secret)
+    }
+
     /// The dictionary of dictation, bound to this ledger and to being that.
     fn words_bound(&self) -> Vec<u8> {
         [b"ks-code voice words 1\0", &self.ledger[..]].concat()
@@ -141,6 +179,20 @@ impl Seal {
 
     pub fn open_words(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         self.open(record, &self.words_bound())
+    }
+
+    /// The paired computers of Connected Computers and this computer's private key for them, bound to this
+    /// ledger and to being that.
+    fn computers_bound(&self) -> Vec<u8> {
+        [b"ks-code connected computers 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_computers(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.computers_bound())
+    }
+
+    pub fn open_computers(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.computers_bound())
     }
 
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
@@ -204,6 +256,26 @@ mod tests {
     }
 
     #[test]
+    fn leases_and_the_keys_of_replicas_open_only_in_their_place() {
+        let key = Key::generate().unwrap();
+        let (seal, other) = (Seal::new(&key, [1; 16]), Seal::new(&key, [2; 16]));
+        let (mac, pc) = (Bytes32([3; 32]), Bytes32([4; 32]));
+        let replica = Key::generate().unwrap();
+        let (leases, kept) = (seal.close_leases(b"{}").unwrap(), seal.close_replica_key(&mac, &replica).unwrap());
+        assert_eq!(**seal.open_leases(&leases).unwrap(), *b"{}");
+        let back = seal.open_replica_key(&mac, &kept).unwrap();
+        assert_eq!((back.id(), back.secret()), (replica.id(), replica.secret()));
+        assert!(other.open_leases(&leases).is_none() && other.open_replica_key(&mac, &kept).is_none(), "in another ledger");
+        assert!(seal.open_replica_key(&pc, &kept).is_none(), "for another computer");
+        assert!(seal.open_leases(&kept).is_none() && seal.open_head(&leases).is_none() && seal.open_replica_key(&mac, &leases).is_none(), "one for another");
+        for at in 0..leases.len() {
+            let mut changed = leases.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_leases(&changed).is_none() && seal.open_leases(&leases[..at]).is_none(), "byte {at}");
+        }
+    }
+
+    #[test]
     fn the_dictionary_is_nothing_else_and_nothing_else_is_the_dictionary() {
         let key = Key::generate().unwrap();
         let seal = Seal::new(&key, [1; 16]);
@@ -214,6 +286,24 @@ mod tests {
         assert!(seal.open_words(&seal.close_head(&End::default()).unwrap()).is_none());
         assert!(Seal::new(&key, [2; 16]).open_words(&kept).is_none(), "in another ledger");
         assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_words(&kept).is_none(), "with another key");
+    }
+
+    // issue: CD-143
+    #[test]
+    fn the_paired_computers_are_nothing_else_and_nothing_else_is_them() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let kept = seal.close_computers(b"computers").unwrap();
+        assert_eq!(**seal.open_computers(&kept).unwrap(), *b"computers");
+        assert!(seal.open_words(&kept).is_none() && seal.open_leases(&kept).is_none() && seal.open_secret("", "", &kept).is_none() && seal.open_head(&kept).is_none());
+        assert!(seal.open_computers(&seal.close_words(b"computers").unwrap()).is_none() && seal.open_computers(&seal.close_leases(b"computers").unwrap()).is_none());
+        assert!(Seal::new(&key, [2; 16]).open_computers(&kept).is_none(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_computers(&kept).is_none(), "with another key");
+        for at in 0..kept.len() {
+            let mut changed = kept.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_computers(&changed).is_none() && seal.open_computers(&kept[..at]).is_none(), "byte {at}");
+        }
     }
 
     #[test]
