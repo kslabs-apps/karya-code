@@ -406,6 +406,17 @@ impl Ledger {
         self.seal.open_words(record)
     }
 
+    /// Encrypts what the app keeps of Connected Computers (the paired computers, this computer's private key for
+    /// them) with this ledger's key.
+    pub fn close_computers(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_computers(text)
+    }
+
+    /// None when it was changed, or belongs to another ledger.
+    pub fn open_computers(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_computers(record)
+    }
+
     /// Whether a plain ledger is still beside this one, because it has something in it that this one has
     /// not, or because it could not be read or removed.
     pub fn plain_left(&self) -> bool {

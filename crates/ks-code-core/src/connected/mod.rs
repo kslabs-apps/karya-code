@@ -232,6 +232,13 @@ impl Connected {
         self.links.get(&peer)?.live.get(thread).map(|(_, text)| text.as_str())
     }
 
+    /// Who writes where, for the page: threads that the computer offers and this one writes in, and threads of
+    /// this ledger that are written there now.
+    pub fn writers(&self, own: &Ledger, peer: Bytes32) -> Result<(usize, usize)> {
+        let here = self.links.get(&peer).and_then(|l| l.theirs.as_ref()).map_or(0, |t| t.threads.iter().filter(|o| o.lease.holder == self.me).count());
+        Ok((here, own.leases()?.given_to(&peer)))
+    }
+
     /// Threads of shared projects that cannot be sent, with the reason.
     pub fn cannot_be_sent(&self, peer: Bytes32) -> &[(ThreadId, &'static str)] {
         self.links.get(&peer).map_or(&[], |l| &l.offers.unfit)

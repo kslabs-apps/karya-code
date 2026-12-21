@@ -181,6 +181,20 @@ impl Seal {
         self.open(record, &self.words_bound())
     }
 
+    /// The paired computers of Connected Computers and this computer's private key for them, bound to this
+    /// ledger and to being that.
+    fn computers_bound(&self) -> Vec<u8> {
+        [b"ks-code connected computers 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_computers(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.computers_bound())
+    }
+
+    pub fn open_computers(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.computers_bound())
+    }
+
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
         self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
     }
@@ -272,6 +286,24 @@ mod tests {
         assert!(seal.open_words(&seal.close_head(&End::default()).unwrap()).is_none());
         assert!(Seal::new(&key, [2; 16]).open_words(&kept).is_none(), "in another ledger");
         assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_words(&kept).is_none(), "with another key");
+    }
+
+    // issue: CD-143
+    #[test]
+    fn the_paired_computers_are_nothing_else_and_nothing_else_is_them() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let kept = seal.close_computers(b"computers").unwrap();
+        assert_eq!(**seal.open_computers(&kept).unwrap(), *b"computers");
+        assert!(seal.open_words(&kept).is_none() && seal.open_leases(&kept).is_none() && seal.open_secret("", "", &kept).is_none() && seal.open_head(&kept).is_none());
+        assert!(seal.open_computers(&seal.close_words(b"computers").unwrap()).is_none() && seal.open_computers(&seal.close_leases(b"computers").unwrap()).is_none());
+        assert!(Seal::new(&key, [2; 16]).open_computers(&kept).is_none(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_computers(&kept).is_none(), "with another key");
+        for at in 0..kept.len() {
+            let mut changed = kept.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_computers(&changed).is_none() && seal.open_computers(&kept[..at]).is_none(), "byte {at}");
+        }
     }
 
     #[test]

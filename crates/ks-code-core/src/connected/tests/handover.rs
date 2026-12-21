@@ -31,6 +31,11 @@ fn a_thread_goes_there_and_back() {
     assert_eq!(seen(&w.b.on.as_ref().unwrap().0, &t), seen(&w.a.on.as_ref().unwrap().0, &t));
     assert_eq!(w.b.own().thread(&t).unwrap().unwrap().project, on_b, "in the project the person chose");
     assert!(!writes(&mut w.a, &t) && writes(&mut w.b, &t));
+    // The page counts it on both (CD-143).
+    w.run();
+    let (own_a, con_a) = w.a.on.as_ref().unwrap();
+    let (own_b, con_b) = w.b.on.as_ref().unwrap();
+    assert_eq!((con_a.writers(own_a, B).unwrap(), con_b.writers(own_b, A).unwrap()), ((0, 1), (1, 0)));
     // All that writes in a thread is refused where it is not; a branch is a thread of its own.
     let l = w.a.own();
     let count = l.last();

@@ -63,6 +63,11 @@ impl Leases {
         matches!(self.get(thread), None | Some(Entry::Here { .. }))
     }
 
+    /// How many threads of this ledger are written on that computer now.
+    pub fn given_to(&self, computer: &Bytes32) -> usize {
+        self.threads.values().filter(|e| matches!(e, Entry::Given { to, .. } if to == computer)).count()
+    }
+
     /// None: the file has no such row.
     pub(super) fn read(conn: &Connection, seal: &Seal) -> Result<Option<Leases>> {
         let Some(row) = schema::leases(conn)? else { return Ok(None) };
