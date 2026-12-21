@@ -26,7 +26,7 @@ const DEV: bool = cfg!(feature = "dev");
 pub const ON_THE_MAC: &[Kind] = &[Kind::Computer];
 /// Chrome on Windows finds a program by a key in the person's registry, one for all its folders. No build writes it
 /// before the owner has said yes: `Kind::Browser` in this line is that yes, also for a DEV build.
-pub const ON_WINDOWS: &[Kind] = &[];
+pub const ON_WINDOWS: &[Kind] = &[Kind::Computer];
 /// The archive and what is in it, at most: there must be room for both.
 const ROOM: u64 = 2 * MOST_BYTES;
 /// What stays free after a speech model has come.
