@@ -7,11 +7,12 @@ use std::sync::Mutex;
 
 use gpui::{Hsla, PathBuilder, canvas, point};
 use ks_code_cli::voice;
-use ks_code_voice::client::Client;
-use ks_code_voice::model::{DETECTOR, Model};
-use ks_code_voice::protocol::{Command, Problem, Report, Why};
-use ks_code_voice::words::names;
+use ks_code_voice_wire::client::Client;
+use ks_code_voice_wire::model::{DETECTOR, Model};
+use ks_code_voice_wire::protocol::{Command, Problem, Report, Why};
+use ks_code_voice_wire::words::names;
 
+use super::voice_settings::{Page, Wave, wave};
 use super::*;
 
 /// What the prompt field keeps free at its right end for the microphone.
@@ -49,6 +50,8 @@ struct Now {
     stage: Stage,
     /// How loud it is, and the loudest so far, in percent.
     level: (u8, u8),
+    /// The last levels, for the waveform.
+    wave: Wave,
     since: SystemTime,
 }
 
@@ -68,6 +71,8 @@ pub(super) struct Dictation {
     own: Option<Vec<String>>,
     /// Counts the programs, so that nothing of an ended one counts.
     program: u64,
+    /// What the page in Settings holds besides the settings.
+    pub page: Page,
     pub start: Option<Start>,
 }
 
@@ -150,7 +155,7 @@ impl Shell {
             return;
         }
         self.dictation.last += 1;
-        self.dictation.now = Some(Now { id: self.dictation.last, thread, names: self.words_here(), stage: Stage::Starting, level: (0, 0), since: SystemTime::now() });
+        self.dictation.now = Some(Now { id: self.dictation.last, thread, names: self.words_here(), stage: Stage::Starting, level: (0, 0), wave: Wave::default(), since: SystemTime::now() });
         if self.dictation.tell.is_some() {
             return match self.dictation.model {
                 Some((loaded, true)) if loaded == model => self.listen(),
@@ -249,7 +254,7 @@ impl Shell {
     fn listen(&mut self) {
         let Some((id, names)) = self.dictation.now.as_ref().filter(|n| n.stage == Stage::Starting).map(|n| (n.id, n.names.clone())) else { return };
         let words = self.data_folder().and_then(|data| voice::words(&self.ledger, &data).ok()).unwrap_or_default().prompt(&names);
-        self.tell_voice(&Command::Start { id, language: self.settings.voice.language, words });
+        self.tell_voice(&Command::Start { id, language: self.settings.voice.language, words, chime: !self.settings.voice.no_chime });
     }
 
     /// The names that were used in the open thread, the latest first, and the project's.
@@ -291,6 +296,7 @@ impl Shell {
             Report::Level { id, percent } => {
                 if let Some(now) = self.dictation.now.as_mut().filter(|n| n.id == id) {
                     now.level = (percent, now.level.1.max(percent));
+                    now.wave.push(percent);
                 }
             }
             Report::Text { id, text } if ours(&self.dictation.now, id) => self.write_heard(&text, window, cx),
@@ -390,7 +396,11 @@ impl Shell {
         let Some(level) = level else { return };
         let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
         self.dictation.last += 1;
-        self.dictation.now = Some(Now { id: self.dictation.last, thread, names: Vec::new(), stage: Stage::Listening, level: (level, level), since: SystemTime::now() });
+        let mut wave = Wave::default();
+        for n in 0..voice_settings::BARS {
+            wave.push(level.saturating_sub(((n * 37) % 50) as u8));
+        }
+        self.dictation.now = Some(Now { id: self.dictation.last, thread, names: Vec::new(), stage: Stage::Listening, level: (level, level), wave, since: SystemTime::now() });
     }
 
     // ---- The person's own words ----
@@ -405,7 +415,7 @@ impl Shell {
     }
 
     /// Changes the dictionary, which stays encrypted. One that does not open is never written over.
-    fn change_words(&mut self, change: impl FnOnce(&mut ks_code_voice::words::Words) -> Option<SharedString>, cx: &mut Context<Self>) -> bool {
+    fn change_words(&mut self, change: impl FnOnce(&mut ks_code_voice_wire::words::Words) -> Option<SharedString>, cx: &mut Context<Self>) -> bool {
         let Some(data) = self.data_folder() else { return false };
         let l = self.language();
         let said = match voice::words(&self.ledger, &data) {
@@ -533,10 +543,10 @@ impl Shell {
         };
         let line = div().id("dictation").role(Role::Status).aria_label(said.clone()).flex().flex_wrap().items_center().gap_2().text_size(px(13.)).text_color(c.subtle);
         let line = line.child(div().min_w_0().child(text!(id = "dictation-text", said)));
-        let level = now.filter(|n| n.stage == Stage::Listening).map(|n| n.level.0);
+        let level = now.filter(|n| n.stage == Stage::Listening).map(|n| n.wave);
         let not_allowed = now.is_none() && self.dictation.said == Some(Notice::Wrong(Problem::NotAllowed));
         Some(
-            line.children(level.map(|percent| div().flex_none().w(px(120.)).h(px(6.)).rounded_full().bg(c.hairline).child(div().h_full().rounded_full().bg(c.accent).w(relative(f32::from(percent) / 100.))))).when(not_allowed, |d| {
+            line.children(level.map(|w| wave(&w, l, c))).when(not_allowed, |d| {
                 let page = if cfg!(windows) { "ms-settings:privacy-microphone" } else { "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone" };
                 d.child(button("dictation-settings", l.t("voice.settings"), c).border_color(c.border).on_click(move |_, _, cx| cx.open_url(page)))
             }),

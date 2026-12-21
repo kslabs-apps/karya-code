@@ -1,9 +1,8 @@
 //! The window's part of [extensions](crate::extensions): one card for each on the page in Settings. What is on the
 //! disk is read when that page is opened and after each change, beside the window, and never at the app's start.
 
-use ks_code_voice::model::Model;
-
 use super::servers_view::said as said_of_file;
+use super::voice_settings::recommended;
 use super::*;
 use crate::extensions::{self, ACTIONS, Kind, Origin, Place, State, Trouble};
 use crate::updates::{self, Progress};
@@ -117,7 +116,11 @@ impl Shell {
             // A new install takes the model of today, unless one is on the disk already: settings that were
             // written before name the model of their day without anybody choosing it.
             if there && self.extension(Kind::Voice).is_some_and(|s| s.models.is_empty()) {
-                self.settings.voice.model = Model::default();
+                self.settings.voice.model = recommended();
+            }
+            // Just installed: Settings help to set it up, once (`voice_settings.rs`).
+            if there && !self.settings.voice.installed {
+                self.voice_was_installed();
             }
             self.settings.voice.installed = there;
             // One that comes is off until the person turns it on.
@@ -337,7 +340,7 @@ impl Shell {
             None => body,
             Some(_) if kind == Kind::Browser => self.browser_choices(body, place, state, l, c, cx),
             Some(s) if kind == Kind::Computer => self.computer_choices(body, s, on, free, l, c, cx),
-            Some(s) => self.voice_choices(body, s, free, l, c, cx),
+            Some(s) => self.dictation_settings(body, s, free, l, c, cx),
         };
         let body = body.children(version.as_ref().map(|v| small("version", l.with("extensions.version", "version", v))));
         let said = self.extensions.said.as_ref().filter(|(k, _)| *k == kind).map(|(_, said)| said.clone());
@@ -401,48 +404,11 @@ impl Shell {
                 )
             })
     }
-
-    fn voice_choices(&self, body: Div, state: &State, free: bool, l: Language, c: Colors, cx: &Context<Self>) -> Div {
-        let small = |id: &'static str, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id, said));
-        let line = |key: &'static str, control: Div| div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(text!(id = key, l.t(key)))).child(control);
-        let voice = self.settings.voice;
-        let ready = state.models.contains(&voice.model);
-        body.child(line("extensions.voice.language", self.drop_down(Popup::VoiceLanguage, voice_language(l, voice.language), cx)))
-            .child(line("extensions.voice.model", self.drop_down(Popup::VoiceModel, voice_model(l, voice.model), cx)))
-            .child(small("voice-model-state", l.t(if ready { "extensions.voice.ready" } else { "extensions.voice.from" })))
-            .when(free && !ready, |d| d.child(div().flex().child(card_button("voice-fetch", l.t("extensions.voice.fetch"), c).on_click(cx.listener(|this, _, _, cx| this.fetch_voice_model(cx))))))
-            .when(voice.is_on() && ready, |d| d.child(small("voice-how", l.t("extensions.voice.how"))))
-            .child(self.own_words(l, c, cx))
-    }
 }
 
 /// Its words stay in one line: a width that is rounded down would otherwise break Hindi words where there is room.
 pub(super) fn card_button(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
     button(id, label, c).whitespace_nowrap().border_color(c.border)
-}
-
-pub(super) const VOICE_LANGUAGES: [ks_code_voice::protocol::Language; 4] = {
-    use ks_code_voice::protocol::Language::*;
-    [Auto, English, Hindi, Hinglish]
-};
-
-pub(super) fn voice_language(l: Language, language: ks_code_voice::protocol::Language) -> SharedString {
-    use ks_code_voice::protocol::Language::*;
-    l.t(match language {
-        Auto => "extensions.voice.auto",
-        English => "extensions.voice.english",
-        Hindi => "extensions.voice.hindi",
-        Hinglish => "extensions.voice.hinglish",
-    })
-}
-
-pub(super) fn voice_model(l: Language, model: Model) -> SharedString {
-    let key = match model {
-        Model::Turbo => "extensions.voice.turbo",
-        Model::Turbo8 => "extensions.voice.turbo8",
-        Model::Small => "extensions.voice.small",
-    };
-    l.with(key, "size", &(model.file().bytes / 1_000_000).to_string())
 }
 
 fn permitted(l: Language, permission: &extensions::Permission) -> SharedString {

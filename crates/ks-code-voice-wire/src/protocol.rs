@@ -7,12 +7,20 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
-    /// The more likely of English and Hindi, never another one.
+    /// The most likely of English, Hindi and Sanskrit, never another one: Hindi is never written in Urdu's script.
     #[default]
     Auto,
     English,
     Hindi,
     Hinglish,
+    Sanskrit,
+    /// Whichever of the engine's 99 languages it hears, Urdu too. Chosen only by the person.
+    Any,
+}
+
+impl Language {
+    /// In the order of the list in Settings.
+    pub const ALL: [Language; 6] = [Language::Auto, Language::English, Language::Hindi, Language::Hinglish, Language::Sanskrit, Language::Any];
 }
 
 /// From the app. A dictation has a number that the app counts up, so that what belongs to an earlier one is known.
@@ -21,8 +29,15 @@ pub enum Language {
 pub enum Command {
     /// The two model files, which the app has checked.
     Load { model: PathBuf, detector: PathBuf },
-    /// Listen. `words` are those to expect.
-    Start { id: u64, language: Language, words: String },
+    /// Listen. `words` are those to expect. With `chime` a soft tone is played when listening begins and ends; it is
+    /// left out when false, which a program before 1.3.0 also takes.
+    Start {
+        id: u64,
+        language: Language,
+        words: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chime: bool,
+    },
     /// Stop listening and give the rest of the text.
     Stop { id: u64 },
     /// Stop listening and forget it, also while the engine works.

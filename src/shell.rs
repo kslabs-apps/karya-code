@@ -16,14 +16,15 @@ use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, Pr
 use ks_code_core::provider::{Approver, Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
 use ks_code_core::workers::{AT_ONCE, HelperState};
-use ks_code_voice::model::Model;
+use ks_code_voice_wire::model::Model;
 use ks_utility::theme::ThemeMode;
 
 use self::updates_view::{Updater, Updating};
-use extensions_view::{ExtensionsPage, VOICE_LANGUAGES, card_button, voice_language, voice_model};
+use extensions_view::{ExtensionsPage, card_button};
 use files_view::Files;
 use logs_view::LogsPage;
 use models_view::OwnForm;
+use voice_settings::{VOICE_LANGUAGES, voice_language, voice_model};
 use voice_view::Dictation;
 use crate::app::set_menus;
 use crate::field::{Field, FieldEvent};
@@ -1987,6 +1988,8 @@ mod models_view;
 mod servers_view;
 #[path = "updates_view.rs"]
 pub mod updates_view;
+#[path = "voice_settings.rs"]
+mod voice_settings;
 #[path = "voice_view.rs"]
 mod voice_view;
 

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
+use ks_code_voice::chime::{self, Chime};
 use ks_code_voice::program::{Ear, Microphone, RATE, Sound};
 use ks_code_voice::protocol::Problem;
 use zeroize::Zeroize;
@@ -56,6 +57,12 @@ unsafe extern "system" {
     fn waveInStop(wave: Handle) -> u32;
     fn waveInReset(wave: Handle) -> u32;
     fn waveInClose(wave: Handle) -> u32;
+    fn waveOutOpen(wave: *mut Handle, device: u32, format: *const Format, callback: usize, user: usize, flags: u32) -> u32;
+    fn waveOutPrepareHeader(wave: Handle, header: *mut Header, size: u32) -> u32;
+    fn waveOutUnprepareHeader(wave: Handle, header: *mut Header, size: u32) -> u32;
+    fn waveOutWrite(wave: Handle, header: *mut Header, size: u32) -> u32;
+    fn waveOutReset(wave: Handle) -> u32;
+    fn waveOutClose(wave: Handle) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -183,6 +190,32 @@ impl Drop for Device {
     }
 }
 
+/// Plays the tone through the system's output and waits until it has played. The system's volume and mute count.
+fn play(mut sound: Vec<i16>) {
+    const ONE: u32 = chime::RATE;
+    let format = Format { sort: 1, channels: 1, rate: ONE, bytes_per_second: ONE * 2, bytes_per_frame: 2, bits: 16, more: 0 };
+    let mut header = Header { data: sound.as_mut_ptr(), room: (sound.len() * 2) as u32, bytes: 0, user: 0, flags: 0, loops: 0, next: std::ptr::null_mut(), reserved: 0 };
+    let longest = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    // SAFETY: a whole format; the header points into `sound`, which lives until the device is closed. Without a
+    // callback (0) the system only sets the header's flags, which are read as it writes them.
+    unsafe {
+        let mut wave = std::ptr::null_mut();
+        if waveOutOpen(&mut wave, MAPPER, &format, 0, 0, 0) != 0 {
+            return;
+        }
+        if waveOutPrepareHeader(wave, &mut header, HEADER) == 0 {
+            if waveOutWrite(wave, &mut header, HEADER) == 0 {
+                while std::ptr::read_volatile(&header.flags) & DONE == 0 && std::time::Instant::now() < longest {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            waveOutReset(wave);
+            waveOutUnprepareHeader(wave, &mut header, HEADER);
+        }
+        waveOutClose(wave);
+    }
+}
+
 #[derive(Default)]
 pub struct System(Option<(Arc<AtomicBool>, JoinHandle<()>)>);
 
@@ -204,6 +237,15 @@ impl Microphone for System {
             over.store(true, Ordering::SeqCst);
             // It looks at least after the next piece. After it the ear is gone.
             let _ = thread.join();
+        }
+    }
+
+    fn chime(&mut self, chime: Chime) {
+        let sound = chime.sound();
+        match chime {
+            Chime::Start => play(sound),
+            // The rest of the text is not held up by it.
+            Chime::End => drop(std::thread::spawn(move || play(sound))),
         }
     }
 }

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use ks_code_browser::{HOST_NAME, host_manifest};
 use ks_code_cli::{space, voice};
 use ks_code_core::mcp::{self, Server, Wrong};
-use ks_code_voice::model::{DETECTOR, Model};
+use ks_code_voice_wire::model::{DETECTOR, Model};
 use ks_utility::app_update::install::running_bundle;
 use ks_utility::app_update::signature;
 use ks_utility::atomic::{temp_path, write_atomic};
@@ -408,7 +408,7 @@ impl Place {
         }
         match kind {
             Kind::Voice => {
-                let there = |f: &ks_code_voice::model::File| std::fs::metadata(self.models().join(f.name)).is_ok_and(|m| m.len() == f.bytes);
+                let there = |f: &ks_code_voice_wire::model::File| std::fs::metadata(self.models().join(f.name)).is_ok_and(|m| m.len() == f.bytes);
                 if there(&DETECTOR) {
                     state.models = Model::ALL.into_iter().filter(|m| there(&m.file())).collect();
                 }

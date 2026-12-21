@@ -24,7 +24,7 @@ dev = ["ks-code-core/fake-provider", "ks-code-core/codex"]
 ks-code-core = { path = "../ks-code-core", features = ["gemini"] }
 ks-code-logs = { path = "../ks-code-logs" }
 # Only what is said to the dictation program, its choices and the dictionary. No engine.
-ks-code-voice = { path = "../ks-code-voice" }
+ks-code-voice-wire = { path = "../ks-code-voice-wire" }
 ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.33.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -6,6 +6,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ks_code_voice::chime::{self, Chime};
 use ks_code_voice::program::{Answer, Ear, Microphone, RATE};
 use ks_code_voice::protocol::Problem;
 use zeroize::Zeroize;
@@ -37,10 +38,12 @@ struct Buffer {
 }
 
 type Queue = *mut c_void;
+type Came2 = unsafe extern "C" fn(*mut c_void, Queue, *mut Buffer);
 type Came = unsafe extern "C" fn(*mut c_void, Queue, *mut Buffer, *const c_void, u32, *const c_void);
 
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {
+    fn AudioQueueNewOutput(format: *const Format, played: Came2, user: *mut c_void, run_loop: *mut c_void, mode: *const c_void, flags: u32, queue: *mut Queue) -> i32;
     fn AudioQueueNewInput(format: *const Format, came: Came, user: *mut c_void, run_loop: *mut c_void, mode: *const c_void, flags: u32, queue: *mut Queue) -> i32;
     fn AudioQueueAllocateBuffer(queue: Queue, bytes: u32, buffer: *mut *mut Buffer) -> i32;
     fn AudioQueueEnqueueBuffer(queue: Queue, buffer: *mut Buffer, count: u32, packets: *const c_void) -> i32;
@@ -190,6 +193,34 @@ unsafe extern "C" fn came(user: *mut c_void, queue: Queue, buffer: *mut Buffer, 
     }
 }
 
+unsafe extern "C" fn played(_: *mut c_void, _: Queue, _: *mut Buffer) {}
+
+/// The tone's format: one channel of 16 bit whole numbers.
+const TONE: Format = Format { rate: chime::RATE as f64, id: u32::from_be_bytes(*b"lpcm"), flags: 4 | 8, bytes_per_packet: 2, frames_per_packet: 1, bytes_per_frame: 2, channels: 1, bits: 16, reserved: 0 };
+
+/// Plays the tone through the system's output and waits until it has played. The system's volume and mute count.
+fn play(sound: &[i16]) {
+    let bytes = std::mem::size_of_val(sound) as u32;
+    let mut queue = std::ptr::null_mut();
+    // SAFETY: a whole format, and a callback that does nothing; without a run loop the system calls it on a thread of
+    // its own. The buffer has room for `bytes`, into which exactly so many are copied. Disposing at once frees it.
+    unsafe {
+        if AudioQueueNewOutput(&TONE, played, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(), 0, &mut queue) != 0 {
+            return;
+        }
+        let mut buffer = std::ptr::null_mut();
+        if AudioQueueAllocateBuffer(queue, bytes, &mut buffer) == 0 {
+            std::ptr::copy_nonoverlapping(sound.as_ptr(), (*buffer).data.cast::<i16>(), sound.len());
+            (*buffer).bytes = bytes;
+            if AudioQueueEnqueueBuffer(queue, buffer, 0, std::ptr::null()) == 0 && AudioQueueStart(queue, std::ptr::null()) == 0 {
+                // A little more than it lasts: the output starts a moment late.
+                std::thread::sleep(std::time::Duration::from_secs_f32(sound.len() as f32 / chime::RATE as f32) + std::time::Duration::from_millis(60));
+            }
+        }
+        AudioQueueDispose(queue, 1);
+    }
+}
+
 #[derive(Default)]
 pub struct System(Option<(Queue, *mut Listener)>);
 
@@ -248,6 +279,15 @@ impl Microphone for System {
             *(*listener).ear.lock().unwrap_or_else(|e| e.into_inner()) = None;
             AudioQueueDispose(queue, 1);
             drop(Box::from_raw(listener));
+        }
+    }
+
+    fn chime(&mut self, chime: Chime) {
+        let sound = chime.sound();
+        match chime {
+            Chime::Start => play(&sound),
+            // The rest of the text is not held up by it.
+            Chime::End => drop(std::thread::spawn(move || play(&sound))),
         }
     }
 }

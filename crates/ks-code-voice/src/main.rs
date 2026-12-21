@@ -7,7 +7,7 @@
 //! `karya-voice --check` only says that it runs here, and whether it has the engine: Karya Code asks that before it
 //! keeps a new program. It reads nothing and opens no microphone, so it needs no check of who asks.
 //!
-//! `karya-voice --wav <file> <model> <detector> [auto|english|hindi|hinglish] [words]` writes down what is said in
+//! `karya-voice --wav <file> <model> <detector> [auto|english|hindi|hinglish|sanskrit|any] [words]` writes down what is said in
 //! a file instead, and how long it took, without any microphone.
 
 mod microphone;
@@ -66,7 +66,7 @@ fn main() {
 #[cfg(target_os = "macos")]
 fn is_the_app() -> bool {
     let bundle = std::env::current_exe().ok().and_then(|p| p.ancestors().nth(3).map(|a| a.extension().is_some_and(|e| e == "app")));
-    bundle != Some(false) || ks_code_voice::door::has_certificate()
+    bundle != Some(false) || ks_code_voice_wire::door::has_certificate()
 }
 
 #[cfg(target_os = "macos")]

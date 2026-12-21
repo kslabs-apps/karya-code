@@ -5,9 +5,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ks_code_core::ledger::Ledger;
-use ks_code_voice::model::Model;
-use ks_code_voice::protocol::Language;
-use ks_code_voice::words::Words;
+use ks_code_voice_wire::exchange::{Refused, Tally};
+use ks_code_voice_wire::model::Model;
+use ks_code_voice_wire::protocol::Language;
+use ks_code_voice_wire::words::Words;
 use ks_utility::atomic::write_atomic;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,10 @@ pub struct Voice {
     pub model: Model,
     /// The dictionary stays as it is.
     pub no_learning: bool,
+    /// No soft tone when listening begins and ends. The tone is on unless the person turns it off (1.3.0).
+    pub no_chime: bool,
+    /// Just installed: Settings show the card that helps to set it up, once, until the person closes it.
+    pub first_run: bool,
 }
 
 impl Voice {
@@ -57,6 +62,27 @@ pub fn keep_words(ledger: &Ledger, data: &Path, words: &Words) -> io::Result<()>
     #[cfg(unix)]
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     Ok(())
+}
+
+/// The file `karya-voice-words.v1.json` of the dictionary. An error when the dictionary does not open.
+pub fn export_words(ledger: &Ledger, data: &Path) -> io::Result<String> {
+    Ok(words(ledger, data)?.export())
+}
+
+/// What importing this file would do, without doing it. The outer error: the dictionary does not open.
+pub fn try_import(ledger: &Ledger, data: &Path, file: &[u8]) -> io::Result<Result<Tally, Refused>> {
+    Ok(words(ledger, data)?.import(file))
+}
+
+/// Imports the file into the dictionary and keeps it, encrypted, in one atomic write. The dictionary is read again
+/// here, so what changed since the preview counts. One that does not open is never written over.
+pub fn import_words(ledger: &Ledger, data: &Path, file: &[u8]) -> io::Result<Result<Tally, Refused>> {
+    let mut all = words(ledger, data)?;
+    let tally = all.import(file);
+    if tally.is_ok_and(|t| t.new > 0) {
+        keep_words(ledger, data, &all)?;
+    }
+    Ok(tally)
 }
 
 /// Removes the dictionary alone.
@@ -112,6 +138,25 @@ mod tests {
             std::fs::write(file(&data), damaged).unwrap();
             assert!(words(&ledger, &data).is_err());
         }
+        std::fs::write(file(&data), &kept).unwrap();
+
+        // issue: CD-123
+        // Export and import: what the file brings is shown first, then kept encrypted; a locked one is never written.
+        let exported = export_words(&ledger, &data).unwrap();
+        assert!(exported.contains("Kubernetes") && !exported.contains("used"));
+        forget_words(&data).unwrap();
+        let tally = try_import(&ledger, &data, exported.as_bytes()).unwrap().unwrap();
+        assert!(tally.new > 0 && tally.duplicates == 0);
+        assert!(!file(&data).exists(), "a preview writes nothing");
+        assert_eq!(import_words(&ledger, &data, exported.as_bytes()).unwrap().unwrap(), tally);
+        assert_eq!(words(&ledger, &data).unwrap().export(), exported);
+        let sealed = std::fs::read(file(&data)).unwrap();
+        assert!(!sealed.windows(10).any(|w| w == b"Kubernetes"), "kept encrypted");
+        assert_eq!(import_words(&ledger, &data, b"{}").unwrap(), Err(Refused::NotOurs));
+        let locked = [&sealed[..], &[0]].concat();
+        std::fs::write(file(&data), &locked).unwrap();
+        assert!(import_words(&ledger, &data, exported.as_bytes()).is_err() && try_import(&ledger, &data, exported.as_bytes()).is_err() && export_words(&ledger, &data).is_err());
+        assert_eq!(std::fs::read(file(&data)).unwrap(), locked, "a dictionary that does not open is never written over");
         std::fs::write(file(&data), &kept).unwrap();
         forget_words(&data).unwrap();
         assert_eq!(words(&ledger, &data).unwrap(), Words::default());

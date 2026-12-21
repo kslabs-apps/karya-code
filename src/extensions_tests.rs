@@ -288,7 +288,7 @@ fn a_model_that_is_not_the_one_is_thrown_away() {
     net.put(DETECTOR.url, "no model");
     let fetch = || place.fetch_model(&net, Model::Small, &Progress::default());
     assert_eq!((fetch(), all(&place.models())), (Err(Trouble::Fetch(Update::Damaged)), Vec::new()));
-    let there = |m: &ks_code_voice::model::File| std::fs::File::create(place.models().join(m.name)).unwrap().set_len(m.bytes).unwrap();
+    let there = |m: &ks_code_voice_wire::model::File| std::fs::File::create(place.models().join(m.name)).unwrap().set_len(m.bytes).unwrap();
     there(&DETECTOR);
     there(&Model::Turbo.file());
     assert!(matches!(fetch(), Err(Trouble::Fetch(Update::Download(_)))));

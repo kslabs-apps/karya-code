@@ -185,7 +185,7 @@ mod tests {
             max_helpers: 12,
             helpers_unasked: true,
             logs: Extension::Off,
-            voice: Voice { installed: true, language: ks_code_voice::protocol::Language::Hinglish, model: ks_code_voice::model::Model::Small, ..Default::default() },
+            voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],
