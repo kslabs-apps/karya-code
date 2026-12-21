@@ -34,6 +34,8 @@ ks-selftest = ["dev", "ks-utility/ks-selftest"]
 [dependencies]
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+# Only the data of an action of accessibility, which gpui does not pass on itself. The version that gpui uses.
+accesskit = "0.24.1"
 ks-code-core = { path = "crates/ks-code-core", features = ["gemini"] }
 # The command and what it shares with the window: texts, settings, the keys of own models. No window in it.
 ks-code-cli = { path = "crates/ks-code-cli" }
