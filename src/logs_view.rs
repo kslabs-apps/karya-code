@@ -158,7 +158,7 @@ impl Shell {
         )
     }
 
-    /// The extensions that come with the app.
+    /// The optional programs, and the log helper, which comes with the app.
     pub(super) fn extensions_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         let state = self.settings.logs;
         let set = |to: fn(Extension) -> Extension| {
@@ -182,6 +182,9 @@ impl Shell {
             .gap_2()
             .pt_6()
             .child(heading("extensions-title", l.t("extensions.title")))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t(self.extensions_text()))))
+            .children(self.extension_cards(l, c, cx))
+            .child(div().pt_4())
             .child(
                 div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(name.clone())).when(there, |d| {
                     d.child(switch("logs-on", name, state == Extension::On, c).on_click(set(|now| if now == Extension::On { Extension::Off } else { Extension::On })))
@@ -189,9 +192,9 @@ impl Shell {
             )
             .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("logs.about"))))
             .child(div().flex().child(if there {
-                button("logs-uninstall", l.t("extensions.remove"), c).border_color(c.border).on_click(set(|_| Extension::Removed))
+                card_button("logs-uninstall", l.t("extensions.remove"), c).on_click(set(|_| Extension::Removed))
             } else {
-                button("logs-install", l.t("extensions.install"), c).border_color(c.border).on_click(set(|_| Extension::On))
+                card_button("logs-install", l.t("extensions.install"), c).on_click(set(|_| Extension::On))
             }))
     }
 }

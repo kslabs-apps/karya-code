@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
-use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, ServerCall, as_text, plainly};
 use crate::context::Request;
 use crate::ledger::lock;
 use crate::lookup;
@@ -177,6 +177,7 @@ impl Adapter for Gemini {
     }
 
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        super::folder_is_there(request)?;
         let program = self.program.clone().or_else(|| program::find("agy", &[".local/bin"]));
         let program = program.ok_or_else(|| error(Problem::NoProgram, "agy"))?;
         let project = request.folder.as_deref();
@@ -419,6 +420,7 @@ impl Talk {
         // Bypass allows.
         let raw = Some(&params["toolCall"]["rawInput"]).filter(|r| !r.is_null()).or_else(|| Some(&self.calls.get(params["toolCall"]["toolCallId"].as_str()?)?["rawInput"]));
         let server = raw.and_then(of_server);
+        let raw_call = raw.and_then(call_of);
         if !may_ask(raw.unwrap_or(&Value::Null), self.may_change, self.connectors, &self.shared) {
             let _ = self.input.send(reply_line(number, &params["options"], false));
             return;
@@ -450,7 +452,7 @@ impl Talk {
         };
         let id = number.to_string();
         let also = diffs.iter().skip(1).map(|d| plainly(d["path"].as_str().unwrap_or("?"))).collect();
-        let ask = Ask { id: id.clone(), call: call.to_owned(), kind, what: plainly(&what), also, detail: plainly(&detail), files: false };
+        let ask = Ask { id: id.clone(), call: call.to_owned(), kind, what: plainly(&what), also, detail: plainly(&detail), files: false, server: raw_call };
         self.questions.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (number.clone(), params["options"].clone()));
         self.ready.push_back(Delta::Asks(ask));
     }
@@ -460,6 +462,13 @@ impl Talk {
 fn of_server(input: &Value) -> Option<(String, String)> {
     let (server, tool) = (input["ServerName"].as_str()?, input["ToolName"].as_str()?);
     Some((format!("{server}: {tool}"), input["Arguments"].to_string()))
+}
+
+/// The same as it will be made. The arguments may be a text with JSON in it.
+fn call_of(input: &Value) -> Option<ServerCall> {
+    let given = &input["Arguments"];
+    let given = given.as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_else(|| given.clone());
+    Some(ServerCall { server: input["ServerName"].as_str()?.into(), tool: input["ToolName"].as_str()?.into(), input: given })
 }
 
 /// Whether the person is asked about this call at all. A tool of a server that was not given is refused: it must
@@ -658,7 +667,7 @@ cat > /dev/null"#;
         let stand = Stand::new("asks", "1.6.1", MODE, &format!("{SET}\n{EDITS}"));
         let (pieces, end) = stand.run(true, Reply::Allow);
         assert_eq!(end, Ok(()));
-        let ask = Ask { id: "\"q\"".into(), call: "t".into(), kind: AskKind::Change, what: "/p/a.txt".into(), also: Vec::new(), detail: "- one\n+ two\n".into(), files: false };
+        let ask = Ask { id: "\"q\"".into(), call: "t".into(), kind: AskKind::Change, what: "/p/a.txt".into(), also: Vec::new(), detail: "- one\n+ two\n".into(), files: false, server: None };
         assert_eq!(
             pieces,
             [
@@ -753,6 +762,10 @@ cat > /dev/null"#;
             let (pieces, end) = take(&gemini, &stand.request("do it", may_change), Reply::Allow);
             assert_eq!(end, Ok(()));
             let asks: Vec<(AskKind, &str)> = pieces.iter().filter_map(|p| if let Delta::Asks(a) = p { Some((a.kind, &*a.what)) } else { None }).collect();
+            for ask in pieces.iter().filter_map(|p| if let Delta::Asks(a) = p { Some(a) } else { None }) {
+                let call = ask.server.as_ref().map(|c| (c.server.as_str(), c.tool.as_str(), c.input.to_string()));
+                assert_eq!(call, (ask.kind == AskKind::Other).then(|| ("shared-tickets", "look", ask.detail.clone())));
+            }
             let (servers, rules, call) = (stand.read("servers.txt"), stand.read("rules.txt"), (AskKind::Other, "shared-tickets: look"));
             let rule = |list: &str| serde_json::from_str::<Value>(&rules).unwrap()["permissions"][list].as_array().unwrap().contains(&OF_SERVERS.into());
             assert_eq!((rule("ask"), rule("deny")), (given, !given), "{rules}");

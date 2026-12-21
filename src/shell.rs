@@ -13,15 +13,18 @@ use gpui::{
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, SpecChange, Standing, Thread, ThreadId, TurnOutcome};
-use ks_code_core::provider::{Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
+use ks_code_core::provider::{Approver, Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
 use ks_code_core::workers::{AT_ONCE, HelperState};
+use ks_code_voice::model::Model;
 use ks_utility::theme::ThemeMode;
 
 use self::updates_view::{Updater, Updating};
+use extensions_view::{ExtensionsPage, VOICE_LANGUAGES, card_button, voice_language, voice_model};
 use files_view::Files;
 use logs_view::LogsPage;
 use models_view::OwnForm;
+use voice_view::Dictation;
 use crate::app::set_menus;
 use crate::field::{Field, FieldEvent};
 use crate::handoff;
@@ -30,7 +33,7 @@ use crate::settings::{APP_NAME, Settings};
 use crate::strings::{Language, LanguageChoice, Texts};
 use crate::theme::{BODY_LINE, COMPACT_LINE, Colors, code_font, ui_font};
 
-actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose]);
+actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose, Dictate]);
 
 pub fn bind_keys(cx: &mut App) {
     let shell = Some("Shell");
@@ -44,6 +47,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(main_key!("."), Stop, shell),
         KeyBinding::new("ctrl-tab", NextThread, shell),
         KeyBinding::new("ctrl-shift-tab", PreviousThread, shell),
+        KeyBinding::new("ctrl-shift-space", Dictate, shell),
         KeyBinding::new("tab", FocusNext, shell),
         KeyBinding::new("shift-tab", FocusPrevious, shell),
         KeyBinding::new("escape", Dismiss, shell),
@@ -89,6 +93,8 @@ enum Popup {
     Theme,
     Helpers,
     Preset,
+    VoiceLanguage,
+    VoiceModel,
 }
 
 /// What the programs of a thread may do without a question. It is for one thread and never written down, so
@@ -101,6 +107,16 @@ enum Trust {
     Files,
     /// Everything but the tools of a person's own servers: each call of one asks.
     All,
+}
+
+/// Tells the browser helper of the person's yes. Called only for a call of it, so without the helper nothing is looked
+/// for or connected.
+fn approver(data: PathBuf) -> Arc<Approver> {
+    Arc::new(move |answer, call| {
+        let call = ks_code_browser::message::call(&call.tool, &call.input)?;
+        let held = ks_code_browser::link::approve(&data.join("browser"), answer, &call).ok()?;
+        Some(Box::new(move |over: &dyn Fn() -> bool| held.wait(over)))
+    })
 }
 
 impl Trust {
@@ -178,10 +194,14 @@ pub struct Shell {
     hits: Option<Vec<Hit>>,
     settings_shown: bool,
     files: Files,
+    extensions: ExtensionsPage,
+    dictation: Dictation,
     logs_page: LogsPage,
     logs_filter: Entity<Field>,
     /// Where a log goes: file, line and name.
     logs_place: Entity<Field>,
+    /// Settings, Dictation: words and names that the person adds to the dictionary.
+    voice_words: Entity<Field>,
     own: OwnForm,
     updating: Updating,
     popup: Option<(Popup, usize)>,
@@ -201,10 +221,11 @@ impl Shell {
     pub fn new(ledger: Ledger, providers: Providers, updater: Updater, settings: Settings, settings_path: Option<PathBuf>, system: Language, window: &mut Window, cx: &mut Context<Self>) -> Shell {
         // The fields read the look when they are drawn, so it is there before them.
         cx.set_global(Look::new(settings.language.language(system), false));
-        let composer = cx.new(|cx| Field::new("composer", 10, cx));
+        let composer = cx.new(|cx| Field::new("composer", 10, cx).with_end_room(voice_view::MIC_ROOM));
         let search = cx.new(|cx| Field::new("search", 1, cx));
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
+        let voice_words = cx.new(|cx| Field::new("voice-words", 4, cx));
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
@@ -233,6 +254,11 @@ impl Shell {
             cx.subscribe_in(&logs_place, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.add_log(cx),
+                FieldEvent::Cancel => this.dismiss(window, cx),
+            }),
+            cx.subscribe_in(&voice_words, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => {}
+                FieldEvent::Submit => this.add_voice_words(cx),
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
@@ -276,9 +302,12 @@ impl Shell {
             hits: None,
             settings_shown: false,
             files: Files::default(),
+            extensions: ExtensionsPage::default(),
+            dictation: Dictation::default(),
             logs_page: LogsPage::default(),
             logs_filter,
             logs_place,
+            voice_words,
             own,
             updating: Updating::new(updater, cx),
             popup: None,
@@ -332,6 +361,7 @@ impl Shell {
         self.search.update(cx, |f, cx| f.set_words(l.t("sidebar.search"), l.t("sidebar.search"), cx));
         self.logs_filter.update(cx, |f, cx| f.set_words(l.t("logs.filter"), l.t("logs.filter"), cx));
         self.logs_place.update(cx, |f, cx| f.set_words(l.t("logs.add"), l.t("logs.add.example"), cx));
+        self.voice_words.update(cx, |f, cx| f.set_words(l.t("extensions.voice.words"), l.t("extensions.voice.words_example"), cx));
         set_menus(l, cx);
         self.set_title(window);
         self.list.remeasure();
@@ -673,7 +703,7 @@ impl Shell {
         let helpers = self.settings_path.as_deref().and_then(Path::parent).and_then(|data| self.settings.helpers(data));
         let providers = self.providers.clone().with_helpers(helpers).with_connectors(self.settings.connectors);
         let providers = match self.data_folder() {
-            Some(data) => providers.with_kept(&data, self.settings.memory(&data)),
+            Some(data) => providers.with_kept(&data, self.settings.memory(&data)).with_approver(approver(data)),
             None => providers,
         };
         let started = Turn::start(&mut self.ledger, &providers, &thread, question, model, mode);
@@ -681,6 +711,7 @@ impl Shell {
             cx.notify();
             return false;
         };
+        self.learn_words(question);
         if let Next::Ask(..) = next {
             let task = self.ask(thread.clone(), next, cx);
             self.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: task });
@@ -831,7 +862,9 @@ impl Shell {
         let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
         let Some(running) = self.running.get_mut(thread.as_str()) else { return };
         while let Some(id) = running.turn.asked().filter(|a| trust.allows(a)).map(|a| a.id.clone()) {
-            running.turn.decide(&id, Reply::Allow);
+            if !running.turn.allow_beforehand(&id) {
+                break; // it waits for the person
+            }
         }
     }
 
@@ -960,6 +993,7 @@ impl Shell {
         if std::mem::replace(&mut self.ended, true) {
             return;
         }
+        self.end_dictation();
         for (_, mut running) in self.running.drain() {
             // If this cannot be written, the next start marks the turn as interrupted.
             let _ = running.turn.cancel(&mut self.ledger);
@@ -1011,13 +1045,14 @@ impl Shell {
             cx.notify();
         } else if self.files.preview.is_some() {
             self.close_preview(window, cx);
-        } else {
+        } else if !self.cancel_dictation(cx) {
             self.stop(&Stop, window, cx);
         }
     }
 
     fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_shown = true;
+        self.look_at_extensions(cx);
         self.logs_page.shown = false;
         self.popup = None;
         self.focus_main(window, cx);
@@ -1063,6 +1098,8 @@ impl Shell {
             Popup::Theme => THEMES.map(|t| (theme_name(l, t), t == self.settings.theme)).to_vec(),
             Popup::Helpers => AT_ONCE.map(|n| (n.to_string().into(), n == self.settings.at_once())).to_vec(),
             Popup::Preset => PRESETS.iter().enumerate().map(|(n, p)| (p.name.into(), n == self.own.preset)).collect(),
+            Popup::VoiceLanguage => VOICE_LANGUAGES.map(|v| (voice_language(l, v), v == self.settings.voice.language)).to_vec(),
+            Popup::VoiceModel => Model::ALL.map(|m| (voice_model(l, m), m == self.settings.voice.model)).to_vec(),
         }
     }
 
@@ -1101,6 +1138,8 @@ impl Shell {
             Popup::Theme => self.settings.theme = THEMES[at],
             Popup::Helpers => self.settings.max_helpers = AT_ONCE[at],
             Popup::Preset => self.own.choose(at, cx),
+            Popup::VoiceLanguage => self.settings.voice.language = VOICE_LANGUAGES[at],
+            Popup::VoiceModel => self.settings.voice.model = Model::ALL[at],
         }
         self.save_settings();
         self.close_popup(window, cx);
@@ -1121,6 +1160,8 @@ impl Shell {
             Popup::Theme => ("theme", l.t("settings.theme"), false),
             Popup::Helpers => ("helpers-most", l.t("helpers.most"), false),
             Popup::Preset => ("preset", l.t("models.from"), false),
+            Popup::VoiceLanguage => ("voice-language", l.t("extensions.voice.language"), false),
+            Popup::VoiceModel => ("voice-model", l.t("extensions.voice.model"), false),
         };
         let open = self.popup.filter(|(p, _)| *p == popup).map(|(_, at)| at);
         let trigger = button(id, shown.clone(), c)
@@ -1543,7 +1584,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.decision(l, c, height, cx)).child(self.composer.clone()).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -1916,6 +1957,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::show_settings))
             .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::stop))
+            .on_action(cx.listener(Self::dictate))
             .on_action(cx.listener(|this, _: &Find, window, cx| window.focus(&this.search.focus_handle(cx), cx)))
             .on_action(cx.listener(|this, _: &NextThread, window, cx| this.step_thread(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousThread, window, cx| this.step_thread(-1, window, cx)))
@@ -1933,6 +1975,8 @@ impl Render for Shell {
     }
 }
 
+#[path = "extensions_view.rs"]
+mod extensions_view;
 #[path = "files_view.rs"]
 mod files_view;
 #[path = "logs_view.rs"]
@@ -1943,6 +1987,8 @@ mod models_view;
 mod servers_view;
 #[path = "updates_view.rs"]
 pub mod updates_view;
+#[path = "voice_view.rs"]
+mod voice_view;
 
 #[cfg(feature = "ks-selftest")]
 #[path = "selftest.rs"]

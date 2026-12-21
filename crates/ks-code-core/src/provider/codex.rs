@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
-use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, ServerCall, as_text, plainly};
 use crate::context::Request;
 use crate::mcp::{self, Server};
 use crate::tools::{Tool, Use};
@@ -145,6 +145,7 @@ impl Adapter for Codex {
     }
 
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        super::folder_is_there(request)?;
         let program = self.program.clone().or_else(find).ok_or_else(|| error(Problem::NoProgram, "codex"))?;
         self.prepare().map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         let folder = request.folder.clone().unwrap_or_else(|| self.profile.join("empty"));
@@ -496,7 +497,8 @@ impl Talk {
         let what = format!("{}: {}", server.as_str()?, tool.as_str()?);
         let same = json!([server, tool, input]);
         let call = self.calls.iter().find(|(_, c)| **c == same).map(|(id, _)| id.clone()).unwrap_or_default();
-        Some(ask(id, call, AskKind::Other, &what, Vec::new(), &input.to_string()))
+        let Delta::Asks(asked) = ask(id, call, AskKind::Other, &what, Vec::new(), &input.to_string()) else { return None };
+        Some(Delta::Asks(Ask { server: Some(ServerCall { server: server.as_str()?.into(), tool: tool.as_str()?.into(), input: input.clone() }), ..asked }))
     }
 
     /// A command as it will run, and where, unless that is the project's folder. None when it is something
@@ -527,7 +529,7 @@ impl Talk {
 }
 
 fn ask(id: String, call: String, kind: AskKind, what: &str, also: Vec<String>, detail: &str) -> Delta {
-    Delta::Asks(Ask { id, call, kind, what: plainly(what), also: also.iter().map(|f| plainly(f)).collect(), detail: plainly(detail), files: false })
+    Delta::Asks(Ask { id, call, kind, what: plainly(what), also: also.iter().map(|f| plainly(f)).collect(), detail: plainly(detail), files: false, server: None })
 }
 
 /// The first file, the others, and what happens to each. None when that is not known: nobody can allow it then.

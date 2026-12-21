@@ -1,0 +1,44 @@
+{
+  "name": {
+    "message": "Karya Code"
+  },
+  "description": {
+    "message": "आप जो टैब देते हैं, Karya Code सिर्फ़ उन्हीं को पढ़ और इस्तेमाल कर सकता है।"
+  },
+  "action": {
+    "message": "यह टैब Karya Code को दें"
+  },
+  "stop": {
+    "message": "Karya Code यह टैब इस्तेमाल कर सकता है। रोकने के लिए क्लिक करें।"
+  },
+  "refused": {
+    "message": "Karya Code यह पेज कभी इस्तेमाल नहीं करता।"
+  },
+  "not_connected": {
+    "message": "Karya Code जुड़ा नहीं है। उसकी Settings में ब्राउज़र हेल्पर चालू करें।"
+  },
+  "away": {
+    "message": "यह टैब अपनी साइट पर लौटने तक Karya Code रुका है। रोकने के लिए क्लिक करें।"
+  },
+  "busy": {
+    "message": "Karya Code पहले से Chrome की दूसरी प्रोफ़ाइल में जुड़ा है।"
+  },
+  "bar": {
+    "message": "Karya Code यह टैब इस्तेमाल कर सकता है।"
+  },
+  "bar_stop": {
+    "message": "रोकें"
+  },
+  "person_sign_in": {
+    "message": "कृपया खुद लॉगिन करें, फिर Karya Code को लिखें। वह यह पेज नहीं पढ़ता।"
+  },
+  "person_code": {
+    "message": "कृपया कोड खुद लिखें, फिर Karya Code को बताएँ। वह यह पेज नहीं पढ़ता।"
+  },
+  "person_captcha": {
+    "message": "कृपया इस पेज का CAPTCHA खुद हल करें, फिर Karya Code को लिखें।"
+  },
+  "person_payment": {
+    "message": "भुगतान सिर्फ़ आप करें। Karya Code यह पेज नहीं पढ़ता।"
+  }
+}

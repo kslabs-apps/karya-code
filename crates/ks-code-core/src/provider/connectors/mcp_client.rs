@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::mcp::{self, Server};
 use crate::provider::program::{Running, Shared, Stopper, stopper_of};
-use crate::provider::{Ask, AskKind, plainly};
+use crate::provider::{Ask, AskKind, ServerCall, plainly};
 
 /// The versions of the protocol in which these few messages are the same. The first one is asked for.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -135,7 +135,7 @@ impl Client {
 
     /// What the person is asked before each call, also with Bypass, which never answers for this kind.
     pub fn question(&self, id: &str, call: &str, tool: &str, input: &Value) -> Ask {
-        Ask { id: id.into(), call: call.into(), kind: AskKind::Other, what: plainly(&format!("{}: {tool}", self.name)), also: Vec::new(), detail: plainly(&input.to_string()), files: false }
+        Ask { id: id.into(), call: call.into(), kind: AskKind::Other, what: plainly(&format!("{}: {tool}", self.name)), also: Vec::new(), detail: plainly(&input.to_string()), files: false, server: Some(ServerCall { server: self.name.clone(), tool: tool.into(), input: input.clone() }) }
     }
 
     /// Calls one of the listed tools, after the person's yes. Whether it went well by the server's word, and its text.

@@ -47,6 +47,10 @@ pub(super) struct Updating {
     pub(super) updater: Updater,
     pub(super) step: Step,
     pub(super) popup: bool,
+    /// A person pressed "Check for updates" while this check runs: its answer is said and shown.
+    asked: bool,
+    /// A check runs; `work` may also be a download that was stopped and is still ending.
+    checking: bool,
     rolled_back: Option<String>,
     progress: Arc<Progress>,
     /// "Not now", "Release notes" and "Install": Tab stays among them.
@@ -58,7 +62,7 @@ pub(super) struct Updating {
 impl Updating {
     pub(super) fn new(updater: Updater, cx: &mut Context<Shell>) -> Updating {
         let buttons = std::array::from_fn(|_| cx.focus_handle());
-        Updating { updater, step: Step::Idle, popup: false, rolled_back: None, progress: Arc::default(), buttons, work: None, ticks: None }
+        Updating { updater, step: Step::Idle, popup: false, asked: false, checking: false, rolled_back: None, progress: Arc::default(), buttons, work: None, ticks: None }
     }
 }
 
@@ -112,12 +116,21 @@ impl Shell {
             self.updating.step = Step::DevBuild;
             return cx.notify();
         }
-        if self.updating.work.is_some() {
+        if self.updating.step == Step::Downloading || matches!(self.updating.step, Step::Handed(_)) {
             return;
         }
         if asked {
+            // A check that is already running, also one the app started by itself, answers the person.
+            self.updating.asked = true;
             self.updating.step = Step::Checking;
+            self.take_saved_answer();
+            cx.notify();
         }
+        if self.updating.checking {
+            return;
+        }
+        // A stopped download that is still ending is dropped: it changes nothing any more.
+        self.updating.checking = true;
         let u = self.updating.updater.clone();
         let memory = self.settings.updates.clone();
         let check = cx.background_executor().spawn(async move { updates::check(&*u.net, &memory, u.version, u.platform, asked, SystemTime::now()) });
@@ -125,6 +138,8 @@ impl Shell {
             let learned = check.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.updating.work = None;
+                this.updating.checking = false;
+                let asked = std::mem::take(&mut this.updating.asked);
                 let answer = learned.answer;
                 this.settings.updates.learn(learned);
                 this.save_settings();
@@ -144,6 +159,18 @@ impl Shell {
             });
         }));
         cx.notify();
+    }
+
+    /// What another window of the app learned since this one opened: the settings file is newer then. Without it a
+    /// `304` would keep this window's older answer.
+    fn take_saved_answer(&mut self) {
+        let Some(path) = &self.settings_path else { return };
+        let saved = Settings::load(path).updates;
+        let mine = &mut self.settings.updates;
+        if saved.last_success > mine.last_success {
+            (mine.last_success, mine.found, mine.seen) = (saved.last_success, saved.found, saved.seen);
+            mine.last_attempt = mine.last_attempt.max(saved.last_attempt);
+        }
     }
 
     /// Closes the pop-up; a download in progress ends.
@@ -172,6 +199,8 @@ impl Shell {
         let quit = u.quit;
         self.updating.progress = progress.clone();
         self.updating.step = Step::Downloading;
+        // A check that still runs is dropped with its task below.
+        (self.updating.checking, self.updating.asked) = (false, false);
         let now = progress.clone();
         let work = cx.background_executor().spawn(async move {
             let update = updates::download(&*u.net, &found, &u.folder, &u.trust.public_keys, &progress)?;
@@ -193,11 +222,12 @@ impl Shell {
         self.updating.work = Some(cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                // This very task: it ends at its next wait, so nothing may follow here. A stopped download
+                // leaves nothing behind either, or "Check for updates" would do nothing until the app restarts.
+                this.updating.work = None;
                 if now.is_stopped() && result.is_err() {
                     return;
                 }
-                // This very task: it ends at its next wait, so nothing may follow here.
-                this.updating.work = None;
                 cx.notify();
                 match result {
                     Ok(handed) => {

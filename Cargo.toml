@@ -1,6 +1,7 @@
 [workspace]
-members = [".", "crates/ks-code-cli", "crates/ks-code-connected", "crates/ks-code-connected-wire", "crates/ks-code-core", "crates/ks-code-logs"]
+members = [".", "crates/ks-code-browser", "crates/ks-code-cli", "crates/ks-code-computer", "crates/ks-code-connected", "crates/ks-code-connected-wire", "crates/ks-code-core", "crates/ks-code-logs", "crates/ks-code-voice"]
 # What a plain `cargo build` makes: the app, its command (the small one, for Windows), and the log helper beside them.
+# karya-computer is an extension of its own (specs/karya-computer.md) and in no build of the app.
 default-members = [".", "crates/ks-code-cli", "crates/ks-code-logs"]
 resolver = "3"
 
@@ -26,18 +27,25 @@ name = "ks_code"
 [features]
 default = []
 # The DEV variant: its own name and data folder, and the test provider. Never in a release.
-dev = ["ks-code-core/fake-provider", "ks-code-core/codex", "ks-code-cli/dev"]
+dev = ["ks-code-core/fake-provider", "ks-code-core/codex", "ks-code-cli/dev", "ks-code-browser/dev"]
 # The built-in self-test (specs/self-test.md). Only in a DEV build.
 ks-selftest = ["dev", "ks-utility/ks-selftest"]
 
 [dependencies]
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+# Only the data of an action of accessibility, which gpui does not pass on itself. The version that gpui uses.
+# Approved by the owner on 2026-12-21 (CD-027).
+accesskit = "0.24.1"
 ks-code-core = { path = "crates/ks-code-core", features = ["gemini"] }
 # The command and what it shares with the window: texts, settings, the keys of own models. No window in it.
 ks-code-cli = { path = "crates/ks-code-cli" }
 # Only what is said between the app and the log helper, which is a program of its own.
 ks-code-logs = { path = "crates/ks-code-logs" }
+# Only what the browser helper is called and where its parts belong. It is a program of its own.
+ks-code-browser = { path = "crates/ks-code-browser" }
+# Only what the app and the dictation say to each other. The engine and the microphone are in a program of its own.
+ks-code-voice = { path = "crates/ks-code-voice" }
 # First-party shared helpers (KS-Suite), pinned to a tag: atomic file writing and the theme choice.
 ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.33.1", features = ["signed-update"] }
 serde = { version = "1", features = ["derive"] }

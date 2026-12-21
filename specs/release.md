@@ -11,7 +11,8 @@ tags: [release, ci, macos, windows, installer]
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` | pull requests, `main` | Windows only: suite rules, language files, licences, tests and clippy with and without the DEV parts. It makes no app. By hand: macOS too |
+| `ci.yml` | pull requests, `main` | Windows only: suite rules, language files, licences, tests and clippy with and without the DEV parts. It makes no app. By hand: macOS too. It has no smaller run: `release.yml` takes a green one for a full test |
+| `voice.yml` | by hand | [karya-voice](karya-voice.md) with its engine for Windows, kept for a week |
 | `ks-utility-bump.yml` | a new ks-utility, daily | moves the pin on the branch `feat/ks-utility`. Runs only what needs no window system, on Linux; the pull request's CI tests the app |
 | `release.yml` | a tag, or by hand as a rehearsal | ks-utility's shared checks, approval and publishing around our two build jobs. A tag builds each production file once; the self-test ran on the real devices before |
 
@@ -25,6 +26,7 @@ No pull request waits for a hosted Mac: `scripts/prepush.sh` runs the same check
 |---|---|---|
 | macOS | `ks-code-v<version>-macos-arm64.dmg` | `desktop/mac/make-app.sh`, `scripts/mac/sign-app.sh`, `desktop/mac/make-dmg.sh` |
 | Windows | `ks-code-v<version>-windows-x64.msi` | `desktop/windows/make-msi.sh` with WiX 3, which GitHub's Windows image has |
+| both | `karya-<name>-v<version>-….tar`, the [optional programs](extensions.md#packing-and-releasing) | `scripts/pack-archives.mjs` |
 
 - The installer is for one user, without administrator rights and without questions. Its few texts come from Windows, in the person's language. A new version replaces the old one by the upgrade code, which never changes.
 - The app needs no Visual C++ runtime: it is compiled in (`.cargo/config.toml`), and `scripts/check-production.mjs` refuses a program that asks for it.

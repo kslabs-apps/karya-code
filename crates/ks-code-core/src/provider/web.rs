@@ -625,7 +625,7 @@ impl Talk {
             Ok((_, step)) if self.all_files && step.is_of_files() => self.next = Some((call, Act::Work(step))),
             Ok((shown, step)) => {
                 let files = step.is_of_files();
-                self.ready.push_back(Delta::Asks(Ask { id: id.clone(), call: call.id.clone(), kind: shown.kind, what: shown.what, also: Vec::new(), detail: shown.detail, files }));
+                self.ready.push_back(Delta::Asks(Ask { id: id.clone(), call: call.id.clone(), kind: shown.kind, what: shown.what, also: Vec::new(), detail: shown.detail, files, server: None }));
                 self.waits = Some((call, Waits::Person(id, Act::Work(step))));
             }
         }

@@ -6,7 +6,7 @@
     "node": ">=26"
   },
   "scripts": {
-    "test": "node --test \"scripts/test/*.test.mjs\"",
+    "test": "node --test \"scripts/test/*.test.mjs\" \"extensions/chrome/test/*.test.mjs\"",
     "test:lang": "node node_modules/ks-utility/typescript/tools/lang.mjs check lang"
   },
   "devDependencies": {

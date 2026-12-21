@@ -18,6 +18,15 @@ const LONGEST: u64 = 256 << 10;
 /// Before the name of each in the programs of the providers: so none is taken for a server of the app, of the
 /// program itself, or of the person's own settings there.
 pub const PREFIX: &str = "shared-";
+/// The name of the app's own program for the browser.
+pub(crate) const BROWSER: &str = "karya-browser";
+
+/// The name of the program that a command runs, as the systems find it: after the last `/` or `\\` of any system,
+/// in small letters (macOS and Windows tell no case apart), without `.exe` and the dots and spaces that Windows drops.
+pub(crate) fn program_name(command: &str) -> String {
+    let last = command.rsplit(['/', '\\']).next().unwrap_or(command).trim_end_matches([' ', '.']).to_lowercase();
+    last.strip_suffix(".exe").map_or_else(|| last.clone(), str::to_owned)
+}
 
 /// One program on this computer that speaks MCP over its input and output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,11 +70,9 @@ struct File {
 #[serde(deny_unknown_fields)]
 struct Entry {
     name: Spanned<String>,
-    command: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    pass_env: Vec<String>,
+    command: Spanned<String>,
+    args: Option<Spanned<Vec<String>>>,
+    pass_env: Option<Spanned<Vec<String>>>,
     enabled: Option<Spanned<bool>>,
     /// Only to say clearly why it is refused.
     env: Option<toml::Value>,
@@ -104,6 +111,8 @@ pub fn read(text: &str) -> Result<Vec<Server>, Wrong> {
     let (mut seen, mut out) = (HashSet::new(), Vec::new());
     for (at, e) in entries(text)?.into_iter().enumerate() {
         let name = e.name.into_inner();
+        let command = e.command.into_inner();
+        let [args, pass_env] = [e.args, e.pass_env].map(|list| list.map(Spanned::into_inner).unwrap_or_default());
         if !is_name(&name) {
             return Err(Wrong::Name(at + 1));
         }
@@ -113,14 +122,14 @@ pub fn read(text: &str) -> Result<Vec<Server>, Wrong> {
         if e.env.is_some() {
             return Err(Wrong::Values(name));
         }
-        if !e.pass_env.iter().all(|v| is_variable(v)) {
+        if !pass_env.iter().all(|v| is_variable(v)) {
             return Err(Wrong::Pass(name));
         }
         // One of the programs would fill in a variable here, and everybody could then read it in the arguments.
-        if !is_command(&e.command) || e.args.iter().any(|a| a.contains("${") || a.contains('\0')) {
+        if !is_command(&command) || args.iter().any(|a| a.contains("${") || a.contains('\0')) {
             return Err(Wrong::Command(name));
         }
-        out.push(Server { name, command: e.command, args: e.args, pass_env: e.pass_env, enabled: e.enabled.is_some_and(Spanned::into_inner) });
+        out.push(Server { name, command, args, pass_env, enabled: e.enabled.is_some_and(Spanned::into_inner) });
     }
     Ok(out)
 }
@@ -161,6 +170,63 @@ pub fn switched(text: &str, name: &str) -> Option<String> {
     tries.into_iter().map(|(at, new)| format!("{}{new}{}", &text[..at.start], &text[at.end..])).find(|t| read(t).as_ref() == Ok(&wanted))
 }
 
+fn quoted(text: &str) -> String {
+    toml::Value::String(text.into()).to_string()
+}
+
+fn listed(args: &[String]) -> String {
+    format!("[{}]", args.iter().map(|a| quoted(a)).collect::<Vec<_>>().join(", "))
+}
+
+/// The text of the file with this server after all others. None when the file has a mistake or that name, or when
+/// it would not read back as exactly this.
+pub fn added(text: &str, server: &Server) -> Option<String> {
+    let mut wanted = read(text).ok()?;
+    wanted.push(server.clone());
+    let apart = match text {
+        "" => "",
+        t if t.ends_with('\n') => "\n",
+        _ => "\n\n",
+    };
+    let names = if server.pass_env.is_empty() { String::new() } else { format!("pass_env = {}\n", listed(&server.pass_env)) };
+    let new = format!("{text}{apart}[[server]]\nname = {}\ncommand = {}\nargs = {}\n{names}enabled = {}\n", quoted(&server.name), quoted(&server.command), listed(&server.args), server.enabled);
+    (read(&new).as_ref() == Ok(&wanted)).then_some(new)
+}
+
+/// The text of the file with other arguments for this server, and everything else as it was written.
+pub fn with_args(text: &str, name: &str, args: &[String]) -> Option<String> {
+    let mut wanted = read(text).ok()?;
+    wanted.iter_mut().find(|s| s.name == name)?.args = args.into();
+    let there = entries(text).ok()?.into_iter().find(|e| e.name.get_ref() == name)?.args?.span();
+    let new = format!("{}{}{}", &text[..there.start], listed(args), &text[there.end..]);
+    (read(&new).as_ref() == Ok(&wanted)).then_some(new)
+}
+
+/// The text of the file without this server, and everything else as it was written. None when there is no such
+/// server, or when it is written in a way in which it is not clear what belongs to it.
+pub fn removed(text: &str, name: &str) -> Option<String> {
+    let mut wanted = read(text).ok()?;
+    let before = wanted.len();
+    wanted.retain(|s| s.name != name);
+    if wanted.len() == before {
+        return None;
+    }
+    let entry = entries(text).ok()?.into_iter().find(|e| e.name.get_ref() == name)?;
+    let spans = [Some(entry.name.span()), Some(entry.command.span()), entry.args.map(|a| a.span()), entry.pass_env.map(|p| p.span()), entry.enabled.map(|e| e.span())];
+    let (first, last) = spans.iter().flatten().fold((usize::MAX, 0), |(first, last), s| (first.min(s.start), last.max(s.end)));
+    // From its own header to the end of the last line that says something of it.
+    let mut at = 0;
+    let from = text[..first].split_inclusive('\n').filter_map(|line| {
+        at += line.len();
+        line.trim_start().starts_with("[[server]]").then_some(at - line.len())
+    });
+    let from = from.last()?;
+    let to = last + text[last..].find('\n').map_or(text.len() - last, |n| n + 1);
+    // The empty line that stood before it goes too.
+    let blank = [&text[..from].strip_suffix("\r\n"), &text[..from].strip_suffix('\n')].into_iter().flatten().find(|t| t.is_empty() || t.ends_with('\n')).map_or(from, |t| t.len());
+    [blank, from].into_iter().map(|from| format!("{}{}", &text[..from], &text[to..])).find(|t| read(t).as_ref() == Ok(&wanted))
+}
+
 impl Server {
     /// The program's whole path. Never one of the folder that somebody happens to stand in: a project could
     /// bring a program of that name.
@@ -170,6 +236,11 @@ impl Server {
             return path.is_file().then(|| path.to_owned());
         }
         find(self.command.strip_suffix(std::env::consts::EXE_SUFFIX).unwrap_or(&self.command), &[".local/bin", ".cargo/bin"])
+    }
+
+    /// The app's own program for the browser, which does only what the app's window approved (`specs/karya-browser.md`).
+    pub(crate) fn is_browser_helper(&self) -> bool {
+        self.args == ["--mcp"] && program_name(&self.command) == BROWSER
     }
 
     /// Its name in the programs of the providers.
@@ -321,6 +392,32 @@ mod tests {
     }
 
     #[test]
+    fn a_server_is_added_changed_and_removed_and_the_rest_stays_as_it_was_written() {
+        let ours = Server { name: "browser".into(), command: if cfg!(windows) { r"C:\Apps\a 'b'\x.exe".into() } else { "/Apps/a \"b\" c/x".into() }, args: vec!["--log".into(), r"C:\Ünï\a.log".into()], pass_env: Vec::new(), enabled: false };
+        for text in ["", GOOD, GOOD.trim_end(), &GOOD.replace('\n', "\r\n"), "# only a word\n"] {
+            let with = added(text, &ours).unwrap();
+            assert!(with.starts_with(text) && read(&with).unwrap().last() == Some(&ours));
+            assert!(added(&with, &ours).is_none(), "the name is taken");
+            let more = with_args(&with, "browser", &["it's".into(), "[x]".into()]).unwrap();
+            assert_eq!(read(&more).unwrap().last().unwrap().args, ["it's", "[x]"]);
+            let on = switched(&more, "browser").unwrap();
+            let without = removed(&on, "browser").unwrap();
+            assert_eq!(without.trim_end(), text.trim_end());
+            assert_eq!(removed(&with, "browser").unwrap().trim_end(), text.trim_end());
+        }
+        // In the middle, with lines that look like a header, and with remarks of the person around it.
+        let text = "[[server]]\nname = \"a\"\ncommand = \"x\"\n\n# about b\n[[server]]\nargs = [\n  \"one\",\n]\nname = \"b\" # here\ncommand = \"y\"\n# about c\n\n[[server]]\nname = \"c\"\ncommand = \"z\"\n";
+        assert_eq!(removed(text, "b").unwrap(), "[[server]]\nname = \"a\"\ncommand = \"x\"\n\n# about b\n# about c\n\n[[server]]\nname = \"c\"\ncommand = \"z\"\n");
+        assert_eq!(removed(&added("", &ours).unwrap(), "browser").unwrap(), "");
+        // Nothing is guessed.
+        let inline = "server = [{ name = \"a\", command = \"x\" }]";
+        assert!(removed(inline, "a").is_none() && added(inline, &ours).is_none() && with_args(inline, "a", &[]).is_none());
+        assert!(removed(text, "d").is_none() && removed("broken", "a").is_none() && added("broken", &ours).is_none());
+        assert!(added("", &Server { name: "No Name".into(), ..ours.clone() }).is_none());
+        assert!(added("", &Server { command: "a/b".into(), ..ours }).is_none());
+    }
+
+    #[test]
     fn a_program_is_given_by_its_whole_path_and_no_value_of_a_variable() {
         let here = std::env::current_exe().unwrap();
         let server = |command: &str| Server { name: "a".into(), command: command.into(), args: vec!["b c".into()], pass_env: vec!["PATH".into(), "KS_CODE_NOT_SET".into()], enabled: true };
@@ -369,3 +466,7 @@ mod tests {
         assert!(rest.starts_with(&format!("for it||{}|/bin:", std::env::var("HOME").unwrap())) && rest.trim_end().ends_with("|$(touch /tmp/no) `x` \"; y"), "{out} {:?}", String::from_utf8_lossy(&said.stderr));
     }
 }
+
+#[cfg(test)]
+#[path = "mcp_test.rs"]
+mod mcp_test;

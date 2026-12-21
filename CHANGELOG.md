@@ -4,6 +4,25 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-21
+
+### Added
+- The browser helper, for now only on the Mac: a model reads and uses the Chrome tabs that you give it, each step after your yes. Pages for signing in, paying and codes stay yours.
+- Dictation, for now only on the Mac: speak into the prompt field in English, Hindi or both, turned into text on this computer. Install it in Settings, Extensions; your speech is not sent anywhere. Start it with the microphone at the right end of the prompt field, or Ctrl+Shift+Space. The first time, the Mac asks you for the microphone before anything is heard. A new install uses the finer speech model (874 MB), which wrote live speech more cleanly. In Settings you can add names and words that dictation should expect and write your way.
+- The computer helper, on the Mac and on Windows: in Settings, Extensions, install it and choose the apps that a model may read, and, if you allow it, click and type in. On the Mac it asks you once before it first looks; a Stop button stays on the screen while it works.
+
+### Fixed
+- "Check for updates" now always shows what it found, with Install for a newer version. Until now it could keep saying "Up to date" until the app was opened again.
+- Dictation in Automatic writes English in English and Hindi in Devanagari also when your own words have both scripts, and less often makes up words after you stop speaking.
+- The computer helper on the Mac: for an app that you allowed with Ask First, macOS now asks you at the helper's first look, instead of the helper saying that it is not permitted.
+- The computer helper on the Mac: with macOS 27.3's permission for single apps it can now also click, type and press keys in the apps that you allowed, instead of saying that it is not permitted. It does so through accessibility, in that app only; scrolling still needs control of the whole Mac, which it never asks for.
+- The computer helper on the Mac: with control of the whole Mac, shortcuts such as Command+A are pressed again, instead of the helper saying that the keyboard has no such key.
+- When the folder of a project is gone, the app says so with its path, instead of saying that the provider's program is not installed.
+- Text set in the prompt and search fields through accessibility (VoiceOver, Voice Control, other helpers) now appears there instead of being dropped.
+- The browser helper is now known however its path is written (any case, with `.exe`, either slash), so its tools are approved only in the app's window, never through the `karya` command or Bypass.
+
+## [1.1.0] - 2026-12-21
+
 ### Added
 - Models can search the text of the project's files (`search_code`). What git ignores and files that may hold a password or key are left out.
 - Servers (MCP) of your own for every model, in one file, `mcp.toml`. There are none until you write it, and each is off until you turn it on in Settings. Every call asks, also with "Bypass".

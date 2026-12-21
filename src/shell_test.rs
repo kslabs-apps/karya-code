@@ -6,6 +6,7 @@ use ks_code_core::provider::Fake;
 use super::updates_view::Step;
 use super::*;
 use crate::updates::Trouble;
+use ks_utility::app_update::manifest::MANIFEST_URL;
 use crate::updates::tests::{Answers, KEY, release_two};
 
 fn fake() -> Providers {
@@ -523,6 +524,96 @@ fn an_update_found_while_an_answer_is_written_waits_for_the_next_start(cx: &mut 
     assert_eq!((nobody.asked().len(), step(&again, cx)), (0, (Step::Idle, true)));
 }
 
+/// The site's list as it was before version 2.0.0, with this ETag; afterwards the list with it, with `"two"`.
+fn list_changes(net: &Answers) -> impl Fn() + '_ {
+    let with_two = String::from_utf8(net.bodies.lock().unwrap()[MANIFEST_URL].clone()).unwrap();
+    net.put(MANIFEST_URL, with_two.replace("2.0.0", "1.0.0"));
+    *net.etag.lock().unwrap() = Some("\"one\"".into());
+    move || {
+        net.put(MANIFEST_URL, with_two.clone());
+        *net.etag.lock().unwrap() = Some("\"two\"".into());
+    }
+}
+
+/// An answer is being written in a new thread.
+fn writing(s: &mut Shell) {
+    let project = s.ledger.add_project("demo", None).unwrap();
+    let thread = s.ledger.start_thread(&project, None).unwrap();
+    let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "/long", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
+    s.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: Task::ready(()) });
+}
+
+// issue: CD-022
+#[gpui::test]
+fn check_for_updates_always_says_what_it_found(cx: &mut TestAppContext) {
+    let net = Arc::new(release_two());
+    let released = list_changes(&net);
+    let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), automatic(false), None);
+    cx.simulate_keystrokes("secondary-,");
+    shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
+    cx.run_until_parked();
+    assert_eq!(step(&shell, cx), (Step::UpToDate, false));
+    assert!(spoken(cx).contains("Up to date"));
+    released();
+    // Pressed while a check that the app started by itself runs, and while an answer is written.
+    shell.update_in(cx, |s, window, cx| {
+        writing(s);
+        s.look_for_updates(false, window, cx);
+        s.look_for_updates(true, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (2, (Step::Idle, true)), "one request, and the answer is shown");
+    cx.simulate_keystrokes("escape");
+    let said = spoken(cx);
+    assert!(said.contains("Update available (v2.0.0)") && said.contains("Install") && !said.contains("Up to date"), "{said}");
+    // The list did not change since (`304`): the version found is still offered.
+    shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (1, (Step::Idle, true)));
+}
+
+// issue: CD-022
+#[gpui::test]
+fn a_check_takes_what_another_window_found_also_from_a_304(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-updates-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let net = Arc::new(release_two());
+    *net.etag.lock().unwrap() = Some("\"two\"".into());
+    // The other window read the list with version 2.0.0; this one has the same list's ETag from before it.
+    let mut other = automatic(false);
+    other.updates.learn(crate::updates::check(&*net, &other.updates, "1.0.0", Some(ks_utility::app_update::Platform::MacosArm64), true, SystemTime::now()));
+    assert!(other.save(&path).is_ok());
+    let mut mine = automatic(false);
+    mine.updates.seen = other.updates.seen.clone();
+    mine.updates.last_success = Some(1);
+    net.asked();
+    let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), mine, Some(path));
+    shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (1, (Step::Idle, true)));
+    assert!(spoken(cx).contains("Version 2.0.0 is available"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// issue: CD-022
+#[gpui::test]
+fn a_stopped_download_does_not_stop_later_checks(cx: &mut TestAppContext) {
+    let net = Arc::new(release_two());
+    let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), automatic(true), None);
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        s.updating.updater.install = |_, _| Err(Trouble::Stopped);
+        s.install_update(window, cx);
+        s.not_now(window, cx);
+    });
+    cx.run_until_parked();
+    net.asked();
+    shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (1, (Step::Idle, true)));
+}
+
 #[test]
 fn the_problem_form_has_the_version_and_nothing_of_a_thread() {
     let url = problem_url("1.0.0-dev+7");
@@ -585,7 +676,7 @@ fn what_is_allowed_beforehand_is_not_asked_and_only_in_that_thread(cx: &mut Test
     cx.run_until_parked();
     assert!(asks(cx) && shell.read_with(cx, |s, _| s.trust()) == Trust::Ask);
 
-    let change = |files| Ask { id: String::new(), call: String::new(), kind: AskKind::Change, what: String::new(), also: Vec::new(), detail: String::new(), files };
+    let change = |files| Ask { id: String::new(), call: String::new(), kind: AskKind::Change, what: String::new(), also: Vec::new(), detail: String::new(), files, server: None };
     assert!(Trust::Files.allows(&change(true)) && !Trust::Files.allows(&change(false)), "only in the project's folder");
 }
 
@@ -612,6 +703,26 @@ fn bypass_still_asks_before_each_call_of_a_connector(cx: &mut TestAppContext) {
         say(cx, "/ask");
         cx.run_until_parked();
         assert!(shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).is_none()));
+    }
+}
+
+#[gpui::test]
+fn bypass_still_asks_before_a_command_that_names_a_helper_of_the_app(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.popup = Some((Popup::Trust, 2));
+        s.choose(window, cx);
+        assert!(s.trust() == Trust::All);
+    });
+    for (command, asks) in [("echo {} | ~/x/karya-browser --mcp", true), ("ls -la", false), ("open 'Karya Computer.app'", true)] {
+        say(cx, &format!("/run {command}"));
+        cx.run_until_parked();
+        let asked = shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).cloned());
+        assert_eq!(asked.as_ref().map(|a| a.what.as_str()), asks.then_some(command));
+        if let Some(ask) = asked {
+            shell.update(cx, |s, cx| s.reply(&ask.id, Reply::Deny, cx));
+            cx.run_until_parked();
+        }
     }
 }
 
@@ -1275,4 +1386,352 @@ async fn an_update_stands_while_the_system_asks_for_the_key(cx: &mut TestAppCont
         assert_eq!(waiting.await, 7);
         assert_eq!(CONFIRMED.load(Ordering::Relaxed), usize::from(asked), "once at most");
     }
+}
+
+// ---- Extensions ----
+
+/// From nothing to installed, on, off and gone, as a person sees it. Nothing is read or asked before Settings open.
+#[gpui::test]
+fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAppContext) {
+    use crate::extensions::{Kind, Origin, tests as made};
+    cx.executor().allow_parking();
+    let net = Arc::new(Answers::default());
+    let (shell, cx) = open_at(cx, "2.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), Settings::default(), None);
+    let place = made::place("window");
+    let data = place.data.clone();
+    shell.update(cx, |s, _| {
+        s.settings_path = Some(data.join("settings.toml"));
+        s.extensions.place = Some(place.clone());
+    });
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.extensions.states.is_none()) && net.asked().is_empty());
+    let idle = |s: &Shell| s.extensions.doing.is_none() && s.extensions.states.is_some();
+    let again = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            s.settings_shown = true;
+            s.look_at_extensions(cx);
+        });
+        until(&shell, cx, "what is there was read", idle);
+        cx.run_until_parked();
+        spoken(cx)
+    };
+    let said = again(cx);
+    // What a release does not offer has no card, and the section does not speak of it.
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation"]) {
+        assert_eq!(said.contains(name), kind.is_offered(), "{name}: {said}");
+    }
+    let offers = Kind::ALL.into_iter().any(Kind::is_offered);
+    assert!(said.contains("Log helper") && said.contains("until you press Install") == offers && said.contains("You can turn it off or uninstall it") != offers, "{said}");
+    assert_eq!(said.contains("Download: about 1 MB"), Kind::Browser.is_offered() || Kind::Computer.is_offered(), "{said}");
+    assert!(!said.contains("Use: ") && net.asked().is_empty() && !data.join("extensions").exists());
+    // No release answers: a sentence, and nothing is there after it.
+    shell.update(cx, |s, cx| s.install_extension(Kind::Browser, cx));
+    until(&shell, cx, "the release was asked", idle);
+    let said = spoken(cx);
+    let asked = net.asked();
+    let sentence = if cfg!(feature = "dev") { "its archive is not in the folder" } else { "The download did not work" };
+    assert!(said.contains(sentence) && !said.contains("no answer"), "{said}");
+    assert!(asked.is_empty() == cfg!(feature = "dev") && asked.iter().all(|a| a.starts_with("https://github.com/kslabs-apps/karya-code/releases/download/v2.0.0/")), "{asked:?}");
+
+    let origin = Origin { net: net.clone(), version: "0.0.0", public_keys: Vec::new(), folder: Some(data.join("archives")) };
+    for kind in Kind::ALL {
+        made::dev_archive(&data.join("archives"), kind, "1.9.0", b"runs");
+        place.install(kind, &origin, &Default::default()).unwrap();
+    }
+    shell.update(cx, |s, _| (s.settings.voice.installed, s.settings.voice.off) = (true, true));
+    let said = again(cx);
+    for text in ["Use: Browser helper", "Load unpacked", "Choose at least one app first", "May click and type", "Speech model", "This is version 1.9.0"] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    // One that came with an earlier version has its card also when this version does not offer it, but no Update.
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation"]) {
+        assert!(said.contains(&format!("Uninstall: {name}")), "{name}: {said}");
+        assert_eq!(said.contains(&format!("Update: {name}")), kind.is_offered(), "{name}: {said}");
+    }
+    assert!(said.contains("until you press Install") == offers && said.contains("it stays until you uninstall it") != offers, "{said}");
+    // Their cards are the only place where they are shown.
+    assert!(!said.contains("Use the server"), "{said}");
+    let on = |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.extensions.states.as_ref().unwrap().iter().map(|s| s.is_on()).collect::<Vec<_>>());
+    for kind in Kind::ALL {
+        shell.update(cx, |s, cx| s.switch_extension(kind, cx));
+        until(&shell, cx, "it was switched", idle);
+    }
+    // Computer has no app and dictation no model yet: they stay off, and the page says why.
+    assert_eq!(on(cx), [true, false, false]);
+    assert!(shell.read_with(cx, |s, _| s.settings.voice.off) && spoken(cx).contains("Download the model first"));
+    assert_eq!(ks_code_core::mcp::enabled(&data).len(), 1);
+    // Off and gone, with a word on what only the person can remove.
+    for kind in Kind::ALL {
+        shell.update(cx, |s, cx| s.uninstall_extension(kind, cx));
+        until(&shell, cx, "it was uninstalled", idle);
+        if kind == Kind::Browser {
+            assert!(spoken(cx).contains("remove Karya Code in chrome://extensions too"));
+        }
+    }
+    assert!(!spoken(cx).contains("Use: ") && ks_code_core::mcp::load(&data).unwrap().is_empty());
+    assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed));
+    let _ = std::fs::remove_dir_all(data.parent().unwrap());
+}
+
+/// Its signature stands in the file and is nothing to read. What is taken off is the entry whose button it was.
+#[gpui::test]
+fn an_app_for_karya_computer_is_shown_without_its_signature(cx: &mut TestAppContext) {
+    use crate::extensions::{Kind, Origin, granted, tests as made};
+    cx.executor().allow_parking();
+    let (shell, cx) = demo(cx);
+    let place = made::place("window-apps");
+    let archives = place.data.join("archives");
+    made::dev_archive(&archives, Kind::Computer, "1.0.0", b"runs");
+    place.install(Kind::Computer, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives) }, &Default::default()).unwrap();
+    let signer = "0a".repeat(16);
+    let signed = format!("com.example.notes@{signer}");
+    let seen = || place.state(Kind::Computer).server.unwrap();
+    place.choose(&seen(), &["--target-app", "com.example.notes", "--target-app", &signed].map(String::from)).unwrap();
+    let idle = |s: &Shell| s.extensions.doing.is_none() && s.extensions.states.is_some();
+    shell.update(cx, |s, cx| {
+        s.extensions.place = Some(place.clone());
+        s.settings_shown = true;
+        s.look_at_extensions(cx);
+    });
+    until(&shell, cx, "what is there was read", idle);
+    let said = spoken(cx);
+    assert!(said.contains("Remove the app com.example.notes") && said.contains("\"com.example.notes\"") && said.contains("\"notes\"") && !said.contains(&signer), "{said}");
+    shell.update(cx, |s, cx| s.take_app_off("com.example.notes".into(), cx));
+    until(&shell, cx, "it was taken off", idle);
+    assert_eq!(granted(&seen().args), [signed.as_str()]);
+    shell.update(cx, |s, cx| s.take_app_off(signed.clone(), cx));
+    until(&shell, cx, "it was taken off", idle);
+    assert!(granted(&seen().args).is_empty());
+    let _ = std::fs::remove_dir_all(place.data.parent().unwrap());
+}
+
+/// Its entry is gone from the file, or an uninstalling did not end: each has a way on. And where Chrome cannot be told
+/// of the browser helper, that is said before it is installed, and nothing is asked of the person in Chrome.
+#[gpui::test]
+fn what_is_half_there_is_shown_and_can_be_put_right(cx: &mut TestAppContext) {
+    use crate::extensions::{Chrome, Kind, Origin, tests as made};
+    cx.executor().allow_parking();
+    let (shell, cx) = demo(cx);
+    let place = made::place("window-half");
+    let archives = place.data.join("archives");
+    for kind in [Kind::Browser, Kind::Computer, Kind::Voice] {
+        made::dev_archive(&archives, kind, "1.0.0", b"runs");
+        place.install(kind, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives.clone()) }, &Default::default()).unwrap();
+    }
+    std::fs::write(place.data.join("mcp.toml"), "").unwrap();
+    // Settings written before name the old default model, which nobody chose.
+    shell.update(cx, |s, _| s.settings.voice.model = ks_code_voice::model::Model::Turbo);
+    let idle = |s: &Shell| s.extensions.doing.is_none() && s.extensions.states.is_some();
+    let look = |cx: &mut VisualTestContext, place: &crate::extensions::Place| {
+        shell.update(cx, |s, cx| {
+            s.extensions.place = Some(place.clone());
+            s.extensions.states = None;
+            s.settings_shown = true;
+            s.look_at_extensions(cx);
+        });
+        until(&shell, cx, "what is there was read", idle);
+        cx.run_until_parked();
+        spoken(cx)
+    };
+    look(cx, &place);
+    // The program of dictation is there, so it is installed, whatever the settings said; and off. Without a model on
+    // the disk it takes the default of today.
+    assert!(shell.read_with(cx, |s, _| s.settings.voice.installed && s.settings.voice.off));
+    assert_eq!(shell.read_with(cx, |s, _| s.settings.voice.model), ks_code_voice::model::Model::Turbo8);
+    for kind in [Kind::Browser, Kind::Computer] {
+        shell.update(cx, |s, cx| s.switch_extension(kind, cx));
+        until(&shell, cx, "it was switched", idle);
+    }
+    let on = [Kind::Browser, Kind::Computer].map(|k| place.state(k).server.map(|s| s.enabled));
+    assert_eq!(on, [Some(true), Some(false)], "the second needs an app first");
+
+    shell.update(cx, |s, cx| s.switch_extension(Kind::Browser, cx));
+    until(&shell, cx, "it was switched", idle);
+    std::fs::remove_file(place.program(Kind::Browser)).unwrap();
+    std::fs::remove_dir_all(place.of(Kind::Voice)).unwrap();
+    let said = look(cx, &place);
+    assert!(said.contains("something of it is still here") && said.contains("Uninstall: Browser helper"), "{said}");
+    assert!(!shell.read_with(cx, |s, _| s.settings.voice.installed));
+    shell.update(cx, |s, cx| s.uninstall_extension(Kind::Browser, cx));
+    until(&shell, cx, "it was uninstalled", idle);
+    assert!(!spoken(cx).contains("Uninstall: Browser helper"));
+
+    let chrome = place.data.parent().unwrap().join("Chrome");
+    let silent = crate::extensions::Place { chrome: Chrome::Registry { chrome, key: "key".into(), reg: None }, ..place.clone() };
+    let warning = "On Windows this does not work with Chrome yet";
+    assert_eq!(look(cx, &silent).contains(warning), Kind::Browser.is_offered());
+    silent.install(Kind::Browser, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives) }, &Default::default()).unwrap();
+    let said = look(cx, &silent);
+    assert!(said.contains("Use: Browser helper") && !said.contains("Load unpacked"), "{said}");
+    let _ = std::fs::remove_dir_all(place.data.parent().unwrap());
+}
+
+/// While an answer runs, what it may be using is not taken away.
+#[gpui::test]
+fn an_extension_that_an_answer_may_use_is_not_taken_away(cx: &mut TestAppContext) {
+    use crate::extensions::{Kind, Origin, tests as made};
+    cx.executor().allow_parking();
+    let (shell, cx) = demo(cx);
+    let place = made::place("window-busy");
+    let archives = place.data.join("archives");
+    made::dev_archive(&archives, Kind::Browser, "1.0.0", b"runs");
+    place.install(Kind::Browser, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives) }, &Default::default()).unwrap();
+    let seen = place.state(Kind::Browser).server.unwrap();
+    place.switch(Kind::Browser, &seen, "en").unwrap();
+    shell.update(cx, |s, cx| {
+        s.extensions.place = Some(place.clone());
+        s.elsewhere = true;
+        s.settings_shown = true;
+        s.look_at_extensions(cx);
+    });
+    until(&shell, cx, "what is there was read", |s| s.extensions.states.is_some());
+    shell.update(cx, |s, cx| s.uninstall_extension(Kind::Browser, cx));
+    assert!(spoken(cx).contains("Stop the answer first") && place.state(Kind::Browser).version.is_some());
+    let _ = std::fs::remove_dir_all(place.data.parent().unwrap());
+}
+
+/// The browser helper as the person has it: its real program in `mcp.toml`, a model by API that calls each of its
+/// tools, and Bypass. This test is the model and the extension. Run with `--workspace`, which builds the program.
+#[cfg(unix)]
+#[gpui::test]
+fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+
+    use ks_code_core::ledger::ToolStatus;
+    use ks_code_core::provider::{Kind, Source, Web};
+    use serde_json::{Value, json};
+
+    const OURS: &str = "shell::tests::bypass_asks_before_each_tool_of_the_browser_helper";
+    let here = std::env::current_exe().unwrap();
+    let Some(program) = here.ancestors().map(|f| f.join("karya-browser")).find(|p| p.is_file()) else {
+        assert!(std::env::var_os("CI").is_none(), "karya-browser is not built");
+        return eprintln!("not tested: karya-browser is not built");
+    };
+    // The app and the helper believe only each other. So this test runs once more as a copy that is signed as the app is when it has
+    // no certificate, with a home folder of its own.
+    if std::env::var_os("KARYA_TEST_SIGNED").is_none() {
+        // Short: a socket is in it.
+        let home = PathBuf::from(format!("/tmp/kb-asks-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let app = home.join("app");
+        std::fs::copy(&here, &app).unwrap();
+        let signed = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "-i", ks_code_browser::APP_ID]).arg(&app).stderr(Stdio::null()).status().unwrap();
+        let helper = home.join("karya-browser");
+        std::fs::copy(&program, &helper).unwrap();
+        let helper_signed = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "-i", ks_code_browser::HOST_NAME]).arg(&helper).stderr(Stdio::null()).status().unwrap();
+        let done = Command::new(&app).args(["--exact", OURS, "--nocapture"]).envs([("HOME", &home), ("KARYA_TEST_SIGNED", &helper)]).output().unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        let said = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
+        return assert!(signed.success() && helper_signed.success() && done.status.success() && said.contains("1 passed"), "{said}");
+    }
+    let program = PathBuf::from(std::env::var_os("KARYA_TEST_SIGNED").unwrap());
+    let home = std::env::home_dir().unwrap();
+    assert!(home.starts_with("/tmp/"));
+    let folder = home.join("Library/Application Support").join(ks_code_browser::APP_ID);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("mcp.toml"), format!("[[server]]\nname = \"browser\"\ncommand = '{}'\nargs = [\"--mcp\"]\nenabled = true\n", program.display())).unwrap();
+    // Only a DEV helper believes an app without a certificate. Any other refuses each call after the yes too.
+    let believed = cfg!(feature = "dev");
+
+    // The extension, with one tab given. It writes down every call that reaches it.
+    let site = "https://a.example";
+    let mut host = Command::new(&program).arg(format!("chrome-extension://{}/", ks_code_browser::EXTENSION_ID)).env("HOME", &home).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let (mut to, mut from) = (host.stdin.take().unwrap(), host.stdout.take().unwrap());
+    let mut tell = move |m: Value| {
+        let body = m.to_string();
+        let _ = to.write_all(&[&(body.len() as u32).to_ne_bytes(), body.as_bytes()].concat());
+    };
+    tell(json!({ "type": "hello", "v": 1 }));
+    tell(json!({ "type": "state", "sites": [site], "tabs": [{ "id": 7, "site": site, "title": "A page" }], "stopped": false }));
+    let reached = Arc::new(Mutex::new(Vec::<String>::new()));
+    let heard = reached.clone();
+    let (welcome, welcomed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut length = [0; 4];
+        while from.read_exact(&mut length).is_ok() {
+            let mut body = vec![0; u32::from_ne_bytes(length) as usize];
+            from.read_exact(&mut body).unwrap();
+            let said: Value = serde_json::from_slice(&body).unwrap();
+            if said["type"] == "welcome" {
+                let _ = welcome.send(());
+            }
+            if said["type"] == "call" {
+                heard.lock().unwrap().push(said["call"]["tool"].as_str().unwrap().into());
+                tell(json!({ "type": "done", "id": said["id"], "result": { "text": "PAGE-WORDS", "cut": false, "away": false } }));
+            }
+        }
+    });
+
+    // It ends without a word when it is of the other variant (DEV or not), and a new program can be slow to start.
+    welcomed.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    // The model: all tools in one answer, then an end. Twice.
+    let tools = [
+        ("tabs", json!({})),
+        ("read", json!({ "tab": 7, "site": site })),
+        ("click", json!({ "tab": 7, "site": site, "target": 1, "label": "Save" })),
+        ("fill", json!({ "tab": 7, "site": site, "target": 2, "label": "Name", "text": "x" })),
+        ("open", json!({ "tab": 7, "site": site, "url": format!("{site}/next") })),
+    ];
+    let calls: Vec<Value> = tools.iter().enumerate().map(|(n, (name, input))| json!({ "index": n, "id": format!("c{n}"), "function": { "name": format!("shared-browser__{name}"), "arguments": input.to_string() } })).collect();
+    let answers = [json!({ "delta": { "tool_calls": calls }, "finish_reason": "tool_calls" }), json!({ "delta": { "content": "That was all." }, "finish_reason": "stop" })];
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let offered = Arc::new(Mutex::new(Vec::<String>::new()));
+    let names = offered.clone();
+    std::thread::spawn(move || {
+        for answer in answers.iter().cycle() {
+            let Ok((stream, _)) = listener.accept() else { return };
+            let (mut read, mut length) = (BufReader::new(stream), 0);
+            for line in read.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty()) {
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            read.read_exact(&mut body).unwrap();
+            let asked: Value = serde_json::from_slice(&body).unwrap();
+            *names.lock().unwrap() = asked["tools"].as_array().into_iter().flatten().filter_map(|t| t["function"]["name"].as_str()?.strip_prefix("shared-browser__").map(str::to_owned)).collect();
+            let _ = write!(read.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\n", json!({ "choices": [answer] }));
+        }
+    });
+    let source = Source::new("own-1", Kind::OpenAi, &address, "some-model", "32000", false).unwrap();
+    let providers = Providers::default().with_own([Web::new(source.clone(), None)]);
+    let settings = Settings { own: vec![source], ..Settings::default() };
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), providers, settings, Some(folder.join("settings.toml")));
+    cx.simulate_keystrokes("secondary-o");
+    cx.simulate_path_prompt_response(|_| Some(vec!["/work/demo".into()]));
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        s.popup = Some((Popup::Trust, 2));
+        s.choose(window, cx);
+        assert!(s.trust() == Trust::All);
+    });
+
+    for allowed in [false, true] {
+        say(cx, "look at my page");
+        for (n, (name, input)) in tools.iter().enumerate() {
+            let what = format!("shared-browser: {name}");
+            until(&shell, cx, &what, |s| s.open_turn().and_then(Turn::asked).is_some_and(|a| a.what == what));
+            let ask = shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).cloned().unwrap());
+            assert!(ask.kind == AskKind::Other && !ask.files);
+            assert_eq!(serde_json::from_str::<Value>(&ask.detail).unwrap(), *input, "the person sees all that is sent");
+            // `tabs` is answered by the program, without the extension.
+            let before: Vec<_> = tools[..n].iter().map(|t| t.0).filter(|t| allowed && believed && *t != "tabs").collect();
+            assert_eq!(*reached.lock().unwrap(), before, "nothing reaches the page before the yes to {name}");
+            shell.update(cx, |s, cx| s.reply(&ask.id, if allowed { Reply::Allow } else { Reply::Deny }, cx));
+        }
+        until(&shell, cx, "the end", |s| s.running.is_empty());
+        let ends = shell.read_with(cx, |s, _| s.entries.iter().filter_map(|e| if let Body::Tool { result, .. } = &e.body { result.as_ref().map(|r| (r.0, r.1.contains("PAGE-WORDS"), r.1.contains("has not approved this call"))) } else { None }).collect::<Vec<_>>());
+        let ends = &ends[ends.len() - tools.len()..];
+        let wanted = if !allowed { ToolStatus::Denied } else if believed { ToolStatus::Done } else { ToolStatus::Failed };
+        assert!(ends.iter().all(|e| e.0 == wanted && e.2 == (wanted == ToolStatus::Failed)), "{ends:?}");
+        assert_eq!(ends.iter().filter(|e| e.1).count(), usize::from(allowed && believed), "only what was read is told");
+    }
+    assert_eq!(*reached.lock().unwrap(), if believed { &["read", "click", "fill", "open"][..] } else { &[] });
+    assert_eq!(*offered.lock().unwrap(), tools.each_ref().map(|t| t.0), "there is no tool that was not tried here");
+    host.kill().unwrap();
+    host.wait().unwrap();
 }

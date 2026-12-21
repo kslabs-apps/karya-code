@@ -137,3 +137,24 @@ fn an_input_method_composes_hindi() {
         })
         .unwrap();
 }
+
+// issue: CD-027
+#[test]
+fn a_value_set_through_accessibility_is_written_and_can_be_undone() {
+    let (window, mut cx) = open("old words");
+    // Only with a screen reader or the like is the tree there, and the field says that its value may be set.
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let tree = cx.update(|w, _| w.debug_a11y_tree_json()).unwrap_or_default();
+    assert!(tree.contains("SetValue") || tree.contains("setValue"), "{tree}");
+    let text = |cx: &mut VisualTestContext| window.update(cx, |f, _, _| f.edit.text().to_owned()).unwrap();
+    let value = accesskit::ActionData::Value("नमस्ते Karya".into());
+    window.update(&mut cx, |f, w, cx| f.set_by_access(Some(&value), w, cx)).unwrap();
+    assert_eq!(text(&mut cx), "नमस्ते Karya");
+    // Anything else is not a text, and changes nothing.
+    window.update(&mut cx, |f, w, cx| f.set_by_access(Some(&accesskit::ActionData::NumericValue(3.)), w, cx)).unwrap();
+    window.update(&mut cx, |f, w, cx| f.set_by_access(None, w, cx)).unwrap();
+    assert_eq!(text(&mut cx), "नमस्ते Karya");
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text(&mut cx), "old words");
+}

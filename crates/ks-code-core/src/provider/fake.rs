@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, ServerCall};
 use crate::context::{Part, Request};
 use crate::text::contains_devanagari;
 use crate::tools::Use;
@@ -87,12 +87,16 @@ impl Adapter for Fake {
             words(&mut pieces, "I will run a test command.");
             if request.may_change {
                 pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "Bash".into(), input: "{\"command\": \"cargo test\"}".into() });
-                pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Command, what: "cargo test".into(), also: Vec::new(), detail: String::new(), files: false }));
+                pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Command, what: "cargo test".into(), also: Vec::new(), detail: String::new(), files: false, server: None }));
             }
+        } else if let Some(command) = question.strip_prefix("/run ") {
+            words(&mut pieces, "I will run a command.");
+            pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "Bash".into(), input: "{}".into() });
+            pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Command, what: command.into(), also: Vec::new(), detail: String::new(), files: false, server: None }));
         } else if question.starts_with("/server") {
             words(&mut pieces, "I will look something up.");
             pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "x: look".into(), input: "{}".into() });
-            pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Other, what: "x: look".into(), also: Vec::new(), detail: "{}".into(), files: false }));
+            pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Other, what: "x: look".into(), also: Vec::new(), detail: "{}".into(), files: false, server: Some(ServerCall { server: "shared-x".into(), tool: "look".into(), input: serde_json::json!({}) }) }));
         } else if !uses.is_empty() {
             words(&mut pieces, "I will ask for help.");
             for (n, (name, input)) in uses.iter().filter(|(name, _)| request.tools.iter().any(|t| t.name == *name)).enumerate() {
@@ -107,7 +111,7 @@ impl Adapter for Fake {
                 let file = folder.join("helper.txt");
                 let what = file.to_string_lossy().into_owned();
                 pieces.push_back(Delta::ToolStarted { id: "t1".into(), name: "Write".into(), input: "{}".into() });
-                pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Change, what, also: Vec::new(), detail: "written by a helper\n".into(), files: false }));
+                pieces.push_back(Delta::Asks(Ask { id: "a1".into(), call: "t1".into(), kind: AskKind::Change, what, also: Vec::new(), detail: "written by a helper\n".into(), files: false, server: None }));
                 write = Some(file);
             }
         } else if question.starts_with("/uninvited") {

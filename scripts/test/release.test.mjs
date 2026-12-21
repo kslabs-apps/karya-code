@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { allowed } from "../licences.mjs";
+import { allowed, notices, TARGETS } from "../licences.mjs";
 import { notes } from "../release-notes.mjs";
 import { setVersion, versionOf } from "../set-version.mjs";
 
@@ -24,7 +24,7 @@ test("the version goes into this repository's files, once, with either line endi
       setVersion("mac-v3.2.1", folder);
       assert.match(readFileSync(join(folder, "Cargo.toml"), "utf8"), /^version = "3\.2\.1"\r?$/m);
       const lock = readFileSync(join(folder, "Cargo.lock"), "utf8").split(/\r?\n/);
-      for (const name of ["ks-code", "ks-code-cli", "ks-code-core", "ks-code-logs"]) assert.equal(lock[lock.indexOf(`name = "${name}"`) + 1], 'version = "3.2.1"');
+      for (const name of ["ks-code", "ks-code-browser", "ks-code-cli", "ks-code-computer", "ks-code-core", "ks-code-logs", "ks-code-voice"]) assert.equal(lock[lock.indexOf(`name = "${name}"`) + 1], 'version = "3.2.1"');
       assert.equal(lock[lock.indexOf('name = "ks-utility"') + 1], 'version = "0.0.0"');
       assert.throws(() => setVersion("v3.2.2", folder), /no placeholder/);
     } finally {
@@ -60,4 +60,15 @@ test("the same names and identities in the app, the macOS app and the Windows in
   }
   // With another upgrade code a new version would be installed beside the old one, for good.
   assert.deepEqual([...read("desktop/windows/installer.wxs").matchAll(/UpgradeCode = "([^"]+)"/g)].map((m) => m[1]), ["0EE1F17C-C09C-4ED5-BA52-3FC59244B8E5", "02942D11-6CD0-4963-829D-AB87B40EFA7C"]);
+});
+
+test("the app's licence file names what is in the app, and no helper's own program", () => {
+  for (const target of Object.values(TARGETS)) {
+    const text = notices(target);
+    for (const own of ["ks-code 0.0.0", "ks-code-cli 0.0.0", "ks-code-logs 0.0.0", "gpui 0.3.0", "rusqlite "]) assert.ok(text.includes(own), `${target}: ${own} is missing`);
+    assert.ok(!text.includes("ks-code-computer"), `${target}: names the computer helper`);
+    assert.ok(!/whisper|speech model/i.test(text), `${target}: names the dictation engine`);
+    const voice = notices(target, ["ks-code-voice"]);
+    assert.ok(/whisper/i.test(voice), `${target}: the dictation helper's own file lost its engine`);
+  }
 });

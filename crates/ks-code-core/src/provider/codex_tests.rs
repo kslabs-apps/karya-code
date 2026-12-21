@@ -122,9 +122,9 @@ fn it_asks_before_a_command_and_a_change_and_uses_the_apps_tools() {
     let stand = Stand::new("work", &format!("{WORK}{DONE}"));
     let (pieces, end) = stand.run(&stand.request(true), Reply::Allow);
     assert_eq!(end, Ok(()));
-    let command = Ask { id: "\"q1\"".into(), call: "c1".into(), kind: AskKind::Command, what: "rm a".into(), also: vec![], detail: "cwd: /else".into(), files: false };
+    let command = Ask { id: "\"q1\"".into(), call: "c1".into(), kind: AskKind::Command, what: "rm a".into(), also: vec![], detail: "cwd: /else".into(), files: false, server: None };
     let detail = "/p/a.txt -> /q/b.txt\n-one\n+two\n/p/c.txt (deleted)\n- gone\n";
-    let change = Ask { id: "7".into(), call: "f1".into(), kind: AskKind::Change, what: "/p/a.txt".into(), also: vec!["/q/b.txt".into(), "/p/c.txt".into()], detail: detail.into(), files: false };
+    let change = Ask { id: "7".into(), call: "f1".into(), kind: AskKind::Change, what: "/p/a.txt".into(), also: vec!["/q/b.txt".into(), "/p/c.txt".into()], detail: detail.into(), files: false, server: None };
     let text = |t: &str| Delta::Text(t.into());
     let started = |id: &str, name: &str, input: Value| Delta::ToolStarted { id: id.into(), name: name.into(), input: input.to_string() };
     let ended = |id: &str, good, output: &str| Delta::ToolEnded { id: id.into(), good, output: output.into() };
@@ -211,7 +211,7 @@ fn the_persons_servers_are_there_only_when_they_turned_them_on_and_each_call_ask
         assert_eq!(replies, [said, "decline"], "what is no question about a tool is refused");
         let servers = &start["config"]["mcp_servers"];
         if connectors {
-            let call = Ask { id: "9".into(), call: "s1".into(), kind: AskKind::Other, what: "x: look".into(), also: vec![], detail: r#"{"at":1}"#.into(), files: false };
+            let call = Ask { id: "9".into(), call: "s1".into(), kind: AskKind::Other, what: "x: look".into(), also: vec![], detail: r#"{"at":1}"#.into(), files: false, server: Some(ServerCall { server: "x".into(), tool: "look".into(), input: json!({ "at": 1 }) }) };
             assert_eq!(asks(&pieces), [&call]);
             assert_eq!(servers["x"], json!({ "command": "look", "required": false, "env": { "KEY": "secret" }, "default_tools_approval_mode": "prompt", "tools": { "look": {} } }));
             assert_eq!(servers["y"]["default_tools_approval_mode"], "prompt");

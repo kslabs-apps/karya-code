@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_name__",
+  "description": "__MSG_description__",
+  "version": "0.0.0",
+  "default_locale": "en",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAndouqcjC+KgIqjHuYn1aJ4O/Htvk73wPuyxjYRDnc8JYrcF1xRKp/RyWri3XG38zKt3K3Rx9CSJnauXPWtKQPg/jEUt6Jhs8p0fGEwiQRegn1cOrV7df3My4hSI3KePywVYUtN9l95NV7lULEsEUyIvKg5coXQKAXaJuvdC1JKVN4GiJ1P4zNh/m3xcyaV8frD6l2MtLSzs36xP8QXEcAi+M0Iy9+XFBPfpf7A6vB9llXmOP88KR1EjkQsLCAj9Orvkyj5qdVJTKRDmD3JjvMOYoRvEIr5XngUL3K1WHiPz47+MJhgLAejrsJ/JGJ20BlqWzsm+8quQwmVqmEEZWAQIDAQAB",
+  "minimum_chrome_version": "121",
+  "incognito": "not_allowed",
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "__MSG_action__"
+  },
+  "permissions": [
+    "activeTab",
+    "nativeMessaging",
+    "scripting",
+    "tabGroups"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ]
+}

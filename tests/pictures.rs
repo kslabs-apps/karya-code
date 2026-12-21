@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use gpui::{AppContext, HeadlessAppContext, px, size};
+use ks_code::extensions::{Chrome, Kind, Place};
 use ks_code::settings::Settings;
 use ks_code::shell::updates_view::Updater;
 use ks_code::shell::Shell;
@@ -35,6 +36,29 @@ fn filled() -> (Ledger, String) {
     l.end_turn(&t, &turn, &model, "On Windows the", TurnOutcome::Failed, "unreachable: no route").unwrap();
     l.add_note(&t, "The build scripts stay in build.sh and build.ps1; both must end with code 0.").unwrap();
     (l, t.0)
+}
+
+/// Two folders beside each other: what the optional programs have on the disk, and a Chrome that is nobody's. The
+/// programs are a few bytes, put where Install puts them, as nothing is started here.
+fn extensions(base: &std::path::Path, installed: bool) -> Place {
+    let place = Place { data: base.join("data"), chrome: Chrome::Folder(base.join("Chrome")), look: |_, _| Ok(()), free: |_| None };
+    for folder in [&place.data, &base.join("Chrome")] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    for kind in if installed { &Kind::ALL[..] } else { &[] } {
+        let program = place.program(*kind);
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(program, "runs").unwrap();
+        std::fs::write(place.of(*kind).join("about.json"), format!("{{\"name\":\"karya-{}\",\"version\":\"1.0.0\"}}", kind.word())).unwrap();
+        if *kind != Kind::Voice {
+            place.enter(*kind).unwrap();
+        }
+    }
+    if installed {
+        let seen = place.state(Kind::Computer).server.unwrap();
+        place.choose(&seen, &["--target-app", "com.example.notes"].map(String::from)).unwrap();
+    }
+    place
 }
 
 #[test]
@@ -73,8 +97,21 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("en-light-settings", Language::English, ThemeMode::Light, (1080., 900.), "cmd-,"),
         ("hi-dark-settings-tall", Language::Hindi, ThemeMode::Dark, (1080., 1500.), "cmd-,"),
         ("hi-light-settings", Language::Hindi, ThemeMode::Light, (1080., 720.), "cmd-, tab"),
+        // A DEV build has all three cards, a production build what it offers.
+        ("en-light-extensions", Language::English, ThemeMode::Light, (1080., 1800.), "extensions"),
+        ("hi-dark-extensions", Language::Hindi, ThemeMode::Dark, (1080., 1800.), "extensions"),
+        ("hi-light-extensions-small", Language::Hindi, ThemeMode::Light, (560., 2000.), "extensions"),
+        ("en-dark-extensions-small", Language::English, ThemeMode::Dark, (560., 2000.), "extensions"),
+        ("en-light-installed", Language::English, ThemeMode::Light, (1080., 2900.), "installed"),
+        ("hi-dark-installed", Language::Hindi, ThemeMode::Dark, (1080., 2900.), "installed"),
+        ("hi-light-installed-small", Language::Hindi, ThemeMode::Light, (560., 3400.), "installed"),
+        ("en-dark-installed-small", Language::English, ThemeMode::Dark, (560., 3400.), "installed"),
         ("en-dark-first", Language::English, ThemeMode::Dark, (1080., 720.), "first"),
         ("hi-light-none", Language::Hindi, ThemeMode::Light, (1080., 720.), "none"),
+        // The microphone on the prompt field, and while it listens.
+        ("en-light-mic", Language::English, ThemeMode::Light, (1080., 720.), "mic"),
+        ("en-dark-listening", Language::English, ThemeMode::Dark, (1080., 720.), "listening"),
+        ("hi-light-listening-small", Language::Hindi, ThemeMode::Light, (560., 420.), "listening"),
     ] {
         let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(()), gpui_platform::current_headless_renderer);
         cx.update(ks_code::app::bind_keys);
@@ -139,6 +176,22 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         }
         let window = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| Shell::new(ledger, providers, updater, settings, ["helper", "logs"].contains(&keys).then(|| place.join("settings.toml")), Language::English, window, cx))).unwrap();
         cx.run_until_parked();
+        if ["extensions", "installed"].contains(&keys) {
+            let base = place.join(name);
+            let at = extensions(&base, keys == "installed");
+            window.update(&mut cx, |s, _, _| s.set_extensions_place(at)).unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_keystroke(gpui::Keystroke::parse("cmd-,").unwrap(), cx);
+            })
+            .unwrap();
+            let begun = std::time::Instant::now();
+            while !window.update(&mut cx, |s, _, _| s.extensions_ready()).unwrap() {
+                assert!(begun.elapsed().as_secs() < 20, "the extensions are never read");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                cx.run_until_parked();
+            }
+        }
         if ["ask", "helper", "leaves"].contains(&keys) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
@@ -161,6 +214,10 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 cx.run_until_parked();
             }
+        }
+        if ["mic", "listening"].contains(&keys) {
+            window.update(&mut cx, |s, _, _| s.picture_dictation((keys == "listening").then_some(62))).unwrap();
+            cx.run_until_parked();
         }
         if keys == "changes" {
             window.update(&mut cx, |s, _, cx| s.compare_spec(cx)).unwrap();
@@ -185,7 +242,7 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 cx.run_until_parked();
             }
         }
-        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "spec", "locked", "changes", "revised", "helper", "leaves", "logs", "files"].contains(k)) {
+        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "spec", "locked", "changes", "revised", "helper", "leaves", "logs", "files", "extensions", "installed", "mic", "listening"].contains(k)) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let keystroke = gpui::Keystroke::parse(key).unwrap();

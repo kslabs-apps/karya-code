@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use ks_utility::app_update::confirm;
 use ks_utility::app_update::install::{self, INSTALL_QUIT_AFTER, Installation, InstallError, MAC_QUIT_AFTER, Opened, Trust};
-use ks_utility::app_update::manifest::{MANIFEST_URL, ManifestOutcome, read_manifest, safe_segment};
+use ks_utility::app_update::manifest::{MANIFEST_URL, ManifestOutcome, Offer, read_manifest, safe_segment};
 use ks_utility::app_update::signature::{self, Check};
 use ks_utility::app_update::{self, MANIFEST_MAX_BYTES, MAX_RESPONSE_BYTES, Platform};
 use ks_utility::sha256;
@@ -22,7 +22,7 @@ pub use ks_code_cli::updates::*;
 
 const MAX_SUMS_BYTES: usize = 64 * 1024;
 /// Larger than any installer of ours, so a wrong file cannot fill the disk.
-const MAX_INSTALLER_BYTES: usize = 500 << 20;
+const MAX_INSTALLER_BYTES: u64 = 500 << 20;
 
 /// How far a download is, and whether it goes on. Shared with the window.
 #[derive(Debug, Default)]
@@ -62,7 +62,8 @@ pub trait Net: Send + Sync {
         let page = self.page(url, headers, max)?;
         if page.unchanged { Err(io::Error::other("no content")) } else { Ok(page.body) }
     }
-    fn download(&self, url: &str, to: &Path, progress: &Progress) -> io::Result<()>;
+    /// A file of at most `most` bytes. What is there of it already stays, and only the rest is fetched.
+    fn download(&self, url: &str, to: &Path, most: u64, progress: &Progress) -> io::Result<()>;
 }
 
 /// Why an update was not installed. Nothing was changed.
@@ -129,33 +130,48 @@ pub struct Verified {
     signature: String,
 }
 
+fn trouble(e: io::Error, progress: &Progress) -> Trouble {
+    if progress.is_stopped() { Trouble::Stopped } else { Trouble::Download(e.to_string()) }
+}
+
+/// The list of checksums of a release with its signature, when one of these keys signed it.
+pub fn signed_sums(net: &dyn Net, offer: &Offer, public_keys: &[String]) -> io::Result<Option<(Vec<u8>, String)>> {
+    let repo = repo();
+    let small = |url: &str| net.get(url, &[("User-Agent", repo.name().to_owned())], MAX_SUMS_BYTES);
+    let sums = small(&offer.sums_url(&repo))?;
+    let signature = String::from_utf8(small(&offer.sums_sig_url(&repo))?).unwrap_or_default();
+    let keys: Vec<&str> = public_keys.iter().map(String::as_str).collect();
+    Ok((signature::check(&sums, &signature, &keys) == Check::Valid).then_some((sums, signature)))
+}
+
+/// Fetches a file. One that does not have this checksum is deleted; of one that was broken off, what came stays.
+pub fn fetch(net: &dyn Net, url: &str, file: &Path, most: u64, sha256: &str, progress: &Progress) -> Result<(), Trouble> {
+    net.download(url, file, most, progress).map_err(|e| trouble(e, progress))?;
+    if progress.is_stopped() {
+        return Err(Trouble::Stopped);
+    }
+    let actual = sha256::sha256_file(file).map_err(|e| trouble(e, progress))?;
+    if sha256::sha256_matches(&actual, sha256) {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(file);
+    Err(Trouble::Damaged)
+}
+
 /// Fetches the signed list, then the installer, into `dir`, which is emptied first. A file that is
 /// not the one in the list is deleted. Blocks.
 pub fn download(net: &dyn Net, found: &Found, dir: &Path, public_keys: &[String], progress: &Progress) -> Result<Verified, Trouble> {
-    let failed = |e: io::Error| if progress.is_stopped() { Trouble::Stopped } else { Trouble::Download(e.to_string()) };
+    let failed = |e: io::Error| trouble(e, progress);
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(failed)?;
-    let (repo, offer) = (repo(), found.offer());
-    let small = |url: &str| net.get(url, &[("User-Agent", repo.name().to_owned())], MAX_SUMS_BYTES).map_err(failed);
-    let sums = small(&offer.sums_url(&repo))?;
-    let signature = String::from_utf8(small(&offer.sums_sig_url(&repo))?).map_err(|_| Trouble::NotVerified)?;
-    let keys: Vec<&str> = public_keys.iter().map(String::as_str).collect();
-    if signature::check(&sums, &signature, &keys) != Check::Valid {
-        return Err(Trouble::NotVerified);
-    }
+    let offer = found.offer();
+    let (sums, signature) = signed_sums(net, &offer, public_keys).map_err(failed)?.ok_or(Trouble::NotVerified)?;
     let expected = signature::checksum(&sums, &offer.asset).ok_or(Trouble::NotVerified)?;
     if offer.sha256.as_ref().is_some_and(|hint| *hint != expected) {
         return Err(Trouble::NotVerified);
     }
     let file = dir.join(&offer.asset);
-    let arrived = net.download(&offer.asset_url(&repo), &file, progress).map_err(failed).and_then(|()| {
-        if progress.is_stopped() {
-            return Err(Trouble::Stopped);
-        }
-        let actual = sha256::sha256_file(&file).map_err(failed)?;
-        if sha256::sha256_matches(&actual, &expected) { Ok(()) } else { Err(Trouble::Damaged) }
-    });
-    if let Err(e) = arrived {
+    if let Err(e) = fetch(net, &offer.asset_url(&repo()), &file, MAX_INSTALLER_BYTES, &expected, progress) {
         let _ = std::fs::remove_file(&file);
         return Err(e);
     }
@@ -203,7 +219,7 @@ pub fn rolled_back() -> Option<String> {
 pub struct Curl;
 
 impl Curl {
-    fn command(max: usize) -> io::Result<Command> {
+    fn command(max: u64) -> io::Result<Command> {
         let program = if cfg!(windows) {
             PathBuf::from(std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?).join(r"System32\curl.exe")
         } else {
@@ -231,7 +247,7 @@ impl Curl {
 
 impl Net for Curl {
     fn page(&self, url: &str, headers: &[(&str, String)], max: usize) -> io::Result<Page> {
-        let mut c = Curl::command(max)?;
+        let mut c = Curl::command(max as u64)?;
         for (name, value) in headers {
             c.arg("--header").arg(format!("{name}: {value}"));
         }
@@ -256,10 +272,14 @@ impl Net for Curl {
         Ok(Page { body, etag: (!etag.is_empty()).then(|| etag.to_owned()), unchanged: status == "304" })
     }
 
-    fn download(&self, url: &str, to: &Path, progress: &Progress) -> io::Result<()> {
+    fn download(&self, url: &str, to: &Path, most: u64, progress: &Progress) -> io::Result<()> {
         // The size comes with the headers of the last answer, which curl writes into a file first.
         let head = to.with_added_extension("headers");
-        let mut c = Curl::command(MAX_INSTALLER_BYTES)?;
+        let there = std::fs::metadata(to).map_or(0, |m| m.len());
+        let mut c = Curl::command(most)?;
+        if there > 0 {
+            c.args(["--continue-at", "-"]);
+        }
         c.args([OsStr::new("--dump-header"), head.as_os_str(), OsStr::new("--output"), to.as_os_str(), OsStr::new("--"), OsStr::new(url)]);
         let mut child = c.spawn()?;
         let mut size = None;
@@ -274,8 +294,8 @@ impl Net for Curl {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let done = std::fs::metadata(to).map_or(0, |m| m.len());
-            if done > 0 {
-                size = size.or_else(|| content_length(&std::fs::read_to_string(&head).ok()?));
+            if done > there {
+                size = size.or_else(|| Some(there + content_length(&std::fs::read_to_string(&head).ok()?)?));
                 if let Some(size) = size {
                     progress.percent.store((done * 100 / size).min(100) as u8, Ordering::Relaxed);
                 }

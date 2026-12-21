@@ -4,20 +4,20 @@
 use ks_code_core::ledger::Note;
 use ks_code_core::mcp::{self, Server, Wrong};
 use ks_code_core::memory::PROFILE;
-use ks_utility::atomic::write_atomic;
 
 use super::*;
 
 impl Shell {
     /// The servers in the person's file with a switch for each, or what is wrong with the file.
     pub(super) fn servers_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Div> {
-        let data = self.data_folder()?;
+        let (data, place) = (self.data_folder()?, self.place()?);
         let small = |id: ElementId, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id, said));
         let (servers, wrong) = match mcp::load(&data) {
             Ok(servers) => (servers, None),
             Err(wrong) => (Vec::new(), Some(said(l, &wrong))),
         };
-        let lines = servers.into_iter().enumerate().map(|(n, server)| {
+        // Ours have their cards under Extensions.
+        let lines = servers.into_iter().filter(|s| !place.is_ours(s)).enumerate().map(|(n, server)| {
             // What will run, for the person who turns it on.
             let command = std::iter::once(&server.command).chain(&server.args).map(|a| ks_code_core::provider::plainly(a)).collect::<Vec<_>>().join(" ");
             let missing = server.program().is_none().then(|| l.t("servers.missing"));
@@ -51,7 +51,7 @@ impl Shell {
             return;
         }
         let Some(text) = mcp::text_of(&data).ok().and_then(|text| mcp::switched(&text, &seen.name)) else { return };
-        let saved = write_atomic(&data.join(mcp::FILE), text.as_bytes());
+        let saved = crate::extensions::save_servers(&data, &text);
         if let Err(e) = saved {
             self.error = Some(self.language().with("error.settings", "reason", &e.to_string()));
         }
@@ -81,7 +81,7 @@ impl Shell {
     }
 }
 
-fn said(l: Language, wrong: &Wrong) -> SharedString {
+pub(super) fn said(l: Language, wrong: &Wrong) -> SharedString {
     match wrong {
         Wrong::File(reason) => l.with("servers.wrong_file", "reason", reason),
         Wrong::Line(line) => l.with("servers.wrong_line", "line", &line.to_string()),

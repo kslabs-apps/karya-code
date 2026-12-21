@@ -1,0 +1,501 @@
+{
+  "extension_id": "ehlgbakgofnhhpojcepfiaphbcfkocaj",
+  "sites": [
+    [
+      "https://example.com",
+      "https://example.com"
+    ],
+    [
+      "HTTPS://Example.COM/a?b#c",
+      "https://example.com"
+    ],
+    [
+      "https://example.com:443/",
+      "https://example.com"
+    ],
+    [
+      "https://example.com:8443/",
+      "https://example.com:8443"
+    ],
+    [
+      "https://example.com?x",
+      "https://example.com"
+    ],
+    [
+      "https://xn--bcher-kva.example/",
+      "https://xn--bcher-kva.example"
+    ],
+    [
+      "http://localhost:3000/x",
+      "http://localhost:3000"
+    ],
+    [
+      "http://127.0.0.1/",
+      "http://127.0.0.1"
+    ],
+    [
+      "https://localhost/",
+      "https://localhost"
+    ],
+    [
+      "http://example.com/",
+      null
+    ],
+    [
+      "https://example.com./",
+      null
+    ],
+    [
+      "https://example",
+      null
+    ],
+    [
+      "https://user@example.com/",
+      null
+    ],
+    [
+      "https://example.com:x/",
+      null
+    ],
+    [
+      "https://example.com:0/",
+      null
+    ],
+    [
+      "https://example.com:70000/",
+      null
+    ],
+    [
+      "https://example.com:/",
+      null
+    ],
+    [
+      "https://example.com\\@evil.example/",
+      null
+    ],
+    [
+      "https://bücher.example/",
+      null
+    ],
+    [
+      "https://exa%6dple.com/",
+      null
+    ],
+    [
+      "https:example.com/",
+      null
+    ],
+    [
+      "https:///example.com/",
+      null
+    ],
+    [
+      "https://10.0.0.1/",
+      null
+    ],
+    [
+      "https://0x7f.1/",
+      null
+    ],
+    [
+      "https://[::1]/",
+      null
+    ],
+    [
+      "https://-a.example/",
+      null
+    ],
+    [
+      "https://a..example/",
+      null
+    ],
+    [
+      " https://example.com/",
+      null
+    ],
+    [
+      "https://example.com/\n",
+      null
+    ],
+    [
+      "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      null
+    ],
+    [
+      "file:///etc/passwd",
+      null
+    ],
+    [
+      "chrome://settings/",
+      null
+    ],
+    [
+      "javascript:alert(1)",
+      null
+    ],
+    [
+      "data:text/html,x",
+      null
+    ],
+    [
+      "about:blank",
+      null
+    ],
+    [
+      "",
+      null
+    ]
+  ],
+  "refused_sites": [
+    "https://paypal.com",
+    "https://www.paypal.com",
+    "https://checkout.stripe.com",
+    "https://netbanking.hdfcbank.com",
+    "https://www.icicibank.com",
+    "https://hdfc.bank.in",
+    "https://my-bank.example",
+    "https://accounts.google.com",
+    "https://login.example.com",
+    "https://pay.google.com",
+    "https://www.onlinesbi.sbi",
+    "https://sso.example.com:8443",
+    "https://www.citi.com",
+    "https://venmo.com",
+    "https://client.schwab.com",
+    "https://www.fidelity.com",
+    "https://example.okta.com",
+    "https://robinhood.com",
+    "https://tenant.auth0.com"
+  ],
+  "other_sites": [
+    "https://example.com",
+    "https://notpaypal.com",
+    "https://github.com",
+    "https://paypal.com.example",
+    "https://payload.example",
+    "https://author.example",
+    "http://localhost:3000",
+    "https://cities.example",
+    "https://fidelity.example"
+  ],
+  "refused_pages": [
+    "https://example.com/login",
+    "https://example.com/en/Login?next=/",
+    "https://example.com/checkout#step",
+    "https://www.paypal.com/",
+    "http://example.com/",
+    "https://example.com/%6cogin",
+    "https://example.com/%256cogin",
+    "https://example.com/a/b/../../login",
+    "https://example.com/./login",
+    "https://example.com//login",
+    "https://example.com/a/%2e%2e/login",
+    "https://example.com/login.php",
+    "https://example.com/login;x=1",
+    "https://example.com/en%2Flogin",
+    "https://example.com/CHECKOUT/",
+    "https://example.com/x/..%2fpay"
+  ],
+  "other_pages": [
+    "https://example.com/",
+    "https://example.com",
+    "https://example.com/blog/a/login",
+    "https://example.com/?go=/login/",
+    "https://example.com/logins",
+    "https://example.com/a%20b",
+    "https://example.com/a/b/../c",
+    "https://example.com/%zz",
+    "https://example.com/..",
+    "https://example.com/login/../docs",
+    "https://example.com/%E0%A4%95"
+  ],
+  "refused_fields": [
+    {
+      "type": "password"
+    },
+    {
+      "type": "PASSWORD"
+    },
+    {
+      "type": "hidden"
+    },
+    {
+      "type": "file"
+    },
+    {
+      "autocomplete": "section-a cc-number"
+    },
+    {
+      "autocomplete": "one-time-code"
+    },
+    {
+      "names": [
+        "cardNumber"
+      ]
+    },
+    {
+      "names": [
+        "user_pin"
+      ]
+    },
+    {
+      "names": [
+        "",
+        "Card number"
+      ]
+    },
+    {
+      "names": [
+        "Enter OTP"
+      ]
+    },
+    {
+      "names": [
+        "CVV"
+      ]
+    },
+    {
+      "names": [
+        "cardCVC"
+      ]
+    },
+    {
+      "names": [
+        "PIN code"
+      ]
+    },
+    {
+      "names": [
+        "API key"
+      ]
+    },
+    {
+      "names": [
+        "पासवर्ड डालें"
+      ]
+    },
+    {
+      "names": [
+        "अपना पिन"
+      ]
+    },
+    {
+      "type": "text",
+      "names": [
+        "passwd-field"
+      ]
+    },
+    {
+      "names": [
+        "Kartennummer"
+      ]
+    },
+    {
+      "names": [
+        "Numéro de carte"
+      ]
+    },
+    {
+      "names": [
+        "Número de tarjeta"
+      ]
+    },
+    {
+      "names": [
+        "Verification code"
+      ]
+    },
+    {
+      "names": [
+        "2FA code"
+      ]
+    },
+    {
+      "names": [
+        "Authenticator code"
+      ]
+    },
+    {
+      "names": [
+        "Código de verificación"
+      ]
+    },
+    {
+      "names": [
+        "Bestätigungscode"
+      ]
+    },
+    {
+      "names": [
+        "Code de vérification"
+      ]
+    },
+    {
+      "names": [
+        "Passwort"
+      ]
+    },
+    {
+      "names": [
+        "Contraseña"
+      ]
+    },
+    {
+      "names": [
+        "Mot de passe"
+      ]
+    }
+  ],
+  "other_fields": [
+    {},
+    {
+      "type": "text",
+      "names": [
+        "Search"
+      ]
+    },
+    {
+      "type": "email",
+      "autocomplete": "email"
+    },
+    {
+      "names": [
+        "Shipping note"
+      ]
+    },
+    {
+      "names": [
+        "opinion",
+        "pinned"
+      ]
+    },
+    {
+      "names": [
+        "company"
+      ]
+    },
+    {
+      "names": [
+        "टिप्पणी"
+      ]
+    },
+    {
+      "names": [
+        "Discount code"
+      ]
+    },
+    {
+      "names": [
+        "Postal code"
+      ]
+    },
+    {
+      "names": [
+        "Country code"
+      ]
+    },
+    {
+      "names": [
+        "Karten"
+      ]
+    },
+    {
+      "names": [
+        "Colour"
+      ]
+    }
+  ],
+  "refused_clicks": [
+    "Pay now",
+    "PAY ₹499",
+    "Buy it",
+    "Place your order",
+    "Donate",
+    "अभी भुगतान करें",
+    "Complete order",
+    "Submit order",
+    "Order now",
+    "Confirm and transfer",
+    "Send ₹500",
+    "Confirm €20.00",
+    "Bezahlen",
+    "Jetzt kaufen",
+    "Comprar ahora",
+    "Acheter",
+    "Transfer",
+    "Withdraw",
+    "Zahlungspflichtig bestellen",
+    "Make payment",
+    "Proceed to payment",
+    "Continue to payment",
+    "Check out",
+    "Repay",
+    "Transferir",
+    "ख़रीदें",
+    "ख़रीदें",
+    "खरीदें",
+    "Be\u00adzahlen",
+    "Überweisen",
+    "Add money",
+    "Place bid",
+    "Book now",
+    "BookNow",
+    "Confirm booking",
+    "Reserve",
+    "Upgrade plan",
+    "Renew now",
+    "Recharge now",
+    "Top up",
+    "Top-up",
+    "TOPUP",
+    "Settle bill",
+    "Start free trial",
+    "Zur Kasse",
+    "Passer la commande",
+    "Finaliser la commande",
+    "पेमेंट करें",
+    "PAYNOW",
+    "Pay now, see payment methods"
+  ],
+  "other_clicks": [
+    "Send",
+    "Payload",
+    "Buyer guide",
+    "Display",
+    "भेजें",
+    "Order by date",
+    "My orders",
+    "Phone ₹4,999",
+    "Send 5 messages",
+    "Transferred files",
+    "Sort order",
+    "Paymaster",
+    "Book a room",
+    "Payment methods",
+    "Checkout guide",
+    "Check out our app",
+    "Payment options",
+    "Desktop update",
+    "Stop updates",
+    "Reserved seats",
+    "Booking history",
+    "Renewal date",
+    "Display now",
+    "Upgrade guide",
+    "Top stories"
+  ],
+  "cards": [
+    "4111111111111111",
+    "card 4111 1111 1111 1111.",
+    "5500-0000-0000-0004",
+    "x378282246310005y"
+  ],
+  "no_cards": [
+    "",
+    "4111111111111112",
+    "411111111111",
+    "0000000000000000",
+    "+91 98765 43210",
+    "4111  1111  1111  1111"
+  ]
+}
