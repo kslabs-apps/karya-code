@@ -11,6 +11,9 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 - Dictation, for now only on the Mac: speak into the prompt field in English, Hindi or both, turned into text on this computer. Install it in Settings, Extensions; your speech is not sent anywhere.
 - The computer helper, on the Mac and on Windows: in Settings, Extensions, install it and choose the apps that a model may read, and, if you allow it, click and type in. On the Mac it asks you once before it first looks; a Stop button stays on the screen while it works.
 
+### Fixed
+- "Check for updates" now always shows what it found, with Install for a newer version. Until now it could keep saying "Up to date" until the app was opened again.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added
