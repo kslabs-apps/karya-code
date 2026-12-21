@@ -4,6 +4,9 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+### Added
+- The browser helper, for now only on the Mac: a model reads and uses the Chrome tabs that you give it, each step after your yes. Pages for signing in, paying and codes stay yours.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added
