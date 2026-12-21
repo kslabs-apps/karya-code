@@ -8,7 +8,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ### Added
 - The browser helper, for now only on the Mac: a model reads and uses the Chrome tabs that you give it, each step after your yes. Pages for signing in, paying and codes stay yours.
-- Dictation, for now only on the Mac: speak into the prompt field in English, Hindi or both, turned into text on this computer. Install it in Settings, Extensions; your speech is not sent anywhere. Start it with the microphone at the right end of the prompt field, or Ctrl+Shift+Space. The first time, the Mac asks you for the microphone before anything is heard.
+- Dictation, for now only on the Mac: speak into the prompt field in English, Hindi or both, turned into text on this computer. Install it in Settings, Extensions; your speech is not sent anywhere. Start it with the microphone at the right end of the prompt field, or Ctrl+Shift+Space. The first time, the Mac asks you for the microphone before anything is heard. A new install uses the finer speech model (874 MB), which wrote live speech more cleanly.
 - The computer helper, on the Mac and on Windows: in Settings, Extensions, install it and choose the apps that a model may read, and, if you allow it, click and type in. On the Mac it asks you once before it first looks; a Stop button stays on the screen while it works.
 
 ### Fixed

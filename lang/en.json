@@ -222,7 +222,7 @@
   "extensions.computer.gone": "Uninstalled. Its line in the macOS list under System & App Protection Override stays and does nothing. You can remove it there.",
   "extensions.voice": "Dictation",
   "extensions.voice.about": "Turns what you say into text on this computer. Your voice never leaves it.",
-  "extensions.voice.size": "Download: about {size} MB, then a speech model of 190 to 874 MB",
+  "extensions.voice.size": "Download: about {size} MB, then the speech model of 874 MB (a smaller one can be chosen)",
   "extensions.voice.language": "Language you speak",
   "extensions.voice.auto": "Automatic (English or Hindi)",
   "extensions.voice.english": "English",

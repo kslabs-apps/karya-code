@@ -222,7 +222,7 @@
   "extensions.computer.gone": "अनइंस्टॉल हो गया। macOS की System & App Protection Override लिस्ट में इसकी लाइन रह जाती है और कुछ नहीं करती। आप उसे वहां से हटा सकते हैं।",
   "extensions.voice": "बोलकर लिखना",
   "extensions.voice.about": "आपकी बात को इसी कंप्यूटर पर टेक्स्ट में बदलता है। आपकी आवाज़ बाहर नहीं जाती।",
-  "extensions.voice.size": "डाउनलोड: लगभग {size} MB, फिर 190 से 874 MB का स्पीच मॉडल",
+  "extensions.voice.size": "डाउनलोड: लगभग {size} MB, फिर 874 MB का स्पीच मॉडल (छोटा मॉडल भी चुन सकते हैं)",
   "extensions.voice.language": "आपकी बोलने की भाषा",
   "extensions.voice.auto": "अपने आप (अंग्रेज़ी या हिंदी)",
   "extensions.voice.english": "अंग्रेज़ी",

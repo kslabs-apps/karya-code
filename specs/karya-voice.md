@@ -98,8 +98,8 @@ Never in the `.dmg` or `.msi`. Sizes and SHA-256 were read from Hugging Face's f
 
 | File | Bytes | SHA-256 | |
 |---|---|---|---|
-| `ggml-large-v3-turbo-q5_0.bin` | 574,041,195 | `394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2` | **default on the Mac** |
-| `ggml-large-v3-turbo-q8_0.bin` | 874,188,075 | `317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1` | **default on Windows:** as good, and a quarter faster on the processor |
+| `ggml-large-v3-turbo-q5_0.bin` | 574,041,195 | `394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2` | offered as "Good"; the Mac's default until 1.2.0 |
+| `ggml-large-v3-turbo-q8_0.bin` | 874,188,075 | `317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1` | **default everywhere since 1.2.0** ("Good and finer"): as good on recordings, a quarter faster on the processor, and clean on the owner's live speech where q5_0 was garbled in parts |
 | `ggml-small-q5_1.bin` | 190,085,487 | `ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb` | for a slow laptop, and for English alone |
 | `ggml-large-v3-turbo.bin` | 1,624,555,275 | `1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69` | not offered: three times the size |
 
@@ -134,6 +134,8 @@ Before it looked at half, q5_0 took 15 to 19 s and q8_0 12 to 14 s for the same 
 On the Mac with Metal (battery, other work going on, all 30 s looked at): q5_0 0.6 to 1.1 s for a part, load 0.2 to 0.4 s, 0.8 GB; q8_0 0.7 to 1.2 s and 1.1 GB; small 0.2 to 1.1 s and 0.4 GB. At half, parts of 4 to 11 s took 0.3 to 0.8 s with q5_0 while other work ran.
 
 **What follows:** on the Mac the text is there about when the person looks up. **On this Windows laptop it comes 6 to 8 s after each part,** which is usable for dictating a whole question and slow for a word or two. The small model would be quick but is of no use for Hindi. So q8_0 is the default on Windows, and small is offered for English.
+
+**Owner's live check on the Mac (1.2.0 DEV):** with q5_0 live speech came out garbled in parts; with q8_0 both sentences came out clean, only the owner's name was wrong. So q8_0 is the default on both systems for a new install (the owner, 1.2.0). A person who installed before keeps the model chosen then; settings written before an install name the old default without a choice, so a new install with no model on the disk takes the default of today.
 
 **Where:** models and dictionary in `voice/` in the app's data folder, the program in `extensions/karya-voice`. Uninstalling stops the program and removes both and the setting. The microphone's permission on the Mac only the person can take away; the page says where.
 

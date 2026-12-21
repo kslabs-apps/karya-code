@@ -113,6 +113,11 @@ impl Shell {
     fn follow_voice(&mut self) {
         let there = self.extension(Kind::Voice).is_some_and(|s| s.version.is_some());
         if self.settings.voice.installed != there {
+            // A new install takes the model of today, unless one is on the disk already: settings that were
+            // written before name the model of their day without anybody choosing it.
+            if there && self.extension(Kind::Voice).is_some_and(|s| s.models.is_empty()) {
+                self.settings.voice.model = Model::default();
+            }
             self.settings.voice.installed = there;
             // One that comes is off until the person turns it on.
             self.settings.voice.off |= there;
