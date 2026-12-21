@@ -1,8 +1,10 @@
 //! macOS: reading, clicks and keys through the system's C interfaces, declared here by hand.
 //!
-//! It never makes the system ask the person: `AXIsProcessTrusted` only looks, and nothing else of the system is
-//! called before it said yes. Nothing is asked of an app that was not named by the caller, and no call of the kind
-//! that needs the permission to record the screen is here.
+//! `AXIsProcessTrusted` only looks, and nothing else of the system is called before it said yes. The system is made to
+//! ask the person only in one case: as its own app, after the person said yes in its window, when the system refused
+//! the first look at an app that the person granted ("Ask First"), and then only about that one app. Nothing is asked
+//! of an app that was not named by the caller, and no call of the kind that needs the permission to record the screen
+//! is here.
 
 use std::ffi::{CStr, c_void};
 use std::os::unix::ffi::OsStrExt;
@@ -24,6 +26,10 @@ const ONE_WINDOW: Duration = Duration::from_secs(10);
 const MOST_WINDOWS: usize = 100;
 /// How long something is waited for that an app does by itself.
 const MOMENT: Duration = Duration::from_secs(1);
+/// How long the person has for the system's question about one app ("Ask First"), and how often it is looked whether
+/// they answered. The client waits two minutes for a tool, and the question of the app's own window came before.
+const SYSTEM_QUESTION: Duration = Duration::from_secs(45);
+const AGAIN: Duration = Duration::from_millis(250);
 /// The longest text that is taken over from an app, in UTF-16 units.
 const LONGEST: isize = 4_000;
 
@@ -77,6 +83,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXIsProcessTrustedWithOptions(options: Ref) -> u8;
+    static kAXTrustedCheckOptionPrompt: Ref;
     fn CGPreflightPostEventAccess() -> bool;
     fn CGPreflightListenEventAccess() -> bool;
     fn AXUIElementGetTypeID() -> usize;
@@ -142,18 +149,52 @@ pub fn trusted() -> bool {
 }
 
 /// Whether the person allowed this one app. None before macOS 27.3, where the permission was for all. It is a hint: the
-/// system decides at each request, and may ask the person then ("Ask First").
+/// system decides at each request. With Ask First it is no until the system asked the person ([`ask_system`]).
 pub fn trusted_with(app: &str) -> Option<bool> {
-    // SAFETY: looks in what is loaded already (-2). The name is not there on an older system.
-    let key = unsafe { dlsym(-2isize as *mut c_void, c"kAXTrustedCheckOptionTargetBundleIdentifier".as_ptr()) } as *const Ref;
-    if key.is_null() {
-        return None;
-    }
+    let key = target_key()?;
     let app = Held::word(app)?;
-    // SAFETY: it is a constant text of the system.
-    let options = Held::pairing(unsafe { *key }, app.at())?;
+    let options = Held::pairing(key, app.at())?;
     // SAFETY: alive. Without the option to ask, the system asks nobody.
     Some(unsafe { AXIsProcessTrustedWithOptions(options.at()) != 0 })
+}
+
+/// The name of the option for one app, which is not there before macOS 27.3.
+fn target_key() -> Option<Ref> {
+    // SAFETY: looks in what is loaded already (-2).
+    let key = unsafe { dlsym(-2isize as *mut c_void, c"kAXTrustedCheckOptionTargetBundleIdentifier".as_ptr()) } as *const Ref;
+    // SAFETY: when it is there, it is a constant text of the system.
+    (!key.is_null()).then(|| unsafe { *key })
+}
+
+/// Makes the system ask the person about this one app, if it is not allowed yet ("Ask First"). The question comes by
+/// itself, later; the system does not ask about anything else. Nothing before macOS 27.3, where it would ask for all
+/// apps. Only for an app that the person granted, and only as the app of its own, after the person's yes in its window.
+fn ask_system(app: &str) {
+    let (Some(key), Some(app)) = (target_key(), Held::word(app)) else { return };
+    // SAFETY: constants of the system, and a text that is alive; the dictionary holds them.
+    let options = unsafe { Held::made(CFDictionaryCreate(null(), [key, kAXTrustedCheckOptionPrompt].as_ptr(), [app.at(), kCFBooleanTrue].as_ptr(), 2, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks)) };
+    if let Some(options) = options {
+        // SAFETY: alive. The answer is not waited for here.
+        unsafe { AXIsProcessTrustedWithOptions(options.at()) };
+    }
+}
+
+/// The first look at an app: when the system refuses it, it is made to ask the person (`ask`), and the look is made
+/// again until it is allowed or the person had `wait` for the question. The look decides, not the hint.
+pub(crate) fn asking<T>(mut look: impl FnMut() -> Result<T, Fault>, ask: impl FnOnce(), wait: Duration, again: Duration) -> Result<T, Fault> {
+    match look() {
+        Err(Fault::NotPermitted(_)) => {}
+        done => return done,
+    }
+    ask();
+    let until = Instant::now() + wait;
+    loop {
+        std::thread::sleep(again);
+        match look() {
+            Err(Fault::NotPermitted(_)) if Instant::now() < until => {}
+            done => return done,
+        }
+    }
 }
 
 /// Whether keys of the person in other apps reach this program. Looks only.
@@ -588,6 +629,8 @@ pub struct Mac {
     read: i32,
     /// Who signed the programs that were asked about.
     signers: Vec<(App, Option<String>)>,
+    /// The apps that the system was made to ask about: once each, and the person's answer stands.
+    system_asked: Vec<String>,
 }
 
 impl Mac {
@@ -597,7 +640,7 @@ impl Mac {
         // SAFETY: takes nothing; the element for the whole system sets the time for all.
         let system = Held::made(unsafe { AXUIElementCreateSystemWide() })?;
         unsafe { AXUIElementSetMessagingTimeout(system.at(), ONE_ANSWER) };
-        Some(Mac { panel, system, asked: Held::list(&names?)?, windows: Vec::new(), next: 1, elements: Vec::new(), first: 1, read: 0, signers: Vec::new() })
+        Some(Mac { panel, system, asked: Held::list(&names?)?, windows: Vec::new(), next: 1, elements: Vec::new(), first: 1, read: 0, signers: Vec::new(), system_asked: Vec::new() })
     }
 
     fn held(&self, handle: u64) -> Result<&Held, Fault> {
@@ -666,7 +709,14 @@ impl Desktop for Mac {
         self.ready(Need::Look)?;
         // SAFETY: a number; a program that is gone gives an element that answers nothing.
         let program = Held::made(unsafe { AXUIElementCreateApplication(app.pid as i32) }).ok_or(Fault::Gone)?;
-        let listed = ask(&program, "AXWindows")?.map_or(Vec::new(), |w| w.items(MOST_WINDOWS));
+        let look = || Ok(ask(&program, "AXWindows")?.map_or(Vec::new(), |w| w.items(MOST_WINDOWS)));
+        // Only as the app of its own: outside of it the system would ask for whoever started this program.
+        let listed = if self.panel.is_some() && !self.system_asked.contains(&app.id) {
+            self.system_asked.push(app.id.clone());
+            asking(look, || ask_system(&app.id), SYSTEM_QUESTION, AGAIN)?
+        } else {
+            look()?
+        };
         let mut out = Vec::new();
         for window in listed.into_iter().filter(|w| w.is(AXUIElementGetTypeID)) {
             let pair = |name, kind| Ok(ask(&window, name)?.and_then(|v| v.pair(kind)));
@@ -822,3 +872,7 @@ impl Desktop for Mac {
 #[cfg(test)]
 #[path = "mac_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mac_ask_test.rs"]
+mod ask_test;
