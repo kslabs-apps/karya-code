@@ -144,7 +144,7 @@ impl Workers {
         if call.name == WAIT.name {
             return self.wait(call, replier);
         }
-        let ask = |kind, what: String, detail: String| Wants::Person(Box::new(Ask { id: format!("own:{}", call.id), call: String::new(), kind, what, also: Vec::new(), detail, files: false }));
+        let ask = |kind, what: String, detail: String| Wants::Person(Box::new(Ask { id: format!("own:{}", call.id), call: String::new(), kind, what, also: Vec::new(), detail, files: false, server: None }));
         if call.name == APPLY.name {
             return match self.change(call) {
                 Err(reason) => Wants::Said(false, reason),

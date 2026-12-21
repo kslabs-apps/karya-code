@@ -21,6 +21,7 @@ mod system;
 mod system;
 
 pub use system::{Listener, Stream};
+use system::Door;
 
 const FILE: &str = "host.json";
 /// The longest call: a text of 20,000 bytes may take six times that as JSON.
@@ -58,6 +59,24 @@ struct Place {
 #[serde(deny_unknown_fields)]
 struct Asked {
     key: String,
+    /// The answer of a model that it is for.
+    answer: String,
+    wish: Wish,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Wish {
+    /// To do it. The host does what was approved.
+    Call(Call),
+    /// The person said yes to something. The app says what as soon as both know who the other is, at this door.
+    Approve(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    answer: String,
     call: Call,
 }
 
@@ -93,7 +112,7 @@ impl Home {
     }
 
     /// What a caller asks, when its key is the one of now. That key is spent before anything else happens.
-    pub fn hear(&self, caller: &mut Stream) -> Option<Call> {
+    pub fn hear(&self, caller: &mut Stream) -> Option<(String, Wish)> {
         let line = read_line(caller, LONGEST_CALL, TO_SAY_IT).ok()?;
         let asked: Asked = serde_json::from_slice(&line).ok()?;
         let good = {
@@ -103,7 +122,7 @@ impl Home {
         if !good {
             let _ = answer(caller, &Answer::Refused("key".into()));
         }
-        good.then_some(asked.call)
+        good.then_some((asked.answer, asked.wish))
     }
 
     /// Whole or not at all: a caller never reads half of it, and when it cannot be written the old key stays.
@@ -145,13 +164,59 @@ pub fn answer(caller: &mut Stream, answer: &Answer) -> io::Result<()> {
     Ok(())
 }
 
+/// Tells the app that it was understood. The line stays open.
+pub fn noted(app: &mut Stream) -> io::Result<()> {
+    app.write_all(b"{\"done\":null}\n")?;
+    app.flush()
+}
+
 /// Whether the caller is gone, looked at for a moment. It has nothing more to say, so a word also ends it.
 pub fn left(caller: &mut Stream) -> bool {
-    !matches!(caller.read_within(&mut [0], Duration::from_millis(100)), Err(e) if e.kind() == io::ErrorKind::TimedOut)
+    left_in(caller, Duration::from_millis(100))
+}
+
+pub fn left_in(caller: &mut Stream, time: Duration) -> bool {
+    !matches!(caller.read_within(&mut [0], time), Err(e) if e.kind() == io::ErrorKind::TimedOut)
 }
 
 /// One call to the host. An error means that there is none; nothing was done then.
-pub fn ask(folder: &Path, call: &Call) -> io::Result<Answer> {
+pub fn ask(folder: &Path, answer: &str, call: &Call) -> io::Result<Answer> {
+    say(folder, answer, &Wish::Call(call.clone()), TO_ANSWER).map(|(said, _)| said)
+}
+
+/// Tells the host that the person said yes to this call, in the app alone. Whoever took the host's place learns
+/// nothing of it. It holds as long as what comes back is held, and for [`crate::approvals::FOR`] at most.
+pub fn approve(folder: &Path, answer: &str, call: &Call) -> io::Result<Held> {
+    let door = Door::open()?;
+    let (said, host) = say(folder, "", &Wish::Approve(door.name().into()), TO_SAY_IT)?;
+    let (Answer::Done(_), Some(mut host)) = (said, host) else { return Err(io::ErrorKind::ConnectionAborted.into()) };
+    door.tell(&mut host, folder, &serde_json::to_vec(&Approval { answer: answer.into(), call: call.clone() })?)?;
+    match serde_json::from_slice(&read_line(&mut host, LONGEST_ANSWER, TO_SAY_IT)?)? {
+        Answer::Done(_) => Ok(Held(host)),
+        Answer::Refused(why) => Err(io::Error::other(why)),
+    }
+}
+
+/// The host's side of it: the answer and the call that the installed app said at `door`.
+pub fn approval(app: &mut Stream, door: &str) -> Option<(String, Call)> {
+    noted(app).ok()?;
+    let said: Approval = serde_json::from_slice(&Door::told(app, door)?).ok()?;
+    Some((said.answer, said.call))
+}
+
+/// An approval. When this is gone, also because the app was ended, so is the approval.
+pub struct Held(Stream);
+
+impl Held {
+    /// Until it was used, its time is over, or `over` says that it is not wanted any more.
+    pub fn wait(mut self, over: &dyn Fn() -> bool) {
+        let until = Instant::now() + crate::approvals::FOR + TO_SAY_IT;
+        while !over() && Instant::now() < until && !left_in(&mut self.0, Duration::from_millis(5)) {}
+    }
+}
+
+/// Says one thing to the host, and what it answers. The line is still open then.
+fn say(folder: &Path, of: &str, wish: &Wish, time: Duration) -> io::Result<(Answer, Option<Stream>)> {
     for _ in 0..TRIES {
         system::check_private(folder)?;
         let place: Place = serde_json::from_slice(&std::fs::read(folder.join(FILE))?)?;
@@ -159,17 +224,17 @@ pub fn ask(folder: &Path, call: &Call) -> io::Result<Answer> {
             std::thread::sleep(Duration::from_millis(25));
             continue;
         };
-        let mut line = serde_json::to_vec(&Asked { key: place.key, call: call.clone() })?;
+        let mut line = serde_json::to_vec(&Asked { key: place.key, answer: of.into(), wish: wish.clone() })?;
         line.push(b'\n');
         host.write_all(&line)?;
         // From here on the call may have been done, so it is never sent again but after a refused key.
-        let answer = read_line(&mut host, LONGEST_ANSWER, TO_ANSWER).ok().and_then(|l| serde_json::from_slice(&l).ok());
+        let answer = read_line(&mut host, LONGEST_ANSWER, time).ok().and_then(|l| serde_json::from_slice(&l).ok());
         match answer.unwrap_or_else(|| Answer::Refused("ended".into())) {
             Answer::Refused(why) if why == "key" => {}
-            answer => return Ok(answer),
+            answer => return Ok((answer, Some(host))),
         }
     }
-    Ok(Answer::Refused("busy".into()))
+    Ok((Answer::Refused("busy".into()), None))
 }
 
 /// One line without its end. An error when it is too long, too late, or was cut.
@@ -202,7 +267,7 @@ mod tests {
     fn a_key_is_good_for_one_call_and_there_is_one_host() {
         let base = if cfg!(windows) { std::env::temp_dir() } else { "/tmp".into() };
         let folder = base.join(format!("kb-link-{}", std::process::id()));
-        assert!(ask(&folder, &Call::Tabs {}).is_err(), "nobody is there");
+        assert!(ask(&folder, "", &Call::Tabs {}).is_err(), "nobody is there");
         let home = std::sync::Arc::new(Home::open(&folder).unwrap().unwrap());
         assert!(Home::open(&folder).unwrap().is_none(), "a second one");
         let place = || serde_json::from_slice::<Place>(&std::fs::read(folder.join(FILE)).unwrap()).unwrap();
@@ -211,7 +276,7 @@ mod tests {
             while let Ok(mut caller) = door.accept() {
                 let home = door.clone();
                 std::thread::spawn(move || {
-                    if let Some(call) = home.hear(&mut caller) {
+                    if let Some((_, Wish::Call(call))) = home.hear(&mut caller) {
                         answer(&mut caller, &Answer::Done(serde_json::to_value(call).unwrap())).unwrap();
                     }
                 });
@@ -219,7 +284,7 @@ mod tests {
         });
         let with = |key: String| {
             let mut stream = Stream::to(&place().at).unwrap().unwrap();
-            let line = serde_json::to_string(&Asked { key, call: Call::Tabs {} }).unwrap();
+            let line = serde_json::to_string(&Asked { key, answer: String::new(), wish: Wish::Call(Call::Tabs {}) }).unwrap();
             stream.write_all(format!("{line}\n").as_bytes()).unwrap();
             serde_json::from_slice::<Answer>(&read_line(&mut stream, 1024, TO_SAY_IT).unwrap()).unwrap()
         };
@@ -227,13 +292,13 @@ mod tests {
         assert_eq!((with("0".repeat(64)), with(String::new())), (no.clone(), no.clone()));
         assert_eq!(place().key, key, "a wrong one spends nothing");
         assert_eq!((with(key.clone()), with(key)), (Answer::Done(serde_json::json!({ "tool": "tabs" })), no));
-        let many: Vec<_> = (1..=12).map(|ms| (ms, folder.clone())).map(|(ms, f)| std::thread::spawn(move || (ms, ask(&f, &Call::Read { tab: ms, site: String::new(), tree: false })))).collect();
+        let many: Vec<_> = (1..=12).map(|ms| (ms, folder.clone())).map(|(ms, f)| std::thread::spawn(move || (ms, ask(&f, "", &Call::Read { tab: ms, site: String::new(), tree: false })))).collect();
         for caller in many {
             let (ms, answer) = caller.join().unwrap();
             assert!(matches!(answer.unwrap(), Answer::Done(said) if said["tab"] == ms));
         }
         home.leave();
-        assert!(ask(&folder, &Call::Tabs {}).is_err());
+        assert!(ask(&folder, "", &Call::Tabs {}).is_err());
         assert!(folder.file_name().unwrap().to_str().unwrap().starts_with("kb-link-"));
         let _ = std::fs::remove_dir_all(&folder);
     }

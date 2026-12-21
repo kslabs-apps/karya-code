@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as soon } from "node:timers/promises";
-import { BAR, act, bar, look } from "../page.js";
+import { BAR, bar, look } from "../page.js";
 import rules from "../rules.js";
-import { AWAY, HOST, serve } from "../session.js";
+import { AWAY, HOST, IN_TIME, serve } from "../session.js";
 
 /** As much of Chrome as the worker uses. `pages`: what `look` finds in a tab. */
 function fake({ yes = true, open = {}, pages = {}, clock } = {}) {
   const listeners = {};
   const on = (name) => ({ addListener: (f) => (listeners[name] = f) });
-  const seen = { asked: [], ports: [], badge: {}, bar: {}, groups: {}, named: [], timers: [], looked: 0, acted: [], went: [] };
+  const seen = { asked: [], ports: [], badge: {}, bar: {}, groups: {}, named: [], timers: [], looked: 0, acted: [], until: [], went: [] };
   let last = 100;
   const chrome = {
     action: { onClicked: on("click"), setBadgeText: async ({ tabId, text }) => void (seen.badge[tabId] = text), setTitle: async () => {} },
@@ -25,13 +25,16 @@ function fake({ yes = true, open = {}, pages = {}, clock } = {}) {
     tabGroups: { update: async (id, { title }) => void seen.named.push([id, title]) },
     scripting: {
       async executeScript({ target, func, args }) {
-        assert.deepEqual(target.frameIds, [0]);
         if (func === bar) return (seen.bar[target.tabId] = args[1]?.text ?? null), [{}];
-        if (func === act) return seen.acted.push(args), [{ result: null }];
         assert.equal(func, look);
+        if (args[0].go) return assert.deepEqual(target.frameIds, [0]), seen.acted.push([args[0].target, args[0].go.text]), seen.until.push(args[0].go.until), [{ result: "done" }];
+        const all = () => Promise.resolve(pages[target.tabId]()).then((p) => [p].flat());
+        // The page and its frames are looked at together.
+        if (target.allFrames) return [{ frameId: 0, result: null }, ...(await (seen.both = all())).slice(1).map((result, i) => ({ frameId: i + 7, result }))];
+        assert.deepEqual(target.frameIds, [0]);
         seen.job = args[0];
         seen.looked++;
-        return [{ result: await pages[target.tabId]() }];
+        return [{ frameId: 0, result: (await (seen.both ?? all()))[0] }];
       },
     },
     permissions: { onRemoved: on("taken"), request: async ({ origins }) => (seen.asked.push(...origins), yes) },
@@ -160,7 +163,7 @@ test("a page is read as it is now, or handed to the person, and the bar says whi
 });
 
 test("an act looks at the page again first, and hands it over as a read does", async () => {
-  const button = { as: "open", kind: "button", name: "Send", to: null, file: false, disabled: false, wanted: true };
+  const button = { as: "open", kind: "button", name: "Send", to: [], near: [], also: [], file: false, disabled: false, wanted: true };
   let now = page(`${A}/`, { parts: [button] });
   const c = fake({ open: tab(1, `${A}/`, { status: "complete" }), pages: { 1: () => now } });
   await c.click(1);
@@ -183,6 +186,35 @@ test("an act looks at the page again first, and hands it over as a read does", a
   assert.deepEqual([c.acted.length, c.went], [1, []]);
   assert.deepEqual((await ask({ tool: "open", url: `${A}/x` })).result, { away: false });
   assert.deepEqual(c.went, [`${A}/x`]);
+});
+
+test("what the caller does not wait for any more is not done, and the page is told until when", async () => {
+  const button = { as: "open", kind: "button", name: "Send", to: [], near: [], also: [], file: false, disabled: false, wanted: true };
+  for (const call of [{ tool: "click", target: 7, label: "Send" }, { tool: "open", url: `${A}/x` }]) {
+    let done;
+    const c = fake({ open: tab(1, `${A}/`, { status: "complete" }), pages: { 1: () => new Promise((r) => (done = r)) } });
+    await c.click(1);
+    const [port] = c.ports;
+    for (const left of [true, false]) {
+      const asked = port.hear({ type: "call", id: left ? 5 : 6, call: { tab: 1, site: A, ...call } });
+      await soon();
+      if (left) port.hear({ type: "cancel", id: 5 });
+      done(page(`${A}/`, { parts: [button] }));
+      await asked;
+      assert.equal(c.acted.length + c.went.length, left ? 0 : 1, call.tool);
+    }
+    assert.ok(call.tool === "open" || (c.until[0] > Date.now() && c.until[0] <= Date.now() + IN_TIME));
+    port.hear({ type: "cancel", id: 99 });
+    assert.ok(port.open, "a cancel for what is over ends nothing");
+  }
+});
+
+test("a frame that the extension may see hands the page over as the page itself does", async () => {
+  const c = fake({ open: tab(1, `${A}/`), pages: { 1: () => [page(`${A}/`), page("about:srcdoc"), null, page(`${A}/x`, { parts: [{ as: "field", type: "password", autocomplete: "", names: [], filled: false }] })] } });
+  await c.click(1);
+  const [port] = c.ports;
+  await port.hear({ type: "call", id: 5, call: { tool: "read", tab: 1, site: A } });
+  assert.deepEqual([port.said.at(-1).why, c.bar[1]], ["person_sign_in", "person_sign_in"]);
 });
 
 test("Stop while a page is read gives nothing away", async () => {

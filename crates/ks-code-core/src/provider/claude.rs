@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
-use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, as_text, plainly};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, ServerCall, as_text, plainly};
 use crate::context::Request;
 use crate::mcp::{self, Server};
 use crate::tools::{self, Heard, Tool, Use};
@@ -318,10 +318,17 @@ fn ask(said: &Value) -> Ask {
             let lines = |sign: &str, text: &Value| text.as_str().unwrap_or_default().lines().map(|l| format!("{sign} {l}\n")).collect::<String>();
             (AskKind::Change, word(&input["file_path"]), lines("-", &input["old_string"]) + &lines("+", &input["new_string"]))
         }
-        _ => (AskKind::Other, name, input.to_string()),
+        _ => (AskKind::Other, name.clone(), input.to_string()),
     };
     let files = kind == AskKind::Change && all_files(request).is_some();
-    Ask { id: word(&said["request_id"]), call: word(&request["tool_use_id"]), kind, what: plainly(&what), also: Vec::new(), detail: plainly(&detail), files }
+    let of_server = name_of(&name).filter(|_| kind == AskKind::Other);
+    let server = of_server.map(|(server, tool)| ServerCall { server: server.into(), tool: tool.into(), input: input.clone() });
+    Ask { id: word(&said["request_id"]), call: word(&request["tool_use_id"]), kind, what: plainly(&what), also: Vec::new(), detail: plainly(&detail), files, server }
+}
+
+/// The server and the tool in the program's name for both. A name of a shared server has no "__" in it.
+fn name_of(tool: &str) -> Option<(&str, &str)> {
+    tool.strip_prefix(OF_SERVERS)?.split_once("__")
 }
 
 /// The program's own offer to take further changes of files in the folder as allowed.
@@ -566,6 +573,8 @@ mod tests {
                     let Delta::Asks(ask) = piece else { continue };
                     // Bypass never answers for one of this kind.
                     assert_eq!(ask.kind == AskKind::Other, ask.what.starts_with("mcp__") || ask.what == "Bash");
+                    let call = ask.server.as_ref().map(|c| format!("mcp__{}__{} {}", c.server, c.tool, c.input));
+                    assert_eq!(call, ask.what.starts_with("mcp__").then(|| format!("{} {}", ask.what, ask.detail)));
                     answer.replier().unwrap().reply(&ask, Reply::Deny);
                     asked.push(ask.what);
                 }

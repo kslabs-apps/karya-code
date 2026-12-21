@@ -158,7 +158,14 @@
     "https://login.example.com",
     "https://pay.google.com",
     "https://www.onlinesbi.sbi",
-    "https://sso.example.com:8443"
+    "https://sso.example.com:8443",
+    "https://www.citi.com",
+    "https://venmo.com",
+    "https://client.schwab.com",
+    "https://www.fidelity.com",
+    "https://example.okta.com",
+    "https://robinhood.com",
+    "https://tenant.auth0.com"
   ],
   "other_sites": [
     "https://example.com",
@@ -167,21 +174,40 @@
     "https://paypal.com.example",
     "https://payload.example",
     "https://author.example",
-    "http://localhost:3000"
+    "http://localhost:3000",
+    "https://cities.example",
+    "https://fidelity.example"
   ],
   "refused_pages": [
     "https://example.com/login",
     "https://example.com/en/Login?next=/",
     "https://example.com/checkout#step",
     "https://www.paypal.com/",
-    "http://example.com/"
+    "http://example.com/",
+    "https://example.com/%6cogin",
+    "https://example.com/%256cogin",
+    "https://example.com/a/b/../../login",
+    "https://example.com/./login",
+    "https://example.com//login",
+    "https://example.com/a/%2e%2e/login",
+    "https://example.com/login.php",
+    "https://example.com/login;x=1",
+    "https://example.com/en%2Flogin",
+    "https://example.com/CHECKOUT/",
+    "https://example.com/x/..%2fpay"
   ],
   "other_pages": [
     "https://example.com/",
     "https://example.com",
     "https://example.com/blog/a/login",
     "https://example.com/?go=/login/",
-    "https://example.com/logins"
+    "https://example.com/logins",
+    "https://example.com/a%20b",
+    "https://example.com/a/b/../c",
+    "https://example.com/%zz",
+    "https://example.com/..",
+    "https://example.com/login/../docs",
+    "https://example.com/%E0%A4%95"
   ],
   "refused_fields": [
     {
@@ -258,6 +284,66 @@
       "names": [
         "passwd-field"
       ]
+    },
+    {
+      "names": [
+        "Kartennummer"
+      ]
+    },
+    {
+      "names": [
+        "Numéro de carte"
+      ]
+    },
+    {
+      "names": [
+        "Número de tarjeta"
+      ]
+    },
+    {
+      "names": [
+        "Verification code"
+      ]
+    },
+    {
+      "names": [
+        "2FA code"
+      ]
+    },
+    {
+      "names": [
+        "Authenticator code"
+      ]
+    },
+    {
+      "names": [
+        "Código de verificación"
+      ]
+    },
+    {
+      "names": [
+        "Bestätigungscode"
+      ]
+    },
+    {
+      "names": [
+        "Code de vérification"
+      ]
+    },
+    {
+      "names": [
+        "Passwort"
+      ]
+    },
+    {
+      "names": [
+        "Contraseña"
+      ]
+    },
+    {
+      "names": [
+        "Mot de passe"
+      ]
     }
   ],
   "other_fields": [
@@ -292,6 +378,31 @@
       "names": [
         "टिप्पणी"
       ]
+    },
+    {
+      "names": [
+        "Discount code"
+      ]
+    },
+    {
+      "names": [
+        "Postal code"
+      ]
+    },
+    {
+      "names": [
+        "Country code"
+      ]
+    },
+    {
+      "names": [
+        "Karten"
+      ]
+    },
+    {
+      "names": [
+        "Colour"
+      ]
     }
   ],
   "refused_clicks": [
@@ -300,14 +411,78 @@
     "Buy it",
     "Place your order",
     "Donate",
-    "अभी भुगतान करें"
+    "अभी भुगतान करें",
+    "Complete order",
+    "Submit order",
+    "Order now",
+    "Confirm and transfer",
+    "Send ₹500",
+    "Confirm €20.00",
+    "Bezahlen",
+    "Jetzt kaufen",
+    "Comprar ahora",
+    "Acheter",
+    "Transfer",
+    "Withdraw",
+    "Zahlungspflichtig bestellen",
+    "Make payment",
+    "Proceed to payment",
+    "Continue to payment",
+    "Check out",
+    "Repay",
+    "Transferir",
+    "ख़रीदें",
+    "ख़रीदें",
+    "खरीदें",
+    "Be\u00adzahlen",
+    "Überweisen",
+    "Add money",
+    "Place bid",
+    "Book now",
+    "BookNow",
+    "Confirm booking",
+    "Reserve",
+    "Upgrade plan",
+    "Renew now",
+    "Recharge now",
+    "Top up",
+    "Top-up",
+    "TOPUP",
+    "Settle bill",
+    "Start free trial",
+    "Zur Kasse",
+    "Passer la commande",
+    "Finaliser la commande",
+    "पेमेंट करें",
+    "PAYNOW",
+    "Pay now, see payment methods"
   ],
   "other_clicks": [
     "Send",
     "Payload",
     "Buyer guide",
     "Display",
-    "भेजें"
+    "भेजें",
+    "Order by date",
+    "My orders",
+    "Phone ₹4,999",
+    "Send 5 messages",
+    "Transferred files",
+    "Sort order",
+    "Paymaster",
+    "Book a room",
+    "Payment methods",
+    "Checkout guide",
+    "Check out our app",
+    "Payment options",
+    "Desktop update",
+    "Stop updates",
+    "Reserved seats",
+    "Booking history",
+    "Renewal date",
+    "Display now",
+    "Upgrade guide",
+    "Top stories"
   ],
   "cards": [
     "4111111111111111",

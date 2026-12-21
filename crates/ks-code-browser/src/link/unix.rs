@@ -12,6 +12,34 @@ const SOCKET: &str = "host.sock";
 /// What fits into macOS's `sun_path` beside its end.
 const LONGEST_PATH: usize = 103;
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+#[path = "mac_door.rs"]
+mod door;
+/// Nowhere else is there an app.
+#[cfg(not(target_os = "macos"))]
+mod door {
+    use std::{io, path::Path};
+
+    pub struct Door;
+
+    impl Door {
+        pub fn open() -> io::Result<Door> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        pub fn name(&self) -> &str {
+            ""
+        }
+        pub fn tell(&self, _: &mut super::Stream, _: &Path, _: &[u8]) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        pub fn told(_: &mut super::Stream, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+    }
+}
+pub use door::Door;
+
 #[allow(unsafe_code)]
 mod user {
     unsafe extern "C" {

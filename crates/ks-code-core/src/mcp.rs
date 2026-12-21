@@ -229,6 +229,11 @@ impl Server {
         find(self.command.strip_suffix(std::env::consts::EXE_SUFFIX).unwrap_or(&self.command), &[".local/bin", ".cargo/bin"])
     }
 
+    /// The app's own program for the browser, which does only what the app's window approved (`specs/karya-browser.md`).
+    pub(crate) fn is_browser_helper(&self) -> bool {
+        self.args == ["--mcp"] && Path::new(&self.command).file_stem().is_some_and(|n| n == "karya-browser")
+    }
+
     /// Its name in the programs of the providers.
     pub fn shared_name(&self) -> String {
         format!("{PREFIX}{}", self.name)

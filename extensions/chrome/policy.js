@@ -31,16 +31,36 @@ export function refuseSite(rules, site) {
   );
 }
 
+/** The first two folders of an address, as a server reads them: with signs written as numbers, and ways up, undone. */
+export function foldersOf(url) {
+  let path = url.split("/").slice(3).join("/").split(/[?#]/)[0];
+  for (let was = null; was !== path; ) {
+    was = path;
+    path = path.replace(/%([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  }
+  const folders = [];
+  for (const part of path.toLowerCase().split(/[/\\]/)) {
+    const folder = part.split(";")[0];
+    if (folder === "..") folders.pop();
+    else if (folder && folder !== ".") folders.push(folder);
+  }
+  return folders.slice(0, 2).map((f) => f.split(".")[0]);
+}
+
 export function refusePage(rules, url) {
   const site = siteOf(url);
-  if (!site || refuseSite(rules, site)) return true;
-  const path = url.split("/").slice(3).join("/").split(/[?#]/)[0].toLowerCase();
-  return path.split("/").filter(Boolean).slice(0, 2).some((folder) => rules.paths.includes(folder));
+  return !site || refuseSite(rules, site) || foldersOf(url).some((folder) => rules.paths.includes(folder));
 }
+
+/** What the browser would put on the disk, by the end of its address. A server may send any other address so too. */
+export const isFile = (rules, url) => rules.files.includes(/\.([a-z0-9]+)$/i.exec(url.split(/[?#]/)[0].split("/").slice(3).join("/"))?.[1].toLowerCase());
+
+/** In one spelling: without the dot below a Hindi letter, which many leave out, and without signs that nobody sees. */
+const plain = (text) => text.normalize("NFD").replace(/[\u093c\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g, "").normalize("NFC");
 
 /** `words` as whole words, `parts` anywhere when all between the words is left out. */
 export function says(text, words, parts) {
-  const split = text.replace(/([a-z])(?=[A-Z])/g, "$1 ").toLowerCase();
+  const split = plain(text).replace(/([a-z])(?=[A-Z])/g, "$1 ").toLowerCase();
   const joined = split.replace(/[\s._-]/g, "");
   return split.split(/[^\p{Alphabetic}\p{N}]/u).some((w) => words.includes(w)) || parts.some((p) => joined.includes(p));
 }
@@ -54,7 +74,27 @@ export function refuseField(rules, { type = "", autocomplete = "", names = [] })
   );
 }
 
-export const refuseClick = (rules, label) => says(label, rules.click_words, rules.click_parts);
+/** The words, lower case, with the signs of Hindi that are no letters of their own. */
+const wordsIn = (text) => plain(text).replace(/([a-z])(?=[A-Z])/g, "$1 ").toLowerCase().split(/[^\p{Alphabetic}\p{N}\u0900-\u097f]/u).filter(Boolean);
+
+/** Where whole words one after another, written together, are one of `phrases`: "Top up", "TopUp", "TOPUP". */
+function phraseIn(words, phrases) {
+  for (let i = 0; i < words.length; i++) {
+    let joined = "";
+    for (let j = i; j < words.length && joined.length <= 40; j++) {
+      joined += words[j];
+      if (phrases.includes(joined)) return [i, j + 1];
+    }
+  }
+  return null;
+}
+
+/** A button that pays, also by an amount: "Send ₹500". What only names a topic, as "Payment methods", does not count. */
+export function refuseClick(rules, label) {
+  let [words, rest] = [wordsIn(label), label];
+  for (let at; (at = phraseIn(words, rules.click_not)); rest = words.join(" ")) words = [...words.slice(0, at[0]), ...words.slice(at[1])];
+  return says(rest, rules.click_words, rules.click_parts) || phraseIn(words, rules.click_phrases) !== null || (/[₹$€£¥]/.test(label) && /[0-9]/.test(label) && says(label, rules.amount_words, []));
+}
 
 /** A number like that of a payment card: 13 to 19 digits, perhaps in groups, whose check digit is right. */
 export function hasCard(text) {

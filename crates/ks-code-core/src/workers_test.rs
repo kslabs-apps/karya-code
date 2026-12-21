@@ -256,7 +256,7 @@ fn only_files_of_the_copy_may_be_changed() {
     // The folder's own name looks like a short one of Windows, as on an account whose name is long.
     let place = Place::new("INSIDE~1");
     let copy = place.project();
-    let ask = |kind, what: &Path| Ask { id: String::new(), call: String::new(), kind, what: what.to_string_lossy().into(), also: Vec::new(), detail: String::new(), files: true };
+    let ask = |kind, what: &Path| Ask { id: String::new(), call: String::new(), kind, what: what.to_string_lossy().into(), also: Vec::new(), detail: String::new(), files: true, server: None };
     let may = |what: &Path| is_change_in(&copy, &ask(AskKind::Change, what));
     assert!(may(&copy.join("a.txt")) && may(&copy.join("new/deep/b.txt")) && may(Path::new("a.txt")));
     assert!(!is_change_in(&copy, &ask(AskKind::Command, Path::new("a.txt"))));

@@ -5,6 +5,7 @@
 
 #![deny(unsafe_code)]
 
+mod approvals;
 pub mod frame;
 pub mod host;
 pub mod link;

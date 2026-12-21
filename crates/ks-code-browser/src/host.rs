@@ -9,17 +9,20 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::link::{self, Answer, Home, Stream};
+use crate::approvals::{self, Approvals};
+use crate::link::{self, Answer, Home, Stream, Wish};
 use crate::message::{Call, FromChrome, ToChrome, VERSION, heard};
 use crate::policy::Policy;
 use crate::{frame, lock};
 
 /// The longest that the extension may take. A page that hangs does not answer at all.
 const TO_DO_IT: Duration = Duration::from_secs(60);
-const MOST_CALLERS: usize = 24;
+/// Each call may have a second line beside it, with its approval.
+const MOST_CALLERS: usize = 48;
 
 struct Host<W> {
     home: Home,
+    approvals: Approvals,
     policy: Mutex<Policy>,
     output: Mutex<W>,
     /// Who waits for which call.
@@ -36,7 +39,7 @@ pub fn serve(input: &mut impl Read, mut output: impl Write + Send + 'static, fol
     }
     let Some(home) = Home::open(folder)? else { return say(&mut output, &ToChrome::Busy {}) };
     say(&mut output, &ToChrome::Welcome { v: VERSION })?;
-    let host = Arc::new(Host { home, policy: Default::default(), output: Mutex::new(output), waiting: Default::default(), last: AtomicU64::new(0), callers: AtomicUsize::new(0) });
+    let host = Arc::new(Host { home, approvals: Default::default(), policy: Default::default(), output: Mutex::new(output), waiting: Default::default(), last: AtomicU64::new(0), callers: AtomicUsize::new(0) });
     let door = Arc::clone(&host);
     std::thread::spawn(move || door.take_callers());
     let ended = host.listen(input);
@@ -78,14 +81,31 @@ impl<W: Write + Send + 'static> Host<W> {
             }
             let host = Arc::clone(&self);
             std::thread::spawn(move || {
-                if let Some(call) = host.home.hear(&mut caller)
-                    && let Some(answer) = host.run(&call, &mut caller)
-                {
+                let answer = match host.home.hear(&mut caller) {
+                    // Before anything else: not even the list of tabs is there for who was not approved.
+                    Some((answer, Wish::Call(call))) if !host.approvals.take(&answer, &call) => Some(Answer::Refused("not_approved".into())),
+                    Some((_, Wish::Call(call))) => host.run(&call, &mut caller),
+                    Some((_, Wish::Approve(door))) => host.approved(&door, &mut caller),
+                    None => None,
+                };
+                if let Some(answer) = answer {
                     let _ = link::answer(&mut caller, &answer);
                 }
                 host.callers.fetch_sub(1, Ordering::Relaxed);
             });
         }
+    }
+
+    /// Keeps the approval while its app is there. An answer only when it is not taken.
+    fn approved(&self, door: &str, app: &mut Stream) -> Option<Answer> {
+        let Some((answer, call)) = link::approval(app, door) else { return Some(Answer::Refused("not_the_app".into())) };
+        let until = Instant::now() + approvals::FOR;
+        let Some(number) = self.approvals.add(answer, call, until) else { return Some(Answer::Refused("busy".into())) };
+        if link::noted(app).is_ok() {
+            while self.approvals.has(number) && Instant::now() < until && !link::left_in(app, Duration::from_millis(5)) {}
+        }
+        self.approvals.drop(number);
+        None
     }
 
     /// `None` when the caller left meanwhile.
