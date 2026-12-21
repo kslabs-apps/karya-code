@@ -1,6 +1,8 @@
 //! `karya-voice`: commands on the input, reports on the output (`specs/karya-voice.md`).
 //!
-//! `karya-voice --socket <path>` does the same over a socket where Karya Code waits. The Mac needs that.
+//! `karya-voice --socket <path>` does the same over a socket where Karya Code waits. The Mac needs that, and there a
+//! program in an app bundle, or signed with a certificate, takes nothing else: over its input and output it could not
+//! tell who gives the commands.
 //!
 //! `karya-voice --wav <file> <model> <detector> [auto|english|hindi|hinglish] [words]` writes down what is said in
 //! a file instead, and how long it took, without any microphone.
@@ -39,6 +41,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args[..] {
+        #[cfg(target_os = "macos")]
+        [] if is_the_app() => Err("karya-voice is opened by Karya Code".into()),
         [] => run(std::io::BufReader::new(std::io::stdin()), std::io::stdout().lock(), &mut Built::default(), &mut microphone::System::default()).map_err(|e| e.to_string()),
         #[cfg(target_os = "macos")]
         ["--socket", path] => over(Path::new(path)).map_err(|e| e.to_string()),
@@ -49,6 +53,13 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     }
+}
+
+/// Inside `Karya Voice.app`, or signed as a build of the app's is.
+#[cfg(target_os = "macos")]
+fn is_the_app() -> bool {
+    let bundle = std::env::current_exe().ok().and_then(|p| p.ancestors().nth(3).map(|a| a.extension().is_some_and(|e| e == "app")));
+    bundle != Some(false) || ks_code_voice::door::has_certificate()
 }
 
 #[cfg(target_os = "macos")]

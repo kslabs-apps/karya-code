@@ -98,28 +98,16 @@ mod mac {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::peer;
+    use crate::door;
 
     /// The system may look at a new app before it opens it.
     const OPENS: Duration = Duration::from_secs(20);
-    const VOICE: &str = ".voice";
 
-    /// The program's side: goes to the app that waits, and looks who that is.
+    /// The program's side: goes to the app that waits, and both prove who they are (`door.rs`).
     pub fn connect(socket: &Path) -> io::Result<UnixStream> {
         let stream = UnixStream::connect(socket)?;
-        // "com.ks.code.voice" works for "com.ks.code", and the same with ".dev" behind both.
-        if !peer::is_ours(&stream, |own| own.replacen(VOICE, "", 1))? {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "this is not Karya Code"));
-        }
+        door::voice_side(&stream)?;
         Ok(stream)
-    }
-
-    /// The name of karya-voice, from the app's.
-    fn voice_of(app: &str) -> String {
-        match app.strip_suffix(".dev") {
-            Some(app) => format!("{app}{VOICE}.dev"),
-            None => format!("{app}{VOICE}"),
-        }
     }
 
     /// A folder for one socket, which goes with it.
@@ -159,9 +147,9 @@ mod mac {
         waits.set_nonblocking(true)?;
         loop {
             match waits.accept() {
-                Ok((stream, _)) => {
-                    if peer::is_ours(&stream, voice_of).unwrap_or(false) {
-                        stream.set_nonblocking(false)?;
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    if door::app_side(&mut stream).is_ok() {
                         return Ok(stream);
                     }
                 }
@@ -178,15 +166,7 @@ mod mac {
         use super::*;
 
         #[test]
-        fn both_know_the_others_name() {
-            for (app, voice) in [("com.ks.code", "com.ks.code.voice"), ("com.ks.code.dev", "com.ks.code.voice.dev")] {
-                assert_eq!(voice_of(app), voice);
-                assert_eq!(voice.replacen(VOICE, "", 1), app);
-            }
-        }
-
-        #[test]
-        fn a_socket_is_only_for_this_person_and_goes_after_use() {
+        fn a_socket_is_only_for_this_person_and_a_stranger_is_sent_away() {
             let folder = Folder::new().unwrap();
             let (path, socket) = (folder.0.clone(), folder.0.join("s"));
             assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o700);
@@ -194,13 +174,11 @@ mod mac {
             let waits = UnixListener::bind(&socket).unwrap();
             let late = accept(&waits, Instant::now()).unwrap_err();
             assert_eq!(late.kind(), io::ErrorKind::TimedOut);
-            let there = std::thread::spawn(move || connect(&socket).unwrap());
-            let mut here = accept(&waits, Instant::now() + OPENS).unwrap();
-            let mut other = there.join().unwrap();
-            here.write_all(b"hello\n").unwrap();
-            let mut line = [0; 6];
-            other.read_exact(&mut line).unwrap();
-            assert_eq!(&line, b"hello\n");
+            // Both ends are this test, which no certificate signed: neither believes the other (`door_tests.rs` has
+            // the ends that do).
+            let there = std::thread::spawn(move || connect(&socket).unwrap_err());
+            assert_eq!(accept(&waits, Instant::now() + Duration::from_secs(1)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(there.join().unwrap().kind(), io::ErrorKind::PermissionDenied);
             drop(folder);
             assert!(!path.exists());
         }

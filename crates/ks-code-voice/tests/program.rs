@@ -1,11 +1,17 @@
 //! The real program over its input and output.
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+/// On another computer than the one that built this, the program is somewhere else.
+fn program() -> PathBuf {
+    std::env::var_os("KARYA_TEST_PROGRAM").map_or_else(|| env!("CARGO_BIN_EXE_karya-voice").into(), PathBuf::from)
+}
 
 #[test]
 fn it_answers_each_line_and_ends_with_its_input() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_karya-voice")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new(program()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut input = child.stdin.take().unwrap();
     input.write_all(b"nonsense\n{\"do\":\"load\",\"model\":\"m\",\"detector\":\"d\"}\n").unwrap();
     // Closed only after both answers are on their way: the end of the input cancels what is not done.
@@ -29,7 +35,7 @@ fn the_apps_side_starts_it_hears_it_and_ends_it() {
 
     let (to, said) = std::sync::mpsc::channel();
     let next = || said.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
-    let mut client = Client::start(std::path::Path::new(env!("CARGO_BIN_EXE_karya-voice")), move |r| drop(to.send(r))).unwrap();
+    let mut client = Client::start(&program(), move |r| drop(to.send(r))).unwrap();
     client.tell(&Command::Start { id: 1, language: Language::Hindi, words: "कार्य".into() }).unwrap();
     assert_eq!(next(), Some(Report::Problem { id: Some(1), what: Problem::NoModel }));
     assert_eq!(next(), Some(Report::Done { id: 1, why: Why::Failed }));
@@ -59,4 +65,36 @@ fn the_system_opens_it_as_an_app() {
     println!("opened in {} ms, ready in {} ms", opened.as_millis(), since.elapsed().as_millis());
     drop(client);
     assert_eq!(next(), None, "it ends with the app");
+}
+
+/// With `KARYA_VOICE_APP`, a `Karya Voice.app` that was built and signed, and this test program signed as the app
+/// (`specs/karya-voice.md`, Mac): `KARYA_VOICE_BELIEVED` says whether the two should work together. When they should
+/// not, the app finds nobody, or karya-voice says nothing and is gone. Nothing listens here.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "opens an app, signed by hand"]
+fn only_the_signed_app_and_its_voice_work_together() {
+    use ks_code_voice::client::Client;
+    use ks_code_voice::protocol::{Command, Language, Problem, Report, Why};
+
+    let app = std::path::PathBuf::from(std::env::var_os("KARYA_VOICE_APP").expect("KARYA_VOICE_APP"));
+    let believed = std::env::var("KARYA_VOICE_BELIEVED").expect("KARYA_VOICE_BELIEVED") == "yes";
+    let (to, said) = std::sync::mpsc::channel();
+    let next = || said.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    let started = Client::start(&app.join("Contents/MacOS/karya-voice"), move |r| drop(to.send(r)));
+    let heard = started.map(|mut client| {
+        let told = client.tell(&Command::Start { id: 1, language: Language::English, words: String::new() });
+        let first = next();
+        drop(client);
+        (told.is_ok(), first)
+    });
+    println!("{heard:?}");
+    match heard {
+        Ok((true, Some(first))) => {
+            assert!(believed, "{first:?}");
+            assert_eq!(first, Report::Problem { id: Some(1), what: Problem::NoModel });
+            assert_eq!(next(), Some(Report::Done { id: 1, why: Why::Failed }));
+        }
+        other => assert!(!believed, "{other:?}"),
+    }
 }
