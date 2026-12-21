@@ -570,12 +570,54 @@ fn post(event: Option<Held>, flags: u64) -> Result<(), Fault> {
     Ok(())
 }
 
-/// A press and its end: both are made before the first one is sent, so that nothing stays down.
-fn post_all(both: [Option<Held>; 2], flags: u64) -> Result<(), Fault> {
-    if both.iter().any(Option::is_none) {
+/// Events with their flags: all are made before the first one is sent, so that nothing stays down.
+fn post_all(all: impl IntoIterator<Item = (Option<Held>, u64)>) -> Result<(), Fault> {
+    let all: Vec<_> = all.into_iter().collect();
+    if all.iter().any(|(event, _)| event.is_none()) {
         return Err(Fault::System("macOS made no event".into()));
     }
-    both.into_iter().try_for_each(|event| post(event, flags))
+    all.into_iter().try_for_each(|(event, flags)| post(event, flags))
+}
+
+/// One keyboard event: its key, whether it goes down, and the flags that it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Press {
+    key: u16,
+    down: bool,
+    flags: u64,
+}
+
+/// Command and Shift as keys (`kVK_Command`, `kVK_Shift`), with their flags.
+const MODIFIERS: [(u16, u64); 2] = [(55, COMMAND), (56, SHIFT)];
+
+/// A key with Command or Shift. The flags alone, on the key's own down and up, leave the system holding Command
+/// after them, and the person's next q is Command+Q (CD-031). So each modifier goes down as a key of its own, then
+/// the key, then the modifiers come up in the reverse order; the last event has no flags.
+fn shortcut(key: u16, command: bool, shift: bool) -> Vec<Press> {
+    let held: Vec<(u16, u64)> = MODIFIERS.into_iter().zip([command, shift]).filter(|(_, on)| *on).map(|(m, _)| m).collect();
+    let mut flags = 0;
+    let mut all = Vec::with_capacity(2 + 2 * held.len());
+    for &(it, flag) in &held {
+        flags |= flag;
+        all.push(Press { key: it, down: true, flags });
+    }
+    all.extend([true, false].map(|down| Press { key, down, flags }));
+    for &(it, flag) in held.iter().rev() {
+        flags &= !flag;
+        all.push(Press { key: it, down: false, flags });
+    }
+    all
+}
+
+/// Of the modifiers that these presses held, the ones the system still holds (`state`): each gets its key's end
+/// once more, with no flags. A modifier that they did not hold is not touched.
+fn still_held(state: u64, sent: &[Press]) -> Vec<Press> {
+    let ours = |key: u16| sent.iter().any(|p| p.key == key && p.down);
+    MODIFIERS.into_iter().filter(|&(key, flag)| state & flag != 0 && ours(key)).map(|(key, _)| Press { key, down: false, flags: 0 }).collect()
+}
+
+fn post_presses(all: &[Press]) -> Result<(), Fault> {
+    post_all(all.iter().map(|p| (stroke(p.key, p.down), p.flags)))
 }
 
 fn stroke(key: u16, down: bool) -> Option<Held> {
@@ -1073,7 +1115,7 @@ impl Desktop for Mac {
                 // SAFETY: alive.
                 unsafe { CGEventSetIntegerValueField(event.at(), CLICKS, 1) };
             }
-            post_all(both, 0)
+            post_all(both.map(|event| (event, 0)))
         })
     }
 
@@ -1110,7 +1152,7 @@ impl Desktop for Mac {
                 // SAFETY: alive, and as many units as said, which are copied.
                 unsafe { CGEventKeyboardSetUnicodeString(event.at(), units.len(), units.as_ptr()) };
             }
-            post_all(both, 0)?;
+            post_all(both.map(|event| (event, 0)))?;
         }
         Ok(())
     }
@@ -1122,8 +1164,16 @@ impl Desktop for Mac {
         }
         free()?;
         let it = code(key.button, || signs_where(self.panel.as_ref().map(|p| move |look| p.first(look)))).ok_or(Fault::System("this keyboard has no such key".into()))?;
-        let flags = if key.primary { COMMAND } else { 0 } | if key.shift { SHIFT } else { 0 };
-        post_all([stroke(it, true), stroke(it, false)], flags)
+        let presses = shortcut(it, key.primary, key.shift);
+        post_presses(&presses)?;
+        if presses.len() == 2 {
+            return Ok(());
+        }
+        // Should the system still hold a modifier that was sent here, it is let go (CD-031). One that the person
+        // held before was refused by `free` above.
+        std::thread::sleep(Duration::from_millis(15));
+        // SAFETY: only looks.
+        post_presses(&still_held(unsafe { CGEventSourceFlagsState(1) }, &presses))
     }
 
     fn scroll(&mut self, x: f64, y: f64, lines: i32) -> Result<(), Fault> {

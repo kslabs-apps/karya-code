@@ -154,3 +154,39 @@ fn without_a_window_that_was_read_nothing_is_done_through_accessibility() {
     assert_eq!(mac.command(Key { primary: true, shift: false, button: Button::Letter('s') }).err(), Some(Fault::Gone));
     assert!(mac.key(Key { primary: false, shift: false, button: Button::Enter }).is_err() && mac.type_text("x").is_err());
 }
+
+// issue: CD-031
+#[test]
+fn a_shortcut_sends_its_modifiers_as_keys_and_ends_with_nothing_held() {
+    let p = |key, down, flags| Press { key, down, flags };
+    // Command+A: Command down, A down and up with Command, Command up with no flags (CD-031).
+    assert_eq!(shortcut(0, true, false), [p(55, true, COMMAND), p(0, true, COMMAND), p(0, false, COMMAND), p(55, false, 0)]);
+    // Command+Shift+Z: the flags grow as each goes down and shrink in the reverse order.
+    let both = COMMAND | SHIFT;
+    assert_eq!(shortcut(6, true, true), [p(55, true, COMMAND), p(56, true, both), p(6, true, both), p(6, false, both), p(56, false, COMMAND), p(55, false, 0)]);
+    assert_eq!(shortcut(48, false, true), [p(56, true, SHIFT), p(48, true, SHIFT), p(48, false, SHIFT), p(56, false, 0)]);
+    // A key alone has no modifier and no flags.
+    assert_eq!(shortcut(36, false, false), [p(36, true, 0), p(36, false, 0)]);
+    for (command, shift) in [(true, false), (false, true), (true, true), (false, false)] {
+        let all = shortcut(0, command, shift);
+        assert_eq!(all.last().unwrap().flags, 0);
+        // Every key that goes down comes up again.
+        for key in [0, 55, 56] {
+            assert_eq!(all.iter().filter(|e| e.key == key && e.down).count(), all.iter().filter(|e| e.key == key && !e.down).count());
+        }
+    }
+}
+
+// issue: CD-031
+#[test]
+fn a_modifier_that_stays_held_is_let_go_only_if_it_was_sent_here() {
+    let up = |key| Press { key, down: false, flags: 0 };
+    let command_a = shortcut(0, true, false);
+    // As seen on the owner's Mac: 0x20100000 after Command+A.
+    assert_eq!(still_held(0x2010_0000, &command_a), [up(55)]);
+    assert!(still_held(0x2000_0000, &command_a).is_empty());
+    // Shift was not sent here, so it is not touched.
+    assert_eq!(still_held(COMMAND | SHIFT, &command_a), [up(55)]);
+    assert_eq!(still_held(COMMAND | SHIFT, &shortcut(6, true, true)), [up(55), up(56)]);
+    assert!(still_held(COMMAND | SHIFT, &shortcut(36, false, false)).is_empty());
+}

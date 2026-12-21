@@ -17,6 +17,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 - The computer helper on the Mac: for an app that you allowed with Ask First, macOS now asks you at the helper's first look, instead of the helper saying that it is not permitted.
 - The computer helper on the Mac: with macOS 27.3's permission for single apps it can now also click, type and press keys in the apps that you allowed, instead of saying that it is not permitted. It does so through accessibility, in that app only; scrolling still needs control of the whole Mac, which it never asks for.
 - The computer helper on the Mac: with control of the whole Mac, shortcuts such as Command+A are pressed again, instead of the helper saying that the keyboard has no such key.
+- The computer helper on the Mac: after a shortcut such as Command+A, the Mac no longer goes on holding Command, which turned your next keys into shortcuts and made the helper refuse to type.
 - When the folder of a project is gone, the app says so with its path, instead of saying that the provider's program is not installed.
 - Text set in the prompt and search fields through accessibility (VoiceOver, Voice Control, other helpers) now appears there instead of being dropped.
 - The browser helper is now known however its path is written (any case, with `.exe`, either slash), so its tools are approved only in the app's window, never through the `karya` command or Bypass.
