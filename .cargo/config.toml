@@ -10,3 +10,7 @@ rustflags = ["-C", "target-feature=+crt-static", "--cfg", "curve25519_dalek_back
 
 [target.x86_64-pc-windows-gnu]
 rustflags = ["--cfg", "curve25519_dalek_backend=\"serial\""]
+
+[build]
+# Cargo passes target rustflags to rustc only, not rustdoc; keep the serial backend cfg active for doctests too.
+rustdocflags = ["--cfg", "curve25519_dalek_backend=\"serial\""]
