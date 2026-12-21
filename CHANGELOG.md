@@ -4,6 +4,8 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-21
+
 ### Added
 - The browser helper, for now only on the Mac: a model reads and uses the Chrome tabs that you give it, each step after your yes. Pages for signing in, paying and codes stay yours.
 - Dictation, for now only on the Mac: speak into the prompt field in English, Hindi or both, turned into text on this computer. Install it in Settings, Extensions; your speech is not sent anywhere.
