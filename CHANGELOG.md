@@ -4,7 +4,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
-## [1.3.0] - unreleased
+## [1.3.0] - 2026-12-22
 
 ### Added
 - Dictation: Sanskrit, and "Any language (99 languages)", in the list of languages. Automatic now chooses between English, Hindi and Sanskrit, and still never writes Hindi in Urdu script.
@@ -23,6 +23,9 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 - Extensions open with an overview of all of them: install or uninstall each, turn it on or off, or press Configure for its own page. All extensions are free.
 - Dictation: where a speech model is downloaded from is now described without naming a company.
 - Dictation: what the app and the dictation program say to each other is now a small crate of its own (`ks-code-voice-wire`). The app no longer depends on the program's crate, so no part of the speech engine can get into it.
+
+### Fixed
+- Windows: the app now opens again by itself after an in-app update.
 
 ## [1.2.0] - 2026-12-21
 
