@@ -9,38 +9,55 @@ tags: [extension, voice, whisper, microphone, encryption, macos, windows]
 
 Dictation into the prompt field without a network, for Apple silicon and 64-bit Windows. **Built, but not yet used by a person** (2026-12-20): the engine on both systems, both microphones, the link between app and program, the button, the key and the text in the field. The engine was measured with made voices from files. **No real microphone was opened by this program yet**, and it was not yet started by an installed Karya Code. What is marked **?** was not tried or measured.
 
-Decided by the owner (D71): a program of its own in `crates/ks-code-voice`, whisper.cpp with whisper-large-v3-turbo, Silero VAD, words of the workspace as the prompt, and an encrypted dictionary that learns from corrections, for English, Hindi and Hinglish. **Not in this version:** keeping recordings, and training (LoRA).
+Decided by the owner (D71): a program of its own in `crates/ks-code-voice`, what it shares with the app in `crates/ks-code-voice-wire` (1.3.0), whisper.cpp with whisper-large-v3-turbo, Silero VAD, words of the workspace as the prompt, and an encrypted dictionary that learns from corrections, for English, Hindi and Hinglish. **Not in this version:** keeping recordings, and training (LoRA).
 
 ## A program of its own
 
 - A workspace member but no default member, as `karya-computer`: no build of the app, the disk image or the installer has it.
 - **Off costs** 0 ms at the app's start, no process, no memory and no token. On, it still costs no token: what it gives is text that the person then sends or not.
-- The app has only what is said between the two, the page in Settings, the button and the words on them. That is not literally 0 KB in the app; to be measured, aim under 100 KB **?**. Nothing is looked at on disk before the window is there. The limits stay: cold start under 400 ms (Mac) and 700 ms (Windows), `karya` under 100 ms.
+- The app has only what is said between the two (the crate `ks-code-voice-wire`, see below), the page in Settings, the button and the words on them. That is not literally 0 KB in the app; to be measured, aim under 100 KB **?**. Nothing is looked at on disk before the window is there. The limits stay: cold start under 400 ms (Mac) and 700 ms (Windows), `karya` under 100 ms.
 - The C++ sources are compiled only with the crate's feature `engine`. Without it `cargo test --workspace` tests everything else and needs no new tool.
 - If the engine crashes, its process ends and the app says so. The app and the text in the field are untouched.
 
 ## What the person sees
 
 1. Settings, Extensions, "Dictation": size of the download, what it needs, **Install**. The download shows progress, can be stopped and goes on later. **Uninstall** is on the same page.
-2. A microphone icon inside the prompt field, at its right end (as in Claude's prompt box), and a key (Ctrl+Shift+Space). There is no "Dictate" text button (owner, 1.2.0). The icon is there only while dictation is installed and switched on. Press to start, press again to end and keep the text; Esc throws the rest away. While it listens the icon is a filled circle with a stop square, and a line above the field says so with a level bar, besides the system's own sign. Its accessibility name says what a press does and names the key ("Microphone: speak to write" / "माइक: बोलकर लिखें", while listening "Finish speaking" / "बोलना पूरा हुआ"). The icon is drawn as a vector in `src/voice_view.rs` (no image file); the field keeps its right end free for it.
+2. A microphone icon inside the prompt field, at its right end (as in Claude's prompt box), and a key (Ctrl+Shift+Space). There is no "Dictate" text button (owner, 1.2.0). The icon is there only while dictation is installed and switched on. Press to start, press again to end and keep the text; Esc throws the rest away. While it listens the icon is a filled circle with a stop square, and a line above the field says so with a waveform of 11 bars (1.3.0, below), besides the system's own sign. A soft tone plays when listening begins and ends (1.3.0, below). Its accessibility name says what a press does and names the key ("Microphone: speak to write" / "माइक: बोलकर लिखें", while listening "Finish speaking" / "बोलना पूरा हुआ"). The icon is drawn as a vector in `src/voice_view.rs` (no image file); the field keeps its right end free for it.
 3. Text goes in at the cursor, through `Field::insert`, so one Undo takes it out. **It is never sent by itself.** If the thread was changed meanwhile, it goes to the draft in which it was begun.
 4. After a pause of 30 s without speech, and after 5 minutes in all, listening ends by itself.
 
 Text appears at the end of each spoken part (a pause found by the VAD), not word by word.
 
+## The wire crate (1.3.0, CD-120)
+
+The app depends on `crates/ks-code-voice-wire` and never on `crates/ks-code-voice`, the crate of the program, as Connected Computers has `ks-code-connected-wire`. A test reads `Cargo.lock` for it (`the app has dictation's wire crate and never its engine`). The wire crate has `serde` and `serde_json` and nothing else, and holds what both ends must agree on:
+
+| Module | |
+|---|---|
+| `protocol` | the messages, `Report::Level` among them, and the languages |
+| `model` | the model files, the setting `Model` and the recommendation of the first-run card |
+| `words` | the dictionary and its learning; the app keeps it, encrypted |
+| `exchange` | the file `karya-voice-words.v1.json` |
+| `client`, `door` (Mac) | the link that both ends open, and the proof of who is at each end |
+
+The program's crate has the rest: cutting at pauses, the languages of stretches, the chime, sound from files, the engine and the microphones. It re-exports `protocol` and `client` for itself. This is the line along which an Open-Core app and an extension could later be split; no licensing is built.
+
 ## Parts
 
 | Part | Where | |
 |---|---|---|
-| messages | `crates/ks-code-voice/src/protocol.rs` | built |
+| messages | `crates/ks-code-voice-wire/src/protocol.rs` | built |
 | the program's work, with the traits `Engine` and `Microphone` | `program.rs` | built |
 | cutting at pauses | `cutter.rs` | built |
-| dictionary, learning, choosing words | `words.rs` | built |
-| the model files | `model.rs` | their addresses, sizes and checksums; built |
+| dictionary, learning, choosing words | `ks-code-voice-wire/src/words.rs` | built |
+| export and import of the dictionary | `ks-code-voice-wire/src/exchange.rs`; in the app `voice::export_words`, `try_import`, `import_words` | built (1.3.0) |
+| the model files | `ks-code-voice-wire/src/model.rs` | their addresses, sizes and checksums; built |
+| the chime | `chime.rs` (made in code), played in `microphone/mac.rs` and `microphone/windows.rs` | built (1.3.0) |
 | the person's choices, and the dictionary's file | `crates/ks-code-cli/src/voice.rs`, `[voice]` in `settings.toml` | built |
 | sealing | `ledger/seal.rs`, `close_words` and `open_words` | built |
+| the page in Settings, the first-run card, the waveform, export and import | `src/voice_settings.rs` | built (1.3.0) |
 | button, key, level, inserting, learning | `src/voice_view.rs` | built. The program starts at the first use and ends after 5 minutes without use, which frees its memory |
-| the app's side of the link | `client.rs`; who is at each end on the Mac, `door.rs` | built |
+| the link, both sides | `ks-code-voice-wire/src/client.rs`; who is at each end on the Mac, `door.rs` | built |
 | microphones | `microphone/mac.rs`, `microphone/windows.rs` | built, not yet tried with a person |
 | engine | `whisper.rs`, `engine/shim.cpp`, feature `engine` | built. whisper.cpp behind five C functions of our own |
 | download and page | app, [Extensions](extensions.md) | built |
@@ -52,7 +69,7 @@ One JSON object in each line, at most 64 KB, over input and output; on the Mac o
 | To the program | |
 |---|---|
 | `load` | the two model files, which the app has checked |
-| `start` | a number, the language, the words to expect |
+| `start` | a number, the language, the words to expect, and `chime` (1.3.0) only when it is true, so that a program before 1.3.0 still takes a start without it |
 | `stop` | ends listening; the rest of the text still comes |
 | `cancel` | ends it, also while the engine works; no text comes any more |
 
@@ -175,11 +192,30 @@ Whisper decides for one language in each 30 s and knows no Hinglish.
 | English | `en` |
 | Hindi | `hi`; gives Devanagari |
 | Hinglish | `hi`, with a prompt in mixed text. Common English words mostly come in Latin letters ("इस file को open करो"), some in Devanagari |
-| Automatic (default) | the more likely of English and Hindi only, so that Hindi is never taken for Urdu and written in its script |
+| Sanskrit (1.3.0) | `sa`; gives Devanagari. Measured below: on these made voices worse than Hindi, so not advised for Hindi speech |
+| Any language (99 languages) (1.3.0) | `auto`: whatever the engine finds for each 30 s, Urdu too; the page says that Hindi may then come in Urdu's script. The words go to the engine in both scripts |
+| Automatic (default) | the most likely of English, Hindi and Sanskrit (1.3.0; before, English and Hindi), so that Hindi is never taken for Urdu and written in its script: Urdu's likelihood counts for Hindi, and Sanskrit is taken only when it is more likely than Hindi and Urdu together and than English |
 
-**One language for each stretch, found without the words** (CD-024). Whisper writes one language for all it is given, and the words in the prompt pull it into their script: with "कुमार सुमित, बैकएंड" among the own words, an English sentence followed by a Hindi one came out all in Devanagari. So the language is found first, with no prompt, and the engine is then told only the words written in that language's script: Latin for English, Devanagari for Hindi, both for Hinglish (`languages.rs`). Automatic finds it for each stretch of a part between its pauses: a quarter second or more much quieter than the speech, the longest first, each stretch at least 2 s, at most six. Neighbours of the same language are joined again and written in one go. Each stretch costs one pass of the engine's encoder more: on the Mac, a part of 4.5 s in two stretches took 0.7 s instead of 0.5 s; on Windows it is not measured **?**. The app's corrections still use all words.
+**One language for each stretch, found without the words** (CD-024). Whisper writes one language for all it is given, and the words in the prompt pull it into their script: with "कुमार सुमित, बैकएंड" among the own words, an English sentence followed by a Hindi one came out all in Devanagari. So the language is found first, with no prompt, and the engine is then told only the words written in that language's script: Latin for English, Devanagari for Hindi, both for Hinglish (`languages.rs`). Automatic finds it (English, Hindi or Sanskrit; Sanskrit gets the Devanagari words) for each stretch of a part between its pauses: a quarter second or more much quieter than the speech, the longest first, each stretch at least 2 s, at most six. Neighbours of the same language are joined again and written in one go. Each stretch costs one pass of the engine's encoder more: on the Mac, a part of 4.5 s in two stretches took 0.7 s instead of 0.5 s; on Windows it is not measured **?**. The app's corrections still use all words.
 
 Always the task "transcribe", never "translate". Published tests of the larger large-v3 give about 30% wrong words for mixed Hindi and English speech. **Hinglish will be the weakest part,** and the dictionary repairs words, not sentences.
+
+### Measured on 2026-12-21: Sanskrit in Automatic
+
+Does adding Sanskrit to Automatic cost Hindi or Hinglish anything? 40 made clips, all in `~/aiDevTest/karya-voice/sa-check/` (never a person's voice): 6 English sentences in Rishi, Aman and Tara, 8 Hindi, 6 Hinglish and 8 Sanskrit (verses and simple sentences) in Lekha, the Mac's Hindi voice, 16 kHz. The program of 1.2.0 (`fc447a7`) and of this branch, both with q8_0 on the Mac's graphics chip, the same clips. Wrong words (WER) and wrong letters (CER), spaces and signs left out:
+
+| Run | English (231 words) | Hindi (95) | Hinglish (64) | Sanskrit (47) |
+|---|---|---|---|---|
+| Automatic, 1.2.0 (English or Hindi) | 1.3% / 0.2% | 15.8% / 10.0% | 18.8% / 17.9% | 89.4% / 31.4% |
+| **Automatic, 1.3.0 (English, Hindi or Sanskrit)** | 1.3% / 0.2% | 15.8% / 10.0% | 18.8% / 17.9% | 89.4% / 31.4% |
+| Hinglish, 1.2.0 and 1.3.0 | | | 18.8% / 17.9% | |
+| Sanskrit, 1.3.0 | | 16.8% / 12.6% | | 89.4% / 43.8% |
+| Any language, 1.3.0 | 1.3% / 0.2% | 15.8% / 10.0% | 18.8% / 17.9% | 89.4% / 31.4% |
+
+- **No change for Hindi or Hinglish:** Automatic of 1.3.0 wrote all 40 clips exactly as 1.2.0 did, letter for letter, and so did the four longer and mixed clips of before (`en-hi`, `en-pause-hi`, `mix10`, `hi30`). No clip came out in Urdu's script.
+- **Automatic took no Sanskrit clip for Sanskrit:** Lekha reads Sanskrit as Hindi, and the engine hears Hindi. Its Hindi text of a Sanskrit verse is close in letters (31% CER) and far in words (sandhi, endings). Whether a person reciting Sanskrit is found as Sanskrit is not measured **?**.
+- **Sanskrit chosen by hand was worse** on these clips (43.8% CER), and one verse came out in Latin letters. So it is offered, and Automatic does not prefer it.
+- Made voices are far easier than people; this shows that nothing got worse, not how good Sanskrit is.
 
 ## Words
 
@@ -203,7 +239,44 @@ A dictionary that does not open is never written over: the page says so and noth
 
 **A limit:** a person who changes a word to another one that is written almost alike, and means it, twice, teaches a mistake. It shows in the list, and changing it back once removes it.
 
+**Export and import** (1.3.0, CD-123). Settings, Extensions, Dictation has **Export words** and **Import words**. The file is `karya-voice-words.v1.json`, JSON in UTF-8, at most 1 MB:
+
+```json
+{
+  "format": "karya-voice-words",
+  "version": 1,
+  "words": ["Karya", "कार्य", "backend"],
+  "corrections": [{ "heard": "cargo tommel", "word": "Cargo.toml", "times": 2 }]
+}
+```
+
+| Field | |
+|---|---|
+| `format` | always `karya-voice-words`; anything else is not this file |
+| `version` | always `1` in this version. A higher one is refused whole, with "update Karya Code first"; a later version may add fields |
+| `words` | the person's own words, as strings, in their order |
+| `corrections` | what was learnt: `heard` (what the engine wrote), `word` (what it should be), `times` (1 to 1000; 2 and more replace by themselves) |
+
+No other field may stand at the top or in a correction. Never in it: sound, a dictated or sent text, the order of use, a key: the dictionary holds none of them. The file itself is not encrypted, and the page says so; it is written atomically, 0600 on the Mac.
+
+**Import** reads the file (at most 1 MB) and first shows a **dry run** on a copy of the dictionary: *new*, *already there and skipped* (a word that is there, or a correction of a heard word that has one here: this computer's stays), *not valid and left out* (each entry passes the same checks as a typed or learnt one: no key, address, number, sentence, and a correction has to be one that could have been heard), and what does not fit into the 500. Nothing is written before **Import N**. Then the dictionary is opened again, the file taken in, and the whole sealed and written in one atomic write. A dictionary that does not open is never written over: then nothing is imported and the page says so.
+
 **Encrypted:** `voice/words`, sealed whole with the **ledger's key** (XChaCha20-Poly1305) and a mark of its own as associated data, so that it can stand for nothing else and opens with no other ledger. No second entry in the Keychain, so no further question. The program never gets the key: the app opens the dictionary and hands over words. One that does not open is an error, and nothing may be written over it. Limits are those of [encryption](encryption.md): a lost key loses the dictionary, and an older copy of the whole file is not noticed.
+
+## In Settings (1.3.0)
+
+Everything new is in `src/voice_settings.rs`, behind two entry points, so that Settings can be laid out another way:
+
+- `Shell::dictation_settings(body, state, free, l, c, cx) -> Div`: everything of Extensions → Dictation below the card's name, size and switch, for an installed dictation. `state` is the extension's `State` (for the models on the disk), `free` that nothing else is being done on the page. The extension card calls it.
+- `wave(&Wave, l, c)`: the waveform; `dictation_line` in `voice_view.rs` calls it.
+
+**Languages:** Automatic (English, Hindi or Sanskrit), English, Hindi, Hinglish, Sanskrit, Any language (99 languages); with the last a line says that Hindi may then come in Urdu's script.
+
+**Waveform** (CD-120): 11 bars, 3 px wide, 3 to 18 px high, the newest level at the right, the outer bars lower. Each `Report::Level` (about ten a second while it listens) moves every bar one to the left; nothing else does, so there is no timer, and none at all while nobody dictates. No crate, nothing at the app's start.
+
+**Chime** (CD-122): two notes a fifth apart, rising at the start and falling at the end, 0.135 s, at most -20 dB, made in `chime.rs` with no sound file. The program plays it through the system's output (Audio Queue on the Mac, `waveOut` on Windows), so the system's volume and mute count. The start's ends before the microphone opens, so the engine never hears it; the end's plays after the microphone closed, beside the rest of the text. Also after Escape; not after an error, nor when the system's question was still open. On unless the person turns it off (`no_chime` in `[voice]`). Never played by a test.
+
+**First-run card** (CD-124): when Settings find that dictation was just installed, `first_run` is set in `[voice]`, and the page shows a card once: the model recommended for this computer (`Model::recommended`: the default, q8_0, everywhere but on a processor with fewer than four threads outside a Mac, which gets the small one with the words "good for English only"), **Use this model** (which downloads it when it is missing), the words field, which may stay empty, and **Done**, which closes it for good. It is never shown at the app's start or outside Settings, and holds nothing personal: the words go into the encrypted dictionary as always.
 
 ## Security
 
@@ -215,7 +288,7 @@ A dictionary that does not open is never written over: the page says so and noth
 
 ## Dependencies
 
-**No outside package is added; the owner decides.** The program has `serde`, `serde_json` and `zeroize` (wipes sound from memory), all direct dependencies of the app before. `Cargo.lock` has only the new member itself. Security, AudioToolbox and `winmm` belong to the systems.
+**No outside package is added; the owner decides.** The program has `serde`, `serde_json` and `zeroize` (wipes sound from memory), all direct dependencies of the app before; `ks-code-voice-wire` has `serde` and `serde_json` (1.3.0, no new crate in the lock but itself). `Cargo.lock` has only the new member itself. Security, AudioToolbox and `winmm` belong to the systems.
 
 | Name | Version | Licence | In the lock | Size | Why | With none |
 |---|---|---|---|---|---|---|

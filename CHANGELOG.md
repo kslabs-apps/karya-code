@@ -4,6 +4,18 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.3.0] - unreleased
+
+### Added
+- Dictation: Sanskrit, and "Any language (99 languages)", in the list of languages. Automatic now chooses between English, Hindi and Sanskrit, and still never writes Hindi in Urdu script.
+- Dictation: while it listens, a live waveform of 11 bars above the prompt field shows your voice, in place of the flat level bar.
+- Dictation: a soft tone when listening starts and stops. It follows your computer's volume and mute, and can be turned off in Settings.
+- Dictation: after install, Settings, Extensions, Dictation shows a short setup card once, with the speech model recommended for this computer and a place for names and words that you often say.
+- Dictation: export your words and corrections to `karya-voice-words.v1.json`, and import them on another computer. Import first shows what is new, what is there already and what is left out; your voice and what you dictated never go into the file.
+
+### Changed
+- Dictation: what the app and the dictation program say to each other is now a small crate of its own (`ks-code-voice-wire`). The app no longer depends on the program's crate, so no part of the speech engine can get into it.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added
