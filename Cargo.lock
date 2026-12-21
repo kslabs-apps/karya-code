@@ -2823,6 +2823,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ks-code-computer"
+version = "0.0.0"
+dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "ks-code-connected"
 version = "0.0.0"
 dependencies = [
@@ -2843,19 +2856,6 @@ dependencies = [
  "serde",
  "serde_json",
  "zeroize",
-]
-
-[[package]]
-name = "ks-code-computer"
-version = "0.0.0"
-dependencies = [
- "block2 0.6.2",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "serde",
- "serde_json",
- "windows 0.62.2",
 ]
 
 [[package]]

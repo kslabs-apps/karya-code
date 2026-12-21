@@ -751,3 +751,48 @@ fn the_app_hears_of_the_pairing_before_the_first_link() {
     assert!(matches!(mac.next(), FromProgram::Paired { .. }));
     assert!(matches!(mac.next(), FromProgram::Connected { .. }));
 }
+
+// ---- The promises of 1.3.0, each with a test of its own (CD-140) ----
+
+#[test]
+fn a_pin_is_shown_for_two_minutes() {
+    assert_eq!((Pace::default().pin, Pace::default().agree), (Duration::from_secs(120), Duration::from_secs(120)));
+    let mac = Side::with("Mac", Pace { pin: Pace::default().pin, ..quick() }, None, Some("127.0.0.1:0"), vec![]);
+    mac.node.hear(ToProgram::OpenPairing).unwrap();
+    let (pin, seconds) = mac.until(|s| if let FromProgram::PairingOpen { pin, seconds } = s { Some((pin, seconds)) } else { None });
+    assert_eq!((pin.reveal().len(), seconds), (6, 120));
+}
+
+#[test]
+fn the_token_has_256_random_bits_and_the_listener_keeps_only_its_hash() {
+    let (mut peer, _) = Peer::known();
+    let mac = Side::mac();
+    let (mut session, token) = peer.pair_until_token(&mac);
+    assert!(token.reveal().len() == 64 && token.reveal().bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    peer.token = token.clone();
+    session.send(&serde_json::json!({"say": "kept"})).unwrap();
+    let computer = mac.paired();
+    assert_eq!(computer.way, Way::Waits { token_hash: token_hash(&token) });
+    assert!(!format!("{computer:?}").contains(token.reveal()), "the token itself is not kept");
+}
+
+#[test]
+fn at_most_eight_computers_are_paired() {
+    let known = |n: usize| (0..n).map(|_| Peer::known().1).collect::<Vec<_>>();
+    let start = |computers| ToProgram::Start { protocol: PROTOCOL, name: "Mac".into(), key: None, listen: None, computers };
+    assert_eq!(Node::start(start(known(MOST_COMPUTERS + 1)), quick(), Box::new(|_| ())).err(), Some(Trouble::BadStart));
+    assert_eq!(MOST_COMPUTERS, 8);
+
+    // The eighth is paired; then no PIN is shown, and none is typed.
+    let mac = Side::with("Mac", quick(), None, Some("127.0.0.1:0"), known(MOST_COMPUTERS - 1));
+    let (mut peer, _) = Peer::known();
+    let (mut session, token) = peer.pair_until_token(&mac);
+    peer.token = token;
+    session.send(&serde_json::json!({"say": "kept"})).unwrap();
+    assert_eq!(mac.paired().key, peer.own.key);
+    mac.node.hear(ToProgram::OpenPairing).unwrap();
+    assert_eq!(mac.failed().0, PairingTrouble::TooManyComputers);
+    let windows = Side::with("Windows", quick(), None, None, known(MOST_COMPUTERS));
+    windows.join(mac.at.unwrap(), "123456");
+    assert_eq!(windows.failed().0, PairingTrouble::TooManyComputers);
+}
