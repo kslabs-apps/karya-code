@@ -197,6 +197,7 @@ pub struct Shell {
     extensions: ExtensionsPage,
     dictation: Dictation,
     logs_page: LogsPage,
+    connected: connected_view::ConnectedPage,
     logs_filter: Entity<Field>,
     /// Where a log goes: file, line and name.
     logs_place: Entity<Field>,
@@ -305,6 +306,7 @@ impl Shell {
             extensions: ExtensionsPage::default(),
             dictation: Dictation::default(),
             logs_page: LogsPage::default(),
+            connected: connected_view::ConnectedPage::default(),
             logs_filter,
             logs_place,
             voice_words,
@@ -1975,6 +1977,8 @@ impl Render for Shell {
     }
 }
 
+#[path = "connected_view.rs"]
+mod connected_view;
 #[path = "extensions_view.rs"]
 mod extensions_view;
 #[path = "files_view.rs"]

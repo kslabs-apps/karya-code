@@ -44,6 +44,8 @@ ks-code-cli = { path = "crates/ks-code-cli" }
 ks-code-logs = { path = "crates/ks-code-logs" }
 # Only what the browser helper is called and where its parts belong. It is a program of its own.
 ks-code-browser = { path = "crates/ks-code-browser" }
+# Only what is said between the app and karya-connected, which is a program of its own. No network crate.
+ks-code-connected-wire = { path = "crates/ks-code-connected-wire" }
 # Only what the app and the dictation say to each other. The engine and the microphone are in a program of its own.
 ks-code-voice = { path = "crates/ks-code-voice" }
 # First-party shared helpers (KS-Suite), pinned to a tag: atomic file writing and the theme choice.
