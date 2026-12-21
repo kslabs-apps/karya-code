@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 /// A wrong word is replaced by itself only when it was corrected this often.
 const SURE: u32 = 2;
-const MOST: usize = 500;
+pub const MOST: usize = 500;
 /// Words in one correction.
-const SPAN: usize = 3;
+pub(crate) const SPAN: usize = 3;
 /// Longer texts are not compared.
 const COMPARED: usize = 1500;
 /// Whisper takes 224 tokens and drops the first ones of more.
@@ -39,7 +39,7 @@ impl Entry {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Words {
-    entries: Vec<Entry>,
+    pub(crate) entries: Vec<Entry>,
     clock: u64,
 }
 
@@ -78,7 +78,7 @@ impl Words {
         self.entries.retain(|e| (&e.heard, &e.word) != (&entry.heard, &entry.word));
     }
 
-    fn note(&mut self, heard: &str, word: &str) {
+    pub(crate) fn note(&mut self, heard: &str, word: &str) {
         self.clock += 1;
         let clock = self.clock;
         // The newest correction of a word counts: an earlier one was wrong, or is not wanted any more.
@@ -239,19 +239,19 @@ fn plain(s: &str) -> String {
     s.chars().filter(|c| is_letter(*c) || c.is_numeric()).flat_map(char::to_lowercase).collect()
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
 /// Whether it may be kept: a word, and nothing that could be a key, a number, an address or a whole sentence.
-fn fit(word: &str) -> bool {
+pub(crate) fn fit(word: &str) -> bool {
     let digits = word.chars().filter(|c| c.is_numeric()).count();
     let letters = word.chars().filter(|c| is_letter(*c)).count();
     letters >= 2 && digits < 4 && word.chars().count() <= 40 && !word.contains(['@', '\\']) && !word.contains("//") && !word.chars().any(char::is_control) && !(digits > 1 && letters + digits >= 16)
 }
 
 /// Whether one could be the other heard wrong.
-fn alike(heard: &str, word: &str) -> bool {
+pub(crate) fn alike(heard: &str, word: &str) -> bool {
     let plain = |s: &str| s.chars().filter(|c| is_letter(*c) || c.is_numeric()).flat_map(char::to_lowercase).collect::<Vec<char>>();
     let (a, b) = (plain(heard), plain(word));
     if a == b {

@@ -2791,7 +2791,7 @@ dependencies = [
  "ks-code-cli",
  "ks-code-core",
  "ks-code-logs",
- "ks-code-voice",
+ "ks-code-voice-wire",
  "ks-utility",
  "serde",
  "serde_json",
@@ -2813,7 +2813,7 @@ version = "0.0.0"
 dependencies = [
  "ks-code-core",
  "ks-code-logs",
- "ks-code-voice",
+ "ks-code-voice-wire",
  "ks-utility",
  "serde",
  "serde_json",
@@ -2865,9 +2865,18 @@ dependencies = [
 name = "ks-code-voice"
 version = "0.0.0"
 dependencies = [
+ "ks-code-voice-wire",
  "serde",
  "serde_json",
  "zeroize",
+]
+
+[[package]]
+name = "ks-code-voice-wire"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

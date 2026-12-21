@@ -65,5 +65,5 @@ What a release does not offer has no card, and the section does not speak of it.
 
 ## Not there yet
 
-- **Dictation:** the page of its dictionary. A build by release.yml has the speech engine (feature `engine`, needs CMake): DEV on both systems, production on the Mac, which offers dictation. Windows follows after a DEV round on the laptop with the real engine. An archive packed elsewhere may be without it, and dictation then says that it stopped.
+- **Dictation:** changing a learnt correction on the page (export and import of the dictionary are there since 1.3.0, `src/voice_settings.rs`). A build by release.yml has the speech engine (feature `engine`, needs CMake): DEV on both systems, production on the Mac, which offers dictation. Windows follows after a DEV round on the laptop with the real engine. An archive packed elsewhere may be without it, and dictation then says that it stopped.
 - **Never run:** a download from a real release, the signature check with the real certificate, the steps of the card in a real Chrome, `reg.exe`, and anything of this on Windows.

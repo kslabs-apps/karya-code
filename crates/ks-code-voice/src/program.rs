@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
+use crate::chime::Chime;
 pub use crate::cutter::{Cutter, FRAME, RATE, Sound};
 use crate::protocol::{Command, Language, Problem, Report, Why};
 
@@ -42,6 +43,9 @@ pub trait Microphone {
     fn start(&mut self, ear: Ear) -> Result<(), Problem>;
     /// After it the ear is not called any more. Without a start before it, nothing.
     fn stop(&mut self);
+    /// Plays the soft tone through the system's output, at the system's volume. [`Chime::Start`] has ended when
+    /// this returns, so the microphone that opens next does not hear it; the end's may still play.
+    fn chime(&mut self, _: Chime) {}
 }
 
 enum Event {
@@ -60,6 +64,8 @@ struct Dictation {
     id: u64,
     language: Language,
     words: String,
+    /// The tone when it begins and ends.
+    chime: bool,
     cutter: Cutter,
     /// The end is on its way.
     ending: bool,
@@ -105,7 +111,7 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                     loaded = done.is_ok();
                     tell(done.map_or_else(|what| Report::Problem { id: None, what }, |()| Report::Ready))?;
                 }
-                Event::Said(Command::Start { id, language, words }) => {
+                Event::Said(Command::Start { id, language, words, chime }) => {
                     let ready = if now.is_some() {
                         Err(Problem::Busy)
                     } else if !loaded {
@@ -116,10 +122,10 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                     } else {
                         let to = events.clone();
                         match microphone.allowed(Box::new(move |yes| _ = to.send(Event::Answered(id, yes)))) {
-                            Some(true) => listen(microphone, &events, id),
+                            Some(true) => listen(microphone, &events, id, chime),
                             Some(false) => Err(Problem::NotAllowed),
                             None => {
-                                now = Some(Dictation { id, language, words, cutter: Cutter::default(), ending: false, asking: true, level: (0, 0.0) });
+                                now = Some(Dictation { id, language, words, chime, cutter: Cutter::default(), ending: false, asking: true, level: (0, 0.0) });
                                 tell(Report::Asking { id })?;
                                 continue;
                             }
@@ -128,7 +134,7 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                     match ready {
                         Ok(()) => {
                             engine.begin();
-                            now = Some(Dictation { id, language, words, cutter: Cutter::default(), ending: false, asking: false, level: (0, 0.0) });
+                            now = Some(Dictation { id, language, words, chime, cutter: Cutter::default(), ending: false, asking: false, level: (0, 0.0) });
                             tell(Report::Listening { id })?;
                         }
                         Err(what) => {
@@ -140,7 +146,8 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                 // An answer for a dictation that was stopped or cancelled while the system asked counts for the next.
                 Event::Answered(id, _) if now.as_ref().is_none_or(|d| d.id != id || !d.asking) || is_cancelled(id) => {}
                 Event::Answered(id, yes) => {
-                    let ready = if yes { listen(microphone, &events, id) } else { Err(Problem::NotAllowed) };
+                    let chime = now.as_ref().is_some_and(|d| d.chime);
+                    let ready = if yes { listen(microphone, &events, id, chime) } else { Err(Problem::NotAllowed) };
                     match ready {
                         Ok(()) => {
                             engine.begin();
@@ -162,7 +169,7 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                         tell(Report::Done { id, why: Why::Stopped })?;
                     } else if let Some(d) = now.as_mut().filter(|d| d.id == id && !d.ending) {
                         d.ending = true;
-                        microphone.stop();
+                        stop(microphone, d.chime);
                         // Behind what was heard up to now.
                         let _ = events.send(Event::End(id, Why::Stopped));
                     }
@@ -170,7 +177,7 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                 Event::Said(Command::Cancel { id }) => {
                     // It counts for every earlier one too, as the flag does.
                     if let Some(d) = now.take_if(|d| d.id <= id) {
-                        microphone.stop();
+                        stop(microphone, d.chime && !d.asking);
                         tell(Report::Done { id: d.id, why: Why::Cancelled })?;
                     }
                 }
@@ -193,7 +200,7 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                     let (parts, end) = d.cutter.push(&sound, |frame| engine.speech(frame));
                     drop(sound);
                     if end.is_some() {
-                        microphone.stop();
+                        stop(microphone, d.chime);
                     }
                     let mut failed = None;
                     for part in parts {
@@ -236,11 +243,22 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
     done
 }
 
-fn listen(microphone: &mut impl Microphone, events: &Sender<Event>, id: u64) -> Result<(), Problem> {
+fn listen(microphone: &mut impl Microphone, events: &Sender<Event>, id: u64, chime: bool) -> Result<(), Problem> {
+    if chime {
+        microphone.chime(Chime::Start);
+    }
     let to = events.clone();
     microphone.start(Box::new(move |sound| {
         let _ = to.send(Event::Heard(id, sound));
     }))
+}
+
+/// Listening ends as the person wanted it, or after a silence or the limit; not after an error.
+fn stop(microphone: &mut impl Microphone, chime: bool) {
+    microphone.stop();
+    if chime {
+        microphone.chime(Chime::End);
+    }
 }
 
 /// From 0 at -60 dB and below to 100, as ears hear it: soft speech still shows.

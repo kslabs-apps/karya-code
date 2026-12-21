@@ -27,6 +27,13 @@ fn english_is_told_only_latin_words_and_hindi_only_devanagari() {
     assert_eq!(words_for("backend", Language::Hindi), "");
 }
 
+// issue: CD-121
+#[test]
+fn sanskrit_is_told_devanagari_words_and_any_language_all_of_them() {
+    assert_eq!(words_for(OWN, Language::Sanskrit), "कुमार सुमित, बैकएंड");
+    assert_eq!(words_for(OWN, Language::Any), OWN);
+}
+
 // issue: CD-024
 #[test]
 fn english_then_hindi_in_one_part_get_a_language_each() {

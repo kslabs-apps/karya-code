@@ -1,4 +1,4 @@
-//! English and Hindi in one dictation. Whisper writes one language for all it is given, and words in the prompt
+//! English, Hindi and Sanskrit in one dictation. Whisper writes one language for all it is given, and words in the prompt
 //! pull it towards their script: with "कुमार सुमित" in it, English came out in Devanagari. So the language is
 //! found without the prompt, for each stretch between pauses, and the engine is told only the words of that
 //! language's script. The app's corrections still use all of them.
@@ -19,14 +19,14 @@ const MOST: usize = 6;
 /// Quieter than this part of the loud speech is a pause.
 const QUIET: f32 = 0.1;
 
-/// The prompt's words that are written in the script of this language: Latin for English, Devanagari for Hindi.
-/// Hinglish gets all, as it is written in both. The words stand between commas, as [`crate::words::Words::prompt`]
+/// The prompt's words that are written in the script of this language: Latin for English, Devanagari for Hindi and
+/// Sanskrit. Hinglish gets all, as it is written in both, and so does any language, which may be either. The words stand between commas, as `Words::prompt` of `ks-code-voice-wire`
 /// gives them.
 pub fn words_for(prompt: &str, language: Language) -> String {
     let keep = |word: &&str| match language {
         Language::English => !word.chars().any(is_devanagari),
-        Language::Hindi => word.chars().any(is_devanagari),
-        Language::Hinglish | Language::Auto => true,
+        Language::Hindi | Language::Sanskrit => word.chars().any(is_devanagari),
+        Language::Hinglish | Language::Auto | Language::Any => true,
     };
     prompt.split(',').map(str::trim).filter(|w| !w.is_empty()).filter(keep).collect::<Vec<_>>().join(", ")
 }

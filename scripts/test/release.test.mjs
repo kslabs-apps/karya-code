@@ -24,7 +24,7 @@ test("the version goes into this repository's files, once, with either line endi
       setVersion("mac-v3.2.1", folder);
       assert.match(readFileSync(join(folder, "Cargo.toml"), "utf8"), /^version = "3\.2\.1"\r?$/m);
       const lock = readFileSync(join(folder, "Cargo.lock"), "utf8").split(/\r?\n/);
-      for (const name of ["ks-code", "ks-code-browser", "ks-code-cli", "ks-code-computer", "ks-code-core", "ks-code-logs", "ks-code-voice"]) assert.equal(lock[lock.indexOf(`name = "${name}"`) + 1], 'version = "3.2.1"');
+      for (const name of ["ks-code", "ks-code-browser", "ks-code-cli", "ks-code-computer", "ks-code-core", "ks-code-logs", "ks-code-voice", "ks-code-voice-wire"]) assert.equal(lock[lock.indexOf(`name = "${name}"`) + 1], 'version = "3.2.1"');
       assert.equal(lock[lock.indexOf('name = "ks-utility"') + 1], 'version = "0.0.0"');
       assert.throws(() => setVersion("v3.2.2", folder), /no placeholder/);
     } finally {
@@ -71,4 +71,16 @@ test("the app's licence file names what is in the app, and no helper's own progr
     const voice = notices(target, ["ks-code-voice"]);
     assert.ok(/whisper/i.test(voice), `${target}: the dictation helper's own file lost its engine`);
   }
+});
+
+// issue: CD-120
+test("the app has dictation's wire crate and never its engine", () => {
+  const packages = read("Cargo.lock").split(/\r?\n\[\[package\]\]\r?\n/);
+  const of = (name) => packages.find((p) => p.startsWith(`name = "${name}"\n`) || p.startsWith(`name = "${name}"\r\n`));
+  const needs = (name) => [...(of(name)?.match(/dependencies = \[([^\]]*)\]/)?.[1] ?? "").matchAll(/"([^" ]+)[^"]*"/g)].map((m) => m[1]);
+  for (const name of ["ks-code", "ks-code-cli"]) {
+    assert.ok(needs(name).includes("ks-code-voice-wire"), `${name} has the wire crate`);
+    assert.ok(!needs(name).includes("ks-code-voice"), `${name} has the engine's crate`);
+  }
+  assert.deepEqual(needs("ks-code-voice-wire").sort(), ["serde", "serde_json"], "the wire crate stays thin");
 });

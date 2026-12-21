@@ -30,13 +30,13 @@ fn it_answers_each_line_and_ends_with_its_input() {
 
 #[test]
 fn the_apps_side_starts_it_hears_it_and_ends_it() {
-    use ks_code_voice::client::Client;
+    use ks_code_voice_wire::client::Client;
     use ks_code_voice::protocol::{Command, Language, Problem, Report, Why};
 
     let (to, said) = std::sync::mpsc::channel();
     let next = || said.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
     let mut client = Client::start(&program(), move |r| drop(to.send(r))).unwrap();
-    client.tell(&Command::Start { id: 1, language: Language::Hindi, words: "कार्य".into() }).unwrap();
+    client.tell(&Command::Start { id: 1, language: Language::Hindi, words: "कार्य".into(), chime: false }).unwrap();
     assert_eq!(next(), Some(Report::Problem { id: Some(1), what: Problem::NoModel }));
     assert_eq!(next(), Some(Report::Done { id: 1, why: Why::Failed }));
     drop(client);
@@ -50,8 +50,8 @@ fn the_apps_side_starts_it_hears_it_and_ends_it() {
 #[test]
 #[ignore = "opens an app"]
 fn the_system_opens_it_as_an_app() {
-    use ks_code_voice::client::Client;
-    use ks_code_voice::model::{DETECTOR, Model};
+    use ks_code_voice_wire::client::Client;
+    use ks_code_voice_wire::model::{DETECTOR, Model};
     use ks_code_voice::protocol::{Command, Report};
 
     let [app, models] = ["KARYA_VOICE_APP", "KARYA_VOICE_MODELS"].map(|v| std::path::PathBuf::from(std::env::var_os(v).expect(v)));
@@ -74,7 +74,7 @@ fn the_system_opens_it_as_an_app() {
 #[test]
 #[ignore = "opens an app, signed by hand"]
 fn only_the_signed_app_and_its_voice_work_together() {
-    use ks_code_voice::client::Client;
+    use ks_code_voice_wire::client::Client;
     use ks_code_voice::protocol::{Command, Language, Problem, Report, Why};
 
     let app = std::path::PathBuf::from(std::env::var_os("KARYA_VOICE_APP").expect("KARYA_VOICE_APP"));
@@ -83,7 +83,7 @@ fn only_the_signed_app_and_its_voice_work_together() {
     let next = || said.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
     let started = Client::start(&app.join("Contents/MacOS/karya-voice"), move |r| drop(to.send(r)));
     let heard = started.map(|mut client| {
-        let told = client.tell(&Command::Start { id: 1, language: Language::English, words: String::new() });
+        let told = client.tell(&Command::Start { id: 1, language: Language::English, words: String::new(), chime: false });
         let first = next();
         drop(client);
         (told.is_ok(), first)
