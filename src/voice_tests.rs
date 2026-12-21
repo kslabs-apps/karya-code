@@ -163,6 +163,39 @@ fn while_the_system_asks_it_waits_and_says_so(cx: &mut TestAppContext) {
     assert_eq!((shell.read_with(cx, |s, _| s.dictation.said), stage(&shell, cx)), (Some(Notice::Wrong(Problem::NotAllowed)), None));
 }
 
+/// Words typed in Settings go into the encrypted dictionary, to the engine and into what is written; they can be
+/// taken out again.
+#[gpui::test]
+fn words_typed_in_settings_are_expected_and_written_so(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "own-words");
+    let typed = |shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str| {
+        shell.update(cx, |s, cx| {
+            s.voice_words.update(cx, |f, cx| f.set(text, cx));
+            s.add_voice_words(cx);
+        });
+    };
+    typed(&shell, cx, "Kumar Sumit, कुमार सुमित\nbackend, sumit@example.org");
+    let (own, field) = shell.read_with(cx, |s, cx| (s.dictation.own.clone(), s.voice_words.read(cx).text().to_owned()));
+    assert_eq!(own.unwrap(), ["Kumar Sumit", "कुमार सुमित", "backend"]);
+    assert_eq!(field, "sumit@example.org", "what is no word stays to be put right");
+    let kept = std::fs::read(voice::folder(&trial.folder).join("words")).unwrap();
+    for word in ["Kumar", "कुमार", "backend"] {
+        assert!(!kept.windows(word.len()).any(|w| w == word.as_bytes()), "{word} is encrypted");
+    }
+    let words = trial.listen(cx, 1);
+    assert!(words.contains("Kumar Sumit") && words.contains("कुमार सुमित") && words.contains("backend"), "{words}");
+    trial.say(cx, Some(Report::Text { id: 1, text: "I am kumar sumit, मैं कुमार सुमित हूं.".into() }));
+    assert_eq!(written(&shell, cx), "I am Kumar Sumit, मैं कुमार सुमित हूं.");
+    trial.say(cx, Some(Report::Done { id: 1, why: Why::Stopped }));
+    shell.update(cx, |s, cx| s.remove_voice_word("Kumar Sumit", cx));
+    assert_eq!(shell.read_with(cx, |s, _| s.dictation.own.clone()).unwrap(), ["कुमार सुमित", "backend"]);
+    // A dictionary that does not open is not written over, and nothing is added.
+    std::fs::write(voice::folder(&trial.folder).join("words"), b"not sealed").unwrap();
+    typed(&shell, cx, "Karya");
+    assert_eq!(std::fs::read(voice::folder(&trial.folder).join("words")).unwrap(), b"not sealed");
+    assert!(shell.read_with(cx, |s, cx| s.dictation.own.is_none() && s.extensions.said.is_some() && s.voice_words.read(cx).text() == "Karya"));
+}
+
 #[gpui::test]
 fn text_goes_to_the_thread_where_the_person_began(cx: &mut TestAppContext) {
     let (trial, shell, cx) = Trial::new(cx, "thread");

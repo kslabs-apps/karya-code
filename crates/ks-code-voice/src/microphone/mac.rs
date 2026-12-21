@@ -53,7 +53,7 @@ unsafe extern "C" {
     static AVMediaTypeAudio: *const c_void;
 }
 
-/// `_NSConcreteGlobalBlock` of the system's blocks, in libSystem.
+// `_NSConcreteGlobalBlock` of the system's blocks, in libSystem.
 unsafe extern "C" {
     static _NSConcreteGlobalBlock: [*const c_void; 32];
 }
@@ -141,8 +141,8 @@ fn ask() {
     static BLOCK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let block = *BLOCK.get_or_init(|| {
         let descriptor = Box::leak(Box::new(Descriptor { reserved: 0, size: std::mem::size_of::<Block>(), signature: SIGNATURE.as_ptr() }));
-        // SAFETY: only the address of the system's class of global blocks is taken.
-        let isa = unsafe { (&raw const _NSConcreteGlobalBlock).cast() };
+        // Only the address of the system's class of global blocks is taken.
+        let isa = (&raw const _NSConcreteGlobalBlock).cast();
         Box::leak(Box::new(Block { isa, flags: GLOBAL_WITH_SIGNATURE, reserved: 0, invoke: came_answer, descriptor })) as *const Block as usize
     });
     let name = |n: &CStr| n.as_ptr();

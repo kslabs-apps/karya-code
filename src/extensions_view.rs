@@ -57,6 +57,7 @@ impl Shell {
                 if this.extensions.doing.is_none() {
                     this.extensions.states = Some(states);
                     this.follow_voice();
+                    this.read_own_words();
                     cx.notify();
                 }
             });
@@ -411,6 +412,7 @@ impl Shell {
             .child(small("voice-model-state", l.t(if ready { "extensions.voice.ready" } else { "extensions.voice.from" })))
             .when(free && !ready, |d| d.child(div().flex().child(card_button("voice-fetch", l.t("extensions.voice.fetch"), c).on_click(cx.listener(|this, _, _, cx| this.fetch_voice_model(cx))))))
             .when(voice.is_on() && ready, |d| d.child(small("voice-how", l.t("extensions.voice.how"))))
+            .child(self.own_words(l, c, cx))
     }
 }
 

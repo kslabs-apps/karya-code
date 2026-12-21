@@ -181,7 +181,7 @@ Always the task "transcribe", never "translate". Published tests of the larger l
 
 ## Words
 
-**Prompt.** Whisper takes at most 224 tokens, and Devanagari needs many for a word. So in this order until it is full: the dictionary's words used last, then names as code has them (`loadThreads`, `cargo_toml`) from the last 20 messages of the thread, then the project's name. Made anew at each start of listening, on the app's side, in memory. Everything that looks like a key is left out. Names of files and of the code itself can come later. It stays on the computer.
+**Prompt.** Whisper takes at most 224 tokens, and Devanagari needs many for a word. So in this order until it is full: the person's own words from Settings, then the dictionary's words used last, then names as code has them (`loadThreads`, `cargo_toml`) from the last 20 messages of the thread, then the project's name. Made anew at each start of listening, on the app's side, in memory. Everything that looks like a key is left out. Names of files and of the code itself can come later. It stays on the computer.
 
 **Learning.** The app remembers what was put in, and compares it with what the person sends, word by word:
 
@@ -189,7 +189,15 @@ Always the task "transcribe", never "translate". Published tests of the larger l
 - the right word goes into the prompt from the first time. The wrong one is **replaced by itself after the same correction twice**, never when it is one of about 60 very common words. The newest correction of a word counts;
 - who changes a replacement back removes it;
 - nothing is learnt that has four digits or more, an `@`, `//` or a backslash, is longer than 40 letters, or looks like a key. Nothing is learnt in a private thread;
-- at most 500 entries; the one unused for longest goes first. The page in Settings shows the list: change, remove, add, remove all, learning off.
+- at most 500 entries; the one unused for longest goes first. The page in Settings shows the person's own words with add and remove (1.2.0); change, remove all and learning off for the learnt ones are not built yet.
+
+**The person's own words** (owner, 1.2.0; the owner's name came out as "Kumasu-mito" and "कुमाद सुमित"). Settings, Extensions, Dictation has a field "Words and names": names and terms, one per line or between commas ("Kumar Sumit, कुमार सुमित, backend, बैकएंड"), and **Add** (or Enter). They go into the same encrypted dictionary as entries without a wrong word; what cannot be a word (the rules above) stays in the field and is named. Below the field each own word is a button that removes it, and with it what was learnt to become it. Nothing learnt is shown there. They:
+
+- stand first in the prompt;
+- put right how they are written: "kumar sumit" or "kumarsumit" becomes "Kumar Sumit" (the same letters, more than a large first letter);
+- make a correction sure at once: when the person changes heard words into one of them, or into a word of one ("कुमाद" to "कुमार"), the wrong one is replaced by itself from the next dictation, not after two.
+
+A dictionary that does not open is never written over: the page says so and nothing is added.
 
 **A limit:** a person who changes a word to another one that is written almost alike, and means it, twice, teaches a mistake. It shows in the list, and changing it back once removes it.
 

@@ -200,6 +200,8 @@ pub struct Shell {
     logs_filter: Entity<Field>,
     /// Where a log goes: file, line and name.
     logs_place: Entity<Field>,
+    /// Settings, Dictation: words and names that the person adds to the dictionary.
+    voice_words: Entity<Field>,
     own: OwnForm,
     updating: Updating,
     popup: Option<(Popup, usize)>,
@@ -223,6 +225,7 @@ impl Shell {
         let search = cx.new(|cx| Field::new("search", 1, cx));
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
+        let voice_words = cx.new(|cx| Field::new("voice-words", 4, cx));
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
@@ -251,6 +254,11 @@ impl Shell {
             cx.subscribe_in(&logs_place, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.add_log(cx),
+                FieldEvent::Cancel => this.dismiss(window, cx),
+            }),
+            cx.subscribe_in(&voice_words, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => {}
+                FieldEvent::Submit => this.add_voice_words(cx),
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
@@ -299,6 +307,7 @@ impl Shell {
             logs_page: LogsPage::default(),
             logs_filter,
             logs_place,
+            voice_words,
             own,
             updating: Updating::new(updater, cx),
             popup: None,
@@ -352,6 +361,7 @@ impl Shell {
         self.search.update(cx, |f, cx| f.set_words(l.t("sidebar.search"), l.t("sidebar.search"), cx));
         self.logs_filter.update(cx, |f, cx| f.set_words(l.t("logs.filter"), l.t("logs.filter"), cx));
         self.logs_place.update(cx, |f, cx| f.set_words(l.t("logs.add"), l.t("logs.add.example"), cx));
+        self.voice_words.update(cx, |f, cx| f.set_words(l.t("extensions.voice.words"), l.t("extensions.voice.words_example"), cx));
         set_menus(l, cx);
         self.set_title(window);
         self.list.remeasure();

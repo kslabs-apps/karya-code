@@ -63,6 +63,9 @@ pub(super) struct Dictation {
     last: u64,
     /// What was dictated into each thread and not sent yet. Never written down.
     heard: HashMap<String, String>,
+    /// The words that the person added to the dictionary, as Settings shows them. None before they are read, or
+    /// when the dictionary does not open.
+    own: Option<Vec<String>>,
     /// Counts the programs, so that nothing of an ended one counts.
     program: u64,
     pub start: Option<Start>,
@@ -388,6 +391,89 @@ impl Shell {
         let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
         self.dictation.last += 1;
         self.dictation.now = Some(Now { id: self.dictation.last, thread, names: Vec::new(), stage: Stage::Listening, level: (level, level), since: SystemTime::now() });
+    }
+
+    // ---- The person's own words ----
+
+    /// For Settings: the words that the person added. Nothing of what was learnt is shown.
+    pub(super) fn read_own_words(&mut self) {
+        let Some(data) = self.data_folder().filter(|_| self.settings.voice.installed) else {
+            self.dictation.own = None;
+            return;
+        };
+        self.dictation.own = voice::words(&self.ledger, &data).ok().map(|w| w.own().into_iter().map(String::from).collect());
+    }
+
+    /// Changes the dictionary, which stays encrypted. One that does not open is never written over.
+    fn change_words(&mut self, change: impl FnOnce(&mut ks_code_voice::words::Words) -> Option<SharedString>, cx: &mut Context<Self>) -> bool {
+        let Some(data) = self.data_folder() else { return false };
+        let l = self.language();
+        let said = match voice::words(&self.ledger, &data) {
+            Err(_) => Some(l.t("extensions.voice.words_locked")),
+            Ok(mut words) => {
+                let said = change(&mut words);
+                match voice::keep_words(&self.ledger, &data, &words) {
+                    Ok(()) => said,
+                    Err(e) => Some(l.with("error.save", "reason", &e.to_string())),
+                }
+            }
+        };
+        let done = said.is_none();
+        self.extensions.said = said.map(|s| (crate::extensions::Kind::Voice, s));
+        self.read_own_words();
+        cx.notify();
+        done
+    }
+
+    pub(super) fn add_voice_words(&mut self, cx: &mut Context<Self>) {
+        let typed = self.voice_words.read(cx).text().to_owned();
+        if typed.trim().is_empty() {
+            return;
+        }
+        let l = self.language();
+        let mut left = Vec::new();
+        let kept = self.change_words(
+            |words| {
+                left = words.add_typed(&typed);
+                (!left.is_empty()).then(|| l.with("extensions.voice.words_not", "words", &left.join(", ")))
+            },
+            cx,
+        );
+        // What was not taken stays in the field, to be put right.
+        let rest = if kept || !left.is_empty() { left.join(", ") } else { typed };
+        self.voice_words.update(cx, |f, cx| f.set(&rest, cx));
+    }
+
+    pub(super) fn remove_voice_word(&mut self, word: &str, cx: &mut Context<Self>) {
+        self.change_words(
+            |words| {
+                words.remove_own(word);
+                None
+            },
+            cx,
+        );
+    }
+
+    /// Settings, Dictation: a field for words and names, and those that are there, each with a way to take it out.
+    pub(super) fn own_words(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let own = self.dictation.own.clone().unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().child(text!(id = "voice-words-title", l.t("extensions.voice.words"))))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(id = "voice-words-how", l.t("extensions.voice.words_how"))))
+            .child(
+                div().flex().items_end().gap_2().child(div().flex_1().min_w_0().child(self.voice_words.clone())).child(
+                    card_button("voice-words-add", l.t("extensions.voice.words_add"), c).on_click(cx.listener(|this, _, _, cx| this.add_voice_words(cx))),
+                ),
+            )
+            .when(!own.is_empty(), |d| {
+                d.child(div().id("voice-words-list").role(Role::List).aria_label(l.t("extensions.voice.words")).flex().flex_wrap().gap_2().children(own.into_iter().enumerate().map(|(n, word)| {
+                    let label = l.with("extensions.voice.words_remove", "word", &word);
+                    card_button(("voice-word", n), SharedString::from(format!("{word}  \u{d7}")), c).aria_label(label).on_click(cx.listener(move |this, _, _, cx| this.remove_voice_word(&word, cx)))
+                })))
+            })
     }
 
     // ---- Drawing ----

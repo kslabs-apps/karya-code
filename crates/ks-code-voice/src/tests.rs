@@ -475,6 +475,28 @@ fn the_newest_correction_counts_and_the_list_has_an_end() {
     assert!(w.entries().iter().all(|e| e.word != "Kubernetes"), "the one unused for longest went");
 }
 
+/// What the person typed in Settings: it goes to the engine first, puts the way it is written right, and a
+/// correction to it counts at once.
+#[test]
+fn the_persons_own_words() {
+    let mut w = Words::default();
+    assert_eq!(w.add_typed("Kumar Sumit, कुमार सुमित\nbackend ,बैकएंड, sumit@example.org,,"), ["sumit@example.org"]);
+    assert_eq!(w.own(), ["Kumar Sumit", "कुमार सुमित", "backend", "बैकएंड"]);
+    for _ in 0..3 {
+        w.learn("ask kubernetis now", "ask Kubernetes now");
+    }
+    let prompt = w.prompt(&["gpui".into()]);
+    assert!(prompt.ends_with("Kumar Sumit, कुमार सुमित, backend, बैकएंड") || prompt.ends_with("बैकएंड, backend, कुमार सुमित, Kumar Sumit"), "{prompt}");
+    assert!(prompt.starts_with("gpui, Kubernetes"), "{prompt}");
+    assert_eq!(w.correct("I am kumar sumit. Backend and the kumarsumit app."), "I am Kumar Sumit. Backend and the Kumar Sumit app.");
+    assert_eq!(w.learn("मेरा नाम कुमाद सुमित है", "मेरा नाम कुमार सुमित है"), 1);
+    assert_eq!(w.learn("I am Kumasu-mito", "I am Kumar Sumit"), 1);
+    assert_eq!(w.correct("नाम कुमाद सुमित, Kumasu-mito."), "नाम कुमार सुमित, Kumar Sumit.", "at the first correction");
+    w.remove_own("Kumar Sumit");
+    assert_eq!(w.own(), ["कुमार सुमित", "backend", "बैकएंड"]);
+    assert_eq!(w.correct("Kumasu-mito"), "Kumasu-mito", "what was learnt for it went too");
+}
+
 #[test]
 fn the_prompt_is_short_and_has_nothing_secret() {
     let mut w = Words::default();
