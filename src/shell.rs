@@ -387,7 +387,7 @@ impl Shell {
     }
 
     fn set_title(&self, window: &mut Window) {
-        match &self.open {
+        match self.open.as_ref().or(self.connected.viewing.as_ref().map(|v| &v.thread)) {
             Some(t) => window.set_window_title(&format!("{} - {APP_NAME}", self.title_of(&t.title))),
             None => window.set_window_title(APP_NAME),
         }
@@ -497,10 +497,14 @@ impl Shell {
         if let Some(projects) = self.ok(read) {
             self.projects = projects;
         }
+        self.read_elsewhere();
     }
 
     /// Reads the open thread again after something was written to it.
     fn reload_thread(&mut self) {
+        if self.connected.viewing.is_some() {
+            return self.reload_there();
+        }
         let Some(id) = self.open.as_ref().map(|t| t.id.clone()) else { return };
         let read = self.ledger.thread(&id).and_then(|t| Ok((t, self.ledger.entries(&id)?, self.ledger.standing(&id)?)));
         let Some((Some(thread), entries, standing)) = self.ok(read) else { return };
@@ -523,7 +527,7 @@ impl Shell {
 
     /// Entries, and one more while an answer is arriving.
     fn rows(&self) -> usize {
-        self.entries.len() + usize::from(self.open_turn().is_some())
+        self.entries.len() + usize::from(self.open_turn().is_some() || self.live_there().is_some())
     }
 
     fn open_turn(&self) -> Option<&Turn> {
@@ -531,8 +535,23 @@ impl Shell {
     }
 
     fn show(&mut self, id: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_thread(id, cx) {
+            self.set_title(window);
+            self.focus_main(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens a thread without a window. One that another computer writes in now opens for reading only, from
+    /// that computer's copy when there is one (`connected_threads.rs`). False when there is nothing to open.
+    fn open_thread(&mut self, id: &ThreadId, cx: &mut Context<Self>) -> bool {
+        if let Some(holder) = self.connected.elsewhere.get(id).copied() {
+            let copy = self.has_copy(holder, id).then_some(holder);
+            return self.open_there(copy, id, cx);
+        }
         let read = self.ledger.thread(id);
-        let Some(Some(thread)) = self.ok(read) else { return cx.notify() };
+        let Some(Some(thread)) = self.ok(read) else { return false };
+        self.close_there();
         if let Some(before) = &self.open {
             let draft = self.composer.read(cx).text().to_owned();
             self.drafts.insert(before.id.0.clone(), draft);
@@ -554,9 +573,7 @@ impl Shell {
         // Of another project, if it is one.
         self.refresh_files(cx);
         self.popup = None;
-        self.set_title(window);
-        self.focus_main(window, cx);
-        cx.notify();
+        true
     }
 
     fn new_thread_in(&mut self, project: &ProjectId, window: &mut Window, cx: &mut Context<Self>) {
@@ -951,6 +968,9 @@ impl Shell {
         } else {
             self.running.remove(thread.as_str());
         }
+        if good && is_text {
+            self.connected_live(thread, cx);
+        }
         if self.is_open(thread) {
             if good && is_text {
                 self.list.remeasure_items(self.entries.len()..self.rows());
@@ -983,10 +1003,15 @@ impl Shell {
 
     fn stop(&mut self, _: &Stop, _: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        self.stop_thread(&thread, cx);
+    }
+
+    /// Stops the answer of a thread: Stop here, or the computer that reads it asked for it.
+    fn stop_thread(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.cancel(&mut self.ledger);
             self.ok(written);
-            self.after_turn(&thread, cx);
+            self.after_turn(thread, cx);
         }
     }
 
@@ -995,6 +1020,7 @@ impl Shell {
     }
 
     fn after_turn(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        self.connected_quiet(thread, cx);
         self.reload_sidebar();
         if self.is_open(thread) {
             self.reload_thread();
@@ -1245,7 +1271,7 @@ impl Shell {
 
     fn sidebar(&self, l: Language, c: Colors, cx: &Context<Self>) -> impl IntoElement {
         let mut rows: Vec<AnyElement> = Vec::new();
-        let open = self.open.as_ref().map(|t| &t.id);
+        let open = self.open.as_ref().map(|t| &t.id).or(self.connected.viewing.as_ref().map(|v| &v.thread.id));
         if let Some(hits) = &self.hits {
             if hits.is_empty() {
                 rows.push(div().px_3().py_2().text_color(c.muted).child(text!(l.t("sidebar.no_results"))).into_any_element());
@@ -1281,15 +1307,21 @@ impl Shell {
                         )
                         .into_any_element(),
                 );
-                if threads.is_empty() {
+                let there = self.there_rows(self.threads_there_in(&project.name), l, c, cx);
+                if threads.is_empty() && there.is_empty() {
                     rows.push(div().px_3().text_color(c.muted).child(text!(id = ("no-threads", n), l.t("sidebar.no_threads"))).into_any_element());
                 }
                 for thread in threads {
                     let (id, title) = (thread.id.clone(), self.title_of(&thread.title));
                     let turn = self.running.get(thread.id.as_str()).map(|r| &r.turn);
                     let (busy, waits) = (turn.is_some(), turn.is_some_and(|t| t.asked().is_some()));
+                    // Written on another computer now: its name beside it.
+                    let (label, elsewhere) = match self.elsewhere_marker(&thread.id, c) {
+                        Some((name, marker)) => (l.with("connected.thread.on", "title", &title).replace("{name}", &name).into(), Some(marker)),
+                        None => (title.clone(), None),
+                    };
                     rows.push(
-                        row(ElementId::Name(format!("thread-{}", thread.id.as_str()).into()), title.clone(), open == Some(&thread.id), c)
+                        row(ElementId::Name(format!("thread-{}", thread.id.as_str()).into()), label, open == Some(&thread.id), c)
                             .when(busy, |d| d.aria_description(l.t(if waits { "turn.asks" } else { "turn.waiting" })))
                             .on_click(cx.listener(move |this, _, window, cx| this.show(&id, window, cx)))
                             .child(
@@ -1298,12 +1330,15 @@ impl Shell {
                                     .items_center()
                                     .gap_2()
                                     .child(div().flex_1().min_w_0().truncate().child(title))
-                                    .when(busy, |d| d.child(div().size(px(8.)).rounded_full().bg(if waits { c.warning } else { c.accent }))),
+                                    .when(busy, |d| d.child(div().size(px(8.)).rounded_full().bg(if waits { c.warning } else { c.accent })))
+                                    .children(elsewhere),
                             )
                             .into_any_element(),
                     );
                 }
+                rows.extend(there);
             }
+            rows.extend(self.there_groups(l, c, cx));
         }
         div()
             .flex()
@@ -1362,6 +1397,12 @@ impl Shell {
         let note = |text: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = ("note", n), text));
         let content = match self.entries.get(n) {
             None => {
+                // The answer that is arriving there, on the computer that writes in the thread.
+                if let Some(text) = self.live_there() {
+                    let name = self.holder_there().map_or_else(|| l.t("connected.thread.another"), |h| self.computer_name(&h));
+                    let body = message_text(n, text, c);
+                    return div().w_full().flex().justify_center().px_4().py_2().child(div().w_full().min_w_0().max_w(px(760.)).child(who(name, c)).child(body)).into_any_element();
+                }
                 // The answer that is arriving.
                 let Some(turn) = self.open_turn() else { return div().into_any_element() };
                 let body = if turn.text.is_empty() { note(l.t(if turn.asked().is_some() { "turn.asks" } else { "turn.waiting" })) } else { message_text(n, &turn.text, c) };
@@ -1384,7 +1425,8 @@ impl Shell {
                                 .text_size(px(13.))
                                 .text_color(c.subtle)
                                 .child(button(("copy", n), l.t("message.copy"), c).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))))
-                                .child(button(("branch", n), l.t("message.branch"), c).on_click(cx.listener(move |this, _, window, cx| this.branch(at, window, cx)))),
+                                // Only a thread of this ledger that is written here can have a branch.
+                                .when(self.connected.viewing.is_none(), |d| d.child(button(("branch", n), l.t("message.branch"), c).on_click(cx.listener(move |this, _, window, cx| this.branch(at, window, cx))))),
                         )
                 }
                 Body::Tool { name, input, result, .. } => {
@@ -1437,7 +1479,9 @@ impl Shell {
                     .child(div().flex_none().text_size(px(13.)).text_color(c.subtle).child(l.t("thread.private")))
                     .child(switch("private", l.t("thread.private.label"), thread.private, c).on_click(cx.listener(|this, _, _, cx| this.switch_private(cx)))),
             )
-            .children(self.parent.as_ref().map(|p| div().truncate().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("thread.branch", "title", p)))));
+            .children(self.parent.as_ref().map(|p| div().truncate().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("thread.branch", "title", p)))))
+            // What came of "Continue here" or a copy, with the thread it is about.
+            .children(self.connected.note.as_ref().filter(|(t, _)| *t == thread.id).map(|(_, said)| div().id("thread-note").role(Role::Status).aria_label(said.clone()).text_size(px(13.)).text_color(c.subtle).child(text!(said.clone()))));
         let middle = div().id("conversation").role(Role::Log).aria_label(l.t("thread.conversation")).flex_1().min_h_0();
         let middle = if self.rows() == 0 {
             middle.flex().items_center().justify_center().p_4().text_color(c.subtle).child(text!(l.t("thread.empty")))
@@ -1777,12 +1821,13 @@ impl Render for Shell {
         } else if self.logs_page.shown {
             div().size_full().child(self.logs_page(l, c, cx))
         } else {
-            let top = match &self.open {
-                Some(thread) => match &self.files.preview {
+            let top = match (&self.open, &self.connected.viewing) {
+                (None, Some(viewing)) => self.thread_there_page(viewing, l, c, cx),
+                (Some(thread), _) => match &self.files.preview {
                     Some(shown) => self.preview_page(shown, l, c, cx),
                     None => self.conversation(thread, l, c, cx),
                 },
-                None => self.welcome(l, c, cx),
+                (None, None) => self.welcome(l, c, cx),
             };
             let bottom = if self.providers.is_empty() {
                 let (title, said) = (l.t("provider.none.title"), l.t("provider.none.text"));
@@ -1866,6 +1911,8 @@ impl Render for Shell {
 mod connected_view;
 #[path = "connected.rs"]
 mod connected;
+#[path = "connected_threads.rs"]
+mod connected_threads;
 #[path = "extensions_view.rs"]
 mod extensions_view;
 #[path = "files_view.rs"]

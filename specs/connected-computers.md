@@ -287,7 +287,18 @@ Measured twice, the memory once before the fixes: 11.6 MB of memory on Windows a
 - **Revoking** changes the kept file at once, with the program or without, and tells the program. The copy of that computer's threads stays on the disk.
 - **Words.** After every change of the dictionary here and after a merge that changed it, `Connected::tell_words`; on `Notice::Words`, `voice::take_words`.
 
-Not done: the threads of the other computer are not shown anywhere yet, nor "Continue here", Stop or the live text (so `Connected::next_look` is not used, and no timer is needed); a computer that breaks the rules is ignored until the program starts again, since the program has no word to end one connection; an address that changes (DHCP) has to be paired again; "Remove that computer's threads" has no button.
+## 1.3.0: the other computer's threads in the window (CD-165 to CD-168)
+
+`src/connected_threads.rs`, with small hooks in `shell.rs` (the sidebar, opening a thread, the live row, Stop).
+
+- **Listed.** Under each project the threads of the paired computers whose project there has the same name, with the computer's name beside each; projects with no such name here get a heading of their own. A thread of this ledger that another computer writes in has that computer's name beside it. Private threads are never listed (they are never sent; one that says it is, is left out). The list is read from the copies while the program runs, and again when `Connected` says that something changed, not for live text alone.
+- **Read only.** Such a thread opens without a composer and without Branch: "Running on <name>" while it answers, with the text as it arrives as the last row, otherwise "Written on <name>". A thread of this ledger that was given away opens from the other computer's copy, or from this ledger when it is shared no longer.
+- **Stop** asks the computer that writes to stop (`Message::Stop`); it stops its own answer (`Notice::StopAsked`). The computer that answers sends its text at most 10 times a second and takes it back when the turn ends.
+- **Continue here:** a running answer is stopped first, after a question. Then `Connected::continue_here`, into the thread's own project when it was here before, else the project of the same name, made without a folder when there is none. The window shows waiting (with "Stop waiting", `no_longer_continue`), here (the thread opens to write in), or refused with the reason. While it waits, one task looks again at `Connected::next_look`; with nothing waiting there is none.
+- **Continue a copy here** (`Connected::copy_here`), when the computer is not connected, does not offer the thread, or refused it: a new thread with new ids opens; the other one stays.
+- **Revoking** takes that computer's threads off the sidebar at once, closes its open thread, and drops what it sends later.
+
+Not done: a computer that breaks the rules is ignored until the program starts again, since the program has no word to end one connection; an address that changes (DHCP) has to be paired again; "Remove that computer's threads" has no button.
 
 ## For the owner to decide
 

@@ -6,7 +6,7 @@
 //! the program, and fills the page from what the program and [`ks_code_core::connected::Connected`] say. The page
 //! has no timer: the PIN's end is the program's [`PairingTrouble::TimeOver`], not a clock here.
 
-use ks_code_connected_wire::{Bytes32, MOST_COMPUTERS, PairingTrouble};
+use ks_code_connected_wire::{Bytes32, MOST_COMPUTERS, PairingTrouble, Refusal};
 
 use super::*;
 
@@ -59,6 +59,38 @@ pub(super) struct JoinFields {
     pub pin: Entity<Field>,
 }
 
+/// A thread of a paired computer, as its copy here has it. Never a private one: those are never sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ThreadThere {
+    pub peer: Bytes32,
+    /// The computer's name, beside the thread in the sidebar.
+    pub computer: SharedString,
+    /// The name of its project there. A project here with the same name shows it among its own threads.
+    pub project: String,
+    pub thread: Thread,
+}
+
+/// A thread that is open for reading only: another computer writes in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Viewing {
+    /// Whose copy is shown. None: this computer's own, as far as it was written here before it was given away.
+    pub copy: Option<Bytes32>,
+    pub thread: Thread,
+    /// The name of its project, where a copy or the thread itself goes here.
+    pub project: String,
+}
+
+/// "Continue here" on its way, for the thread that is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Handover {
+    /// The answer there was asked to stop; the thread is asked for once it has.
+    Stopping,
+    /// Asked for; nothing came back yet.
+    Waiting,
+    /// The other computer said no.
+    Refused(Refusal),
+}
+
 #[derive(Default)]
 pub(super) struct ConnectedPage {
     pub pairing: Pairing,
@@ -70,6 +102,18 @@ pub(super) struct ConnectedPage {
     pub asks: Vec<ConnectedAsk>,
     /// The program and what belongs to it (`connected.rs`).
     pub running: super::connected::Running,
+    /// The threads of the paired computers that are not in this ledger. Empty while the program does not run.
+    pub threads: Vec<ThreadThere>,
+    /// This ledger's threads that another computer writes in now, and that computer.
+    pub elsewhere: HashMap<ThreadId, Bytes32>,
+    /// The thread that is open for reading only. Then no thread of this ledger is open.
+    pub viewing: Option<Viewing>,
+    /// "Continue here" for the thread of [`Self::viewing`].
+    pub handover: Option<(Bytes32, ThreadId, Handover)>,
+    /// The question whether the running answer there is to be stopped first.
+    pub stop_first: bool,
+    /// What came of something done with a thread, shown with that thread.
+    pub note: Option<(ThreadId, SharedString)>,
 }
 
 /// The text of a reason why pairing ended.
@@ -128,8 +172,18 @@ impl Shell {
             ConnectedAsk::Revoke(key) => {
                 page.computers.retain(|p| p.key != *key);
                 page.revoking = None;
+                // Its threads go at once, also the one that is open.
+                page.threads.retain(|t| t.peer != *key);
             }
         }
+        let gone = match &ask {
+            ConnectedAsk::Revoke(key) => self.connected.viewing.as_ref().is_some_and(|v| v.copy == Some(*key)),
+            _ => false,
+        };
+        if gone {
+            self.close_there();
+        }
+        let page = &mut self.connected;
         page.asks.push(ask);
         self.connected_asks(cx);
         cx.notify();

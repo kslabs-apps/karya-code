@@ -176,6 +176,20 @@ impl Ledger {
         Ok(self.leases()?.held(thread))
     }
 
+    /// The threads of this ledger that another computer writes in now, with that computer.
+    pub fn written_elsewhere(&self) -> Result<Vec<(ThreadId, Bytes32)>> {
+        let leases = self.leases()?;
+        Ok(leases
+            .threads
+            .iter()
+            .filter_map(|(id, e)| match e {
+                Entry::Here { .. } => None,
+                Entry::Given { to, .. } => Some((ThreadId(id.clone()), *to)),
+                Entry::There { holder, .. } => Some((ThreadId(id.clone()), *holder)),
+            })
+            .collect())
+    }
+
     pub(crate) fn leases(&self) -> Result<Leases> {
         Ok(Leases::read(&self.conn, &self.seal)?.unwrap_or_default())
     }

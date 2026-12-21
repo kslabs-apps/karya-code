@@ -19,11 +19,12 @@ use std::time::Instant;
 use ks_code_cli::voice::{self, Voice};
 use ks_code_connected_wire::{Bytes32, Computer, FromProgram, LARGEST_MESSAGE, MOST_WAITING, PROTOCOL, Secret, ToProgram, Trouble as Why, Way, is_computer_name};
 use ks_code_core::connected::{Connected, Notice, Trouble};
+use ks_code_core::ledger::TurnId;
 use ks_utility::atomic::write_atomic;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::connected_view::{ConnectedAsk, ConnectedPage, Paired, Pairing};
+use super::connected_view::{ConnectedAsk, ConnectedPage, Paired, Pairing, ThreadThere};
 use super::*;
 
 /// Where the listening computer waits. Another one for a DEV build, so that both can run on one computer.
@@ -332,6 +333,10 @@ pub(super) struct Runner {
     pub problem: Option<Problem>,
     /// Pairing was asked for, and the program has not answered yet.
     asked: bool,
+    /// What [`Connected`] said for the window, with the computer it is about, until the window takes it.
+    pub notices: Vec<(Bytes32, Notice)>,
+    /// The threads of the other computers may have changed: the window reads them again.
+    pub threads_stale: bool,
 }
 
 impl Runner {
@@ -351,6 +356,8 @@ impl Runner {
             number: 0,
             problem: None,
             asked: false,
+            notices: Vec::new(),
+            threads_stale: false,
         }
     }
 
@@ -390,6 +397,9 @@ impl Runner {
                 }
                 self.online.remove(key);
                 self.waiting.remove(key);
+                // Nothing of it reaches the window any more: its threads go at once.
+                self.notices.retain(|(k, _)| k != key);
+                self.threads_stale = true;
             }
             ConnectedAsk::Share { key, project, on } => {
                 if !self.kept.computers.iter().any(|c| c.key == *key) {
@@ -448,7 +458,8 @@ impl Runner {
             return; // more when [`FromProgram::Sent`] comes
         }
         match sync.poll(ledger, peer, room, Instant::now()) {
-            Ok((messages, _)) => {
+            Ok((messages, notices)) => {
+                self.notices.extend(notices.into_iter().map(|n| (peer, n)));
                 for message in messages {
                     self.number += 1;
                     let size = message.write().map_or(0, |m| m.len());
@@ -503,6 +514,7 @@ impl Runner {
                 }
                 self.sync = Some(sync);
                 self.ready = true;
+                self.threads_stale = true;
                 self.out.append(&mut self.held);
                 self.tell_words(ledger, voice);
             }
@@ -522,6 +534,7 @@ impl Runner {
                     self.say(ToProgram::Revoke { key });
                 }
                 page.pairing = Pairing::Closed;
+                self.threads_stale = true;
             }
             FromProgram::PairingFailed { why, open, claimed } => {
                 // The same PIN still counts: it stays, and the other computer says what went wrong.
@@ -535,6 +548,7 @@ impl Runner {
                     self.cut.remove(&key);
                     self.waiting.remove(&key);
                     self.online.insert(key);
+                    self.threads_stale = true;
                     self.pump(ledger, key);
                 }
             }
@@ -544,6 +558,7 @@ impl Runner {
                 }
                 self.online.remove(&key);
                 self.waiting.remove(&key);
+                self.threads_stale = true;
             }
             FromProgram::Got { from, message } => {
                 if self.cut.contains(&from) {
@@ -553,9 +568,11 @@ impl Runner {
                 match sync.got(ledger, from, message) {
                     Ok(notices) => {
                         for notice in notices {
-                            if let Notice::Words { entries, gone } = notice
-                                && let Ok(Some(words)) = voice::take_words(ledger, &self.data, voice, entries, gone)
-                            {
+                            let Notice::Words { entries, gone } = notice else {
+                                self.notices.push((from, notice));
+                                continue;
+                            };
+                            if let Ok(Some(words)) = voice::take_words(ledger, &self.data, voice, entries, gone) {
                                 // Merged and sealed with this ledger's key; the others get the result.
                                 let (entries, gone) = voice::words_to_send(&words);
                                 let _ = sync.tell_words(entries, gone);
@@ -599,6 +616,52 @@ impl Runner {
     pub fn take_out(&mut self) -> Vec<ToProgram> {
         std::mem::take(&mut self.out)
     }
+
+    pub fn any_online(&self) -> bool {
+        self.online.iter().any(|k| !self.cut.contains(k))
+    }
+
+    pub fn is_online(&self, key: &Bytes32) -> bool {
+        self.online.contains(key) && !self.cut.contains(key)
+    }
+
+    /// The threads of the paired computers that are not in `ledger`, each with its computer's name. A private one
+    /// is never sent; one that says it is, is left out all the same.
+    pub fn threads(&self, ledger: &Ledger) -> Vec<ThreadThere> {
+        let Some(sync) = &self.sync else { return Vec::new() };
+        let mut all = Vec::new();
+        for computer in &self.kept.computers {
+            let Some(copy) = sync.copy_of(computer.key) else { continue };
+            let Ok(projects) = copy.projects() else { continue };
+            for project in projects {
+                for thread in copy.threads(&project.id, false).unwrap_or_default() {
+                    if thread.private || ledger.thread(&thread.id).is_ok_and(|t| t.is_some()) {
+                        continue; // the one here stands for it
+                    }
+                    all.push(ThreadThere { peer: computer.key, computer: computer.name.clone().into(), project: project.name.clone(), thread });
+                }
+            }
+        }
+        all
+    }
+
+    /// The text of the answer that runs here in `thread`, or none when it ended, for every connected computer
+    /// that has the thread.
+    pub fn live(&mut self, ledger: &mut Ledger, thread: &ThreadId, now: Option<(&TurnId, &str)>) {
+        let online: Vec<Bytes32> = self.online.iter().filter(|k| !self.cut.contains(*k)).copied().collect();
+        for peer in online {
+            if let Some(sync) = &mut self.sync {
+                let _ = sync.live(ledger, peer, thread, now);
+            }
+            self.pump(ledger, peer);
+        }
+    }
+
+    /// When [`Connected::poll`] has to be called although nothing happened: only while "Continue here" waits.
+    pub fn next_look(&self) -> Option<Instant> {
+        let sync = self.sync.as_ref()?;
+        self.online.iter().filter_map(|k| sync.next_look(*k)).min()
+    }
 }
 
 /// The program, and what the window knows of it.
@@ -611,6 +674,10 @@ pub(super) struct Running {
     /// None before Settings were opened.
     pub installed: Option<bool>,
     pub start: Option<Start>,
+    /// The one look that [`Runner::next_look`] asks for, while a handover waits. Letting go of it cancels it.
+    pub look: Option<(Instant, Task<()>)>,
+    /// When the text of each running answer here went out last: at most 10 times a second.
+    pub live_at: HashMap<ThreadId, Instant>,
 }
 
 /// What the program said, until the window takes it.
@@ -853,7 +920,18 @@ impl Shell {
     }
 
     /// Says to the program what collected, shows what went wrong, and ends a program that nothing needs any more.
-    fn connected_said(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn connected_said(&mut self, cx: &mut Context<Self>) {
+        // What came for the window first: it may ask for more to be said.
+        for _ in 0..8 {
+            let Some(runner) = &mut self.connected.running.runner else { break };
+            let notices = std::mem::take(&mut runner.notices);
+            let stale = std::mem::take(&mut runner.threads_stale);
+            if notices.is_empty() && !stale {
+                break;
+            }
+            self.connected_notices(notices, stale, cx);
+        }
+        self.connected_look_later(cx);
         let page = &mut self.connected;
         let Some(runner) = &mut page.running.runner else { return cx.notify() };
         let lines = runner.take_out();
@@ -878,7 +956,7 @@ impl Shell {
     pub(super) fn connected_look(&mut self, cx: &mut Context<Self>) {
         let Some(runner) = self.connected.running.runner.as_mut().filter(|r| !r.online.is_empty()) else { return };
         runner.pump_all(&mut self.ledger);
-        if !runner.out.is_empty() {
+        if !runner.out.is_empty() || !runner.notices.is_empty() {
             self.connected_said(cx);
         }
     }
@@ -897,8 +975,16 @@ impl Shell {
         running.number += 1;
         running.runner = None;
         let ended = running.process.take().and_then(|mut p| p.ended.take());
+        running.look = None;
         for computer in &mut self.connected.computers {
             computer.connected = false;
+        }
+        // The copies are read through the program's [`Connected`]: without it they are not shown.
+        self.connected.threads.clear();
+        self.connected.handover = None;
+        self.connected.stop_first = false;
+        if self.connected.viewing.as_ref().is_some_and(|v| v.copy.is_some()) {
+            self.close_there();
         }
         if still_needed(false, &self.connected.pairing) {
             self.connected.pairing = Pairing::Closed;

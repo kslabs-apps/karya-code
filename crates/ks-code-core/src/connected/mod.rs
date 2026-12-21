@@ -232,6 +232,11 @@ impl Connected {
         self.links.get(&peer)?.live.get(thread).map(|(_, text)| text.as_str())
     }
 
+    /// Whether an answer runs there now in a thread that it offers: its text arrives, or a turn is open in the copy.
+    pub fn is_answering(&self, peer: Bytes32, thread: &ThreadId) -> bool {
+        self.links.get(&peer).is_some_and(|l| l.is_offered_there(thread) && (l.live.contains_key(thread) || l.replica.book.get(thread).is_some_and(|line| !line.is_quiet())))
+    }
+
     /// Who writes where, for the page: threads that the computer offers and this one writes in, and threads of
     /// this ledger that are written there now.
     pub fn writers(&self, own: &Ledger, peer: Bytes32) -> Result<(usize, usize)> {
