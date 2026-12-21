@@ -126,6 +126,76 @@ fn what_is_said_is_written_and_only_the_person_sends_it(cx: &mut TestAppContext)
     assert!(shell.read_with(cx, |s, _| s.dictation.tell.is_none()));
 }
 
+/// The system asks the person first: the line says so and the button cancels. A yes later, a no ends it with the
+/// words for it.
+#[gpui::test]
+fn while_the_system_asks_it_waits_and_says_so(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "asking");
+    let line = |shell: &Entity<Shell>, cx: &mut VisualTestContext| shell.update(cx, |s, _| s.dictation_line(Language::English, Colors::new(false)).is_some());
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    assert!(matches!(trial.told.try_recv().unwrap(), Command::Load { .. }));
+    trial.say(cx, Some(Report::Ready));
+    assert!(matches!(trial.told.try_recv().unwrap(), Command::Start { id: 1, .. }));
+    trial.say(cx, Some(Report::Asking { id: 1 }));
+    assert_eq!(stage(&shell, cx), Some(Stage::Asking));
+    assert!(line(&shell, cx));
+    trial.say(cx, Some(Report::Listening { id: 1 }));
+    assert_eq!(stage(&shell, cx), Some(Stage::Listening));
+    cx.simulate_keystrokes("ctrl-shift-space");
+    assert_eq!(trial.told.try_recv().unwrap(), Command::Stop { id: 1 });
+    trial.say(cx, Some(Report::Done { id: 1, why: Why::Stopped }));
+    // Pressed again while it asks: it is cancelled, and nothing more of it counts.
+    cx.simulate_keystrokes("ctrl-shift-space");
+    assert!(matches!(trial.told.try_recv().unwrap(), Command::Start { id: 2, .. }));
+    trial.say(cx, Some(Report::Asking { id: 2 }));
+    cx.simulate_keystrokes("ctrl-shift-space");
+    assert_eq!(trial.told.try_recv().unwrap(), Command::Cancel { id: 2 });
+    assert_eq!(stage(&shell, cx), None);
+    trial.say(cx, Some(Report::Listening { id: 2 }));
+    assert_eq!(stage(&shell, cx), None);
+    // A no.
+    cx.simulate_keystrokes("ctrl-shift-space");
+    assert!(matches!(trial.told.try_recv().unwrap(), Command::Start { id: 3, .. }));
+    trial.say(cx, Some(Report::Asking { id: 3 }));
+    trial.say(cx, Some(Report::Problem { id: Some(3), what: Problem::NotAllowed }));
+    trial.say(cx, Some(Report::Done { id: 3, why: Why::Failed }));
+    assert_eq!((shell.read_with(cx, |s, _| s.dictation.said), stage(&shell, cx)), (Some(Notice::Wrong(Problem::NotAllowed)), None));
+}
+
+/// Words typed in Settings go into the encrypted dictionary, to the engine and into what is written; they can be
+/// taken out again.
+#[gpui::test]
+fn words_typed_in_settings_are_expected_and_written_so(cx: &mut TestAppContext) {
+    let (trial, shell, cx) = Trial::new(cx, "own-words");
+    let typed = |shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str| {
+        shell.update(cx, |s, cx| {
+            s.voice_words.update(cx, |f, cx| f.set(text, cx));
+            s.add_voice_words(cx);
+        });
+    };
+    typed(&shell, cx, "Kumar Sumit, कुमार सुमित\nbackend, sumit@example.org");
+    let (own, field) = shell.read_with(cx, |s, cx| (s.dictation.own.clone(), s.voice_words.read(cx).text().to_owned()));
+    assert_eq!(own.unwrap(), ["Kumar Sumit", "कुमार सुमित", "backend"]);
+    assert_eq!(field, "sumit@example.org", "what is no word stays to be put right");
+    let kept = std::fs::read(voice::folder(&trial.folder).join("words")).unwrap();
+    for word in ["Kumar", "कुमार", "backend"] {
+        assert!(!kept.windows(word.len()).any(|w| w == word.as_bytes()), "{word} is encrypted");
+    }
+    let words = trial.listen(cx, 1);
+    assert!(words.contains("Kumar Sumit") && words.contains("कुमार सुमित") && words.contains("backend"), "{words}");
+    trial.say(cx, Some(Report::Text { id: 1, text: "I am kumar sumit, मैं कुमार सुमित हूं.".into() }));
+    assert_eq!(written(&shell, cx), "I am Kumar Sumit, मैं कुमार सुमित हूं.");
+    trial.say(cx, Some(Report::Done { id: 1, why: Why::Stopped }));
+    shell.update(cx, |s, cx| s.remove_voice_word("Kumar Sumit", cx));
+    assert_eq!(shell.read_with(cx, |s, _| s.dictation.own.clone()).unwrap(), ["कुमार सुमित", "backend"]);
+    // A dictionary that does not open is not written over, and nothing is added.
+    std::fs::write(voice::folder(&trial.folder).join("words"), b"not sealed").unwrap();
+    typed(&shell, cx, "Karya");
+    assert_eq!(std::fs::read(voice::folder(&trial.folder).join("words")).unwrap(), b"not sealed");
+    assert!(shell.read_with(cx, |s, cx| s.dictation.own.is_none() && s.extensions.said.is_some() && s.voice_words.read(cx).text() == "Karya"));
+}
+
 #[gpui::test]
 fn text_goes_to_the_thread_where_the_person_began(cx: &mut TestAppContext) {
     let (trial, shell, cx) = Trial::new(cx, "thread");
@@ -197,7 +267,7 @@ fn what_goes_wrong_is_said_and_the_next_time_begins_anew(cx: &mut TestAppContext
 #[gpui::test]
 fn without_it_there_is_no_button_and_the_key_does_nothing(cx: &mut TestAppContext) {
     let (trial, shell, cx) = Trial::new(cx, "off");
-    let shown = |shell: &Entity<Shell>, cx: &mut VisualTestContext| shell.update(cx, |s, cx| s.dictate_button(Language::English, Colors::new(false), cx).is_some());
+    let shown = |shell: &Entity<Shell>, cx: &mut VisualTestContext| shell.update(cx, |s, cx| s.mic_button(Language::English, Colors::new(false), cx).is_some());
     assert!(shown(&shell, cx));
     shell.update(cx, |s, _| s.settings.voice.off = true);
     assert!(!shown(&shell, cx));
@@ -279,7 +349,7 @@ fn a_half_uninstalled_one_is_not_offered_at_the_prompt(cx: &mut TestAppContext) 
     };
     uninstall(cx);
     assert!(shell.read_with(cx, |s, _| !s.settings.voice.is_on() && s.extensions.said.is_some()));
-    assert!(shell.update(cx, |s, cx| s.dictate_button(Language::English, Colors::new(false), cx).is_none()));
+    assert!(shell.update(cx, |s, cx| s.mic_button(Language::English, Colors::new(false), cx).is_none()));
     std::fs::remove_file(&own).unwrap();
     uninstall(cx);
     assert!(shell.read_with(cx, |s, _| s.settings.voice == Default::default() && s.extensions.said.is_none()));

@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::Mutex;
 
+use gpui::{Hsla, PathBuilder, canvas, point};
 use ks_code_cli::voice;
 use ks_code_voice::client::Client;
 use ks_code_voice::model::{DETECTOR, Model};
@@ -12,6 +13,9 @@ use ks_code_voice::protocol::{Command, Problem, Report, Why};
 use ks_code_voice::words::names;
 
 use super::*;
+
+/// What the prompt field keeps free at its right end for the microphone.
+pub(super) const MIC_ROOM: Pixels = px(36.);
 
 /// The program holds the model in memory, so it ends when nobody has spoken for so long.
 const RESTS: Duration = Duration::from_secs(300);
@@ -29,6 +33,8 @@ pub(super) type Start = Arc<dyn Fn(&Path, Said) -> io::Result<Tell> + Send + Syn
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stage {
     Starting,
+    /// The system asks the person whether it may listen; nothing is heard before the yes.
+    Asking,
     Listening,
     /// It does not listen any more, and the rest of the text is on its way.
     Finishing,
@@ -57,6 +63,9 @@ pub(super) struct Dictation {
     last: u64,
     /// What was dictated into each thread and not sent yet. Never written down.
     heard: HashMap<String, String>,
+    /// The words that the person added to the dictionary, as Settings shows them. None before they are read, or
+    /// when the dictionary does not open.
+    own: Option<Vec<String>>,
     /// Counts the programs, so that nothing of an ended one counts.
     program: u64,
     pub start: Option<Start>,
@@ -123,7 +132,7 @@ impl Shell {
                 self.dictation.now.as_mut().expect("it is there").stage = Stage::Finishing;
                 self.tell_voice(&Command::Stop { id });
             }
-            Some((_, Stage::Starting)) => drop(self.cancel_dictation(cx)),
+            Some((_, Stage::Starting | Stage::Asking)) => drop(self.cancel_dictation(cx)),
             Some((_, Stage::Finishing)) => {}
             None if self.settings.voice.is_on() && !self.voice_is_changing() && !self.settings_shown && !self.logs_page.shown && !self.providers.is_empty() => self.begin_dictation(window, cx),
             None => {}
@@ -269,6 +278,11 @@ impl Shell {
                     if *model == self.settings.voice.model { self.listen() } else { self.load_model() }
                 }
             }
+            Report::Asking { id } => {
+                if let Some(now) = self.dictation.now.as_mut().filter(|n| n.id == id) {
+                    now.stage = Stage::Asking;
+                }
+            }
             Report::Listening { id } => {
                 if let Some(now) = self.dictation.now.as_mut().filter(|n| n.id == id) {
                     (now.stage, now.since) = (Stage::Listening, SystemTime::now());
@@ -369,19 +383,139 @@ impl Shell {
         .detach();
     }
 
+    /// For the pictures: dictation is on, and with `level` it listens, so loud, in the open thread.
+    pub fn picture_dictation(&mut self, level: Option<u8>) {
+        self.settings.voice.installed = true;
+        self.settings.voice.off = false;
+        let Some(level) = level else { return };
+        let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        self.dictation.last += 1;
+        self.dictation.now = Some(Now { id: self.dictation.last, thread, names: Vec::new(), stage: Stage::Listening, level: (level, level), since: SystemTime::now() });
+    }
+
+    // ---- The person's own words ----
+
+    /// For Settings: the words that the person added. Nothing of what was learnt is shown.
+    pub(super) fn read_own_words(&mut self) {
+        let Some(data) = self.data_folder().filter(|_| self.settings.voice.installed) else {
+            self.dictation.own = None;
+            return;
+        };
+        self.dictation.own = voice::words(&self.ledger, &data).ok().map(|w| w.own().into_iter().map(String::from).collect());
+    }
+
+    /// Changes the dictionary, which stays encrypted. One that does not open is never written over.
+    fn change_words(&mut self, change: impl FnOnce(&mut ks_code_voice::words::Words) -> Option<SharedString>, cx: &mut Context<Self>) -> bool {
+        let Some(data) = self.data_folder() else { return false };
+        let l = self.language();
+        let said = match voice::words(&self.ledger, &data) {
+            Err(_) => Some(l.t("extensions.voice.words_locked")),
+            Ok(mut words) => {
+                let said = change(&mut words);
+                match voice::keep_words(&self.ledger, &data, &words) {
+                    Ok(()) => said,
+                    Err(e) => Some(l.with("error.save", "reason", &e.to_string())),
+                }
+            }
+        };
+        let done = said.is_none();
+        self.extensions.said = said.map(|s| (crate::extensions::Kind::Voice, s));
+        self.read_own_words();
+        cx.notify();
+        done
+    }
+
+    pub(super) fn add_voice_words(&mut self, cx: &mut Context<Self>) {
+        let typed = self.voice_words.read(cx).text().to_owned();
+        if typed.trim().is_empty() {
+            return;
+        }
+        let l = self.language();
+        let mut left = Vec::new();
+        let kept = self.change_words(
+            |words| {
+                left = words.add_typed(&typed);
+                (!left.is_empty()).then(|| l.with("extensions.voice.words_not", "words", &left.join(", ")))
+            },
+            cx,
+        );
+        // What was not taken stays in the field, to be put right.
+        let rest = if kept || !left.is_empty() { left.join(", ") } else { typed };
+        self.voice_words.update(cx, |f, cx| f.set(&rest, cx));
+    }
+
+    pub(super) fn remove_voice_word(&mut self, word: &str, cx: &mut Context<Self>) {
+        self.change_words(
+            |words| {
+                words.remove_own(word);
+                None
+            },
+            cx,
+        );
+    }
+
+    /// Settings, Dictation: a field for words and names, and those that are there, each with a way to take it out.
+    pub(super) fn own_words(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let own = self.dictation.own.clone().unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().child(text!(id = "voice-words-title", l.t("extensions.voice.words"))))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(id = "voice-words-how", l.t("extensions.voice.words_how"))))
+            .child(
+                div().flex().items_end().gap_2().child(div().flex_1().min_w_0().child(self.voice_words.clone())).child(
+                    card_button("voice-words-add", l.t("extensions.voice.words_add"), c).on_click(cx.listener(|this, _, _, cx| this.add_voice_words(cx))),
+                ),
+            )
+            .when(!own.is_empty(), |d| {
+                d.child(div().id("voice-words-list").role(Role::List).aria_label(l.t("extensions.voice.words")).flex().flex_wrap().gap_2().children(own.into_iter().enumerate().map(|(n, word)| {
+                    let label = l.with("extensions.voice.words_remove", "word", &word);
+                    card_button(("voice-word", n), SharedString::from(format!("{word}  \u{d7}")), c).aria_label(label).on_click(cx.listener(move |this, _, _, cx| this.remove_voice_word(&word, cx)))
+                })))
+            })
+    }
+
     // ---- Drawing ----
 
-    pub(super) fn dictate_button(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
+    /// The microphone that lies on the prompt field, at its right end, as in other chat apps: press to speak, press
+    /// again to end and keep the text. While it listens it is filled and shows a square, which ends it.
+    pub(super) fn mic_button(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let now = self.dictation.now.as_ref();
         if !self.settings.voice.is_on() && now.is_none() {
             return None;
         }
-        let key = if now.is_some() { "voice.finish" } else { "voice.start" };
-        let name = l.t(key);
-        Some(button("dictate", name.clone(), c).aria_label(SharedString::from(format!("{name}, Ctrl+Shift+Space"))).border_color(if now.is_some() { c.accent } else { c.border }).on_click(cx.listener(|this, _, window, cx| {
-            this.dictate(&Dictate, window, cx);
-            this.focus_main(window, cx);
-        })))
+        let name = l.t(if now.is_some() { "voice.finish" } else { "voice.start" });
+        let size = MIC_ROOM - px(8.);
+        let button = div()
+            .id("dictate")
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!("{name}, Ctrl+Shift+Space")))
+            .focusable()
+            .tab_stop(true)
+            .absolute()
+            .right(px(6.))
+            .bottom(px(6.))
+            .size(size)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .cursor_pointer()
+            .focus_visible(|s| s.border_color(c.accent))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.dictate(&Dictate, window, cx);
+                this.focus_main(window, cx);
+            }));
+        Some(match now {
+            Some(now) => button
+                .bg(c.accent)
+                .when(now.stage == Stage::Finishing, |b| b.opacity(0.6))
+                .child(div().size(px(10.)).rounded(px(2.)).bg(c.on_accent)),
+            None => button.text_color(c.subtle).hover(|s| s.bg(c.hairline).text_color(c.text)).child(mic(c.subtle)),
+        })
     }
 
     /// What it is doing, above the field.
@@ -390,6 +524,7 @@ impl Shell {
         let said = match (now, self.dictation.said) {
             (Some(now), _) => l.t(match now.stage {
                 Stage::Starting => "voice.starting",
+                Stage::Asking => "voice.asking",
                 Stage::Finishing => "voice.finishing",
                 Stage::Listening if now.level.1 < SOFT && now.since.elapsed().is_ok_and(|d| d >= QUIET) => "voice.quiet",
                 Stage::Listening => "voice.listening",
@@ -407,6 +542,35 @@ impl Shell {
             }),
         )
     }
+}
+
+/// A microphone, drawn in lines of this colour: a capsule on a stand, 18 px square (a 24 px grid at 0.75).
+fn mic(color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let s = bounds.size.width.min(bounds.size.height) / 24.;
+            let at = |x: f32, y: f32| bounds.origin + point(s * x, s * y);
+            let mut lines = PathBuilder::stroke(s * 2.);
+            // The capsule: x 9 to 15, y 2 to 14, round at both ends.
+            lines.move_to(at(9., 5.));
+            lines.arc_to(point(s * 3., s * 3.), px(0.), false, true, at(15., 5.));
+            lines.line_to(at(15., 11.));
+            lines.arc_to(point(s * 3., s * 3.), px(0.), false, true, at(9., 11.));
+            lines.close();
+            // The bow under it, and the stand.
+            lines.move_to(at(19., 10.));
+            lines.line_to(at(19., 12.));
+            lines.arc_to(point(s * 7., s * 7.), px(0.), false, true, at(5., 12.));
+            lines.line_to(at(5., 10.));
+            lines.move_to(at(12., 19.));
+            lines.line_to(at(12., 22.));
+            if let Ok(path) = lines.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(18.))
 }
 
 #[cfg(test)]

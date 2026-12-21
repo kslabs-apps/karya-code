@@ -22,7 +22,7 @@ Decided by the owner (D71): a program of its own in `crates/ks-code-voice`, whis
 ## What the person sees
 
 1. Settings, Extensions, "Dictation": size of the download, what it needs, **Install**. The download shows progress, can be stopped and goes on later. **Uninstall** is on the same page.
-2. A microphone button at the prompt field and a key. Press to start, press again to end; Esc throws it away. While it listens the button and a line at the field say so, besides the system's own sign.
+2. A microphone icon inside the prompt field, at its right end (as in Claude's prompt box), and a key (Ctrl+Shift+Space). There is no "Dictate" text button (owner, 1.2.0). The icon is there only while dictation is installed and switched on. Press to start, press again to end and keep the text; Esc throws the rest away. While it listens the icon is a filled circle with a stop square, and a line above the field says so with a level bar, besides the system's own sign. Its accessibility name says what a press does and names the key ("Microphone: speak to write" / "माइक: बोलकर लिखें", while listening "Finish speaking" / "बोलना पूरा हुआ"). The icon is drawn as a vector in `src/voice_view.rs` (no image file); the field keeps its right end free for it.
 3. Text goes in at the cursor, through `Field::insert`, so one Undo takes it out. **It is never sent by itself.** If the thread was changed meanwhile, it goes to the draft in which it was begun.
 4. After a pause of 30 s without speech, and after 5 minutes in all, listening ends by itself.
 
@@ -58,6 +58,7 @@ One JSON object in each line, at most 64 KB, over input and output; on the Mac o
 
 | From the program | |
 |---|---|
+| `asking` | macOS asks the person for the microphone; nothing listens before the yes (1.2.0). An older app passes over it |
 | `ready`, `listening`, `level` | the level is 0 to 100, about ten times a second |
 | `text` | what was said up to a pause |
 | `done` | nothing more comes: stopped, cancelled, silence, limit or failed |
@@ -97,8 +98,8 @@ Never in the `.dmg` or `.msi`. Sizes and SHA-256 were read from Hugging Face's f
 
 | File | Bytes | SHA-256 | |
 |---|---|---|---|
-| `ggml-large-v3-turbo-q5_0.bin` | 574,041,195 | `394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2` | **default on the Mac** |
-| `ggml-large-v3-turbo-q8_0.bin` | 874,188,075 | `317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1` | **default on Windows:** as good, and a quarter faster on the processor |
+| `ggml-large-v3-turbo-q5_0.bin` | 574,041,195 | `394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2` | offered as "Good"; the Mac's default until 1.2.0 |
+| `ggml-large-v3-turbo-q8_0.bin` | 874,188,075 | `317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1` | **default everywhere since 1.2.0** ("Good and finer"): as good on recordings, a quarter faster on the processor, and clean on the owner's live speech where q5_0 was garbled in parts |
 | `ggml-small-q5_1.bin` | 190,085,487 | `ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb` | for a slow laptop, and for English alone |
 | `ggml-large-v3-turbo.bin` | 1,624,555,275 | `1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69` | not offered: three times the size |
 
@@ -134,6 +135,8 @@ On the Mac with Metal (battery, other work going on, all 30 s looked at): q5_0 0
 
 **What follows:** on the Mac the text is there about when the person looks up. **On this Windows laptop it comes 6 to 8 s after each part,** which is usable for dictating a whole question and slow for a word or two. The small model would be quick but is of no use for Hindi. So q8_0 is the default on Windows, and small is offered for English.
 
+**Owner's live check on the Mac (1.2.0 DEV):** with q5_0 live speech came out garbled in parts; with q8_0 both sentences came out clean, only the owner's name was wrong. So q8_0 is the default on both systems for a new install (the owner, 1.2.0). A person who installed before keeps the model chosen then; settings written before an install name the old default without a choice, so a new install with no model on the disk takes the default of today.
+
 **Where:** models and dictionary in `voice/` in the app's data folder, the program in `extensions/karya-voice`. Uninstalling stops the program and removes both and the setting. The microphone's permission on the Mac only the person can take away; the page says where.
 
 ## Microphone
@@ -157,7 +160,7 @@ Therefore an app bundle of its own, `Karya Voice.app` (`com.ks.code.voice`, for 
 
 It connects to a socket that the app opened in a folder only the person can read. Before anything is said, **both ends prove who they are, in both directions**, as the browser helper does (`door.rs`, a copy of `ks-code-browser/src/link/mac_door.rs`). A socket alone names only the process that used it last, so a program could connect and then become the genuine one. Therefore: the app writes the name of a Mach port of its own on the socket; karya-voice sends the name of its own port there; the app sends a message back. For each message the kernel writes down the sender's audit token, and by it the signature is checked: the right name (`com.ks.code.voice` for `com.ks.code`, `.dev` behind both for DEV) and the certificate that signed the checking end. And the sender has to be the very process at the other end of the socket (`LOCAL_PEERTOKEN`, the same token), so a program in the middle that lets a genuine karya-voice or app speak for it is refused by both. A program signed without a certificate believes nobody; only a DEV one (`.dev`) then takes the right name alone. Inside its app bundle, or signed with a certificate, karya-voice refuses to serve its input and output, where it could not tell who speaks. It still answers `--check` ("karya-voice engine" or "no-engine"), which reads nothing and opens no microphone: the app asks that before it keeps a new program. Windows keeps its own check.
 
-The person is asked at the first use, not at the install. After "Don't allow" macOS does not ask again: the button then says so and opens the right page of the system's settings. The grant is bound to the bundle id and the certificate, so it should outlive updates **?**; with an ad hoc signature it does not.
+The person is asked at the first use, not at the install, and **before anything is opened** (1.2.0): when the answer is not known yet, karya-voice calls `AVCaptureDevice requestAccessForMediaType:completionHandler:`, reports `asking`, and the line at the field says "Waiting for your yes" until the answer comes. Only after a yes does it open the Audio Queue and report `listening`; a no gives `not_allowed`. Stop and Esc work while it asks. Found on the owner's Mac with the 1.2.0 DEV build: before this, the queue was opened first, which made macOS ask only seconds after "Listening" showed, so the first words were lost; and that queue, opened before the yes, went on giving only silence after the yes, as did every later one of the same karya-voice process, until it was restarted. So no queue is ever opened while the answer is not known, and the yes counts in the program at once, even while the system's status still lags behind it. After "Don't allow" macOS does not ask again: the line then says so and opens the right page of the system's settings. The grant is bound to the bundle id and the certificate, so it should outlive updates **?**; with an ad hoc signature it does not.
 
 ### Windows
 
@@ -178,7 +181,7 @@ Always the task "transcribe", never "translate". Published tests of the larger l
 
 ## Words
 
-**Prompt.** Whisper takes at most 224 tokens, and Devanagari needs many for a word. So in this order until it is full: the dictionary's words used last, then names as code has them (`loadThreads`, `cargo_toml`) from the last 20 messages of the thread, then the project's name. Made anew at each start of listening, on the app's side, in memory. Everything that looks like a key is left out. Names of files and of the code itself can come later. It stays on the computer.
+**Prompt.** Whisper takes at most 224 tokens, and Devanagari needs many for a word. So in this order until it is full: the person's own words from Settings, then the dictionary's words used last, then names as code has them (`loadThreads`, `cargo_toml`) from the last 20 messages of the thread, then the project's name. Made anew at each start of listening, on the app's side, in memory. Everything that looks like a key is left out. Names of files and of the code itself can come later. It stays on the computer.
 
 **Learning.** The app remembers what was put in, and compares it with what the person sends, word by word:
 
@@ -186,7 +189,15 @@ Always the task "transcribe", never "translate". Published tests of the larger l
 - the right word goes into the prompt from the first time. The wrong one is **replaced by itself after the same correction twice**, never when it is one of about 60 very common words. The newest correction of a word counts;
 - who changes a replacement back removes it;
 - nothing is learnt that has four digits or more, an `@`, `//` or a backslash, is longer than 40 letters, or looks like a key. Nothing is learnt in a private thread;
-- at most 500 entries; the one unused for longest goes first. The page in Settings shows the list: change, remove, add, remove all, learning off.
+- at most 500 entries; the one unused for longest goes first. The page in Settings shows the person's own words with add and remove (1.2.0); change, remove all and learning off for the learnt ones are not built yet.
+
+**The person's own words** (owner, 1.2.0; the owner's name came out as "Kumasu-mito" and "कुमाद सुमित"). Settings, Extensions, Dictation has a field "Words and names": names and terms, one per line or between commas ("Kumar Sumit, कुमार सुमित, backend, बैकएंड"), and **Add** (or Enter). They go into the same encrypted dictionary as entries without a wrong word; what cannot be a word (the rules above) stays in the field and is named. Below the field each own word is a button that removes it, and with it what was learnt to become it. Nothing learnt is shown there. They:
+
+- stand first in the prompt;
+- put right how they are written: "kumar sumit" or "kumarsumit" becomes "Kumar Sumit" (the same letters, more than a large first letter);
+- make a correction sure at once: when the person changes heard words into one of them, or into a word of one ("कुमाद" to "कुमार"), the wrong one is replaced by itself from the next dictation, not after two.
+
+A dictionary that does not open is never written over: the page says so and nothing is added.
 
 **A limit:** a person who changes a word to another one that is written almost alike, and means it, twice, teaches a mistake. It shows in the list, and changing it back once removes it.
 

@@ -1519,6 +1519,8 @@ fn what_is_half_there_is_shown_and_can_be_put_right(cx: &mut TestAppContext) {
         place.install(kind, &Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives.clone()) }, &Default::default()).unwrap();
     }
     std::fs::write(place.data.join("mcp.toml"), "").unwrap();
+    // Settings written before name the old default model, which nobody chose.
+    shell.update(cx, |s, _| s.settings.voice.model = ks_code_voice::model::Model::Turbo);
     let idle = |s: &Shell| s.extensions.doing.is_none() && s.extensions.states.is_some();
     let look = |cx: &mut VisualTestContext, place: &crate::extensions::Place| {
         shell.update(cx, |s, cx| {
@@ -1532,8 +1534,10 @@ fn what_is_half_there_is_shown_and_can_be_put_right(cx: &mut TestAppContext) {
         spoken(cx)
     };
     look(cx, &place);
-    // The program of dictation is there, so it is installed, whatever the settings said; and off.
+    // The program of dictation is there, so it is installed, whatever the settings said; and off. Without a model on
+    // the disk it takes the default of today.
     assert!(shell.read_with(cx, |s, _| s.settings.voice.installed && s.settings.voice.off));
+    assert_eq!(shell.read_with(cx, |s, _| s.settings.voice.model), ks_code_voice::model::Model::Turbo8);
     for kind in [Kind::Browser, Kind::Computer] {
         shell.update(cx, |s, cx| s.switch_extension(kind, cx));
         until(&shell, cx, "it was switched", idle);

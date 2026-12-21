@@ -34,6 +34,9 @@ pub enum Command {
 #[serde(tag = "is", rename_all = "snake_case")]
 pub enum Report {
     Ready,
+    /// The system asks the person whether it may listen; it listens only after a yes. An app that does not know
+    /// this report passes over it.
+    Asking { id: u64 },
     Listening { id: u64 },
     /// How loud it is, from 0 to 100 as ears hear it, about ten times a second.
     Level { id: u64, percent: u8 },

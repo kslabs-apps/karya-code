@@ -120,6 +120,8 @@ pub struct Field {
     selecting: bool,
     /// Shown as stars, and not given away: neither copied nor read out.
     secret: bool,
+    /// Kept free at the right end, for a button that lies on the field.
+    end_room: Pixels,
 }
 
 impl EventEmitter<FieldEvent> for Field {}
@@ -139,7 +141,13 @@ impl Field {
             column: None,
             selecting: false,
             secret: false,
+            end_room: px(0.),
         }
+    }
+
+    /// The text keeps away from the right end, where a button lies on the field.
+    pub fn with_end_room(self, room: Pixels) -> Field {
+        Field { end_room: room, ..self }
     }
 
     /// For a key. It takes only the signs that keys have, each of which is one star.
@@ -296,7 +304,8 @@ impl Render for Field {
             .aria_value(if self.secret { "*".repeat(self.edit.text().len()) } else { self.edit.text().to_owned() })
             .cursor(CursorStyle::IBeam)
             .w_full()
-            .px_3()
+            .pl_3()
+            .pr(px(12.) + self.end_room)
             .py_2()
             .rounded(px(8.))
             .border_2()

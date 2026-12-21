@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::cutter::{Cutter, FRAME, RATE};
 use crate::model::{DETECTOR, Model};
-use crate::program::{Ear, Engine, Microphone, run};
+use crate::program::{Answer, Ear, Engine, Microphone, run};
 use crate::protocol::{Command, Language, Problem, Report, Why};
 use crate::words::{Words, names};
 
@@ -36,9 +36,20 @@ impl Engine for Fake {
     }
 }
 
-/// The test speaks into the ear that it was given.
+/// The test speaks into the ear that it was given. With a question the system asks the person first, and the test
+/// answers.
 #[derive(Clone, Default)]
-struct FakeMicrophone(Arc<Mutex<Option<Ear>>>);
+struct FakeMicrophone(Arc<Mutex<Option<Ear>>>, Arc<Mutex<Question>>);
+
+#[derive(Default)]
+enum Question {
+    /// Given before.
+    #[default]
+    Answered,
+    /// The next start asks.
+    Open,
+    Asked(Answer),
+}
 
 impl FakeMicrophone {
     fn hear(&self, seconds: f32, loud: f32) {
@@ -55,9 +66,24 @@ impl FakeMicrophone {
     fn on(&self) -> bool {
         self.0.lock().unwrap().is_some()
     }
+    /// The person answers the question that is open.
+    fn answer(&self, yes: bool) {
+        let Question::Asked(answer) = std::mem::take(&mut *self.1.lock().unwrap()) else { panic!("nothing was asked") };
+        answer(yes);
+    }
 }
 
 impl Microphone for FakeMicrophone {
+    fn allowed(&mut self, answer: Answer) -> Option<bool> {
+        let mut question = self.1.lock().unwrap();
+        match *question {
+            Question::Answered => Some(true),
+            Question::Open | Question::Asked(_) => {
+                *question = Question::Asked(answer);
+                None
+            }
+        }
+    }
     fn start(&mut self, ear: Ear) -> Result<(), Problem> {
         assert!(self.0.lock().unwrap().replace(ear).is_none(), "started twice");
         Ok(())
@@ -165,6 +191,61 @@ fn text_comes_at_each_pause_and_the_rest_at_the_end() {
     r.microphone.hear(3.0, 0.0);
     r.say(Command::Stop { id: 2 });
     assert_eq!(r.next(), Report::Done { id: 2, why: Why::Stopped });
+    r.end();
+}
+
+/// The system's question is still open when the person presses the button: it listens only after the yes, and the
+/// very next dictation after it works too, in the same program.
+#[test]
+fn it_listens_only_after_the_yes() {
+    let r = Running::loaded(Fake::default());
+    *r.microphone.1.lock().unwrap() = Question::Open;
+    r.say(Command::Start { id: 1, language: Language::Hindi, words: "Karya".into() });
+    assert_eq!(r.next(), Report::Asking { id: 1 });
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!r.microphone.on(), "nothing is opened before the answer");
+    r.microphone.answer(true);
+    assert_eq!(r.next(), Report::Listening { id: 1 });
+    assert!(r.microphone.on());
+    r.microphone.hear(1.0, 0.5);
+    r.microphone.hear(1.0, 0.0);
+    assert_eq!(r.next(), loud(1, 1.0));
+    r.say(Command::Stop { id: 1 });
+    assert_eq!(r.next(), Report::Done { id: 1, why: Why::Stopped });
+    r.start(2);
+    r.microphone.hear(1.0, 0.5);
+    r.microphone.hear(1.0, 0.0);
+    assert_eq!(r.next(), loud(2, 1.0));
+    r.say(Command::Stop { id: 2 });
+    assert_eq!(r.next(), Report::Done { id: 2, why: Why::Stopped });
+    r.end();
+}
+
+#[test]
+fn a_no_or_an_end_while_it_asks_opens_nothing() {
+    let r = Running::loaded(Fake::default());
+    let ask = |id| {
+        *r.microphone.1.lock().unwrap() = Question::Open;
+        r.say(Command::Start { id, language: Language::Auto, words: String::new() });
+        assert_eq!(r.next(), Report::Asking { id });
+    };
+    ask(1);
+    r.microphone.answer(false);
+    assert_eq!(r.next(), Report::Problem { id: Some(1), what: Problem::NotAllowed });
+    assert_eq!(r.next(), Report::Done { id: 1, why: Why::Failed });
+    // Long without sound is no lost microphone while the person thinks.
+    ask(2);
+    std::thread::sleep(Duration::from_millis(3200));
+    r.say(Command::Stop { id: 2 });
+    assert_eq!(r.next(), Report::Done { id: 2, why: Why::Stopped });
+    r.microphone.answer(true);
+    ask(3);
+    r.say(Command::Cancel { id: 3 });
+    assert_eq!(r.next(), Report::Done { id: 3, why: Why::Cancelled });
+    // A late yes for an ended one opens nothing.
+    r.microphone.answer(true);
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!r.microphone.on());
     r.end();
 }
 
@@ -392,6 +473,28 @@ fn the_newest_correction_counts_and_the_list_has_an_end() {
     }
     assert_eq!(w.entries().len(), 500);
     assert!(w.entries().iter().all(|e| e.word != "Kubernetes"), "the one unused for longest went");
+}
+
+/// What the person typed in Settings: it goes to the engine first, puts the way it is written right, and a
+/// correction to it counts at once.
+#[test]
+fn the_persons_own_words() {
+    let mut w = Words::default();
+    assert_eq!(w.add_typed("Kumar Sumit, कुमार सुमित\nbackend ,बैकएंड, sumit@example.org,,"), ["sumit@example.org"]);
+    assert_eq!(w.own(), ["Kumar Sumit", "कुमार सुमित", "backend", "बैकएंड"]);
+    for _ in 0..3 {
+        w.learn("ask kubernetis now", "ask Kubernetes now");
+    }
+    let prompt = w.prompt(&["gpui".into()]);
+    assert!(prompt.ends_with("Kumar Sumit, कुमार सुमित, backend, बैकएंड") || prompt.ends_with("बैकएंड, backend, कुमार सुमित, Kumar Sumit"), "{prompt}");
+    assert!(prompt.starts_with("gpui, Kubernetes"), "{prompt}");
+    assert_eq!(w.correct("I am kumar sumit. Backend and the kumarsumit app."), "I am Kumar Sumit. Backend and the Kumar Sumit app.");
+    assert_eq!(w.learn("मेरा नाम कुमाद सुमित है", "मेरा नाम कुमार सुमित है"), 1);
+    assert_eq!(w.learn("I am Kumasu-mito", "I am Kumar Sumit"), 1);
+    assert_eq!(w.correct("नाम कुमाद सुमित, Kumasu-mito."), "नाम कुमार सुमित, Kumar Sumit.", "at the first correction");
+    w.remove_own("Kumar Sumit");
+    assert_eq!(w.own(), ["कुमार सुमित", "backend", "बैकएंड"]);
+    assert_eq!(w.correct("Kumasu-mito"), "Kumasu-mito", "what was learnt for it went too");
 }
 
 #[test]

@@ -29,7 +29,16 @@ pub trait Engine {
 /// Takes what is heard: one channel, [`RATE`] samples a second, from -1 to 1. An error ends it.
 pub type Ear = Box<dyn FnMut(Result<Sound, Problem>) + Send>;
 
+/// The person's answer to the system's question, from any thread.
+pub type Answer = Box<dyn FnOnce(bool) + Send>;
+
 pub trait Microphone {
+    /// Whether it may listen: `Some` when that is known now, else the system asks the person and `answer` gets it
+    /// later. Nothing is opened before a yes, as a microphone opened before it only hears silence.
+    fn allowed(&mut self, answer: Answer) -> Option<bool> {
+        drop(answer);
+        Some(true)
+    }
     fn start(&mut self, ear: Ear) -> Result<(), Problem>;
     /// After it the ear is not called any more. Without a start before it, nothing.
     fn stop(&mut self);
@@ -39,6 +48,8 @@ enum Event {
     Said(Command),
     Nonsense,
     Heard(u64, Result<Sound, Problem>),
+    /// The person answered the system's question for this dictation.
+    Answered(u64, bool),
     /// All that was heard in this dictation has come before this.
     End(u64, Why),
     /// The app is gone.
@@ -52,6 +63,8 @@ struct Dictation {
     cutter: Cutter,
     /// The end is on its way.
     ending: bool,
+    /// The system asks the person; nothing listens yet.
+    asking: bool,
     /// Samples and their loudest since the last level.
     level: (usize, f32),
 }
@@ -78,7 +91,7 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                 Ok(event) => event,
                 // Microphones send something all the time, also in silence.
                 Err(RecvTimeoutError::Timeout) => match &now {
-                    Some(d) if !d.ending => Event::Heard(d.id, Err(Problem::NoMicrophone)),
+                    Some(d) if !d.ending && !d.asking => Event::Heard(d.id, Err(Problem::NoMicrophone)),
                     _ => continue,
                 },
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -102,14 +115,20 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                         continue;
                     } else {
                         let to = events.clone();
-                        microphone.start(Box::new(move |sound| {
-                            let _ = to.send(Event::Heard(id, sound));
-                        }))
+                        match microphone.allowed(Box::new(move |yes| _ = to.send(Event::Answered(id, yes)))) {
+                            Some(true) => listen(microphone, &events, id),
+                            Some(false) => Err(Problem::NotAllowed),
+                            None => {
+                                now = Some(Dictation { id, language, words, cutter: Cutter::default(), ending: false, asking: true, level: (0, 0.0) });
+                                tell(Report::Asking { id })?;
+                                continue;
+                            }
+                        }
                     };
                     match ready {
                         Ok(()) => {
                             engine.begin();
-                            now = Some(Dictation { id, language, words, cutter: Cutter::default(), ending: false, level: (0, 0.0) });
+                            now = Some(Dictation { id, language, words, cutter: Cutter::default(), ending: false, asking: false, level: (0, 0.0) });
                             tell(Report::Listening { id })?;
                         }
                         Err(what) => {
@@ -118,8 +137,30 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
                         }
                     }
                 }
+                // An answer for a dictation that was stopped or cancelled while the system asked counts for the next.
+                Event::Answered(id, _) if now.as_ref().is_none_or(|d| d.id != id || !d.asking) || is_cancelled(id) => {}
+                Event::Answered(id, yes) => {
+                    let ready = if yes { listen(microphone, &events, id) } else { Err(Problem::NotAllowed) };
+                    match ready {
+                        Ok(()) => {
+                            engine.begin();
+                            if let Some(d) = now.as_mut() {
+                                d.asking = false;
+                            }
+                            tell(Report::Listening { id })?;
+                        }
+                        Err(what) => {
+                            now = None;
+                            tell(Report::Problem { id: Some(id), what })?;
+                            tell(Report::Done { id, why: Why::Failed })?;
+                        }
+                    }
+                }
                 Event::Said(Command::Stop { id }) => {
-                    if let Some(d) = now.as_mut().filter(|d| d.id == id && !d.ending) {
+                    // Nothing was heard yet, so nothing is left to write.
+                    if now.take_if(|d| d.id == id && d.asking).is_some() {
+                        tell(Report::Done { id, why: Why::Stopped })?;
+                    } else if let Some(d) = now.as_mut().filter(|d| d.id == id && !d.ending) {
                         d.ending = true;
                         microphone.stop();
                         // Behind what was heard up to now.
@@ -193,6 +234,13 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, engine:
     })();
     microphone.stop();
     done
+}
+
+fn listen(microphone: &mut impl Microphone, events: &Sender<Event>, id: u64) -> Result<(), Problem> {
+    let to = events.clone();
+    microphone.start(Box::new(move |sound| {
+        let _ = to.send(Event::Heard(id, sound));
+    }))
 }
 
 /// From 0 at -60 dB and below to 100, as ears hear it: soft speech still shows.

@@ -58,6 +58,22 @@ impl Words {
         good
     }
 
+    /// The words that the person wrote into the list, in their order.
+    pub fn own(&self) -> Vec<&str> {
+        self.entries.iter().filter(|e| e.heard.is_empty()).map(|e| e.word.as_str()).collect()
+    }
+
+    /// Adds what the person typed: words or names, one per line or between commas. Gives back those that cannot be
+    /// one, untouched.
+    pub fn add_typed(&mut self, typed: &str) -> Vec<String> {
+        typed.split(['\n', ',', '،', '\u{964}']).map(str::trim).filter(|w| !w.is_empty()).filter(|w| !self.add(w)).map(String::from).collect()
+    }
+
+    /// Takes one of the person's own words out, and with it what was learnt to become it.
+    pub fn remove_own(&mut self, word: &str) {
+        self.entries.retain(|e| e.word != word);
+    }
+
     pub fn remove(&mut self, entry: &Entry) {
         self.entries.retain(|e| (&e.heard, &e.word) != (&entry.heard, &entry.word));
     }
@@ -89,7 +105,9 @@ impl Words {
                 let heard = joined(&words[at..at + n]);
                 // Signs between two words ("cargo. Tommel") mean that they do not belong together.
                 let close = words[at..at + n].windows(2).all(|w| text[w[0].end()..w[1].start].trim().is_empty());
-                close.then(|| self.entries.iter().position(|e| e.replaces() && same(&e.heard, &heard))).flatten().map(|e| (n, e))
+                // One of the person's own words, written another way: more than a large first letter.
+                let own = |e: &Entry| e.heard.is_empty() && small_start(&e.word) != small_start(&heard) && plain(&e.word) == plain(&heard);
+                close.then(|| self.entries.iter().position(|e| e.replaces() && same(&e.heard, &heard)).or_else(|| self.entries.iter().position(own))).flatten().map(|e| (n, e))
             });
             let Some((n, e)) = found else {
                 at += 1;
@@ -122,8 +140,14 @@ impl Words {
             // The person took a replacement of ours back.
             let before = self.entries.len();
             self.entries.retain(|e| !(e.replaces() && e.word == heard && same(&e.heard, &word)));
+            // A correction to one of the person's own words, or to a word of one, is sure at once: they said that
+            // they want it.
+            let own = self.entries.iter().any(|e| e.heard.is_empty() && (e.word == word || e.word.split_whitespace().any(|w| w == word)));
             if self.entries.len() == before && fit(&heard) && fit(&word) && alike(&heard, &word) {
                 self.note(&heard, &word);
+                if own && let Some(e) = self.entries.iter_mut().find(|e| same(&e.heard, &heard) && e.word == word) {
+                    e.times = e.times.max(SURE);
+                }
                 learnt += 1;
             }
         }
@@ -134,7 +158,8 @@ impl Words {
     /// takes. The most important ones stand at the end, where they count most.
     pub fn prompt(&self, others: &[String]) -> String {
         let mut own: Vec<&Entry> = self.entries.iter().collect();
-        own.sort_by_key(|e| std::cmp::Reverse(e.used));
+        // The person's own words first, then what was used last.
+        own.sort_by_key(|e| (!e.heard.is_empty(), std::cmp::Reverse(e.used)));
         let mut left = TOKENS;
         let mut chosen: Vec<&str> = Vec::new();
         for word in own.iter().map(|e| e.word.as_str()).chain(others.iter().map(String::as_str)) {
@@ -202,6 +227,16 @@ fn is_devanagari(c: char) -> bool {
 
 fn joined(words: &[Word]) -> String {
     words.iter().map(|w| w.text).collect::<Vec<_>>().join(" ")
+}
+
+fn small_start(s: &str) -> String {
+    let mut chars = s.chars();
+    chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// Letters and digits alone, in small letters: "Kumar Sumit" and "kumar-sumit" are the same.
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| is_letter(*c) || c.is_numeric()).flat_map(char::to_lowercase).collect()
 }
 
 fn same(a: &str, b: &str) -> bool {

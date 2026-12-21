@@ -108,6 +108,10 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         ("en-dark-installed-small", Language::English, ThemeMode::Dark, (560., 3400.), "installed"),
         ("en-dark-first", Language::English, ThemeMode::Dark, (1080., 720.), "first"),
         ("hi-light-none", Language::Hindi, ThemeMode::Light, (1080., 720.), "none"),
+        // The microphone on the prompt field, and while it listens.
+        ("en-light-mic", Language::English, ThemeMode::Light, (1080., 720.), "mic"),
+        ("en-dark-listening", Language::English, ThemeMode::Dark, (1080., 720.), "listening"),
+        ("hi-light-listening-small", Language::Hindi, ThemeMode::Light, (560., 420.), "listening"),
     ] {
         let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(()), gpui_platform::current_headless_renderer);
         cx.update(ks_code::app::bind_keys);
@@ -211,6 +215,10 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 cx.run_until_parked();
             }
         }
+        if ["mic", "listening"].contains(&keys) {
+            window.update(&mut cx, |s, _, _| s.picture_dictation((keys == "listening").then_some(62))).unwrap();
+            cx.run_until_parked();
+        }
         if keys == "changes" {
             window.update(&mut cx, |s, _, cx| s.compare_spec(cx)).unwrap();
             cx.run_until_parked();
@@ -234,7 +242,7 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
                 cx.run_until_parked();
             }
         }
-        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "spec", "locked", "changes", "revised", "helper", "leaves", "logs", "files", "extensions", "installed"].contains(k)) {
+        for key in keys.split(' ').filter(|k| !["", "first", "none", "update", "ask", "plan", "spec", "locked", "changes", "revised", "helper", "leaves", "logs", "files", "extensions", "installed", "mic", "listening"].contains(k)) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let keystroke = gpui::Keystroke::parse(key).unwrap();

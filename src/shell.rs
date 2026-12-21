@@ -200,6 +200,8 @@ pub struct Shell {
     logs_filter: Entity<Field>,
     /// Where a log goes: file, line and name.
     logs_place: Entity<Field>,
+    /// Settings, Dictation: words and names that the person adds to the dictionary.
+    voice_words: Entity<Field>,
     own: OwnForm,
     updating: Updating,
     popup: Option<(Popup, usize)>,
@@ -219,10 +221,11 @@ impl Shell {
     pub fn new(ledger: Ledger, providers: Providers, updater: Updater, settings: Settings, settings_path: Option<PathBuf>, system: Language, window: &mut Window, cx: &mut Context<Self>) -> Shell {
         // The fields read the look when they are drawn, so it is there before them.
         cx.set_global(Look::new(settings.language.language(system), false));
-        let composer = cx.new(|cx| Field::new("composer", 10, cx));
+        let composer = cx.new(|cx| Field::new("composer", 10, cx).with_end_room(voice_view::MIC_ROOM));
         let search = cx.new(|cx| Field::new("search", 1, cx));
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
+        let voice_words = cx.new(|cx| Field::new("voice-words", 4, cx));
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
@@ -251,6 +254,11 @@ impl Shell {
             cx.subscribe_in(&logs_place, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.add_log(cx),
+                FieldEvent::Cancel => this.dismiss(window, cx),
+            }),
+            cx.subscribe_in(&voice_words, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => {}
+                FieldEvent::Submit => this.add_voice_words(cx),
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
@@ -299,6 +307,7 @@ impl Shell {
             logs_page: LogsPage::default(),
             logs_filter,
             logs_place,
+            voice_words,
             own,
             updating: Updating::new(updater, cx),
             popup: None,
@@ -352,6 +361,7 @@ impl Shell {
         self.search.update(cx, |f, cx| f.set_words(l.t("sidebar.search"), l.t("sidebar.search"), cx));
         self.logs_filter.update(cx, |f, cx| f.set_words(l.t("logs.filter"), l.t("logs.filter"), cx));
         self.logs_place.update(cx, |f, cx| f.set_words(l.t("logs.add"), l.t("logs.add.example"), cx));
+        self.voice_words.update(cx, |f, cx| f.set_words(l.t("extensions.voice.words"), l.t("extensions.voice.words_example"), cx));
         set_menus(l, cx);
         self.set_title(window);
         self.list.remeasure();
@@ -1574,7 +1584,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(self.composer.clone()).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -1590,7 +1600,7 @@ impl Shell {
                             .child(div().flex_none().w(px(1.)).h(px(18.)))
                             .child(div().flex_none().whitespace_nowrap().child(l.t("composer.hint"))),
                     )
-                    .child(div().ml_auto().flex().gap_2().children(self.dictate_button(l, c, cx)).children(terminal).children(review).child(act)),
+                    .child(div().ml_auto().flex().gap_2().children(terminal).children(review).child(act)),
             ),
         )
     }

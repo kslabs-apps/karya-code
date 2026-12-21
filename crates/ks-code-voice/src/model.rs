@@ -35,10 +35,11 @@ pub enum Model {
     Small,
 }
 
-/// Measured on 2026-12-20 (`specs/karya-voice.md`).
+/// Measured on 2026-12-20 (`specs/karya-voice.md`); on the owner's Mac live speech came out garbled in parts with
+/// [`Model::Turbo`] and clean with this one (1.2.0).
 impl Default for Model {
     fn default() -> Model {
-        if cfg!(windows) { Model::Turbo8 } else { Model::Turbo }
+        Model::Turbo8
     }
 }
 
