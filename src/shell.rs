@@ -219,7 +219,7 @@ impl Shell {
     pub fn new(ledger: Ledger, providers: Providers, updater: Updater, settings: Settings, settings_path: Option<PathBuf>, system: Language, window: &mut Window, cx: &mut Context<Self>) -> Shell {
         // The fields read the look when they are drawn, so it is there before them.
         cx.set_global(Look::new(settings.language.language(system), false));
-        let composer = cx.new(|cx| Field::new("composer", 10, cx));
+        let composer = cx.new(|cx| Field::new("composer", 10, cx).with_end_room(voice_view::MIC_ROOM));
         let search = cx.new(|cx| Field::new("search", 1, cx));
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
@@ -1574,7 +1574,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(self.composer.clone()).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -1590,7 +1590,7 @@ impl Shell {
                             .child(div().flex_none().w(px(1.)).h(px(18.)))
                             .child(div().flex_none().whitespace_nowrap().child(l.t("composer.hint"))),
                     )
-                    .child(div().ml_auto().flex().gap_2().children(self.dictate_button(l, c, cx)).children(terminal).children(review).child(act)),
+                    .child(div().ml_auto().flex().gap_2().children(terminal).children(review).child(act)),
             ),
         )
     }
