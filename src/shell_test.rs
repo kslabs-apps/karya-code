@@ -6,6 +6,7 @@ use ks_code_core::provider::Fake;
 use super::updates_view::Step;
 use super::*;
 use crate::updates::Trouble;
+use ks_utility::app_update::manifest::MANIFEST_URL;
 use crate::updates::tests::{Answers, KEY, release_two};
 
 fn fake() -> Providers {
@@ -521,6 +522,96 @@ fn an_update_found_while_an_answer_is_written_waits_for_the_next_start(cx: &mut 
     let nobody = Arc::new(Answers::default());
     let (again, cx) = open_at(cx, "1.0.0", nobody.clone(), Ledger::in_memory().unwrap(), fake(), settings, None);
     assert_eq!((nobody.asked().len(), step(&again, cx)), (0, (Step::Idle, true)));
+}
+
+/// The site's list as it was before version 2.0.0, with this ETag; afterwards the list with it, with `"two"`.
+fn list_changes(net: &Answers) -> impl Fn() + '_ {
+    let with_two = String::from_utf8(net.bodies.lock().unwrap()[MANIFEST_URL].clone()).unwrap();
+    net.put(MANIFEST_URL, with_two.replace("2.0.0", "1.0.0"));
+    *net.etag.lock().unwrap() = Some("\"one\"".into());
+    move || {
+        net.put(MANIFEST_URL, with_two.clone());
+        *net.etag.lock().unwrap() = Some("\"two\"".into());
+    }
+}
+
+/// An answer is being written in a new thread.
+fn writing(s: &mut Shell) {
+    let project = s.ledger.add_project("demo", None).unwrap();
+    let thread = s.ledger.start_thread(&project, None).unwrap();
+    let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "/long", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
+    s.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: Task::ready(()) });
+}
+
+// issue: CD-022
+#[gpui::test]
+fn check_for_updates_always_says_what_it_found(cx: &mut TestAppContext) {
+    let net = Arc::new(release_two());
+    let released = list_changes(&net);
+    let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), automatic(false), None);
+    cx.simulate_keystrokes("secondary-,");
+    shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
+    cx.run_until_parked();
+    assert_eq!(step(&shell, cx), (Step::UpToDate, false));
+    assert!(spoken(cx).contains("Up to date"));
+    released();
+    // Pressed while a check that the app started by itself runs, and while an answer is written.
+    shell.update_in(cx, |s, window, cx| {
+        writing(s);
+        s.look_for_updates(false, window, cx);
+        s.look_for_updates(true, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (2, (Step::Idle, true)), "one request, and the answer is shown");
+    cx.simulate_keystrokes("escape");
+    let said = spoken(cx);
+    assert!(said.contains("Update available (v2.0.0)") && said.contains("Install") && !said.contains("Up to date"), "{said}");
+    // The list did not change since (`304`): the version found is still offered.
+    shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (1, (Step::Idle, true)));
+}
+
+// issue: CD-022
+#[gpui::test]
+fn a_check_takes_what_another_window_found_also_from_a_304(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-updates-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let net = Arc::new(release_two());
+    *net.etag.lock().unwrap() = Some("\"two\"".into());
+    // The other window read the list with version 2.0.0; this one has the same list's ETag from before it.
+    let mut other = automatic(false);
+    other.updates.learn(crate::updates::check(&*net, &other.updates, "1.0.0", Some(ks_utility::app_update::Platform::MacosArm64), true, SystemTime::now()));
+    assert!(other.save(&path).is_ok());
+    let mut mine = automatic(false);
+    mine.updates.seen = other.updates.seen.clone();
+    mine.updates.last_success = Some(1);
+    net.asked();
+    let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), mine, Some(path));
+    shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (1, (Step::Idle, true)));
+    assert!(spoken(cx).contains("Version 2.0.0 is available"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// issue: CD-022
+#[gpui::test]
+fn a_stopped_download_does_not_stop_later_checks(cx: &mut TestAppContext) {
+    let net = Arc::new(release_two());
+    let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), automatic(true), None);
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        s.updating.updater.install = |_, _| Err(Trouble::Stopped);
+        s.install_update(window, cx);
+        s.not_now(window, cx);
+    });
+    cx.run_until_parked();
+    net.asked();
+    shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
+    cx.run_until_parked();
+    assert_eq!((net.asked().len(), step(&shell, cx)), (1, (Step::Idle, true)));
 }
 
 #[test]
