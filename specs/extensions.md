@@ -7,11 +7,11 @@ tags: [extension, settings, security, updates, release]
 
 # Extensions
 
-[karya-browser](karya-browser.md), [karya-computer](karya-computer.md) and [karya-voice](karya-voice.md) are programs of their own. This page says how they get onto a computer and off it again; what each does and may do stands in its own page. Code: `src/extensions.rs` (no window), `src/extensions_view.rs` (the cards), `src/unpack.rs`, `scripts/pack-archives.mjs`. The [log helper](logs.md) comes with the app and has its line below them.
+[karya-browser](karya-browser.md), [karya-computer](karya-computer.md) and [karya-voice](karya-voice.md) are programs of their own. This page says how they get onto a computer and off it again; what each does and may do stands in its own page. Code: `src/extensions.rs` (no window), `src/extensions_view.rs` (the cards), `src/settings_view/` (the overview of Extensions and a page for each, [settings](settings.md)), `src/unpack.rs`, `scripts/pack-archives.mjs`. The [log helper](logs.md) comes with the app and has its card in the overview with them.
 
 - **Off costs nothing.** They are not in the disk image or the installer. The app's start reads nothing of them. What is on the disk is read when Settings open and after each change, beside the window. Nothing is asked over the network before a click.
 - **The app keeps no list of its own.** *Installed* is that the program and its `about.json` are in `<data>/extensions/<name>`. *On* is `enabled` of the entry in [`mcp.toml`](servers.md); for dictation it is `[voice]` in `settings.toml`, as no model gets it.
-- **Every call asks,** also with Bypass, as for every shared server. While an entry's program is in `<data>/extensions`, it is shown as a card and not once more under the servers.
+- **Every call asks,** also with Bypass, as for every shared server. While an entry's program is in `<data>/extensions`, it is shown under Extensions and not once more under the servers.
 
 ## Install
 

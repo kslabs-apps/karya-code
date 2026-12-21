@@ -181,10 +181,16 @@ mod tests {
     fn the_code_and_the_files_agree() {
         // The texts are asked for in the window (`src`) and in the command (this crate).
         let mut source = String::new();
-        for folder in ["/src", "/../../src"] {
-            for file in std::fs::read_dir(format!("{}{folder}", env!("CARGO_MANIFEST_DIR"))).unwrap() {
+        // Also in folders such as `src/settings_view`.
+        let mut folders: Vec<std::path::PathBuf> = ["/src", "/../../src"].map(|f| format!("{}{f}", env!("CARGO_MANIFEST_DIR")).into()).to_vec();
+        while let Some(folder) = folders.pop() {
+            for file in std::fs::read_dir(folder).unwrap() {
                 let path = file.unwrap().path();
-                if path.is_dir() || path.extension().is_none_or(|e| e != "rs") {
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
                     continue;
                 }
                 let text = std::fs::read_to_string(path).unwrap();
