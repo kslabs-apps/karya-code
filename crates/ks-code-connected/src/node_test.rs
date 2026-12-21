@@ -754,6 +754,7 @@ fn the_app_hears_of_the_pairing_before_the_first_link() {
 
 // ---- The promises of 1.3.0, each with a test of its own (CD-140) ----
 
+// issue: CD-140
 #[test]
 fn a_pin_is_shown_for_two_minutes() {
     assert_eq!((Pace::default().pin, Pace::default().agree), (Duration::from_secs(120), Duration::from_secs(120)));

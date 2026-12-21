@@ -92,6 +92,20 @@ Each computer writes **only its own** `conversations.db`. What comes from the ot
 
 Finished events are written and synced as they come. Text that a model is still writing is sent up to 10 times a second and kept in memory only. The other computer shows "Running on <name>", reads only, and has **Stop** and **Continue here**.
 
+### The dictionary of dictation
+
+**1.3.0, CD-141.** The words that dictation learnt and that the person added (`<data>/voice/words`, about 15 KB) go to every paired computer by themselves, with the threads, whatever projects are shared. They go nowhere else: only through the program's pinned TLS connection, never to a server.
+
+- **Encrypted on each computer with its own key.** The file is sealed with that computer's ledger key (`Seal::close_words`, bound to "ks-code voice words 1" and that ledger). It is never copied as it is: a sealed file means nothing to the other computer. The sending app opens it with its own key and sends the entries as `Message::Words`; the receiving app merges them into its own dictionary and seals the result with **its** key (`take_words`, then `keep_words`, written atomically, `0600`). On the way it is in the clear only inside TLS, as the threads are.
+- **A file that does not open is never written over.** When this computer's dictionary cannot be opened (another ledger's, damaged, or the ledger's key not given yet) `take_words` is an error and writes nothing; what came is dropped and comes again at the next connection. Without a ledger there is no sync at all.
+- **A merge, not "last writer wins".** Each entry (what the engine wrote, and the word) is there once; `heard` is compared without case, as in learning. Every entry and every removal has a stamp of a Lamport clock (`Words::clock`, which goes up to the largest stamp seen). Per entry the newest change wins, and a removal wins at the same stamp. Two that are both there count as often as the larger one, not both together, as the same correction may be on both. As in learning, the newest correction of a word replaces the older ones. At most 500 entries stay, those used least go; at most 500 removals are remembered.
+- **Removals.** Taking a word out, a newer correction, and taking a replacement back write a removal (`Words::gone`, missing in older files, and not written while empty). So a word taken out on one computer goes on the other too, and does not come back; added again later on either, it is there again on both.
+- **Nothing that this computer would not have learnt.** Entries from the other computer pass the same checks as learning (`could_be_learnt`: a word, no key, number or address, at most three words, and a correction alike to what was heard). The wire allows at most 1000 entries and removals together, each at most 100 signs, one line, nothing that turns the direction of text.
+- **When.** After a connection begins, and whenever the dictionary changed here, including after a merge that changed it. The same dictionary is not sent twice on one connection (`Connected::tell_words`), so two computers stop after at most one round each. No timer.
+- **Only where dictation is installed,** and not when the person chose that the dictionary stays as it is: then nothing is taken in, and no folder is made.
+
+What it cannot do: a paired computer that is taken over can send removals for every word with a large stamp and so empty the dictionary on all computers. It cannot read anything that it does not have already.
+
 ## One writer
 
 A lease says which computer may write in a thread. It is stored encrypted in `ledger_meta`, changed in the same transaction as the events, and checked inside every `append`, so the window and the `karya` command both obey.
@@ -132,6 +146,7 @@ The model runs on the computer that holds the lease, with the sign-ins there. If
 | A paired computer taken over | reads what is shared, can write false text into its threads, can stop answers. No keys, no other projects, no writing into this ledger. With commands on: everything the user can do |
 | Text from it that gives a model orders | is a conversation to the model. Each change and command still asks here |
 | Text that deceives the eye | invisible signs written out, as in the questions today |
+| The dictionary of dictation | sent only to paired computers inside the pinned TLS link; sealed on each with its own key; a file that does not open is never written over; entries checked as in learning. A computer taken over can empty it on all, not read more |
 | A fault in the network program | it has the shared text and its own private key, not the ledger's key |
 | A program of the same user | no protection, as [today](encryption.md#what-it-protects) |
 
@@ -211,7 +226,8 @@ There is **no audited J-PAKE in Rust** that we found. crates.io has `tc_jpake` 0
 | 3 | `crates/ks-code-core/src/connected/{share,replica}.rs`, `ledger/*` (nobody else touches it). Built | 0 |
 | 4 | `…/connected/lease.rs`, `mod.rs`. Built, with 3 | 0 |
 | 5 | `…/connected/commands.rs`, `provider/web_work.rs` | 0, last |
-| 6 | `src/connected.rs`, `src/connected_view.rs`, `lang/*`; small hooks in `shell.rs` | 0; hooks after 3 and 4 |
+| 6 | `src/connected.rs`, `src/connected_view.rs`, `lang/*`; small hooks in `shell.rs` | 0; hooks after 3 and 4. The page (`connected_view.rs`) is built, 1.3.0; `src/connected.rs`, which runs the program, is not |
+| 7 | the dictionary of dictation: `Message::Words`, `Connected::tell_words`, `Words::merge`, `voice::take_words` | 3. Built, 1.3.0 |
 
 ## Tests
 
@@ -245,6 +261,18 @@ Measured twice, the memory once before the fixes: 11.6 MB of memory on Windows a
 - The released kind of Windows build (MSVC, signed): the one tested was built on the Mac with the GNU tools.
 - Windows listening, and a Mac with its firewall on. This Mac's is off.
 - Real threads. All that was sent was made up.
+
+## 1.3.0: the page, the dictionary and the budgets
+
+**The page.** `src/connected_view.rs` has one way in, `Shell::connected_computers_page(l, c, cx)`, for the two-pane Settings, under Extensions, Connected Computers. It shows `Shell::connected` (`ConnectedPage`): where pairing stands, the paired computers (at most 8) with whether each is connected and who writes in how many threads, and revoking with a second click. What the person asks for goes into `ConnectedPage::asks`, in order, for the part that runs the program (not built). Revoking takes the computer off the page at once. The page has no timer: the end of a PIN is the program's `TimeOver`. `shell.rs` got three lines: the module, the field and its default.
+
+**Budgets.**
+
+| | How it is kept | Proof |
+|---|---|---|
+| Start time: nothing | `ConnectedPage::default()` is empty; nothing of this is read, started or listened on at start. The program is started only when the extension is on and a computer is paired, by a part that does not exist yet | the page's tests open a window with nothing paired; no thread, socket or file is made |
+| Idle CPU: nothing | no timer in the page, in `Connected` or in the dictionary. `Connected::next_look` gives a time only while "Continue here" waits for an answer; the program's ping every 15 s runs only while a link is up | the code: `grep` finds no timer in `connected_view.rs` and `connected/` |
+| No new crate from outside | the page, the dictionary and the tests use crates that are there. The app depends on `ks-code-connected-wire` (our own, no network crate) | `Cargo.lock`: the list in [Dependencies](#dependencies) is unchanged |
 
 ## For the owner to decide
 

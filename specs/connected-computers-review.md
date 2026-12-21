@@ -115,3 +115,40 @@ Older advisories of these crates were seen in the list by title only. Look again
 `cargo test -p ks-code-connected -p ks-code-connected-wire`, for the app's side `cargo test -p ks-code-core connected`, and with two real programs `tests/two_computers.py`. Results and what was not proven are in [the design](connected-computers.md#state).
 
 **No published test vectors fit.** RFC 8235 and 8236 have none for any group. Instead: the first multiples of the generator from RFC 9496, and `tests/jpake_second.py`, a second implementation with its own arithmetic. It has the same author, so it finds slips in writing, not mistakes in understanding.
+
+## 1.3.0: what each piece guards against, and where it is
+
+For the review of the whole track, as merged with 1.2.0 on `feat/connected-computers`. Line numbers are of the commit that wrote this section; the names next to them stay.
+
+### Threat model in one table
+
+| Piece | Guards against | Does not guard against |
+|---|---|---|
+| **J-PAKE PIN**: 6 digits, 2 minutes, one computer, 3 tries | a stranger in the network who wants to be paired; somebody in between during pairing (the proofs and the confirmation cover TLS's exported keying material) | somebody who sees the screen; a person who agrees to wrong signs |
+| **Pinned Ed25519, TLS 1.3 only** | listening and changing traffic; a computer with another key; downgrade (no TLS 1.2 in the build: rustls without its `tls12` feature); resumption and early data | traffic analysis: who talks with whom, when, how much |
+| **256-bit token, only its SHA-256 kept by the listener** | a copied key without the token; a stolen list of paired computers on the listening side (hashes only) | a stolen whole profile of the connecting side, which has key and token: revoke it |
+| **Revoking at once** | a lost or stolen computer from then on: link cut, key and token gone, a running pairing with it ended, never let in again | what it already has |
+| **At most 8 computers** | an unbounded list and its state; pairing is refused at 8 on both sides, and a ninth is refused even at the last step | |
+| **One writer (lease)** | two computers writing into one thread, whatever is lost, doubled, late or crashed; no clock in it | an older app, which does not know the lease row: it is found by the hash, and a copy is offered |
+| **Dictionary of dictation** | its words on a server or on a computer that is not paired; a file sealed with the wrong key or damaged being written over; entries that learning here would refuse | a paired computer that is taken over: it can empty the dictionary on all |
+
+### Where each promise is
+
+| Promise | Code | Tests |
+|---|---|---|
+| **J-PAKE** | `crates/ks-code-connected/src/jpake.rs` 1-239 (all of it); its use in `pairing.rs` 154-161 `listen`, 163-195 `listening`, 206-233 `joining`, 235-257 `both_agree` | `jpake_test.rs`, `pairing_test.rs`, `tests/jpake_second.py` |
+| **PIN: 6 digits** | `pairing.rs` 144-152 `new_pin` (no bias: numbers above 4 294 000 000 are drawn again) | `pins_have_six_digits_and_all_of_them` |
+| **PIN: 2 minutes, 3 tries, 10 an hour** | `node.rs` 42-53 `Pace::default` (`pin`, `agree` 120 s), 484-511 `show_pin`, 564-601 `try_join`, 713-749 `Guard for Counter` (`pin` refuses after `until`) | `a_pin_is_shown_for_two_minutes` (new), `a_pin_has_its_time`, `a_wrong_pin_three_times_ends_it`, `a_pin_is_not_typed_at_strange_computers_for_ever` |
+| **TLS 1.3, pinned Ed25519 raw keys** | `crates/ks-code-connected/src/tls.rs` 29 `BEFORE_KEY`, 84-96 `listening`, 98-111 `connecting` (TLS 1.3 only, no tickets, no resumption, no early data), 124-138 `Keys::look`, `key_of`, `signed`, 144-164 and 166-190 both verifiers (TLS 1.2 refused, raw keys required), 192-199 `is_private`; who is let in: `node.rs` 294-322 `accept_all`, 339-365 `greet` | `tls_test.rs`: `two_that_know_each_other_meet…` (checks TLS 1.3), `another_key_on_the_listening_side_is_refused`, `a_key_that_is_not_known_is_refused…`, `a_private_key_reads_back…` |
+| **Token: 256 bits, hash kept** | made in `pairing.rs` 187-195 (`random::<32>`), hashed at 136-138 `token_hash`; kept as `Way::Waits { token_hash }` in `crates/ks-code-connected-wire/src/lib.rs` 528-536; checked in `node.rs` 339-365 `greet`. The app keeps the list of computers encrypted with the ledger's key: **not built yet** (`src/connected.rs`) | `the_token_has_256_random_bits_and_the_listener_keeps_only_its_hash` (new), `the_right_key_with_a_wrong_token_stays_out`, `who_does_not_keep_its_token_is_not_let_in` |
+| **Revoking at once** | `node.rs` 246-261 (`ToProgram::Revoke`): key out, running pairings with it ended, link cut; `may_keep` 752-761 refuses a pairing that was revoked meanwhile; the message itself `wire/src/lib.rs` 565-581. The app's side drops what comes from it: `core/src/connected/tests/handover.rs` `nothing_is_taken_from_a_computer_that_was_revoked`. The page takes it off at once: `src/connected_view.rs` `connected_ask` | `a_revoked_computer_is_out_at_once_and_stays_out`, `the_side_that_connects_can_revoke_too`, `revoking_holds_while_the_same_computer_pairs_anew`, `revoking_ends_a_pairing_that_runs_on_either_side`, `at_most_eight_are_listed…and_one_is_revoked_at_once` |
+| **At most 8** | `wire/src/lib.rs` 36 `MOST_COMPUTERS`; `node.rs` 181 (start), 492 (show a PIN), 571 (type a PIN), 757 (`may_keep`, the last step) | `at_most_eight_computers_are_paired` (new) |
+| **One writer** | `crates/ks-code-core/src/connected/lease.rs` 1-248 (`give` 18, `take` 73, `copy` 156); the ledger checks it in every write: `crates/ks-code-core/src/ledger/mod.rs` 546-587 `commit` calls `leases.rs` 93-138 `Change::check`; the row is sealed by `seal.rs` 142-152; the app's handling of `Ask`, `Given`, `Taken`: `connected/mod.rs` 299-330 | `connected/tests/handover.rs` (19 tests), `connected/tests/random.rs` `never_two_writers_and_nothing_lost` (random order from fixed seeds) |
+| **Dictionary of dictation** | wire: `crates/ks-code-connected-wire/src/lib.rs` 241-260 `WordEntry`, `WordGone`, 485-493 the check, 500-503 `is_word`; carried: `crates/ks-code-core/src/connected/mod.rs` 340 (received), 372-378 (sent at most once a change and connection), 382-397 `tell_words`, `forget_words`; merged: `crates/ks-code-voice/src/words.rs` 53-103 `Gone`, `State`, 119-176 `merge`, 178-200 `bury`, `take_out`, 405-410 `could_be_learnt`; sealed per computer: `crates/ks-code-cli/src/voice.rs` 42-61 `words`, `keep_words`, 63-90 `words_to_send`, `take_words`; the seal: `crates/ks-code-core/src/ledger/seal.rs` 171-182 | `words_merge_test.rs` (6), `connected/tests/words.rs` (2), `a_dictionary_from_another_computer_is_merged_and_sealed_with_this_ones_key`, `the_dictionary_has_limits_and_only_words` |
+
+### What to look at in the dictionary
+
+1. **Convergence.** Two computers that merge each other's must end with the same entries, whatever came first. The tie rules are in `State::meet` and in the step "the newest correction counts", which breaks ties by the word. Can two computers send each other changes for ever? `tell_words` sends only when the app says that its dictionary changed, and `merge` says so only when it did.
+2. **Never written over.** `take_words` reads the file first and returns an error before anything is written when it does not open. Is there a path that writes without having read it?
+3. **What a peer can put in.** `could_be_learnt` and the wire's `is_word`. A peer controls `times` and `stamp`; `times` can make a correction replace by itself at once, as two corrections here would. `stamp` can be `u64::MAX`: the clock then stays there (`saturating_add`), and newer changes here no longer win against that peer's. That is the "empty it on all" case.
+4. **Open on the way.** The words are in the clear between the two apps and in the program's memory, as thread texts are; TLS covers the network.
