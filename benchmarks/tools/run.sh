@@ -1,6 +1,7 @@
 #!/bin/bash
 # run.sh <name> <program> [args...]: 5 timed starts to the first window, then one idle run measured.
 B="$(cd "$(dirname "$0")" && pwd)"
+name=$1; shift
 tree() { local all=$1 n; for n in $(pgrep -P "$1"); do all="$all $(tree "$n")"; done; echo "$all"; }
 stop() { local f; f=$(tree "$1"); kill $f 2>/dev/null; sleep 2; kill -9 $f 2>/dev/null; }
 for i in 1 2 3 4 5; do
