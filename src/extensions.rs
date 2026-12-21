@@ -869,8 +869,9 @@ fn look_at_new(kind: Kind, folder: &Path) -> Result<(), Trouble> {
         }
     }
     let runs = match kind {
-        // It ends with its input.
-        Kind::Voice => run(&program, &[], "").is_some(),
+        // Inside its app bundle it takes no commands on its input (only over the app's checked socket), so it is asked
+        // only whether it runs here.
+        Kind::Voice => run(&program, &["--check".as_ref()], "").is_some_and(|s| s.starts_with("karya-voice ")),
         // Anything else would make the system start Karya Computer as an app on the Mac.
         Kind::Computer => run(&program, &["--look-at".as_ref(), folder.as_os_str()], "").is_some_and(|s| s.contains("\"never\"")),
         Kind::Browser => {

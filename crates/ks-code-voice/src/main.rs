@@ -4,6 +4,9 @@
 //! program in an app bundle, or signed with a certificate, takes nothing else: over its input and output it could not
 //! tell who gives the commands.
 //!
+//! `karya-voice --check` only says that it runs here, and whether it has the engine: Karya Code asks that before it
+//! keeps a new program. It reads nothing and opens no microphone, so it needs no check of who asks.
+//!
 //! `karya-voice --wav <file> <model> <detector> [auto|english|hindi|hinglish] [words]` writes down what is said in
 //! a file instead, and how long it took, without any microphone.
 
@@ -46,6 +49,10 @@ fn main() {
         [] => run(std::io::BufReader::new(std::io::stdin()), std::io::stdout().lock(), &mut Built::default(), &mut microphone::System::default()).map_err(|e| e.to_string()),
         #[cfg(target_os = "macos")]
         ["--socket", path] => over(Path::new(path)).map_err(|e| e.to_string()),
+        ["--check"] => {
+            println!("karya-voice {}", if cfg!(feature = "engine") { "engine" } else { "no-engine" });
+            Ok(())
+        }
         ["--wav", file, model, detector, ref more @ ..] => from_file(Path::new(file), Path::new(model), Path::new(detector), more),
         _ => Err("karya-voice is started by Karya Code".into()),
     };
