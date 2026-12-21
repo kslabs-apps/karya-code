@@ -82,6 +82,9 @@ fn passes_on_until_it_is_killed() {
         let side = if a_has { &mut w.a } else { &mut w.b };
         side.ask(&thread, &format!("q{n}"), &"लंबा ".repeat(300));
         w.run();
+        if n == 1 {
+            let _ = std::fs::write(Path::new(&path).join("ready"), b"1");
+        }
     }
 }
 
@@ -113,6 +116,8 @@ fn a_killed_app_leaves_one_writer() {
     };
     let (mut longest, mut between) = (0, 0);
     for round in 0..12u64 {
+        let ready = dir.0.join("ready");
+        let _ = std::fs::remove_file(&ready);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["connected::tests::old::passes_on_until_it_is_killed", "--exact", "--ignored"])
             .env("KS_CODE_PASS_ON", &dir.0)
@@ -120,7 +125,13 @@ fn a_killed_app_leaves_one_writer() {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(150 + 37 * round));
+        let wait_until = Instant::now() + std::time::Duration::from_secs(30);
+        while !ready.exists() && Instant::now() < wait_until {
+            assert!(child.try_wait().unwrap().is_none(), "round {round}: it ended by itself before ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "round {round}: child did not become ready in time");
+        std::thread::sleep(std::time::Duration::from_millis(50 + 37 * round));
         assert!(child.try_wait().unwrap().is_none(), "round {round}: it ended by itself");
         child.kill().unwrap();
         child.wait().unwrap();
