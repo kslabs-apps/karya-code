@@ -672,3 +672,15 @@ fn a_picture_does_not_count_after_another_reading() {
     let (good, said) = s.call("click", json!({ "app": "Notes", "window": 3, "x": 60, "y": 320, "label": "" }));
     assert!(!good && said.contains("see_window first") && s.fake.done().is_empty(), "{said}");
 }
+
+// issue: CD-029
+#[test]
+fn what_needs_the_whole_computer_is_said_as_such_and_never_asked_for() {
+    let mut s = session(ALL);
+    s.fake.0.borrow_mut().one_app = true;
+    let (good, words) = s.on("scroll", "Text", json!({ "lines": 1 }));
+    assert!(!good && words.contains("cannot scroll") && words.contains("never asks for") && words.contains("shortcuts of the app's menus"), "{words}");
+    assert!(!words.contains("System Settings"), "the person has nothing to change for it");
+    assert!(s.log.text().contains("\"state\":\"not done\""));
+    assert!(s.on("press_key", "Text", json!({ "key": "enter" })).0, "what accessibility does is still done");
+}

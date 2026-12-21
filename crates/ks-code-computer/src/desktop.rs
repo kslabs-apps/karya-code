@@ -168,6 +168,9 @@ pub enum Fault {
     NotAgreed,
     /// The window or element is no longer there.
     Gone,
+    /// The system lets this program operate single apps, but this would need control of the whole computer, which it
+    /// never asks for. What it is.
+    WholeComputer(&'static str),
     /// The system's words.
     System(String),
 }

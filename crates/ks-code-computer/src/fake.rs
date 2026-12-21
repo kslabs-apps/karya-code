@@ -40,6 +40,8 @@ pub struct Screen {
     pub not_permitted: Option<&'static str>,
     /// No app answers.
     pub silent: bool,
+    /// The system permits single apps, and only what accessibility does: no scrolling.
+    pub one_app: bool,
     /// The apps that were asked for their windows.
     pub asked: Vec<String>,
     pub done: Vec<String>,
@@ -246,6 +248,9 @@ impl Desktop for Fake {
     }
 
     fn scroll(&mut self, x: f64, y: f64, lines: i32) -> Result<(), Fault> {
+        if self.0.borrow().one_app {
+            return Err(Fault::WholeComputer("scroll"));
+        }
         self.did(format!("scroll {x} {y} {lines}"))
     }
 }
