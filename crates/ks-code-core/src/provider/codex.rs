@@ -145,6 +145,7 @@ impl Adapter for Codex {
     }
 
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        super::folder_is_there(request)?;
         let program = self.program.clone().or_else(find).ok_or_else(|| error(Problem::NoProgram, "codex"))?;
         self.prepare().map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         let folder = request.folder.clone().unwrap_or_else(|| self.profile.join("empty"));

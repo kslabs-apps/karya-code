@@ -85,7 +85,8 @@ impl Language {
         let key = format!("problem.{}", word.replace('-', "_"));
         let reason = self.text(&key);
         // A word of a newer version has no text here: what was written down is shown.
-        Cow::Owned(format!("{} {}", self.text("turn.failed"), if reason.as_ref() == key { detail.into() } else { reason.replace("{command}", why.trim()) }))
+        let said = if reason.as_ref() == key { detail.into() } else { reason.replace("{command}", why.trim()).replace("{folder}", why.trim()) };
+        Cow::Owned(format!("{} {said}", self.text("turn.failed")))
     }
 
     /// What the person is asked to decide.
@@ -152,6 +153,15 @@ mod tests {
             let said = l.failure_text("signed-out-here: CODEX_HOME='/a: b' codex login");
             assert!(said.ends_with("\nCODEX_HOME='/a: b' codex login") && !said.contains('{'), "{said}");
         }
+    }
+
+    #[test]
+    fn a_project_folder_that_is_gone_is_named_whole() {
+        for l in [Language::English, Language::Hindi] {
+            let said = l.failure_text("no-folder: /Users/a/old: project");
+            assert!(said.ends_with(" /Users/a/old: project") && !said.contains('{') && !said.contains(l.text("problem.no_program").as_ref()), "{said}");
+        }
+        assert!(Language::English.failure_text("no-folder: /a").contains("The folder of this project is not there any more: /a"));
     }
 
     #[test]

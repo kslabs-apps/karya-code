@@ -177,6 +177,7 @@ impl Adapter for Gemini {
     }
 
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        super::folder_is_there(request)?;
         let program = self.program.clone().or_else(|| program::find("agy", &[".local/bin"]));
         let program = program.ok_or_else(|| error(Problem::NoProgram, "agy"))?;
         let project = request.folder.as_deref();
