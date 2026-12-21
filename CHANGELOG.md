@@ -5,7 +5,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 ## [Unreleased]
 
 ### Added
-- Dictation, for now on the Mac: speak into the prompt field in English, Hindi or both, turned into text on this computer. Install it in Settings, Extensions; your speech is not sent anywhere.
+- Dictation, for now only on the Mac: speak into the prompt field in English, Hindi or both, turned into text on this computer. Install it in Settings, Extensions; your speech is not sent anywhere.
 
 ## [1.1.0] - 2026-12-21
 
