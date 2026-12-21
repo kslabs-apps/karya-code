@@ -198,8 +198,8 @@ jobs:
       KSC_MSI: ${{ needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version) }}-windows-x64.msi
       # A DEV build holds the self-test, run on real devices before the tag (specs/self-test.md); a production build never does.
       KSC_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-selftest' || '' }}
-      # Dictation's engine takes minutes and CMake; a release for Windows offers it (ON_WINDOWS in src/extensions.rs).
-      KSC_EXTENSION_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-code-browser/dev,ks-code-voice/engine' || '--features ks-code-voice/engine' }}
+      # Dictation's engine takes minutes and CMake, and a release for Windows does not offer it yet (ON_WINDOWS in src/extensions.rs).
+      KSC_EXTENSION_FEATURES: ${{ needs.version.outputs.variant == 'dev' && '--features ks-code-browser/dev,ks-code-voice/engine' || '' }}
       KSC_NAME: ${{ needs.version.outputs.variant == 'dev' && 'Karya Code DEV' || 'Karya Code' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
