@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::link::{Beat, Hears, Link, Ready};
 use crate::pairing::{self, AGREE, Desk, Ended, Guard, token_hash};
-use crate::tls::{KeyTrouble, Own, Purpose, Session, is_private, key_trouble, random, read};
+use crate::tls::{KeyTrouble, Own, Purpose, Session, Stopper, is_private, key_trouble, random, read};
 
 /// Wrong PINs before it is gone.
 const TRIES: u32 = 3;
@@ -89,8 +89,8 @@ struct Shown {
 /// A pairing that runs. Who pairs may go on only while it is still in [`State`].
 struct Talk {
     number: u64,
-    /// The other computer and the connection, once there is one.
-    with: Option<(Bytes32, TcpStream)>,
+    /// The other computer and the stopper for the connection, once there is one.
+    with: Option<(Bytes32, Stopper)>,
 }
 
 /// What the person is asked.
@@ -132,9 +132,9 @@ impl State {
     fn cancel(&mut self, talk: Option<Talk>) {
         let Some(talk) = talk else { return };
         if self.question.take_if(|q| q.talk == talk.number).is_none()
-            && let Some((_, socket)) = talk.with
+            && let Some((_, stopper)) = talk.with
         {
-            let _ = socket.shutdown(Shutdown::Both);
+            stopper.stop();
         }
     }
 
@@ -512,9 +512,9 @@ impl Inner {
 
     /// Somebody new came in.
     fn pair(self: &Arc<Self>, mut session: Session) {
-        let Ok(socket) = session.socket() else { return };
+        let Ok(stopper) = session.stopper() else { return };
         let talk = self.state().next();
-        let desk = Counter { inner: self, talk, with: Mutex::new(Some((session.other, socket))), spent: Mutex::default() };
+        let desk = Counter { inner: self, talk, with: Mutex::new(Some((session.other, stopper))), spent: Mutex::default() };
         let ended = pairing::listen(&mut session, &self.own.key, &self.name, &desk);
         self.paired(ended, desk);
         session.close();
@@ -576,9 +576,9 @@ impl Inner {
         // Any key: which one is the right one, the PIN shows.
         let session = Session::connect(stream, &self.own, Purpose::Pairing, Arc::new(|_| true), self.pace.greeting);
         let mut session = session.map_err(|_| PairingTrouble::NotReached)?;
-        let (key, socket) = (session.other, session.socket().map_err(|_| PairingTrouble::NotReached)?);
+        let (key, stopper) = (session.other, session.stopper().map_err(|_| PairingTrouble::NotReached)?);
         match self.state().going.as_mut().filter(|t| t.number == talk) {
-            Some(talk) => talk.with = Some((key, socket)),
+            Some(talk) => talk.with = Some((key, stopper)),
             None => return Err(PairingTrouble::NotAgreed.into()),
         }
         let joined = pairing::join(&mut session, &self.own.key, &self.name, pin, &Types { inner: self, talk });
@@ -678,7 +678,7 @@ struct Spent {
 struct Counter<'a> {
     inner: &'a Inner,
     talk: u64,
-    with: Mutex<Option<(Bytes32, TcpStream)>>,
+    with: Mutex<Option<(Bytes32, Stopper)>>,
     spent: Mutex<Spent>,
 }
 

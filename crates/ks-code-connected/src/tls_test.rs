@@ -71,7 +71,7 @@ fn taken(change: impl FnOnce(&Own) -> ClientConfig) -> bool {
     let client = change(&b);
     thread::scope(|s| {
         let one = s.spawn(|| Session::accept(inside, config, TIME));
-        let mut socket = Timed { stream: outside, until: Instant::now() + TIME, left: UNKNOWN_BYTES };
+        let mut socket = Timed::new(outside, Instant::now() + TIME, UNKNOWN_BYTES);
         let mut connection = ClientConnection::new(Arc::new(client), ServerName::try_from("karya").unwrap()).unwrap();
         while connection.is_handshaking() && connection.complete_io(&mut socket).is_ok_and(|done| done != (0, 0)) {}
         drop(socket);

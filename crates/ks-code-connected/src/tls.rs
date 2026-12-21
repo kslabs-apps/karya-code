@@ -5,6 +5,7 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,24 @@ const FOR_PAIRING: &[u8] = b"karya-pair";
 const UNKNOWN_BYTES: usize = 64 << 10;
 /// One message before both sides are known to each other.
 const SMALL: usize = 4 << 10;
+/// On Windows, `shutdown` alone does not reliably wake a blocked `recv`/`send` on a cloned handle, so
+/// blocking waits slice into short intervals and check [`Stopper`].
+#[cfg(windows)]
+const SLICE: Duration = Duration::from_millis(50);
+
+/// Cancels a blocking [`Session`] read/write from another thread (notably on Windows, where `shutdown`
+/// alone may not wake a cloned handle).
+pub struct Stopper {
+    stop: Arc<AtomicBool>,
+    socket: TcpStream,
+}
+
+impl Stopper {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
 
 static ED25519: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: &[webpki::ring::ED25519],
@@ -203,10 +222,25 @@ struct Timed {
     stream: TcpStream,
     until: Instant,
     left: usize,
+    stop: Arc<AtomicBool>,
+    nonblocking: bool,
 }
 
 impl Timed {
+    fn new(stream: TcpStream, until: Instant, left: usize) -> Timed {
+        Timed { stream, until, left, stop: Arc::new(AtomicBool::new(false)), nonblocking: false }
+    }
+
+    fn stopped(&self) -> io::Result<()> {
+        if self.stop.load(Ordering::SeqCst) {
+            Err(io::ErrorKind::ConnectionAborted.into())
+        } else {
+            Ok(())
+        }
+    }
+
     fn rest(&self) -> io::Result<Option<Duration>> {
+        self.stopped()?;
         match self.until.checked_duration_since(Instant::now()) {
             Some(rest) if !rest.is_zero() => Ok(Some(rest)),
             _ => Err(io::ErrorKind::TimedOut.into()),
@@ -216,12 +250,32 @@ impl Timed {
 
 impl Read for Timed {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(self.rest()?)?;
+        self.stopped()?;
         if self.left == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "too much before it is known"));
         }
         let most = buffer.len().min(self.left);
-        let n = self.stream.read(&mut buffer[..most])?;
+        #[cfg(windows)]
+        let n = if self.nonblocking {
+            self.rest()?;
+            self.stream.read(&mut buffer[..most])?
+        } else {
+            loop {
+                let slice = self.rest()?.map(|r| r.min(SLICE));
+                self.stream.set_read_timeout(slice)?;
+                match self.stream.read(&mut buffer[..most]) {
+                    Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                        self.rest()?;
+                    }
+                    other => break other?,
+                }
+            }
+        };
+        #[cfg(not(windows))]
+        let n = {
+            self.stream.set_read_timeout(self.rest()?)?;
+            self.stream.read(&mut buffer[..most])?
+        };
         self.left -= n;
         Ok(n)
     }
@@ -229,6 +283,20 @@ impl Read for Timed {
 
 impl Write for Timed {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stopped()?;
+        #[cfg(windows)]
+        if !self.nonblocking {
+            return loop {
+                let slice = self.rest()?.map(|r| r.min(SLICE));
+                self.stream.set_write_timeout(slice)?;
+                match self.stream.write(bytes) {
+                    Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                        self.rest()?;
+                    }
+                    other => break other,
+                }
+            };
+        }
         self.stream.set_write_timeout(self.rest()?)?;
         self.stream.write(bytes)
     }
@@ -263,7 +331,7 @@ impl Session {
 
     fn begin(stream: TcpStream, mut connection: Connection, time: Duration) -> io::Result<Session> {
         stream.set_nodelay(true)?;
-        let mut socket = Timed { stream, until: Instant::now() + time, left: UNKNOWN_BYTES };
+        let mut socket = Timed::new(stream, Instant::now() + time, UNKNOWN_BYTES);
         while connection.is_handshaking() {
             let done = connection.complete_io(&mut socket);
             if let Err(e) = done {
@@ -298,7 +366,19 @@ impl Session {
         self.socket.stream.try_clone()
     }
 
+    pub fn stopper(&self) -> io::Result<Stopper> {
+        Ok(Stopper { stop: self.socket.stop.clone(), socket: self.socket.stream.try_clone()? })
+    }
+
     pub fn send<T: Serialize>(&mut self, message: &T) -> io::Result<()> {
+        // Pull any already-arrived TLS records (e.g. a fatal alert on Windows) into rustls before writing,
+        // so writing into a closing socket does not lose the alert to WSAECONNABORTED.
+        if self.socket.stream.set_nonblocking(true).is_ok() {
+            self.socket.nonblocking = true;
+            let _ = self.connection.read_tls(&mut self.socket);
+            self.socket.nonblocking = false;
+            let _ = self.socket.stream.set_nonblocking(false);
+        }
         // Large enough from the beginning, so that no piece is left behind.
         let mut json = Zeroizing::new(Vec::with_capacity(SMALL));
         serde_json::to_writer(&mut *json, message)?;
@@ -318,8 +398,10 @@ impl Session {
     /// What has come already; none when there is nothing yet.
     pub fn receive_now<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
         self.socket.stream.set_nonblocking(true)?;
+        self.socket.nonblocking = true;
         let come = self.receive();
-        self.socket.stream.set_nonblocking(false)?;
+        self.socket.nonblocking = false;
+        let _ = self.socket.stream.set_nonblocking(false);
         match come {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
             come => come.map(Some),
@@ -336,8 +418,12 @@ impl Session {
             match self.connection.reader().read(&mut *bytes) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => self.joiner.add(&bytes[..n]),
-                // TLS has nothing more ready.
+                // TLS has nothing more ready: first process any records pulled in before a send.
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let state = self.connection.process_new_packets().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    if state.plaintext_bytes_to_read() > 0 {
+                        continue;
+                    }
                     if self.connection.read_tls(&mut self.socket)? == 0 {
                         return Err(io::ErrorKind::UnexpectedEof.into());
                     }
@@ -350,6 +436,9 @@ impl Session {
 
     /// Ends it so that the other side still reads the last message.
     pub fn close(mut self) {
+        if self.socket.stop.load(Ordering::SeqCst) {
+            return;
+        }
         self.connection.send_close_notify();
         let _ = self.connection.write_tls(&mut self.socket);
         leave(&self.socket.stream);
@@ -368,7 +457,7 @@ pub fn read<T: DeserializeOwned>(json: &[u8]) -> io::Result<T> {
 /// with that the reason. So this one waits a moment for the other side to go.
 fn leave(stream: &TcpStream) {
     let _ = stream.shutdown(Shutdown::Write);
-    let mut socket = Timed { stream: match stream.try_clone() { Ok(s) => s, Err(_) => return }, until: Instant::now() + Duration::from_secs(1), left: UNKNOWN_BYTES };
+    let mut socket = Timed::new(match stream.try_clone() { Ok(s) => s, Err(_) => return }, Instant::now() + Duration::from_secs(1), UNKNOWN_BYTES);
     let mut bytes = [0; 4096];
     while matches!(socket.read(&mut bytes), Ok(1..)) {}
 }

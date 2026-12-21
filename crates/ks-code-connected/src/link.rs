@@ -9,6 +9,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use ks_code_connected_wire::{LARGEST_MESSAGE, MOST_WAITING, Message, Trouble};
 use rustls::Connection;
@@ -126,7 +128,30 @@ impl Ready {
     }
 }
 
+#[cfg(windows)]
+fn write_interruptible(socket: &mut TcpStream, mut bytes: &[u8], limit: Duration, end: &End) -> io::Result<()> {
+    let deadline = Instant::now() + limit;
+    let slice = Duration::from_millis(50);
+    while !bytes.is_empty() {
+        if end.over.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let Some(rest) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            return Err(io::ErrorKind::TimedOut.into());
+        };
+        socket.set_write_timeout(Some(rest.min(slice)))?;
+        match socket.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn write_all(connection: &Mutex<Connection>, mut socket: TcpStream, queue: &Receiver<Item>, beat: Beat, waiting: &AtomicUsize, end: &End, hears: &dyn Hears) -> Trouble {
+    #[cfg(not(windows))]
     if socket.set_write_timeout(Some(beat.gone)).is_err() {
         return Trouble::Lost;
     }
@@ -140,6 +165,9 @@ fn write_all(connection: &Mutex<Connection>, mut socket: TcpStream, queue: &Rece
                 connection.write_tls(&mut bytes)?;
             }
         }
+        #[cfg(windows)]
+        return write_interruptible(&mut socket, &bytes, beat.gone, end);
+        #[cfg(not(windows))]
         socket.write_all(&bytes)
     };
     loop {
@@ -168,6 +196,13 @@ fn write_all(connection: &Mutex<Connection>, mut socket: TcpStream, queue: &Rece
 }
 
 fn read_all(connection: &Mutex<Connection>, mut socket: TcpStream, joiner: &mut crate::frame::Joiner, beat: Beat, flush: &Sender<Item>, end: &End, hears: &dyn Hears) -> Trouble {
+    #[cfg(windows)]
+    let (slice, mut deadline) = (Duration::from_millis(100).min(beat.gone), Instant::now() + beat.gone);
+    #[cfg(windows)]
+    if socket.set_read_timeout(Some(slice)).is_err() {
+        return Trouble::Lost;
+    }
+    #[cfg(not(windows))]
     if socket.set_read_timeout(Some(beat.gone)).is_err() {
         return Trouble::Lost;
     }
@@ -217,12 +252,37 @@ fn read_all(connection: &Mutex<Connection>, mut socket: TcpStream, joiner: &mut 
         if over {
             return Trouble::Lost;
         }
-        n = match socket.read(&mut bytes) {
-            Ok(0) => return Trouble::Lost,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
-            Err(_) => return Trouble::Lost,
-        };
+        #[cfg(windows)]
+        {
+            n = loop {
+                if end.over.load(Ordering::SeqCst) {
+                    return Trouble::Lost;
+                }
+                match socket.read(&mut bytes) {
+                    Ok(0) => return Trouble::Lost,
+                    Ok(n) => {
+                        deadline = Instant::now() + beat.gone;
+                        break n;
+                    }
+                    Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                        if end.over.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                            return Trouble::Lost;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => break 0,
+                    Err(_) => return Trouble::Lost,
+                }
+            };
+        }
+        #[cfg(not(windows))]
+        {
+            n = match socket.read(&mut bytes) {
+                Ok(0) => return Trouble::Lost,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
+                Err(_) => return Trouble::Lost,
+            };
+        }
     }
 }
 
