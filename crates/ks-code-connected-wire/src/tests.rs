@@ -24,6 +24,10 @@ fn all() -> Vec<Message> {
         Message::Taken { thread: id("t"), number: 2 },
         Message::Refused { thread: id("t"), why: Refusal::Running },
         Message::Refused { thread: id("t"), why: Refusal::Busy },
+        Message::Words {
+            entries: vec![WordEntry { heard: String::new(), word: "सुमित".into(), times: 1, stamp: 3 }, WordEntry { heard: "kubernetis".into(), word: "Kubernetes".into(), times: 2, stamp: 9 }],
+            gone: vec![WordGone { heard: "gitub".into(), word: "GitHub".into(), stamp: 7 }],
+        },
     ]
 }
 
@@ -121,4 +125,20 @@ fn the_app_and_the_program_read_each_other() {
     for said in [FromProgram::Paired { computer }, FromProgram::Failed { why: Trouble::BadStart }, FromProgram::Got { from: key, message: all().remove(4) }] {
         assert_eq!(serde_json::from_str::<FromProgram>(&serde_json::to_string(&said).unwrap()).unwrap(), said);
     }
+}
+
+// issue: CD-141
+#[test]
+fn the_dictionary_has_limits_and_only_words() {
+    let entry = |heard: &str, word: &str| WordEntry { heard: heard.into(), word: word.into(), times: 1, stamp: 1 };
+    let words = |entries: Vec<WordEntry>, gone: Vec<WordGone>| Message::Words { entries, gone };
+    assert!(words(vec![entry("", "a"); MOST_WORDS], vec![]).write().is_ok());
+    assert!(words(vec![entry("", "a"); MOST_WORDS], vec![WordGone { heard: String::new(), word: "a".into(), stamp: 1 }]).write().is_err());
+    assert!(words(vec![entry("", &"क".repeat(LONGEST_WORD))], vec![]).write().is_ok());
+    for (heard, word) in [("", ""), ("", " "), ("a\nb", "c"), ("a", "b\u{202e}"), (&*"a".repeat(LONGEST_WORD + 1), "b"), ("", &*"a".repeat(LONGEST_WORD + 1))] {
+        assert!(words(vec![entry(heard, word)], vec![]).write().is_err(), "{heard:?} {word:?}");
+    }
+    let many = format!(r#"{{"say":"words","entries":[{}],"gone":[]}}"#, vec![r#"{"heard":"","word":"a","times":1,"stamp":1}"#; MOST_WORDS + 1].join(","));
+    assert!(Message::read(many.as_bytes()).is_err());
+    assert!(Message::read(br#"{"say":"words","entries":[{"heard":"","word":"a","times":1,"stamp":1,"also":0}],"gone":[]}"#).is_err());
 }

@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ks_code_connected_wire::{Bytes32, Id, LARGEST_MESSAGE, Lease, MOST_ENTRIES, MOST_EVENTS, Mark, Message, Offered, Origin, Project, Refusal, USUAL_MESSAGE};
+pub use ks_code_connected_wire::{WordEntry, WordGone};
 
 use crate::ledger::{End, Ledger, LedgerError, ProjectId, ThreadId, TurnId};
 use lease::Taking;
@@ -87,6 +88,8 @@ pub enum Notice {
     /// This ledger believes that it has the thread, but the other computer got it later: a backup was put
     /// back here. What is written here now is not in the other one.
     Overtaken(ThreadId),
+    /// The other computer's dictionary of dictation. The app merges it into its own ([`Connected::tell_words`]).
+    Words { entries: Vec<WordEntry>, gone: Vec<WordGone> },
 }
 
 /// What the other computer offers, as far as it is needed again.
@@ -142,6 +145,8 @@ struct Link {
     bad: HashSet<ThreadId>,
     asked: BTreeMap<ThreadId, Asked>,
     live: HashMap<ThreadId, (TurnId, String)>,
+    /// Which [`Connected::words`] this connection has.
+    words_told: Option<u64>,
 }
 
 /// All paired computers.
@@ -152,6 +157,9 @@ pub struct Connected {
     links: BTreeMap<Bytes32, Link>,
     /// Counts what changed beside the events: who may write, and what is shared.
     changes: u64,
+    /// The dictionary of dictation as [`Message::Words`], with a number that grows with each change. None: this
+    /// computer has no dictation, and sends none.
+    words: Option<(u64, Message)>,
 }
 
 fn id_of(id: &Id) -> ThreadId {
@@ -165,7 +173,7 @@ fn wire_id(id: &str) -> Result<Id> {
 impl Connected {
     /// `folder` is the one of the ledger, `me` this computer's public key.
     pub fn new(folder: &Path, me: Bytes32) -> Connected {
-        Connected { folder: folder.into(), me, book: Book::default(), links: BTreeMap::new(), changes: 0 }
+        Connected { folder: folder.into(), me, book: Book::default(), links: BTreeMap::new(), changes: 0, words: None }
     }
 
     /// Opens the copy of a paired computer's threads. `shared`: the projects it may have.
@@ -181,6 +189,7 @@ impl Connected {
             shared, replica, connected: false, stamp: None, offers: Offers::default(), offered: HashSet::new(), told: None, sent: HashMap::new(),
             restart: BTreeSet::new(), giving: BTreeMap::new(), live_sent: HashMap::new(), out: VecDeque::new(), parts: Default::default(), theirs: None, heard: false,
             wanted: HashSet::new(), waiting: HashSet::new(), bad: HashSet::new(), asked: BTreeMap::new(), live: HashMap::new(),
+            words_told: None,
         });
         Ok(())
     }
@@ -328,6 +337,7 @@ impl Connected {
                     out.push(Notice::Refused(thread, why));
                 }
             }
+            Message::Words { entries, gone } => out.push(Notice::Words { entries, gone }),
         }
         if link.out.len() > MOST_ANSWERS {
             return Err(Trouble::Peer("too many questions at once"));
@@ -358,8 +368,32 @@ impl Connected {
         }
         link.work_out(own, book, self.me, self.changes)?;
         link.ask_again(now);
-        let messages = link.next(own, book, self.me, peer, room, &mut notices)?;
+        let mut messages = link.next(own, book, self.me, peer, room, &mut notices)?;
+        // The dictionary last: it is small, and threads matter more.
+        if let Some((number, words)) = &self.words
+            && link.words_told != Some(*number)
+        {
+            messages.push(words.clone());
+            link.words_told = Some(*number);
+        }
         Ok((messages, notices))
+    }
+
+    /// The dictionary of dictation as it is now, after it was read or changed here, or after one of the other
+    /// computer was merged into it. Every connected computer gets it at the next [`Self::poll`], a computer that
+    /// connects later at its first; the same one is not sent twice on one connection. Nothing goes out while
+    /// nothing is connected.
+    pub fn tell_words(&mut self, entries: Vec<WordEntry>, gone: Vec<WordGone>) -> Result<()> {
+        let message = Message::Words { entries, gone };
+        message.write().map_err(|_| Trouble::Not("the dictionary cannot be sent"))?;
+        let number = self.words.as_ref().map_or(0, |(n, _)| n + 1);
+        self.words = Some((number, message));
+        Ok(())
+    }
+
+    /// Dictation was removed here: no dictionary is sent any more.
+    pub fn forget_words(&mut self) {
+        self.words = None;
     }
 
     /// When to call [`Self::poll`] again although nothing happened: while "Continue here" waits for an answer.
@@ -496,6 +530,7 @@ impl Link {
         self.waiting.clear();
         self.bad.clear();
         self.live.clear();
+        self.words_told = None;
         // What it offered is still shown, but nothing is asked for before it offers again.
         for asked in self.asked.values_mut() {
             (asked.number, asked.given, asked.since) = (None, None, None);

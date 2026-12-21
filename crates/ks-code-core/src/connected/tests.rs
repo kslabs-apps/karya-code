@@ -13,6 +13,7 @@ mod handover;
 mod old;
 mod random;
 mod sharing;
+mod words;
 
 const A: Bytes32 = Bytes32([0xaa; 32]);
 const B: Bytes32 = Bytes32([0xbb; 32]);

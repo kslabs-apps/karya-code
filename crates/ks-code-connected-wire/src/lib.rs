@@ -36,6 +36,11 @@ pub const EVENT_COSTS: usize = 200;
 pub const MOST_COMPUTERS: usize = 8;
 /// Signs (`char`s) of a computer's or project's name and of a title.
 pub const LONGEST_NAME: usize = 400;
+/// Entries of the dictionary of dictation in one [`Message::Words`], words and those taken out together. The
+/// dictionary keeps at most 500 of each.
+pub const MOST_WORDS: usize = 1000;
+/// Signs of one entry of the dictionary. It keeps at most 40.
+pub const LONGEST_WORD: usize = 100;
 
 /// Why a value was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,6 +238,27 @@ pub struct ThreadEvent {
     pub payload: String,
 }
 
+/// One entry of the dictionary of dictation: what the engine wrote (empty for a word that the person added) and
+/// what it should be. `stamp` orders the changes of an entry on all computers: the newest change of it counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordEntry {
+    pub heard: String,
+    pub word: String,
+    pub times: u32,
+    pub stamp: u64,
+}
+
+/// An entry that the person took out, or that a newer correction replaced, so that a computer that still has it
+/// takes it out too and never brings it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordGone {
+    pub heard: String,
+    pub word: String,
+    pub stamp: u64,
+}
+
 /// Why a thread was not given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -280,6 +306,9 @@ pub enum Message {
     /// The asker has written down that it holds the thread.
     Taken { thread: Id, number: u64 },
     Refused { thread: Id, why: Refusal },
+    /// The whole dictionary of dictation, as it is now: sent after connecting and whenever it changes. The
+    /// receiver merges it into its own and keeps that encrypted with its own key.
+    Words { entries: Vec<WordEntry>, gone: Vec<WordGone> },
 }
 
 /// The first field of a [`Message`] and what stands there.
@@ -303,6 +332,7 @@ enum Word {
     Given,
     Taken,
     Refused,
+    Words,
 }
 
 /// One of the words that a `T` can be, written as a text. `serde_json` alone also takes `{"word":null}`.
@@ -400,6 +430,12 @@ impl<'de> Deserialize<'de> for Message {
                         #[serde(deserialize_with = "word")]
                         why: Refusal
                     }),
+                    Word::Words => body!(Words {
+                        #[serde(deserialize_with = "at_most::<MOST_WORDS, _, _>")]
+                        entries: Vec<WordEntry>,
+                        #[serde(deserialize_with = "at_most::<MOST_WORDS, _, _>")]
+                        gone: Vec<WordGone>
+                    }),
                 })
             }
         }
@@ -446,10 +482,24 @@ impl Message {
                     return Err(Invalid("the events are miscounted"));
                 }
             }
+            Message::Words { entries, gone } => {
+                if entries.len() + gone.len() > MOST_WORDS {
+                    return Err(Invalid("too many words"));
+                }
+                let pairs = entries.iter().map(|e| (&e.heard, &e.word)).chain(gone.iter().map(|g| (&g.heard, &g.word)));
+                if pairs.into_iter().any(|(heard, word)| !is_word(heard, true) || !is_word(word, false)) {
+                    return Err(Invalid("not a word"));
+                }
+            }
             _ => {}
         }
         Ok(())
     }
+}
+
+/// Whether it can be an entry of the dictionary: short, one line, nothing that turns the direction of text.
+fn is_word(text: &str, may_be_empty: bool) -> bool {
+    (may_be_empty || !text.trim().is_empty()) && text.chars().count() <= LONGEST_WORD && (text.is_empty() || is_computer_name(text))
 }
 
 /// Whether a project's name is short enough.
