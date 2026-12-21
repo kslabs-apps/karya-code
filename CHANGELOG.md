@@ -13,6 +13,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ### Fixed
 - "Check for updates" now always shows what it found, with Install for a newer version. Until now it could keep saying "Up to date" until the app was opened again.
+- Dictation in Automatic writes English in English and Hindi in Devanagari also when your own words have both scripts, and less often makes up words after you stop speaking.
 - The browser helper is now known however its path is written (any case, with `.exe`, either slash), so its tools are approved only in the app's window, never through the `karya` command or Bypass.
 
 ## [1.1.0] - 2026-12-21

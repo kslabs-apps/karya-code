@@ -79,7 +79,17 @@ float karya_engine_speech(void * engine, const float * sound, int count) {
     }
 }
 
-// language: "en", "hi" or null for the more likely of both. steps: how much of the sound's 30 s the engine looks at,
+// The more likely of English and Hindi in these samples, found without any prompt: 0 English, 1 Hindi, -1 failed.
+int karya_engine_language(void * engine, const float * sound, int count, int threads) {
+    try {
+        const char * language = hindi_or_english(static_cast<Engine *>(engine)->model, sound, count, threads);
+        return language ? (language[0] == 'h' ? 1 : 0) : -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
+// language: "en" or "hi"; the program found it before, without the words. steps: how much of the sound's 30 s the engine looks at,
 // in 20 ms, or 0 for all of it. once: no second try when it is not sure. 0: done, 1: stopped, 2: failed, 3: there is
 // more in it than the engine writes at once.
 int karya_engine_text(void * engine, const float * sound, int count, const char * language, const char * words, int threads, int steps, bool once, karya_stop stop, karya_text text, void * user) {
@@ -89,7 +99,6 @@ int karya_engine_text(void * engine, const float * sound, int count, const char 
     } call = { stop, user };
     try {
         auto * model = static_cast<Engine *>(engine)->model;
-        if (!language) language = hindi_or_english(model, sound, count, threads);
         if (stop(user)) return 1;
         if (!language) return 2;
         auto how = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
