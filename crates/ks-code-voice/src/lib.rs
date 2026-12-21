@@ -6,9 +6,9 @@
 
 pub mod client;
 mod cutter;
-pub mod model;
 #[cfg(target_os = "macos")]
-mod peer;
+pub mod door;
+pub mod model;
 pub mod program;
 pub mod protocol;
 pub mod words;
