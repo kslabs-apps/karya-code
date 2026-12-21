@@ -5,6 +5,10 @@
 //! the first look at an app that the person granted ("Ask First"), and then only about that one app. Nothing is asked
 //! of an app that was not named by the caller, and no call of the kind that needs the permission to record the screen
 //! is here.
+//!
+//! Keys and the mouse are sent as events only where the system lets this program send them to the whole computer. With
+//! the permission for single apps (macOS 27.3) it does not, and that is never asked for: what is done then goes
+//! through accessibility to the app that was read, and to no other (CD-029).
 
 use std::ffi::{CStr, c_void};
 use std::os::unix::ffi::OsStrExt;
@@ -13,6 +17,7 @@ use std::ptr::{NonNull, null, null_mut};
 use std::time::{Duration, Instant};
 
 use crate::desktop::{App, Button, Desktop, Element, Fault, Hit, Key, Need, Role, Tree, Value, Window};
+use crate::editing::{Line, Step, edit, is_shortcut, paragraph};
 use crate::mac_peer::signer_of;
 use crate::mac_panel::Panel;
 use crate::panel::{self, MARK};
@@ -32,6 +37,9 @@ const SYSTEM_QUESTION: Duration = Duration::from_secs(45);
 const AGAIN: Duration = Duration::from_millis(250);
 /// The longest text that is taken over from an app, in UTF-16 units.
 const LONGEST: isize = 4_000;
+/// The longest text that a key changes through accessibility; and how many commands of a menu are looked through.
+const LONGEST_EDIT: usize = 1 << 22;
+const MOST_COMMANDS: usize = 3_000;
 
 pub(crate) type Ref = *const c_void;
 
@@ -73,6 +81,7 @@ unsafe extern "C" {
     fn CFBooleanGetValue(it: Ref) -> u8;
     fn CFNumberGetTypeID() -> usize;
     fn CFNumberGetValue(it: Ref, kind: isize, to: *mut c_void) -> u8;
+    fn CFNumberCreate(allocator: Ref, kind: isize, from: *const c_void) -> Ref;
     fn CFURLCreateFromFileSystemRepresentation(allocator: Ref, path: *const u8, length: isize, folder: u8) -> Ref;
     fn CFBundleCreate(allocator: Ref, url: Ref) -> Ref;
     fn CFBundleGetIdentifier(bundle: Ref) -> Ref;
@@ -93,6 +102,7 @@ unsafe extern "C" {
     fn AXUIElementCopyAttributeValue(element: Ref, name: Ref, value: *mut Ref) -> i32;
     fn AXUIElementCopyMultipleAttributeValues(element: Ref, names: Ref, options: u32, values: *mut Ref) -> i32;
     fn AXUIElementSetAttributeValue(element: Ref, name: Ref, value: Ref) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(element: Ref, name: Ref, parameter: Ref, value: *mut Ref) -> i32;
     fn AXUIElementCopyActionNames(element: Ref, names: *mut Ref) -> i32;
     fn AXUIElementPerformAction(element: Ref, name: Ref) -> i32;
     fn AXUIElementCopyElementAtPosition(program: Ref, x: f32, y: f32, element: *mut Ref) -> i32;
@@ -113,6 +123,7 @@ unsafe extern "C" {
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetType(value: Ref) -> u32;
     fn AXValueGetValue(value: Ref, kind: u32, to: *mut c_void) -> u8;
+    fn AXValueCreate(kind: u32, from: *const c_void) -> Ref;
 }
 
 unsafe extern "C" {
@@ -124,9 +135,11 @@ unsafe extern "C" {
 }
 
 const UTF8: u32 = 0x0800_0100;
+const NUMBER_I64: isize = 4;
 const NUMBER_F64: isize = 13;
 const AX_POINT: u32 = 1;
 const AX_SIZE: u32 = 2;
+const AX_RANGE: u32 = 4;
 const AX_ERROR: u32 = 5;
 /// The field of an event that its maker may use, and the one that counts the clicks.
 pub(crate) const USER: u32 = 42;
@@ -197,6 +210,15 @@ pub(crate) fn asking<T>(mut look: impl FnMut() -> Result<T, Fault>, ask: impl Fn
     }
 }
 
+/// Whether the system lets this program send keys and the mouse to the whole computer. Looks only. With the permission
+/// for single apps (macOS 27.3) it does not: the system takes it from the permission for all apps (its log: "composed
+/// authorization from kTCCServicePostEvent to parent service kTCCServiceAccessibility: Denied"). It is never asked for
+/// (`CGRequestPostEventAccess`), since that would be the whole Mac; and without it events are dropped without a word.
+fn events() -> bool {
+    // SAFETY: takes nothing and only looks.
+    unsafe { CGPreflightPostEventAccess() }
+}
+
 /// Whether keys of the person in other apps reach this program. Looks only.
 pub(crate) fn hears_keys() -> bool {
     // SAFETY: takes nothing and only looks.
@@ -265,17 +287,44 @@ impl Held {
     }
 
     pub(crate) fn text(&self) -> Option<String> {
+        Some(String::from_utf16_lossy(&self.units(LONGEST as usize, true)?))
+    }
+
+    /// A text in UTF-16 units: its start, or None when it is longer and `cut` is not wanted.
+    fn units(&self, most: usize, cut: bool) -> Option<Vec<u16>> {
         if !self.is(CFStringGetTypeID) {
             return None;
         }
-        // SAFETY: it is a text, and the range is inside it and not longer than the space.
-        let signs = unsafe {
-            let length = CFStringGetLength(self.at()).clamp(0, LONGEST);
-            let mut signs = vec![0u16; length as usize];
-            CFStringGetCharacters(self.at(), Range { start: 0, length }, signs.as_mut_ptr());
-            signs
-        };
-        Some(String::from_utf16_lossy(&signs))
+        // SAFETY: it is a text.
+        let whole = unsafe { CFStringGetLength(self.at()) }.max(0) as usize;
+        if whole > most && !cut {
+            return None;
+        }
+        let length = whole.min(most);
+        let mut signs = vec![0u16; length];
+        // SAFETY: the range is inside it and not longer than the space.
+        unsafe { CFStringGetCharacters(self.at(), Range { start: 0, length: length as isize }, signs.as_mut_ptr()) };
+        Some(signs)
+    }
+
+    fn count(n: usize) -> Option<Held> {
+        let n = n as i64;
+        // SAFETY: the number is copied.
+        Held::made(unsafe { CFNumberCreate(null(), NUMBER_I64, (&raw const n).cast()) })
+    }
+
+    /// A part of a text: where it starts, and how long it is.
+    fn range(start: usize, length: usize) -> Option<Held> {
+        let range = Range { start: start as isize, length: length as isize };
+        // SAFETY: a range is copied.
+        Held::made(unsafe { AXValueCreate(AX_RANGE, (&raw const range).cast()) })
+    }
+
+    fn part(&self) -> Option<(usize, usize)> {
+        let mut to = Range { start: 0, length: 0 };
+        // SAFETY: it is a range, which has its place.
+        let good = self.boxed() == Some(AX_RANGE) && unsafe { AXValueGetValue(self.at(), AX_RANGE, (&raw mut to).cast()) } != 0;
+        (good && to.start >= 0 && to.length >= 0).then_some((to.start as usize, to.length as usize))
     }
 
     /// At most so many. Not a list: none.
@@ -523,10 +572,6 @@ fn stroke(key: u16, down: bool) -> Option<Held> {
 
 /// Keys that the person holds would change what ours mean.
 fn free() -> Result<(), Fault> {
-    // Without this permission the system drops them and says nothing.
-    if !unsafe { CGPreflightPostEventAccess() } {
-        return Err(Fault::NotPermitted(Need::Act));
-    }
     // SAFETY: only looks.
     let busy = unsafe { CGEventSourceFlagsState(1) & HOLDS != 0 || CGEventSourceButtonState(1, 0) || CGEventSourceButtonState(1, 1) };
     if busy { Err(Fault::System("the person is using the keyboard or the mouse".into())) } else { Ok(()) }
@@ -583,11 +628,64 @@ fn with_mouse(x: f64, y: f64, act: impl FnOnce(Point) -> Result<(), Fault>) -> R
 }
 
 fn set_true(element: &Held, name: &str) -> Result<(), Fault> {
+    // SAFETY: a constant of the system.
+    set(element, name, unsafe { kCFBooleanTrue })
+}
+
+fn set(element: &Held, name: &str, value: Ref) -> Result<(), Fault> {
     let name = Held::word(name).ok_or(Fault::Gone)?;
     // SAFETY: all three are alive.
-    match unsafe { AXUIElementSetAttributeValue(element.at(), name.at(), kCFBooleanTrue) } {
+    match unsafe { AXUIElementSetAttributeValue(element.at(), name.at(), value) } {
         0 => Ok(()),
         error => Err(fault(error)),
+    }
+}
+
+/// An attribute that needs something to say which one.
+fn ask_about(element: &Held, name: &str, about: &Held) -> Result<Option<Held>, Fault> {
+    let name = Held::word(name).ok_or(Fault::Gone)?;
+    let mut value: Ref = null();
+    // SAFETY: all three are alive; what comes back is ours to let go.
+    match unsafe { AXUIElementCopyParameterizedAttributeValue(element.at(), name.at(), about.at(), &mut value) } {
+        0 => Ok(Held::made(value)),
+        NO_VALUE | UNSUPPORTED => Ok(None),
+        error => Err(fault(error)),
+    }
+}
+
+// ---- Through accessibility, in the one app ----
+
+/// A field or several lines to type in. Never a password field: only the person types there.
+fn text_kind(element: &Held) -> Result<Option<Role>, Fault> {
+    let word = |name| Ok::<_, Fault>(ask(element, name)?.and_then(|w| w.text()).unwrap_or_default());
+    let (role, subrole) = (word("AXRole")?, word("AXSubrole")?);
+    if subrole == "AXSecureTextField" {
+        return Err(Fault::System("this is a password field".into()));
+    }
+    Ok(Some(role_of(&role, &subrole)).filter(|r| matches!(r, Role::Field | Role::Area)))
+}
+
+/// The line that a place is in, as the app shows it, without its end of line; as the ends of line make it when the
+/// app does not say.
+fn line_at(element: &Held, text: &[u16], at: usize) -> Line {
+    let shown = || {
+        let line = ask_about(element, "AXLineForIndex", &Held::count(at)?).ok()??.number()?;
+        let (start, mut length) = ask_about(element, "AXRangeForLine", &Held::count(line.max(0.0) as usize)?).ok()??.part()?;
+        if start > at.min(text.len()) || start + length > text.len() {
+            return None;
+        }
+        if length > 0 && text[start + length - 1] == u16::from(b'\n') {
+            length -= 1;
+        }
+        Some((start, length))
+    };
+    shown().unwrap_or_else(|| paragraph(text, at))
+}
+
+fn apply(element: &Held, step: &Step) -> Result<(), Fault> {
+    match step {
+        Step::Select(start, length) => set(element, "AXSelectedTextRange", Held::range(*start, *length).ok_or(Fault::Gone)?.at()),
+        Step::Put(text) => set(element, "AXSelectedText", Held::word(text).ok_or(Fault::Gone)?.at()),
     }
 }
 
@@ -602,10 +700,14 @@ fn perform(element: &Held, name: &str) -> Result<(), Fault> {
 }
 
 fn can_press(element: &Held) -> bool {
+    can(element, "AXPress")
+}
+
+fn can(element: &Held, action: &str) -> bool {
     let mut names: Ref = null();
     // SAFETY: alive; what comes back is ours.
     let error = unsafe { AXUIElementCopyActionNames(element.at(), &mut names) };
-    error == 0 && Held::made(names).is_some_and(|n| n.items(50).iter().any(|a| a.text().as_deref() == Some("AXPress")))
+    error == 0 && Held::made(names).is_some_and(|n| n.items(50).iter().any(|a| a.text().as_deref() == Some(action)))
 }
 
 fn pid_of(element: &Held) -> Option<i32> {
@@ -665,6 +767,102 @@ impl Mac {
         let known = |e: &Held| self.elements.iter().position(|o| o == e).map(|n| self.first + n as u64);
         let found = around(it, known, |e, handle| self.now(e, handle), |e| Ok(ask(e, "AXParent")?.filter(|p| p.is(AXUIElementGetTypeID))))?;
         Ok(Hit { window, app, element: Some(found.element), exact: found.exact, secret: found.secret })
+    }
+}
+
+/// Without the permission to send events: through accessibility, to the app whose window was read and to nothing else.
+impl Mac {
+    fn program(&self) -> Result<Held, Fault> {
+        if self.read <= 0 {
+            return Err(Fault::Gone);
+        }
+        // SAFETY: a number.
+        Held::made(unsafe { AXUIElementCreateApplication(self.read) }).ok_or(Fault::Gone)
+    }
+
+    /// What has the keyboard in that app.
+    fn keyboard(&self) -> Result<Held, Fault> {
+        let it = ask(&self.program()?, "AXFocusedUIElement")?.filter(|e| e.is(AXUIElementGetTypeID)).ok_or(Fault::Gone)?;
+        if pid_of(&it) == Some(self.read) { Ok(it) } else { Err(Fault::Gone) }
+    }
+
+    /// The command in the app's menus that has this shortcut, as the key would find it.
+    fn command(&self, key: Key) -> Result<Option<Held>, Fault> {
+        let Some(bar) = ask(&self.program()?, "AXMenuBar")? else { return Ok(None) };
+        let (mut next, mut seen, mut off) = (vec![bar], 0, false);
+        while let Some(it) = next.pop() {
+            seen += 1;
+            if seen > MOST_COMMANDS {
+                break;
+            }
+            let letter = ask(&it, "AXMenuItemCmdChar").ok().flatten().and_then(|l| l.text());
+            if let Some(letter) = letter.filter(|l| !l.is_empty()) {
+                let modifiers = ask(&it, "AXMenuItemCmdModifiers").ok().flatten().and_then(|m| m.number()).unwrap_or(0.0);
+                if is_shortcut(&letter, modifiers as i64, key) {
+                    if ask(&it, "AXEnabled")?.and_then(|e| e.yes()).unwrap_or(true) {
+                        return Ok(Some(it));
+                    }
+                    off = true;
+                }
+            }
+            let inside = ask(&it, "AXChildren").ok().flatten().map_or(Vec::new(), |c| c.items(MOST_COMMANDS));
+            // In the order of the menus, the first one first.
+            next.extend(inside.into_iter().rev().filter(|c| c.is(AXUIElementGetTypeID)));
+        }
+        if off { Err(Fault::System("this command of the app is off at the moment".into())) } else { Ok(None) }
+    }
+
+    fn key_by_access(&self, key: Key) -> Result<(), Fault> {
+        let it = self.keyboard()?;
+        let kind = text_kind(&it)?;
+        if key.primary && matches!(key.button, Button::Letter(_)) && let Some(command) = self.command(key)? {
+            return perform(&command, "AXPress");
+        }
+        if let Some(kind) = kind {
+            let text = match ask(&it, "AXValue")? {
+                Some(value) => value.units(LONGEST_EDIT, false).ok_or(Fault::System("the text is too long".into()))?,
+                None => Vec::new(),
+            };
+            let selected = ask(&it, "AXSelectedTextRange")?.and_then(|r| r.part()).unwrap_or((text.len(), 0));
+            if let Some(steps) = edit(&text, selected, key, kind == Role::Area, &|at| line_at(&it, &text, at)) {
+                return steps.iter().try_for_each(|step| apply(&it, step));
+            }
+        }
+        let action = match key.button {
+            Button::Enter | Button::Space if can(&it, "AXPress") => "AXPress",
+            Button::Enter if can(&it, "AXConfirm") => "AXConfirm",
+            Button::Escape if can(&it, "AXCancel") => "AXCancel",
+            _ => return Err(Fault::WholeComputer("press this key here")),
+        };
+        perform(&it, action)
+    }
+
+    fn type_by_access(&self, text: &str) -> Result<(), Fault> {
+        let it = self.keyboard()?;
+        if text_kind(&it)?.is_none() {
+            return Err(Fault::WholeComputer("type here"));
+        }
+        apply(&it, &Step::Put(text.to_owned()))
+    }
+
+    /// What can be pressed is pressed, and a field gets the keyboard; nothing else can be clicked.
+    fn click_by_access(&self, x: f64, y: f64) -> Result<(), Fault> {
+        let mut it: Ref = null();
+        // SAFETY: alive; what comes back is ours.
+        let it = match unsafe { AXUIElementCopyElementAtPosition(self.system.at(), x as f32, y as f32, &mut it) } {
+            0 => Held::made(it).ok_or(Fault::Gone)?,
+            error => return Err(fault(error)),
+        };
+        if pid_of(&it) != Some(self.read) {
+            return Err(Fault::Gone);
+        }
+        if can_press(&it) {
+            perform(&it, "AXPress")
+        } else if text_kind(&it)?.is_some() {
+            set_true(&it, "AXFocused")
+        } else {
+            Err(Fault::WholeComputer("click at this place"))
+        }
     }
 }
 
@@ -806,6 +1004,9 @@ impl Desktop for Mac {
 
     fn click(&mut self, x: f64, y: f64) -> Result<(), Fault> {
         self.ready(Need::Act)?;
+        if !events() {
+            return self.click_by_access(x, y);
+        }
         with_mouse(x, y, |at| {
             // SAFETY: takes numbers; what comes back is ours.
             let both = [1, 2].map(|kind| Held::made(unsafe { CGEventCreateMouseEvent(null(), kind, at, 0) }));
@@ -837,6 +1038,9 @@ impl Desktop for Mac {
 
     fn type_text(&mut self, text: &str) -> Result<(), Fault> {
         self.ready(Need::Act)?;
+        if !events() {
+            return self.type_by_access(text);
+        }
         free()?;
         let mut room = [0; 2];
         for sign in text.chars() {
@@ -854,6 +1058,9 @@ impl Desktop for Mac {
 
     fn key(&mut self, key: Key) -> Result<(), Fault> {
         self.ready(Need::Act)?;
+        if !events() {
+            return self.key_by_access(key);
+        }
         free()?;
         let it = code(key.button).ok_or(Fault::System("this keyboard has no such key".into()))?;
         let flags = if key.primary { COMMAND } else { 0 } | if key.shift { SHIFT } else { 0 };
@@ -862,6 +1069,10 @@ impl Desktop for Mac {
 
     fn scroll(&mut self, x: f64, y: f64, lines: i32) -> Result<(), Fault> {
         self.ready(Need::Act)?;
+        if !events() {
+            // A window is read whole, also what is out of sight, so there is little need for it.
+            return Err(Fault::WholeComputer("scroll"));
+        }
         with_mouse(x, y, |_| {
             // SAFETY: takes numbers; what comes back is ours. By lines, with one wheel.
             post(Held::made(unsafe { CGEventCreateScrollWheelEvent2(null(), 1, 1, -lines, 0, 0) }), 0)

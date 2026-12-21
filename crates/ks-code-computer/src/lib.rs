@@ -6,6 +6,8 @@
 //! `win.rs`. On another system the program says that it cannot. The tests use a made-up desktop.
 
 pub mod desktop;
+#[cfg(any(target_os = "macos", test))]
+pub mod editing;
 #[cfg(test)]
 mod fake;
 pub mod journal;

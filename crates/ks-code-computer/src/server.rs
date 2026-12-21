@@ -604,6 +604,7 @@ fn said(fault: Fault) -> String {
         }
         Fault::NotAgreed => "The person did not allow karya-computer for this answer. Do nothing more on the screen, and do not try another way.".into(),
         Fault::Gone => CHANGED.into(),
+        Fault::WholeComputer(what) => format!("With the system's permission for single apps (macOS 27.3), karya-computer cannot {what}: that would need control of the whole Mac, which it never asks for. In a granted app it can press what can be pressed, type into text fields, press enter, tab, space, backspace, delete and the arrows in them, and cmd+ the shortcuts of the app's menus. Do it with those, or ask the person to do it."),
         Fault::System(words) => format!("The system said: {}", shown(&words, LONGEST_LABEL)),
     }
 }

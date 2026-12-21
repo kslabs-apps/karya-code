@@ -88,3 +88,20 @@ fn a_field_that_may_be_a_password_is_never_asked_for_its_value() {
     assert!(secure(Role::Field, &Err(NO_ANSWER)) && !secure(Role::Text, &Err(NO_ANSWER)));
     assert_eq!((role_of("AXTextField", "AXSecureTextField"), role_of("AXRadioButton", "AXTabButton"), role_of("AXNew", "")), (Role::Field, Role::Tab, Role::Other));
 }
+
+#[test]
+fn ranges_numbers_and_whole_texts_go_to_the_system_and_back() {
+    let (range, n) = (Held::range(3, 9).unwrap(), Held::count(7).unwrap());
+    assert_eq!((range.part(), range.pair(AX_POINT), n.number(), n.part()), (Some((3, 9)), None, Some(7.0), None));
+    let long = Held::word(&"ab".repeat(5_000)).unwrap();
+    assert_eq!((long.units(LONGEST_EDIT, false).map(|u| u.len()), long.units(4, false), long.units(4, true).map(|u| u.len())), (Some(10_000), None, Some(4)));
+    assert_eq!(Held::word("🥛").unwrap().units(9, false), Some("🥛".encode_utf16().collect()));
+}
+
+#[test]
+fn without_a_window_that_was_read_nothing_is_done_through_accessibility() {
+    let mut mac = Mac::new(None).unwrap();
+    assert_eq!(mac.keyboard().err(), Some(Fault::Gone));
+    assert_eq!(mac.command(Key { primary: true, shift: false, button: Button::Letter('s') }).err(), Some(Fault::Gone));
+    assert!(mac.key(Key { primary: false, shift: false, button: Button::Enter }).is_err() && mac.type_text("x").is_err());
+}

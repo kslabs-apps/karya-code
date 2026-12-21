@@ -15,6 +15,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 - "Check for updates" now always shows what it found, with Install for a newer version. Until now it could keep saying "Up to date" until the app was opened again.
 - Dictation in Automatic writes English in English and Hindi in Devanagari also when your own words have both scripts, and less often makes up words after you stop speaking.
 - The computer helper on the Mac: for an app that you allowed with Ask First, macOS now asks you at the helper's first look, instead of the helper saying that it is not permitted.
+- The computer helper on the Mac: with macOS 27.3's permission for single apps it can now also click, type and press keys in the apps that you allowed, instead of saying that it is not permitted. It does so through accessibility, in that app only; scrolling still needs control of the whole Mac, which it never asks for.
 - When the folder of a project is gone, the app says so with its path, instead of saying that the provider's program is not installed.
 - Text set in the prompt and search fields through accessibility (VoiceOver, Voice Control, other helpers) now appears there instead of being dropped.
 - The browser helper is now known however its path is written (any case, with `.exe`, either slash), so its tools are approved only in the app's window, never through the `karya` command or Bypass.
