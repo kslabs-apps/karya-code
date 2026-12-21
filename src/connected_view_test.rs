@@ -24,11 +24,16 @@ fn open(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     let updater = Updater { net, version: "0.0.0", platform: Some(ks_utility::app_update::Platform::MacosArm64), trust, folder, install: crate::updates::install, quit: |cx| cx.quit() };
     let mut shell = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let made = cx.new(|cx| Shell::new(Ledger::in_memory().unwrap(), Providers::new(vec![]), updater, Settings::default(), None, Language::English, window, cx));
+        let made = cx.new(|cx| Shell::new(Ledger::in_memory().unwrap(), Providers::new(vec![]), updater, on(), None, Language::English, window, cx));
         shell = Some(made.clone());
         Page(made)
     });
     (shell.unwrap(), cx)
+}
+
+/// Turned on: the page shows pairing only then.
+fn on() -> Settings {
+    Settings { connected: crate::settings::ConnectedSwitch { on: true }, ..Settings::default() }
 }
 
 fn spoken(cx: &mut VisualTestContext) -> String {
@@ -41,7 +46,7 @@ fn spoken(cx: &mut VisualTestContext) -> String {
 }
 
 fn computer(n: u8, name: &str) -> Paired {
-    Paired { key: Bytes32([n; 32]), name: name.to_owned().into(), connected: n == 1, written_here: 2, written_there: 1 }
+    Paired { key: Bytes32([n; 32]), name: name.to_owned().into(), connected: n == 1, written_here: 2, written_there: 1, shared: Vec::new() }
 }
 
 // issue: CD-142

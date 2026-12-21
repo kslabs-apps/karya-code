@@ -884,7 +884,7 @@ fn look_at_new(kind: Kind, folder: &Path) -> Result<(), Trouble> {
 
 /// What its signature has to say. A released app that does not know its own certificate takes nothing: a name alone
 /// can be in anybody's signature. A DEV build may be signed with none.
-fn wanted(id: &str, leaf: Option<&str>, dev: bool) -> Option<String> {
+pub(crate) fn wanted(id: &str, leaf: Option<&str>, dev: bool) -> Option<String> {
     match leaf {
         Some(leaf) => Some(format!("-R=identifier \"{id}\" and certificate leaf = H\"{leaf}\"")),
         None => dev.then(|| format!("-R=identifier \"{id}\"")),
@@ -892,7 +892,7 @@ fn wanted(id: &str, leaf: Option<&str>, dev: bool) -> Option<String> {
 }
 
 /// The certificate that signed the running app. None for one that was not signed with any.
-fn own_certificate() -> Option<String> {
+pub(crate) fn own_certificate() -> Option<String> {
     let app = running_bundle(&std::env::current_exe().ok()?)?;
     let said = quiet("/usr/bin/codesign".as_ref()).args(["--display", "--requirements", "-"]).arg(app).stdin(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&said.stdout).into_owned();

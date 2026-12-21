@@ -2,7 +2,7 @@
 //! paired computers (at most [`MOST_COMPUTERS`]), revoking one, and who writes in which threads.
 //!
 //! One way in: [`Shell::connected_computers_page`]. It only shows [`ConnectedPage`] and notes what the person
-//! asks for in [`ConnectedPage::asks`]; the part of the app that runs `karya-connected` takes those, says them to
+//! asks for in [`ConnectedPage::asks`]; `connected.rs`, which runs `karya-connected`, takes those, says them to
 //! the program, and fills the page from what the program and [`ks_code_core::connected::Connected`] say. The page
 //! has no timer: the PIN's end is the program's [`PairingTrouble::TimeOver`], not a clock here.
 
@@ -35,6 +35,8 @@ pub(super) struct Paired {
     pub written_here: usize,
     /// This computer's threads that it writes in now: the lease went there.
     pub written_there: usize,
+    /// The ids of the projects that it may have.
+    pub shared: Vec<String>,
 }
 
 /// What the person asked for, in that order. Revoking takes the computer off the page at once.
@@ -45,6 +47,10 @@ pub(super) enum ConnectedAsk {
     Join { address: String, pin: String },
     Agreed { number: u64, yes: bool },
     Revoke(Bytes32),
+    /// A project goes to that computer, or no longer.
+    Share { key: Bytes32, project: String, on: bool },
+    /// The switch of Connected Computers.
+    TurnOn(bool),
 }
 
 /// The two fields for a PIN of another computer, made when the person first wants them.
@@ -62,6 +68,8 @@ pub(super) struct ConnectedPage {
     pub revoking: Option<Bytes32>,
     pub said: Option<SharedString>,
     pub asks: Vec<ConnectedAsk>,
+    /// The program and what belongs to it (`connected.rs`).
+    pub running: super::connected::Running,
 }
 
 /// The text of a reason why pairing ended.
@@ -82,6 +90,27 @@ fn why_key(why: PairingTrouble) -> &'static str {
     }
 }
 
+/// One project that goes to a computer or not. Seen is its name; a screen reader hears what pressing it does.
+fn share_switch(id: ElementId, label: SharedString, name: SharedString, on: bool, c: Colors) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Switch)
+        .aria_label(label)
+        .aria_toggled(gpui::Toggled::from(on))
+        .focusable()
+        .tab_stop(true)
+        .flex_none()
+        .px_3()
+        .py_1()
+        .rounded(px(8.))
+        .border_2()
+        .border_color(if on { c.accent } else { c.border })
+        .when(on, |d| d.bg(c.accent).text_color(c.on_accent))
+        .focus_visible(|s| s.border_color(c.text))
+        .cursor_pointer()
+        .child(name)
+}
+
 /// Six digits, with spaces or not.
 fn read_pin(typed: &str) -> Option<String> {
     let pin: String = typed.chars().filter(|c| !c.is_whitespace()).collect();
@@ -89,19 +118,20 @@ fn read_pin(typed: &str) -> Option<String> {
 }
 
 impl Shell {
-    fn connected_ask(&mut self, ask: ConnectedAsk, cx: &mut Context<Self>) {
+    pub(super) fn connected_ask(&mut self, ask: ConnectedAsk, cx: &mut Context<Self>) {
         let page = &mut self.connected;
         page.said = None;
         match &ask {
             ConnectedAsk::OpenPairing | ConnectedAsk::ClosePairing => page.pairing = Pairing::Closed,
             ConnectedAsk::Join { .. } => page.pairing = Pairing::Joining,
-            ConnectedAsk::Agreed { .. } => {}
+            ConnectedAsk::Agreed { .. } | ConnectedAsk::Share { .. } | ConnectedAsk::TurnOn(_) => {}
             ConnectedAsk::Revoke(key) => {
                 page.computers.retain(|p| p.key != *key);
                 page.revoking = None;
             }
         }
         page.asks.push(ask);
+        self.connected_asks(cx);
         cx.notify();
     }
 
@@ -138,6 +168,8 @@ impl Shell {
     pub(super) fn connected_computers_page(&self, l: Language, c: Colors, cx: &Context<Self>) -> Stateful<Div> {
         let page = &self.connected;
         let full = page.computers.len() >= MOST_COMPUTERS;
+        let on = self.settings.connected.on;
+        let installed = page.running.installed != Some(false);
         // Each text with an id of its own: the same place in the code shows several, and a screen reader needs them apart.
         let small = |id: ElementId, text: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id, text));
         let ask = |ask: ConnectedAsk| cx.listener(move |this: &mut Shell, _: &gpui::ClickEvent, _, cx| this.connected_ask(ask.clone(), cx));
@@ -190,9 +222,16 @@ impl Shell {
             }
         };
 
+        let projects: Vec<(String, String)> = self.projects.iter().map(|(p, _)| (p.id.0.clone(), p.name.clone())).collect();
         let computers = page.computers.iter().enumerate().map(|(n, p)| {
             let state = l.t(if p.connected { "connected.on" } else { "connected.off" });
             let key = p.key;
+            let shares = projects.iter().enumerate().map(|(m, (id, name))| {
+                let shared = p.shared.contains(id);
+                let ask = ConnectedAsk::Share { key, project: id.clone(), on: !shared };
+                let label = l.with("connected.share.project", "project", name).replace("{name}", &p.name);
+                share_switch(ElementId::from(("connected-share", n * 1000 + m)), label.into(), name.clone().into(), shared, c).on_click(cx.listener(move |this: &mut Shell, _: &gpui::ClickEvent, _, cx| this.connected_ask(ask.clone(), cx)))
+            });
             let confirming = page.revoking == Some(key);
             div()
                 .id(("connected-computer", n))
@@ -206,6 +245,8 @@ impl Shell {
                 .child(div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().truncate().child(p.name.clone())).child(small(ElementId::from(("connected-state", n)), state)))
                 .child(small(ElementId::from(("connected-here", n)), l.with("connected.lease.here", "count", &p.written_here.to_string())))
                 .child(small(ElementId::from(("connected-there", n)), l.with("connected.lease.there", "count", &p.written_there.to_string())))
+                .child(small(ElementId::from(("connected-shared", n)), l.t(if projects.is_empty() { "connected.share.none" } else { "connected.share" })))
+                .child(div().flex().flex_wrap().gap_2().children(shares))
                 .child(if confirming {
                     div()
                         .flex()
@@ -230,7 +271,27 @@ impl Shell {
                 })
         });
 
-        div().id("connected-page").flex().flex_col().gap_3().child(heading("connected-title", l.t("connected.title"))).child(small(ElementId::from("connected-about"), l.t("connected.about"))).child(pairing).child(
+        let use_it = if installed {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(div().flex_1().min_w_0().child(text!(id = "connected-use-text", l.t("connected.use"))))
+                .child(switch("connected-use", l.t("connected.use"), on, c).on_click(cx.listener(move |this, _, _, cx| this.connected_ask(ConnectedAsk::TurnOn(!on), cx))))
+        } else {
+            div().child(small(ElementId::from("connected-not-installed"), l.t("connected.not_installed")))
+        };
+        div()
+            .id("connected-page")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("connected-title", l.t("connected.title")))
+            .child(small(ElementId::from("connected-about"), l.t("connected.about")))
+            .child(use_it)
+            .when(on && installed, |d| d.child(pairing))
+            .child(
             div()
                 .flex()
                 .flex_col()
@@ -239,6 +300,7 @@ impl Shell {
                 .child(div().child(text!(l.with("connected.count", "count", &page.computers.len().to_string()))))
                 .when(page.computers.is_empty(), |d| d.child(small(ElementId::from("connected-none"), l.t("connected.none"))))
                 .children(computers)
+                .when(!page.computers.is_empty(), |d| d.child(small(ElementId::from("connected-share-note"), l.t("connected.share.note"))))
                 .child(small(ElementId::from("connected-words"), l.t("connected.words")))
                 .children(page.said.clone().map(|said| div().id("connected-said").role(Role::Status).aria_label(said.clone()).child(text!(said)))),
         )

@@ -436,5 +436,19 @@
   "connected.revoke.sure": "Revoke {name} now? It is cut off at once and cannot connect again. What it has already, it keeps.",
   "connected.revoke.now": "Revoke now",
   "connected.revoke.keep": "Keep it",
-  "connected.words": "The words of dictation go to paired computers too, and are kept encrypted on each."
+  "connected.words": "The words of dictation go to paired computers too, and are kept encrypted on each.",
+  "connected.use": "Use Connected Computers",
+  "connected.not_installed": "The program karya-connected is not installed on this computer.",
+  "connected.turn_on": "Turn on Connected Computers first.",
+  "connected.share": "Projects shared with it:",
+  "connected.share.none": "You have no projects to share yet.",
+  "connected.share.project": "Share {project} with {name}",
+  "connected.share.note": "Everything in the threads of a shared project goes along, also paths and keys inside messages and tool results. Private threads never go.",
+  "connected.stopped": "Connected Computers stopped: {reason}",
+  "connected.stop.cannot_listen": "the address is in use, or the system does not allow listening.",
+  "connected.stop.bad_start": "the program could not start. Install it again.",
+  "connected.stop.ended": "the program ended.",
+  "connected.locked": "The list of paired computers cannot be opened, so nothing was changed.",
+  "connected.cannot_keep": "The paired computers could not be saved: {reason}",
+  "connected.peer": "{name} sent something that is not allowed. Nothing more is taken from it until Connected Computers starts again."
 }
