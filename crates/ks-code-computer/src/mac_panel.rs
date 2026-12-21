@@ -297,6 +297,11 @@ impl Panel {
         from.recv_timeout(SOON).ok()
     }
 
+    /// Does something that macOS allows only on the first thread. None when that does not answer soon.
+    pub fn first<T: Send + 'static>(&self, act: fn() -> T) -> Option<T> {
+        Panel::there(move |_| act())
+    }
+
     /// What it says, and on which screen. `shown` brings it to the front: only there it is seen whether it stays there.
     pub fn show(&self, app: String, over: Rect) {
         Panel::there(move |w| {

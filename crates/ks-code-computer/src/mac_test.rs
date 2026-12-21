@@ -65,14 +65,14 @@ fn without_the_permission_it_says_so_and_what_is_not_built_too() {
 /// a keyboard event says it writes nothing, and Command+A found no key (CD-030).
 #[test]
 fn a_letter_is_the_key_that_writes_it_also_on_another_thread_and_an_event_is_marked() {
-    let found = std::thread::spawn(|| ['a', 's', 'z'].map(|l| (l, code(Button::Letter(l))))).join().unwrap();
+    let found = std::thread::spawn(|| ['a', 's', 'z'].map(|l| (l, code(Button::Letter(l), signs)))).join().unwrap();
     let signs = signs();
     for (letter, key) in found {
         let key = key.unwrap_or_else(|| panic!("no key for {letter}"));
         // The keyboard's own key; a keyboard without the letter, the key of a US one.
         assert!(signs.get(usize::from(key)) == Some(&Some(letter)) || !signs.contains(&Some(letter)), "{letter}: {key}");
     }
-    assert_eq!((code(Button::Enter), code(Button::Letter('é')).is_none_or(|k| signs[usize::from(k)] == Some('é'))), (Some(36), true));
+    assert_eq!((code(Button::Enter, super::signs), code(Button::Letter('é'), super::signs).is_none_or(|k| signs[usize::from(k)] == Some('é'))), (Some(36), true));
     assert!(stroke(0, true).is_some());
 }
 
@@ -94,6 +94,30 @@ fn a_letter_is_found_where_the_keyboard_has_it_and_else_where_a_us_keyboard_has_
     assert_eq!((letter_key('a', &[]), letter_key('s', &[None; 51]), letter_key('z', &russian)), (Some(0), Some(1), Some(6)));
     // Other signs only where the keyboard has them.
     assert_eq!((letter_key('é', &us), letter_key('A', &[]), letter_key('é', &[Some('x'), Some('é')])), (None, None, Some(1)));
+}
+
+// issue: CD-030
+/// With a window the keyboard is asked only on the first thread, never here; a first thread that does not answer gives
+/// the keys of a US keyboard. Without a window, here.
+#[test]
+fn with_a_window_the_keyboard_is_asked_on_the_first_thread_and_without_an_answer_a_us_keyboard_is_used() {
+    let asked = std::cell::Cell::new(false);
+    let french = || {
+        let mut french: Vec<_> = (0..LETTER_KEYS).map(|k| ANSI.iter().position(|a| *a == k).map(|i| char::from(b'a' + i as u8))).collect();
+        french.swap(0, 12);
+        french
+    };
+    let there = |_look: fn() -> Vec<Option<char>>| {
+        asked.set(true);
+        Some(french())
+    };
+    assert_eq!(code(Button::Letter('q'), || signs_where(Some(there))), Some(0));
+    assert!(asked.get());
+    let silent = |_look: fn() -> Vec<Option<char>>| None;
+    assert_eq!((signs_where(Some(silent)), code(Button::Letter('q'), || signs_where(Some(silent)))), (Vec::new(), Some(12)));
+    type Signs = Vec<Option<char>>;
+    type First = fn(fn() -> Signs) -> Option<Signs>;
+    assert_eq!(signs_where(None::<First>), signs());
 }
 
 #[test]

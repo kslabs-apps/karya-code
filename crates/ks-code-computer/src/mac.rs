@@ -592,7 +592,7 @@ fn free() -> Result<(), Fault> {
 
 /// The number of a key. A letter is looked up in the keyboard's language: where A is on one, Q is on another, and
 /// Command+Q ends the app.
-fn code(button: Button) -> Option<u16> {
+fn code(button: Button, signs: impl FnOnce() -> Vec<Option<char>>) -> Option<u16> {
     Some(match button {
         Button::Enter => 36,
         Button::Tab => 48,
@@ -628,10 +628,23 @@ fn letter_key(letter: char, signs: &[Option<char>]) -> Option<u16> {
     letter.is_ascii_lowercase().then(|| ANSI[usize::from(letter as u8 - b'a')])
 }
 
+/// Where the keyboard's language is asked. In an app with a window macOS allows it only on the first thread, and stops
+/// the app when another one asks (CD-030, found in review): there it is asked through `first`, and a first thread that
+/// does not answer soon gives nothing, so the keys of a US keyboard. Without a window, as in tests, on this thread.
+fn signs_where(first: Option<impl FnOnce(fn() -> Vec<Option<char>>) -> Option<Vec<Option<char>>>>) -> Vec<Option<char>> {
+    match first {
+        Some(first) => first(signs).unwrap_or_default(),
+        None => signs(),
+    }
+}
+
 /// What each key writes with nothing held, in the keyboard's language at this moment; nothing where macOS does not say.
-/// Not through a keyboard event: one made on another thread than the first one writes nothing there (CD-030), and the
-/// work is done on another thread.
+/// Not through a keyboard event: one made on another thread than the first one writes nothing there (CD-030). In an app
+/// with a window, only on the first thread: see `signs_where`. Without one macOS stops a program that asks on two
+/// threads at once, so one at a time.
 fn signs() -> Vec<Option<char>> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: what is copied is ours, and released with `Held`; the property and the layout's bytes are the source's,
     // alive as long as it is.
     unsafe {
@@ -641,6 +654,9 @@ fn signs() -> Vec<Option<char>> {
             return Vec::new();
         }
         let layout = CFDataGetBytePtr(data).cast::<c_void>();
+        if layout.is_null() {
+            return Vec::new();
+        }
         let keyboard = u32::from(LMGetKbdType());
         (0..LETTER_KEYS)
             .map(|key| {
@@ -1105,7 +1121,7 @@ impl Desktop for Mac {
             return self.key_by_access(key);
         }
         free()?;
-        let it = code(key.button).ok_or(Fault::System("this keyboard has no such key".into()))?;
+        let it = code(key.button, || signs_where(self.panel.as_ref().map(|p| move |look| p.first(look)))).ok_or(Fault::System("this keyboard has no such key".into()))?;
         let flags = if key.primary { COMMAND } else { 0 } | if key.shift { SHIFT } else { 0 };
         post_all([stroke(it, true), stroke(it, false)], flags)
     }
