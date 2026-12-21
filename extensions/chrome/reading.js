@@ -18,7 +18,8 @@ const DIGITS = /(^|[^\p{N}])[4-8][\s-]*(digit|अंक)/iu;
 const BARE_CODE = /^\P{L}*((please|enter|type|your|the|a|code|código|codigo|कोड|डालें)\P{L}*)*$/iu;
 /** A short field is one for a code when it calls itself so, and not one of these. */
 const SOME_CODE = [["code", "código", "codigo", "कोड"], []];
-const OTHER_CODE = [["pin", "zip", "std"], ["postal", "postcode", "zipcode", "pincode", "countrycode", "areacode", "dialcode", "diallingcode", "discount", "coupon", "promo", "voucher", "gift", "productcode", "पिनकोड"]];
+// Fields of an address, a bill or a team: "Year (4-digit)", "HSN code", "Invite code".
+const OTHER_CODE = [["pin", "zip", "std", "year", "yyyy", "hsn", "sac", "gstin", "invite", "invitation", "referral"], ["postal", "postcode", "zipcode", "pincode", "countrycode", "areacode", "dialcode", "diallingcode", "discount", "coupon", "promo", "voucher", "gift", "productcode", "पिनकोड"]];
 const ROBOT = [[], ["captcha", "notarobot", "charactersyousee", "charactersabove", "lettersyousee", "textfromtheimage", "कैप्चा"]];
 const PAY_PATHS = ["checkout", "payment", "payments", "pay"];
 const CAPTCHA = /^https:\/\/(www\.google\.com\/recaptcha|www\.recaptcha\.net\/recaptcha|([a-z0-9-]+\.)*hcaptcha\.com|challenges\.cloudflare\.com|([a-z0-9-]+\.)*(arkoselabs|funcaptcha|captcha-delivery)\.com)\//;

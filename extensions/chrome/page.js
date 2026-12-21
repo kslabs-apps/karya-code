@@ -14,7 +14,8 @@ export const BAR = "karya-code-bar";
  */
 export function look({ most, first, target, go, inner: framesOnly }) {
   if (framesOnly && globalThis.top === globalThis.self) return null;
-  const silent = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "CANVAS", "VIDEO", "AUDIO", "HEAD"]);
+  // The head of a page is looked at as any part: a page can show it, and a field in it.
+  const silent = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "CANVAS", "VIDEO", "AUDIO"]);
   const mute = new Set(["SVG", "OBJECT"]); // no words, but there may be fields in them
   const inline = new Set(["A", "ABBR", "B", "BDI", "BDO", "BUTTON", "CITE", "CODE", "DEL", "DFN", "EM", "FONT", "I", "INS", "KBD", "LABEL", "MARK", "Q", "S", "SAMP", "SLOT", "SMALL", "SPAN", "STRONG", "SUB", "SUP", "TD", "TH", "TIME", "U", "VAR", "WBR"]);
   const kinds = { button: "button", link: "link", tab: "button", menuitem: "button", heading: "heading" };
@@ -36,7 +37,9 @@ export function look({ most, first, target, go, inner: framesOnly }) {
   const tagOf = (e) => ours(e).tagName.toUpperCase();
   const get = (e, name) => ours(e).getAttribute(name);
   const short = (t, most = 200) => (t ?? "").replace(/\s+/g, " ").trim().slice(0, most).toWellFormed();
-  const isEditor = (e) => get(e, "role") === "textbox" || ![null, "false"].includes(get(e, "contenteditable")) || (e === doc.documentElement && doc.designMode === "on");
+  // Also one that only a style makes editable (`-webkit-user-modify`), which its children inherit: the outermost one.
+  const styled = (e) => e?.nodeType === 1 && /^read-write/.test(getComputedStyle(e).webkitUserModify ?? "");
+  const isEditor = (e) => get(e, "role") === "textbox" || ![null, "false"].includes(get(e, "contenteditable")) || (e === doc.documentElement && doc.designMode === "on") || (styled(e) && !styled(ours(e).parentElement));
   const isField = (e, tag) => ["INPUT", "TEXTAREA", "SELECT"].includes(tag) || isEditor(e);
   const kindOf = (e, tag) => {
     const said = kinds[get(e, "role")];
@@ -82,10 +85,19 @@ export function look({ most, first, target, go, inner: framesOnly }) {
   }
   const start = { unseen: false, faint: false, off: false, over: 0, down: 0 };
 
-  /** The words of an element as they are seen, and those that only a reading aid finds. Never from a field. `instead`: a text that takes the place of something in it, or null. */
+  /**
+   * Without a text that holds numbers and nothing else, as a clock or a counter that runs by itself. Others stay as
+   * they are: "Mail 12" is not "Mail 13".
+   */
+  const steady = (t) => (/\d/.test(t) && !/\p{L}/u.test(t.replace(/(?<=\d)[tz]|(?<!\p{L})[ap]\.?m(?!\p{L})\.?/giu, "")) ? " " : t);
+
+  /**
+   * The words of an element as they are seen, and those that only a reading aid finds. Never from a field. `instead`:
+   * a text that takes the place of something in it, or null. `still`, `stillAside`: the same with `steady` texts.
+   */
   function wordsOf(root, instead) {
-    let [said, aside, nodes] = ["", "", 0];
-    const add = (t, s) => void (s.unseen || (s.faint || s.off ? (aside += t) : (said += t)));
+    let [said, aside, still, stillAside, nodes] = ["", "", "", "", 0];
+    const add = (t, s, same = steady(t)) => void (s.unseen || (s.faint || s.off ? ((aside += t), (stillAside += same)) : ((said += t), (still += same))));
     const walk = (node, s) => {
       if (++nodes > 5_000 || said.length + aside.length > 2_000) return;
       if (typeOf(node) === 3) return add(instead ? node.data.replace(/[\u0001\u0002]/g, "") : node.data, s);
@@ -95,26 +107,33 @@ export function look({ most, first, target, go, inner: framesOnly }) {
       if (other === null && (silent.has(tag) || mute.has(tag) || isField(node, tag))) return;
       const now = stateOf(node, s);
       if (!now) return;
-      if (other !== null) return add(other, now);
+      if (other !== null) return add(other, now, other);
       if (!inline.has(tag) || tag === "TD" || tag === "TH") add(" ", now);
       for (const child of childrenOf(node, tag)) walk(child, now);
       if (!inline.has(tag) || tag === "TD" || tag === "TH") add(" ", now);
     };
     // Where the page is scrolled to does not matter for what is a name.
     walk(root, { ...start, over: 1e7, down: 1e7 });
-    return { said: short(said, 2_000), aside: short(aside, 2_000) };
+    return { said: short(said, 2_000), aside: short(aside, 2_000), still: short(still, 2_000), stillAside: short(stillAside, 2_000) };
   }
   /** What a part says beside its own words. What it points to may lie in an editor: that was typed. */
   const typed = (e) => around(e, []).some((x) => isField(x, tagOf(x)));
   const labelled = (e) => (get(e, "aria-labelledby") ?? "").split(/\s+/).filter(Boolean).slice(0, 5).map((id) => ours(ours(e).getRootNode?.() ?? document).querySelector(`#${CSS.escape(id)}`)).filter((l) => l && !typed(l)).map((l) => wordsOf(l).said || wordsOf(l).aside).join(" ");
 
-  /** What is seen of it, and beside it what it calls itself, when that is something else. `all`: every name it has. */
+  /**
+   * What is seen of it, and beside it what it calls itself, when that is something else. `all`: every name it has.
+   * `still`: the name with `steady` texts.
+   */
   function nameOf(e, tag) {
-    const { said, aside } = tag === "INPUT" ? { said: short(e.value, 2_000), aside: "" } : wordsOf(e);
+    const words = tag === "INPUT" ? { said: short(e.value, 2_000), aside: "", still: steady(short(e.value, 2_000)), stillAside: "" } : wordsOf(e);
+    const { said, aside } = words;
     const more = [get(e, "aria-label"), labelled(e), get(e, "title"), tag === "INPUT" ? e.alt : ours(e).querySelector("img[alt]")?.alt].map((t) => short(t, 2_000));
-    const own = short(more.find(Boolean) || (said ? "" : aside));
-    const seen = short(said);
-    return { name: (seen && own && !seen.toLowerCase().includes(own.toLowerCase()) ? short(`${seen} (${own})`) : seen || own) || (tag === "INPUT" ? e.type : ""), all: [said, aside, ...more].filter(Boolean) };
+    const named = (said, aside) => {
+      const own = short(more.find(Boolean) || (said ? "" : aside));
+      const seen = short(said);
+      return (seen && own && !seen.toLowerCase().includes(own.toLowerCase()) ? short(`${seen} (${own})`) : seen || own) || (tag === "INPUT" ? e.type : "");
+    };
+    return { name: named(said, aside), still: named(words.still, words.stillAside), all: [said, aside, ...more].filter(Boolean) };
   }
 
   /** All that holds an element, the nearest first. `known`: as the walk came to it; a closed part does not tell that. */
@@ -157,21 +176,27 @@ export function look({ most, first, target, go, inner: framesOnly }) {
   }
   const isButton = (e, tag) => kindOf(e, tag) === "button" || (tag === "INPUT" && buttons.has(e.type));
   const pieces = new Map();
-  /** What is in `x` beside `e`: the words, and these with the names of the buttons. Read once for all in it. */
+  /**
+   * What is in `x` beside `e`: the words with what pictures say, and these with the names of the buttons. Read once
+   * for all in it. `still`: all of it with `steady` texts.
+   */
   function beside(x, e) {
     if (!pieces.has(x)) {
       const all = [];
       const instead = (n, tag) => {
+        // A row may be told apart by its picture alone.
+        if (tag === "IMG") return n.alt ? ` ${n.alt.replace(/[\u0001\u0002]/g, "")} ` : null;
         const button = isButton(n, tag);
         if (!button && kindOf(n, tag) !== "link") return null;
-        return `\u0001${all.push({ n, button, text: nameOf(n, tag).name }) - 1}\u0002`;
+        const { name, still } = nameOf(n, tag);
+        return `\u0001${all.push({ n, button, text: name, still }) - 1}\u0002`;
       };
-      const { said, aside } = wordsOf(x, instead);
-      pieces.set(x, { text: said || aside, all });
+      const words = wordsOf(x, instead);
+      pieces.set(x, { text: words.said || words.aside, still: words.said ? words.still : words.stillAside, all });
     }
-    const { text, all } = pieces.get(x);
-    const fill = (take) => short(text.replace(/\u0001(\d*)\u0002?/g, (_, i) => (all[i] && all[i].n !== e && take(all[i]) ? ` ${all[i].text} ` : " ")), 2_000);
-    return { plain: fill((p) => !p.button), whole: fill(() => true) };
+    const { text, still, all } = pieces.get(x);
+    const fill = (from, take, key = "text") => short(from.replace(/\u0001(\d*)\u0002?/g, (_, i) => (all[i] && all[i].n !== e && take(all[i]) ? ` ${all[i][key]} ` : " ")), 2_000);
+    return { plain: fill(text, (p) => !p.button), whole: fill(text, () => true), stillPlain: fill(still, (p) => !p.button, "still"), still: fill(still, () => true, "still") };
   }
   /**
    * What stands around it. `shown`: the words of its row, or of what holds it and not `others` of its name; those of
@@ -181,29 +206,41 @@ export function look({ most, first, target, go, inner: framesOnly }) {
     const holds = around(e, known).slice(1).filter((x) => tagOf(x) !== "BODY" && tagOf(x) !== "HTML");
     const row = holds.find((x) => rows.has(tagOf(x)) || rows.has(get(x, "role")));
     const alone = (x) => !others.some((o) => ours(x).contains?.(o));
+    // For one of a kind, a clock or a counter beside it may run: it is neither shown nor compared. Among others of its
+    // name the numbers may be all that tells the rows apart.
+    const whole = (b) => (others.length ? b.whole : b.still);
+    const shown = (b) => (others.length ? b.plain || b.whole : b.stillPlain || b.still);
     if (row && alone(row)) {
-      const { plain, whole } = beside(row, e);
-      if (whole || !others.length) return { shown: plain || whole, whole };
+      const b = beside(row, e);
+      if (b.whole || !others.length) return { shown: shown(b), whole: whole(b) };
     }
+    // Buttons alone are no place yet, as a bar of them above an open mail: what they are for stands beside them.
+    let [top, bar, between] = [e, "", false];
     for (const x of holds.slice(0, 8)) {
-      if (!alone(x)) break;
-      const { plain, whole } = beside(x, e);
-      if (whole) return { shown: others.length ? plain || whole : "", whole };
+      if (!alone(x)) {
+        between = true;
+        break;
+      }
+      const b = beside(x, e);
+      if (others.length ? b.plain : b.stillPlain) return { shown: others.length ? b.plain : "", whole: whole(b) };
+      bar ||= whole(b);
+      top = x;
     }
     if (row) {
-      const { plain, whole } = beside(row, e);
-      return { shown: plain || whole, whole };
+      const b = beside(row, e);
+      return { shown: shown(b), whole: whole(b) };
     }
-    // Directly in the page, between others.
+    // Directly in the page, or side by side with others of its name in one part: what stands beside it, up to them.
     const near = ["previousSibling", "nextSibling"].map((way) => {
-      let x = ours(holds.at(-1) ?? e)[way];
+      let x = ours(top)[way];
       for (let i = 0; x && i < 5; i++, x = ours(x)[way]) {
-        const there = typeOf(x) === 3 ? short(x.data) : typeOf(x) === 1 ? beside(x, e).whole : "";
+        if (typeOf(x) === 1 && !alone(x)) return "";
+        const there = typeOf(x) === 3 ? short(others.length ? x.data : steady(x.data)) : typeOf(x) === 1 ? whole(beside(x, e)) : "";
         if (there) return there;
       }
       return "";
     });
-    return { shown: "", whole: near.join(" | ") };
+    return { shown: between ? near[0] || near[1] : "", whole: [bar, ...near].join(" | ") };
   }
   /** All that must be the same when it is clicked as when it was read. */
   const isOf = (e, known, place) => {

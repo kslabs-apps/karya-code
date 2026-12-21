@@ -74,8 +74,27 @@ export function refuseField(rules, { type = "", autocomplete = "", names = [] })
   );
 }
 
-/** A button that pays, also by an amount: "Send ₹500". */
-export const refuseClick = (rules, label) => says(label, rules.click_words, rules.click_parts) || (/[₹$€£¥]/.test(label) && /[0-9]/.test(label) && says(label, rules.amount_words, []));
+/** The words, lower case, with the signs of Hindi that are no letters of their own. */
+const wordsIn = (text) => plain(text).replace(/([a-z])(?=[A-Z])/g, "$1 ").toLowerCase().split(/[^\p{Alphabetic}\p{N}\u0900-\u097f]/u).filter(Boolean);
+
+/** Where whole words one after another, written together, are one of `phrases`: "Top up", "TopUp", "TOPUP". */
+function phraseIn(words, phrases) {
+  for (let i = 0; i < words.length; i++) {
+    let joined = "";
+    for (let j = i; j < words.length && joined.length <= 40; j++) {
+      joined += words[j];
+      if (phrases.includes(joined)) return [i, j + 1];
+    }
+  }
+  return null;
+}
+
+/** A button that pays, also by an amount: "Send ₹500". What only names a topic, as "Payment methods", does not count. */
+export function refuseClick(rules, label) {
+  let [words, rest] = [wordsIn(label), label];
+  for (let at; (at = phraseIn(words, rules.click_not)); rest = words.join(" ")) words = [...words.slice(0, at[0]), ...words.slice(at[1])];
+  return says(rest, rules.click_words, rules.click_parts) || phraseIn(words, rules.click_phrases) !== null || (/[₹$€£¥]/.test(label) && /[0-9]/.test(label) && says(label, rules.amount_words, []));
+}
 
 /** A number like that of a payment card: 13 to 19 digits, perhaps in groups, whose check digit is right. */
 export function hasCard(text) {

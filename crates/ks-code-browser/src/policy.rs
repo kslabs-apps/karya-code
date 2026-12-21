@@ -35,6 +35,10 @@ pub struct Rules {
     field_parts: Vec<String>,
     click_words: Vec<String>,
     click_parts: Vec<String>,
+    /// Whole words one after another, written together: "Top up" is `topup`.
+    click_phrases: Vec<String>,
+    /// So too, what only names a topic, as "Payment methods": left out before the others are looked for.
+    click_not: Vec<String>,
     /// With an amount of money beside it.
     amount_words: Vec<String>,
 }
@@ -70,7 +74,13 @@ impl Rules {
     /// A button that pays or buys: the person presses it.
     pub fn refuse_click(&self, label: &str) -> bool {
         let amount = label.contains(['₹', '$', '€', '£', '¥']) && label.contains(|c: char| c.is_ascii_digit());
-        says(label, &self.click_words, &self.click_parts) || (amount && says(label, &self.amount_words, &[]))
+        let mut words = words_in(label);
+        let mut rest = label.to_owned();
+        while let Some((from, to)) = phrase_in(&words, &self.click_not) {
+            words.drain(from..to);
+            rest = words.join(" ");
+        }
+        says(&rest, &self.click_words, &self.click_parts) || phrase_in(&words, &self.click_phrases).is_some() || (amount && says(label, &self.amount_words, &[]))
     }
 }
 
@@ -120,6 +130,37 @@ fn plain(c: char) -> Option<char> {
         '\u{95f}' => 'य',
         c => c,
     })
+}
+
+/// The words, lower case, with the signs of Hindi that are no letters of their own.
+fn words_in(text: &str) -> Vec<String> {
+    let mut split = String::with_capacity(text.len());
+    let mut before = ' ';
+    for c in text.chars().filter_map(plain) {
+        if before.is_ascii_lowercase() && c.is_ascii_uppercase() {
+            split.push(' ');
+        }
+        split.push(c);
+        before = c;
+    }
+    split.to_lowercase().split(|c: char| !(c.is_alphanumeric() || ('\u{900}'..='\u{97f}').contains(&c))).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+}
+
+/// Where whole words one after another, written together, are one of `phrases`: "Top up", "TopUp", "TOPUP".
+fn phrase_in(words: &[String], phrases: &[String]) -> Option<(usize, usize)> {
+    for i in 0..words.len() {
+        let mut joined = String::new();
+        for (j, word) in words.iter().enumerate().skip(i) {
+            if joined.chars().count() > 40 {
+                break;
+            }
+            joined.push_str(word);
+            if phrases.contains(&joined) {
+                return Some((i, j + 1));
+            }
+        }
+    }
+    None
 }
 
 /// `words` as whole words, `parts` anywhere when all between the words is left out.

@@ -48,6 +48,15 @@ for (const e of document.querySelectorAll("form *")) e.addEventListener("change"
   "/rowtimes": `<ul><li class=r>12:30 <button class=m></button><button class=d>Delete</button><li class=r>12:30 <button class=m></button><button class=d>Delete</button></ul>${draw}`,
   "/rowdiv": `<div class=r><span class=m></span><button class=d>Delete</button></div>${draw}`, "/rowflat": `<span class=r><span class=m></span><button class=d>Delete</button></span>${draw}`,
   "/rowlink": `<ul><li class=r><span class=m></span> <a class=d href="#x">Delete</a></ul>${draw}`, "/rowlinkdiv": `<div class=r><span class=m></span> <a class=d href="#x">Delete</a></div>${draw}`,
+  "/rowpictures": `<ul><li class=r><img class=m alt="Mail A"><button class=d>Delete</button><li class=r><img class=m alt="Mail B"><button class=d>Delete</button></ul><p id=o></p><script>let rows = ["A", "B"]; const draw = () => document.querySelectorAll(".r").forEach((l, i) => { l.querySelector(".m").alt = "Mail " + rows[i]; l.querySelector(".d").onclick = () => { document.getElementById("o").textContent = "deleted " + rows[i]; }; }); draw(); var arrive = () => { rows = ["NEW", "A"]; draw(); };</script>`,
+  "/rowside": `<main><div><span class=m></span> <button class=d>Delete</button> <span class=m></span> <button class=d>Delete</button></div></main><p id=o></p><script>let rows = ["A", "B"]; const draw = () => { const m = document.querySelectorAll(".m"), d = document.querySelectorAll(".d"); m.forEach((x, i) => { x.textContent = "Mail " + rows[i]; d[i].onclick = () => { document.getElementById("o").textContent = "deleted " + rows[i]; }; }); }; draw(); var arrive = () => { rows = ["NEW", "A"]; draw(); };</script>`,
+  "/toolbar": `<div><button>Reply</button><button>Archive</button><button id=d>Delete</button></div><div><h2 class=m>Mail A</h2><p>Hello</p></div><p id=o></p><script>let who = "A"; document.getElementById("d").onclick = () => { document.getElementById("o").textContent = "deleted " + who; }; var arrive = () => { who = "NEW"; document.querySelector(".m").textContent = "Mail NEW"; };</script>`,
+  "/counters": `<header><span id=clock></span> <button onclick="said('search')">Search</button></header><article><h1>News</h1><p>Text of the article.</p><button onclick="said('share')">Share</button> <span id=likes>5</span> <span id=time></span></article><footer><a href="/next">Payment methods</a> <a href="/next">Checkout guide</a> <a href="/next">Check out our app</a></footer><p id=o></p>
+<script>var said = (t) => (document.getElementById("o").textContent = t); setInterval(() => { document.getElementById("clock").textContent = new Date().toISOString(); document.getElementById("likes").textContent = String(Date.now() % 97); document.getElementById("time").textContent = new Date().toLocaleTimeString("en-US"); }, 50);</script>`,
+  "/address": `<form action="/next"><label>Name <input></label><label>Postal code <input inputmode=numeric maxlength=6></label><label>Mobile number <input type=tel maxlength=10></label><label>Year (4-digit) <input maxlength=4 inputmode=numeric></label><label>Coupon code <input maxlength=8></label><label>HSN code <input inputmode=numeric maxlength=8></label><button>Save address</button></form>`,
+  "/invite": `<p>Settings</p><label>Enter code <input maxlength=6 placeholder="Invite code"></label><button>Join team</button>`,
+  "/headcode": `<p>PAGE-WORDS</p><script>const x = document.createElement("div"); x.innerHTML = "<p>Code</p><input autocomplete=one-time-code>"; document.head.append(x); document.head.style.display = "block";</script>`,
+  "/usermod": `<div style="-webkit-user-modify: read-write" id=y>TYPED-BY-STYLE</div><button aria-labelledby=y>Send</button><p>PAGE-WORDS</p>`,
   "/rowsame": `<ul>${["1", "2"].map((n) => `<li>${"Weekly newsletter of the housing society, issue number one hundred and "}${n}<button onclick="document.getElementById('o').textContent = ${n}">Delete</button>`).join("")}<li>Mail A<button>Delete (1 of 2)</button></ul><p id=o></p>`,
   "/rowform": `<ul><li>Mail A<form action="/next"><input name=contains><input name=parentNode><input name=assignedSlot><input name=querySelector><button>Act</button></form><li>Mail B<button>Act</button></ul>`,
   "/hang": `<p>PAGE-WORDS<button>Near</button><iframe src="/never" width=300 height=100></iframe>`,
@@ -315,7 +324,7 @@ it("a button of a row is named with its row, and is not clicked when the row is 
 
 it("the wrong mail is not deleted, however the page shows its rows", async () => {
   const deleted = () => page.run(`document.getElementById("o").textContent`);
-  for (const [path, label] of [["/rowbuttons", "Delete (in: Mail A)"], ["/rowtimes", "Delete (in: 12:30)"], ["/rowdiv", "Delete"], ["/rowflat", "Delete"], ["/rowlink", "Delete"], ["/rowlinkdiv", "Delete"]]) {
+  for (const [path, label] of [["/rowbuttons", "Delete (in: Mail A)"], ["/rowtimes", "Delete (in: 12:30)"], ["/rowdiv", "Delete"], ["/rowflat", "Delete"], ["/rowlink", "Delete"], ["/rowlinkdiv", "Delete"], ["/rowpictures", "Delete (in: Mail A)"], ["/rowside", "Delete (in: Mail A)"], ["/toolbar", "Delete"]]) {
     await go(base + path);
     const now = await marked();
     const first = now.all.find((x) => x.label.startsWith("Delete"));
@@ -327,6 +336,26 @@ it("the wrong mail is not deleted, however the page shows its rows", async () =>
     assert.match((await then.click(then.all.find((x) => x.label.startsWith("Delete")))).text, /^Done/, path);
     assert.equal(await deleted(), "deleted NEW", path);
   }
+});
+
+it("numbers that run by themselves beside a button, and pages that only look like the person's, do not stop it", async () => {
+  for (const name of ["Search", "Share", "Payment methods", "Checkout guide", "Check out our app"]) {
+    await go(`${base}/counters`);
+    const now = await marked();
+    await sleep(400); // the clock, the counter and the time have changed since
+    assert.match((await now.click(now.find(name))).text, /^Done/, name);
+  }
+  for (const path of ["/address", "/invite"]) {
+    await go(base + path);
+    const { text, good } = await read({ tree: true });
+    assert.ok(good, `${path}: ${text}`);
+  }
+  await go(`${base}/headcode`);
+  const head = await read();
+  assert.ok(!head.good && /one-time code/.test(head.text) && !head.text.includes("PAGE-WORDS"), head.text);
+  await go(`${base}/usermod`);
+  const typed = await read({ tree: true });
+  assert.ok(typed.good && !typed.text.includes("TYPED") && typed.text.includes("PAGE-WORDS"), typed.text);
 });
 
 it("rows that begin alike are told apart by a number that is not the page's", async () => {

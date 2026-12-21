@@ -19,5 +19,7 @@ export default {
     "kartennummer", "numérodecarte", "numerodecarte", "númerodetarjeta", "numerodetarjeta", "passwort", "kennwort", "contraseña", "contrasena", "motdepasse", "accountnumber", "routingnumber", "sortcode", "apikey", "pincode", "पासवर्ड", "ओटीपी", "सीवीवी", "कार्डनंबर", "कार्डनम्बर", "आधार"],
   "click_words": ["pay", "payment", "payments", "repay", "repayment", "buy", "purchase", "donate", "subscribe", "checkout", "transfer", "withdraw", "bezahlen", "kaufen", "bestellen", "comprar", "pagar", "acheter", "payer", "transferir", "überweisen", "ueberweisen"],
   "click_parts": ["placeorder", "placeyourorder", "confirmorder", "completeorder", "completeyourorder", "submitorder", "ordernow", "orderandpay", "zahlungspflichtig", "sendmoney", "transfermoney", "addmoney", "checkout", "placebid", "भुगतान", "खरीदें"],
+  "click_phrases": ["booknow", "confirmbooking", "reserve", "upgradeplan", "renewnow", "rechargenow", "topup", "settlebill", "startfreetrial", "paynow", "zurkasse", "passerlacommande", "finaliserlacommande", "पेमेंटकरें"],
+  "click_not": ["paymentmethod", "paymentmethods", "paymentoptions", "paymenthistory", "checkoutguide", "checkoutour"],
   "amount_words": ["send", "confirm", "continue", "complete", "approve", "authorize", "authorise", "accept", "submit", "bid", "tip", "add", "भेजें"]
 };
