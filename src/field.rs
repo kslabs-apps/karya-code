@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    AccessibleAction, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, InspectorElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Role, SharedString, Style, TextAlign,
     TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
@@ -175,6 +175,16 @@ impl Field {
         cx.notify();
     }
 
+    /// A new value from accessibility (VoiceOver, Voice Control, a program that operates the app): the whole text, as
+    /// if the person had selected all and typed it, so it can be undone. Only text is a value of a field.
+    fn set_by_access(&mut self, data: Option<&accesskit::ActionData>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(accesskit::ActionData::Value(text)) = data else { return };
+        self.edit.end_composing();
+        self.edit.select_all();
+        self.edit.insert(text);
+        self.changed(window, cx);
+    }
+
     /// Writes something at the cursor, as if it was typed.
     pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.edit.insert(text);
@@ -302,6 +312,13 @@ impl Render for Field {
             .aria_label(self.label.clone())
             .aria_placeholder(self.placeholder.clone())
             .aria_value(if self.secret { "*".repeat(self.edit.text().len()) } else { self.edit.text().to_owned() })
+            // The system offers to set the value of every field, and a value that nobody takes is lost without a word.
+            .on_a11y_action(AccessibleAction::SetValue, {
+                let field = cx.entity().downgrade();
+                move |data, window, cx| {
+                    let _ = field.update(cx, |f, cx| f.set_by_access(data, window, cx));
+                }
+            })
             .cursor(CursorStyle::IBeam)
             .w_full()
             .pl_3()

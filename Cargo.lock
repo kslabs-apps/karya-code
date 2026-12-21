@@ -2783,6 +2783,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 name = "ks-code"
 version = "0.0.0"
 dependencies = [
+ "accesskit",
  "gpui",
  "gpui_platform",
  "gpui_platform_apple",

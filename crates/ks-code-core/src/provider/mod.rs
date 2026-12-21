@@ -15,6 +15,9 @@ mod web;
 mod web_list;
 mod web_servers;
 mod web_work;
+#[cfg(test)]
+#[path = "folder_test.rs"]
+mod folder_test;
 
 use std::fmt;
 use std::sync::Arc;
@@ -212,6 +215,8 @@ pub enum Problem {
     SignedOut,
     /// The same for the profile that the program has for this app. The detail is the command that signs in.
     SignedOutHere,
+    /// The thread's project folder is not there any more. The detail is its path.
+    NoFolder,
 }
 
 /// `detail` is for a person who looks for the cause. It must never hold a key or a header.
@@ -235,6 +240,7 @@ impl Problem {
             Problem::OldProgram => "old-program",
             Problem::SignedOut => "signed-out",
             Problem::SignedOutHere => "signed-out-here",
+            Problem::NoFolder => "no-folder",
         }
     }
 }
@@ -246,6 +252,15 @@ impl fmt::Display for ProviderError {
 }
 
 impl std::error::Error for ProviderError {}
+
+/// The thread's project folder, when it has one, has to be there. A program that is started in a folder that is gone
+/// does not start at all, and that would look as if the program were missing.
+pub(crate) fn folder_is_there(request: &Request) -> Result<(), ProviderError> {
+    match &request.folder {
+        Some(folder) if !folder.is_dir() => Err(ProviderError { problem: Problem::NoFolder, detail: folder.display().to_string() }),
+        _ => Ok(()),
+    }
+}
 
 /// An answer that is arriving. [`next`](Answer::next) waits for the next piece, so it is called away
 /// from the window's thread; `None` is the end. Dropping it stops the answer.
