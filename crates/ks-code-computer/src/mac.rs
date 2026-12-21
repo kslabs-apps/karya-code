@@ -65,6 +65,7 @@ unsafe extern "C" {
     fn CFDictionaryCreate(allocator: Ref, keys: *const Ref, values: *const Ref, count: isize, of_keys: *const c_void, of_values: *const c_void) -> Ref;
     fn CFRetain(it: Ref) -> Ref;
     fn CFRelease(it: Ref);
+    fn CFDataGetBytePtr(data: Ref) -> *const u8;
     fn CFEqual(a: Ref, b: Ref) -> u8;
     fn CFGetTypeID(it: Ref) -> usize;
     fn CFStringGetTypeID() -> usize;
@@ -113,7 +114,6 @@ unsafe extern "C" {
     fn CGEventCreateKeyboardEvent(source: Ref, key: u16, down: bool) -> Ref;
     fn CGEventCreateScrollWheelEvent2(source: Ref, unit: u32, wheels: u32, first: i32, second: i32, third: i32) -> Ref;
     fn CGEventKeyboardSetUnicodeString(event: Ref, length: usize, text: *const u16);
-    fn CGEventKeyboardGetUnicodeString(event: Ref, most: usize, length: *mut usize, text: *mut u16);
     fn CGEventSetFlags(event: Ref, flags: u64);
     fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
     fn CGEventPost(place: u32, event: Ref);
@@ -124,6 +124,19 @@ unsafe extern "C" {
     fn AXValueGetType(value: Ref) -> u32;
     fn AXValueGetValue(value: Ref, kind: u32, to: *mut c_void) -> u8;
     fn AXValueCreate(kind: u32, from: *const c_void) -> Ref;
+}
+
+// The keyboard's language. These work on any thread; what an event says it writes does not (CD-030).
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    static kTISPropertyUnicodeKeyLayoutData: Ref;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> Ref;
+    fn TISGetInputSourceProperty(source: Ref, key: Ref) -> Ref;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        layout: *const c_void, key: u16, action: u16, held: u32, keyboard: u32, options: u32, dead: *mut u32, most: usize, length: *mut usize,
+        text: *mut u16,
+    ) -> i32;
 }
 
 unsafe extern "C" {
@@ -595,20 +608,50 @@ fn code(button: Button) -> Option<u16> {
         Button::End => 119,
         Button::PageUp => 116,
         Button::PageDown => 121,
-        Button::Letter(letter) => return (0..=50).find(|key| sign_of(*key, COMMAND).is_some_and(|s| s == letter)),
+        Button::Letter(letter) => return letter_key(letter, &signs()),
     })
 }
 
-/// What a key writes, with these others held.
-fn sign_of(key: u16, flags: u64) -> Option<char> {
-    let event = stroke(key, true)?;
-    let (mut to, mut long) = ([0u16; 4], 0);
-    // SAFETY: an event that is alive, and the size is that of the place.
-    unsafe {
-        CGEventSetFlags(event.at(), flags);
-        CGEventKeyboardGetUnicodeString(event.at(), to.len(), &mut long, to.as_mut_ptr());
+/// Where the letters A to Z are on a US keyboard (`kVK_ANSI_A` and the others).
+const ANSI: [u16; 26] = [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6];
+/// The keys that write letters are among these.
+const LETTER_KEYS: u16 = 51;
+
+/// The key that writes a letter, with nothing held: Command is added when it is sent, and changes nothing of where the
+/// letter is. A keyboard that has no such letter, one without Latin letters or one that macOS did not tell, gets the
+/// key of a US keyboard, as macOS itself does for Command with such a keyboard. Other signs only where the keyboard has
+/// them.
+fn letter_key(letter: char, signs: &[Option<char>]) -> Option<u16> {
+    if let Some(at) = signs.iter().position(|s| *s == Some(letter)) {
+        return u16::try_from(at).ok();
     }
-    char::decode_utf16(to[..long.min(to.len())].iter().copied()).next()?.ok()
+    letter.is_ascii_lowercase().then(|| ANSI[usize::from(letter as u8 - b'a')])
+}
+
+/// What each key writes with nothing held, in the keyboard's language at this moment; nothing where macOS does not say.
+/// Not through a keyboard event: one made on another thread than the first one writes nothing there (CD-030), and the
+/// work is done on another thread.
+fn signs() -> Vec<Option<char>> {
+    // SAFETY: what is copied is ours, and released with `Held`; the property and the layout's bytes are the source's,
+    // alive as long as it is.
+    unsafe {
+        let Some(source) = Held::made(TISCopyCurrentKeyboardLayoutInputSource()) else { return Vec::new() };
+        let data = TISGetInputSourceProperty(source.at(), kTISPropertyUnicodeKeyLayoutData);
+        if data.is_null() {
+            return Vec::new();
+        }
+        let layout = CFDataGetBytePtr(data).cast::<c_void>();
+        let keyboard = u32::from(LMGetKbdType());
+        (0..LETTER_KEYS)
+            .map(|key| {
+                let (mut dead, mut to, mut long) = (0, [0u16; 4], 0);
+                // Down, nothing held, and no dead keys: a key that only waits for the next one writes nothing.
+                let fine = UCKeyTranslate(layout, key, 0, 0, keyboard, 1, &mut dead, to.len(), &mut long, to.as_mut_ptr()) == 0;
+                let units = if fine { &to[..long.min(to.len())] } else { &[][..] };
+                char::decode_utf16(units.iter().copied()).next().and_then(Result::ok)
+            })
+            .collect()
+    }
 }
 
 /// Does something with the mouse at a place, and puts it back where the person had it.
@@ -1081,7 +1124,7 @@ impl Desktop for Mac {
 }
 
 #[cfg(test)]
-#[path = "mac_tests.rs"]
+#[path = "mac_test.rs"]
 mod tests;
 
 #[cfg(test)]

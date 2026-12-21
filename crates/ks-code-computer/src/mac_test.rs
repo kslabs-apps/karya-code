@@ -60,15 +60,40 @@ fn without_the_permission_it_says_so_and_what_is_not_built_too() {
     assert_eq!((fault(NOT_PERMITTED), fault(NOT_THERE)), (Fault::NotPermitted(Need::Look), Fault::Gone));
 }
 
-/// Makes events and sends none.
+// issue: CD-030
+/// Makes an event and sends none. Tests run on other threads than the first one, as the work of the app does: there
+/// a keyboard event says it writes nothing, and Command+A found no key (CD-030).
 #[test]
-fn a_letter_is_the_key_that_writes_it_and_an_event_is_marked() {
-    for letter in ['a', 's', 'z'] {
-        // A keyboard without Latin letters may have none, and then nothing is pressed.
-        assert!(code(Button::Letter(letter)).is_none_or(|key| sign_of(key, COMMAND) == Some(letter)), "{letter}");
+fn a_letter_is_the_key_that_writes_it_also_on_another_thread_and_an_event_is_marked() {
+    let found = std::thread::spawn(|| ['a', 's', 'z'].map(|l| (l, code(Button::Letter(l))))).join().unwrap();
+    let signs = signs();
+    for (letter, key) in found {
+        let key = key.unwrap_or_else(|| panic!("no key for {letter}"));
+        // The keyboard's own key; a keyboard without the letter, the key of a US one.
+        assert!(signs.get(usize::from(key)) == Some(&Some(letter)) || !signs.contains(&Some(letter)), "{letter}: {key}");
     }
-    assert_eq!((code(Button::Enter), code(Button::Letter('é'))), (Some(36), None));
+    assert_eq!((code(Button::Enter), code(Button::Letter('é')).is_none_or(|k| signs[usize::from(k)] == Some('é'))), (Some(36), true));
     assert!(stroke(0, true).is_some());
+}
+
+// issue: CD-030
+#[test]
+fn a_letter_is_found_where_the_keyboard_has_it_and_else_where_a_us_keyboard_has_it() {
+    let us: Vec<_> = (0..LETTER_KEYS).map(|k| ANSI.iter().position(|a| *a == k).map(|i| char::from(b'a' + i as u8))).collect();
+    for (i, letter) in ('a'..='z').enumerate() {
+        assert_eq!(letter_key(letter, &us), Some(ANSI[i]), "{letter}");
+    }
+    assert_eq!((letter_key('a', &us), letter_key('s', &us), letter_key('z', &us), letter_key('q', &us)), (Some(0), Some(1), Some(6), Some(12)));
+    // French: A and Q change places, and so do Z and W.
+    let mut french = us.clone();
+    french.swap(0, 12);
+    french.swap(6, 13);
+    assert_eq!((letter_key('a', &french), letter_key('q', &french), letter_key('z', &french)), (Some(12), Some(0), Some(13)));
+    // macOS did not say, as in CD-030, or a keyboard without Latin letters: the keys of a US keyboard.
+    let russian: Vec<_> = (0..LETTER_KEYS).map(|k| char::from_u32(0x430 + u32::from(k))).collect();
+    assert_eq!((letter_key('a', &[]), letter_key('s', &[None; 51]), letter_key('z', &russian)), (Some(0), Some(1), Some(6)));
+    // Other signs only where the keyboard has them.
+    assert_eq!((letter_key('é', &us), letter_key('A', &[]), letter_key('é', &[Some('x'), Some('é')])), (None, None, Some(1)));
 }
 
 #[test]
