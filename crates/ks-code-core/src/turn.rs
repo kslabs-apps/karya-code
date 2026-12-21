@@ -191,6 +191,11 @@ impl Turn {
     }
 
     /// Who takes replies and results from now on: called after each question to the adapter.
+    /// The turn's id in the ledger.
+    pub fn id(&self) -> &TurnId {
+        &self.id
+    }
+
     pub fn listen(&mut self, replier: Option<Replier>) {
         self.replier = replier;
     }
