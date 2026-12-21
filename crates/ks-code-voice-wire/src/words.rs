@@ -59,6 +59,10 @@ pub struct Gone {
     pub at: u64,
 }
 
+/// How far past this computer's clock another computer's stamp may be (CD-163). A logical clock, not a time: a
+/// person learns far fewer than this many words between two connections.
+pub const AHEAD: u64 = 10_000;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Words {
     pub(crate) entries: Vec<Entry>,
@@ -132,7 +136,11 @@ impl Words {
                 std::collections::btree_map::Entry::Occupied(mut o) => o.get_mut().meet(state),
             }
         };
-        let theirs: Vec<Entry> = entries.into_iter().filter(could_be_learnt).collect();
+        // Another computer's stamps count at most `AHEAD` past this one's clock (CD-163): one that was taken over
+        // cannot set the clock so far that newer changes here never win again, even after it was revoked.
+        let most = self.clock.saturating_add(AHEAD);
+        let theirs: Vec<Entry> = entries.into_iter().filter(could_be_learnt).map(|e| Entry { used: e.used.min(most), ..e }).collect();
+        let gone: Vec<Gone> = gone.into_iter().map(|g| Gone { at: g.at.min(most), ..g }).collect();
         let order: Vec<(String, String)> = self.entries.iter().chain(&theirs).map(|e| key(&e.heard, &e.word)).collect();
         self.entries.drain(..).map(State::Kept).for_each(&mut put);
         self.gone.drain(..).map(State::Gone).for_each(&mut put);

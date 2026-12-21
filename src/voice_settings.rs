@@ -242,6 +242,7 @@ impl Shell {
         body.when(card, |d| d.child(self.voice_card(state, free, l, c, cx)))
             .child(line("extensions.voice.language", self.drop_down(Popup::VoiceLanguage, voice_language(l, voice.language), cx)))
             .when(voice.language == Spoken::Any, |d| d.child(small("voice-any", l.t("extensions.voice.any_note"))))
+            .when(voice.language == Spoken::Sanskrit, |d| d.child(small("voice-sanskrit", l.t("extensions.voice.sanskrit_note"))))
             .child(line("extensions.voice.model", self.drop_down(Popup::VoiceModel, voice_model(l, voice.model), cx)))
             .child(small("voice-model-state", l.t(if ready { "extensions.voice.ready" } else { "extensions.voice.from" })))
             .when(free && !ready && !card, |d| d.child(div().flex().child(card_button("voice-fetch", l.t("extensions.voice.fetch"), c).on_click(cx.listener(|this, _, _, cx| this.fetch_voice_model(cx))))))

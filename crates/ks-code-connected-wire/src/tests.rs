@@ -142,3 +142,20 @@ fn the_dictionary_has_limits_and_only_words() {
     assert!(Message::read(many.as_bytes()).is_err());
     assert!(Message::read(br#"{"say":"words","entries":[{"heard":"","word":"a","times":1,"stamp":1,"also":0}],"gone":[]}"#).is_err());
 }
+
+#[test]
+fn a_stamp_out_of_reach_is_refused_as_from_a_peer_that_breaks_the_rules() {
+    let words = |stamp: u64, gone: bool| {
+        let (entries, gone) = if gone {
+            (vec![], vec![WordGone { heard: String::new(), word: "a".into(), stamp }])
+        } else {
+            (vec![WordEntry { heard: String::new(), word: "a".into(), times: 1, stamp }], vec![])
+        };
+        Message::Words { entries, gone }
+    };
+    for gone in [false, true] {
+        assert!(words(u64::MAX / 2, gone).write().is_ok());
+        assert!(words(u64::MAX / 2 + 1, gone).write().is_err());
+        assert!(words(u64::MAX, gone).write().is_err());
+    }
+}

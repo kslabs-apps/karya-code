@@ -490,6 +490,10 @@ impl Message {
                 if pairs.into_iter().any(|(heard, word)| !is_word(heard, true) || !is_word(word, false)) {
                     return Err(Invalid("not a word"));
                 }
+                // A stamp past half of all numbers is no count of changes but an attempt to stop the clock (CD-163).
+                if entries.iter().map(|e| e.stamp).chain(gone.iter().map(|g| g.stamp)).any(|s| s > u64::MAX / 2) {
+                    return Err(Invalid("a stamp out of reach"));
+                }
             }
             _ => {}
         }

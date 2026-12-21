@@ -113,3 +113,24 @@ fn an_older_dictionary_without_gone_reads() {
     assert_eq!(old.own(), vec!["Karya"]);
     assert!(!serde_json::to_string(&old).unwrap().contains("gone"), "nothing new is written while nothing was taken out");
 }
+
+/// A computer that was taken over sends the largest stamp there is. It counts as at most `AHEAD` past this clock,
+/// so what is changed here afterwards still wins, on this computer and on the others (CD-163).
+#[test]
+fn a_stamp_of_u64_max_cannot_stop_the_clock() {
+    let mut here = with(&["Karya"], &[]);
+    let hostile = vec![Entry::new(String::new(), "Karya".into(), 1, u64::MAX)];
+    let gone = vec![Gone { heard: String::new(), word: "Griha".into(), at: u64::MAX }];
+    here.merge(hostile, gone);
+    assert!(here.clock <= AHEAD + 10, "the clock stays near: {}", here.clock);
+    assert!(here.entries().iter().all(|e| e.stamp() <= AHEAD + 10));
+    assert!(here.gone().iter().all(|g| g.at <= AHEAD + 10));
+    // Sent again and again, it can move the clock only by `AHEAD` a merge, never to the end.
+    let again = vec![Entry::new(String::new(), "Karya".into(), 1, u64::MAX)];
+    here.merge(again, vec![]);
+    let clock = here.clock;
+    assert!(clock < 3 * AHEAD, "it moves only by AHEAD a merge: {clock}");
+    // And a word added here later is newer than all of it.
+    assert!(here.add("Neon"));
+    assert!(here.entries().iter().any(|e| e.word == "Neon" && e.stamp() > AHEAD));
+}
