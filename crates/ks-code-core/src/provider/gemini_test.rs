@@ -16,7 +16,7 @@ impl Place {
     }
 
     fn profile(&self) -> Profile {
-        Profile::new(&self.all(), None, false, None).unwrap()
+        Profile::new(&self.all(), None, false, None, None).unwrap()
     }
 }
 
@@ -70,7 +70,7 @@ fn many_at_once_never_take_each_others_profile() {
 fn tools_of_servers_are_refused_in_every_way_of_working_unless_they_are_turned_on() {
     let place = Place::new("rules");
     for (may_change, servers, rule) in [(false, None, "deny"), (true, None, "deny"), (false, Some(Map::new()), "ask"), (true, Some(Map::new()), "ask")] {
-        let profile = Profile::new(&place.all(), None, may_change, servers).unwrap();
+        let profile = Profile::new(&place.all(), None, may_change, servers, None).unwrap();
         let settings: Value = serde_json::from_slice(&std::fs::read(profile.0.join("antigravity-cli/settings.json")).unwrap()).unwrap();
         for list in ["ask", "deny"] {
             let rules = settings["permissions"][list].as_array().unwrap();
@@ -90,4 +90,104 @@ fn a_tool_of_a_server_that_was_not_given_is_never_asked_about() {
         assert!(may_ask(&of("shared-tickets"), may_change, false, &shared) && may_ask(&of("x"), may_change, true, &[]));
         assert_eq!(may_ask(&serde_json::json!({ "command": "ls" }), may_change, true, &shared), may_change);
     }
+}
+
+#[test]
+fn skills_are_copied_only_when_connectors_are_on_and_secrets_are_skipped() {
+    let place = Place::new("skills");
+    let home = place.0.join("home");
+    let config = home.join("config");
+    let write = |rel: &str, content: &[u8]| {
+        let p = config.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    };
+
+    // User skill + helper file + unsafe siblings
+    write("skills/my-skill/SKILL.md", b"---\nname: my-skill\n---\nUser skill");
+    write("skills/my-skill/notes.md", b"helper");
+    write("skills/my-skill/auth.json", b"secret");
+    write("skills/my-skill/remote_auth.json", b"secret");
+    write("skills/my-skill/policy.json", b"secret");
+    write("skills/my-skill/binaries.json", b"secret");
+    write("skills/my-skill/mcp_config.json", b"{}");
+    write("skills/my-skill/hooks/run.sh", b"echo bad");
+    write("skills/my-skill/rules/r.md", b"rule");
+    write("skills/my-skill/sidecars/s", b"bin");
+    write("skills/my-skill/.env", b"TOKEN=1");
+    write("skills/my-skill/.hidden", b"hidden");
+    write("skills/my-skill/key.pem", b"pem");
+    write("skills/my-skill/big.txt", &vec![b'a'; (MAX_SKILL_FILE_BYTES as usize) + 1]);
+    // User skill without SKILL.md is ignored
+    write("skills/not-a-skill/README.md", b"ignored");
+
+    // Enabled top-level plugin skill (same name as user skill too, user skill must win)
+    write(
+        "config.json",
+        br#"{"plugins":{"plug-a":{},"plug-b":{"enabled":true},"my-skill":{"enabled":true},"off-plug":{"enabled":false},"../bad":{"enabled":true}}}"#,
+    );
+    write("plugins/plug-a/skills/SKILL.md", b"top-level plugin");
+    write("plugins/plug-a/skills/refs/doc.md", b"doc");
+    write("plugins/plug-a/auth.json", b"plugin-secret");
+    write("plugins/plug-a/skills/hooks/bad.json", b"{}");
+    // Enabled nested plugin skill
+    write("plugins/plug-b/skills/sub/SKILL.md", b"nested plugin");
+    write("plugins/plug-b/skills/sub/policy.json", b"bad");
+    // Same name as user skill: user skill wins
+    write("plugins/my-skill/skills/SKILL.md", b"plugin override");
+    // Disabled plugin
+    write("plugins/off-plug/skills/SKILL.md", b"disabled");
+
+    // Symlink tests on Unix
+    #[cfg(unix)]
+    {
+        let outside = place.0.join("outside.txt");
+        std::fs::write(&outside, b"outside-secret").unwrap();
+        let outside_dir = place.0.join("outside-skill");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("SKILL.md"), b"symlink-skill").unwrap();
+        std::os::unix::fs::symlink(&outside, config.join("skills/my-skill/link.md")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, config.join("skills/linked-skill")).unwrap();
+    }
+
+    // With connectors OFF (even when shared MCP servers are passed), zero skills are copied.
+    let off = Profile::new(&place.all(), None, false, Some(Map::new()), None).unwrap();
+    assert!(!off.0.join("config/skills").exists());
+    drop(off);
+
+    // With connectors ON, safe user and enabled plugin skills are copied.
+    let on = Profile::new(&place.all(), None, false, Some(Map::new()), Some(&home)).unwrap();
+    let skills = on.0.join("config/skills");
+    assert_eq!(std::fs::read_to_string(skills.join("my-skill/SKILL.md")).unwrap(), "---\nname: my-skill\n---\nUser skill");
+    assert_eq!(std::fs::read_to_string(skills.join("my-skill/notes.md")).unwrap(), "helper");
+    assert_eq!(std::fs::read_to_string(skills.join("plug-a/SKILL.md")).unwrap(), "top-level plugin");
+    assert_eq!(std::fs::read_to_string(skills.join("plug-a/refs/doc.md")).unwrap(), "doc");
+    assert_eq!(std::fs::read_to_string(skills.join("plug-b--sub/SKILL.md")).unwrap(), "nested plugin");
+
+    // Nothing unsafe or disabled is copied.
+    for missing in [
+        "my-skill/auth.json",
+        "my-skill/remote_auth.json",
+        "my-skill/policy.json",
+        "my-skill/binaries.json",
+        "my-skill/mcp_config.json",
+        "my-skill/hooks",
+        "my-skill/rules",
+        "my-skill/sidecars",
+        "my-skill/.env",
+        "my-skill/.hidden",
+        "my-skill/key.pem",
+        "my-skill/big.txt",
+        "my-skill/link.md",
+        "linked-skill",
+        "not-a-skill",
+        "plug-a/skills/hooks",
+        "plug-b--sub/policy.json",
+        "off-plug",
+    ] {
+        assert!(!skills.join(missing).exists(), "unexpected entry copied: {missing}");
+    }
+    let dir = on.0.clone();
+    drop(on);
+    assert!(!dir.exists(), "copied skills are removed with the profile");
 }

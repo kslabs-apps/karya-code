@@ -41,8 +41,13 @@ pub struct Gemini {
     program: Option<PathBuf>,
 }
 
+/// A simple folder or file name that stays inside its parent directory.
+fn is_safe_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':', '\0']) && name != ".."
+}
+
 /// The servers that the person added to the program, and those of the plugins they have turned on. Nothing else
-/// of a plugin is taken.
+/// of a plugin is taken except its skills (see [`copy_skills`]).
 fn servers_of(home: &Path) -> Map<String, Value> {
     let read = |file: PathBuf| std::fs::read(file).ok().and_then(|t| serde_json::from_slice::<Value>(&t).ok()).unwrap_or_default();
     let config = home.join("config");
@@ -54,12 +59,173 @@ fn servers_of(home: &Path) -> Map<String, Value> {
     };
     add(&read(config.join("mcp_config.json")), "");
     for (plugin, about) in read(config.join("config.json"))["plugins"].as_object().into_iter().flatten() {
-        let is_name = !plugin.starts_with('.') && !plugin.contains(['/', '\\', ':']);
-        if is_name && about["enabled"] != false {
+        if is_safe_name(plugin) && about["enabled"] != false {
             add(&read(config.join("plugins").join(plugin).join("mcp_config.json")), &format!("{plugin}_"));
         }
     }
     all
+}
+
+const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
+const MAX_SKILL_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SKILL_FILES: usize = 500;
+const MAX_SKILL_DEPTH: usize = 6;
+
+#[derive(Default)]
+struct SkillBudget {
+    files: usize,
+    bytes: u64,
+}
+
+fn is_forbidden_skill_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "hooks" | "rules" | "sidecars" | "bin" | "auth.json" | "remote_auth.json" | "policy.json" | "binaries.json" | "usersettings" | "mcp_config.json"
+    ) || [".pem", ".key", ".p12", ".pfx", ".env"].iter().any(|ext| lower.ends_with(ext))
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn is_real_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+fn copy_skill_file(src: &Path, dst: &Path, budget: &mut SkillBudget) -> std::io::Result<()> {
+    if budget.files >= MAX_SKILL_FILES {
+        return Ok(());
+    }
+    let meta = std::fs::symlink_metadata(src)?;
+    if !meta.file_type().is_file() || meta.len() > MAX_SKILL_FILE_BYTES {
+        return Ok(());
+    }
+    let mut reader = File::open(src)?;
+    let open_meta = reader.metadata()?;
+    if !open_meta.file_type().is_file() || open_meta.len() > MAX_SKILL_FILE_BYTES {
+        return Ok(());
+    }
+    let mut bytes = Vec::with_capacity(open_meta.len().min(MAX_SKILL_FILE_BYTES) as usize);
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, MAX_SKILL_FILE_BYTES + 1), &mut bytes)?;
+    let len = bytes.len() as u64;
+    if len > MAX_SKILL_FILE_BYTES || budget.bytes.saturating_add(len) > MAX_SKILL_TOTAL_BYTES {
+        return Ok(());
+    }
+    let mut how = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+    let mut file = how.write(true).create_new(true).open(dst)?;
+    std::io::Write::write_all(&mut file, &bytes)?;
+    budget.files += 1;
+    budget.bytes += len;
+    Ok(())
+}
+
+fn copy_skill_tree(src: &Path, dst: &Path, depth: usize, budget: &mut SkillBudget) -> std::io::Result<()> {
+    if depth > MAX_SKILL_DEPTH || !is_real_dir(src) {
+        return Ok(());
+    }
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return Ok(());
+    };
+    create_private_dir(dst)?;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_safe_name(&name) || is_forbidden_skill_entry(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        let target = dst.join(&name);
+        if ft.is_dir() {
+            let _ = copy_skill_tree(&path, &target, depth + 1, budget);
+        } else if ft.is_file() {
+            let _ = copy_skill_file(&path, &target, budget);
+        }
+    }
+    Ok(())
+}
+
+/// Copies the person's user skills and enabled plugin skills into `<profile>/config/skills/`.
+/// Never follows symlinks and never copies hooks, rules, sidecars, binaries, dotfiles, or auth/policy files.
+fn copy_skills(home: &Path, profile: &Path) -> std::io::Result<()> {
+    let config = home.join("config");
+    let dest_root = profile.join("config").join("skills");
+    let mut budget = SkillBudget::default();
+    let mut copy_one = |src: &Path, target_name: &str| {
+        if !is_safe_name(target_name) || is_forbidden_skill_entry(target_name) || !is_real_dir(src) || !is_real_file(&src.join("SKILL.md")) {
+            return;
+        }
+        let target = dest_root.join(target_name);
+        if target.exists() {
+            return;
+        }
+        if create_private_dir(&dest_root).is_ok() {
+            let _ = copy_skill_tree(src, &target, 0, &mut budget);
+        }
+    };
+
+    let user_skills = config.join("skills");
+    if is_real_dir(&user_skills)
+        && let Ok(entries) = std::fs::read_dir(&user_skills)
+    {
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                copy_one(&entry.path(), &name);
+            }
+        }
+    }
+
+    let read = |file: PathBuf| std::fs::read(file).ok().and_then(|t| serde_json::from_slice::<Value>(&t).ok()).unwrap_or_default();
+    let plugins_root = config.join("plugins");
+    if is_real_dir(&plugins_root) {
+        for (plugin, about) in read(config.join("config.json"))["plugins"].as_object().into_iter().flatten() {
+            if !is_safe_name(plugin) || about["enabled"] == false {
+                continue;
+            }
+            let plugin_dir = plugins_root.join(plugin);
+            if !is_real_dir(&plugin_dir) {
+                continue;
+            }
+            let plugin_skills = plugin_dir.join("skills");
+            if !is_real_dir(&plugin_skills) {
+                continue;
+            }
+            if is_real_file(&plugin_skills.join("SKILL.md")) {
+                copy_one(&plugin_skills, plugin);
+            } else if let Ok(entries) = std::fs::read_dir(&plugin_skills) {
+                for entry in entries.flatten() {
+                    if let Ok(subskill) = entry.file_name().into_string()
+                        && is_safe_name(&subskill)
+                    {
+                        copy_one(&entry.path(), &format!("{plugin}--{subskill}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The profile of one answer. It holds the rules for it, and what the program writes down of the conversation:
@@ -70,7 +236,7 @@ struct Profile(PathBuf, Option<File>);
 const IN_USE: &str = "in-use.lock";
 
 impl Profile {
-    fn new(all: &Path, project: Option<&Path>, may_change: bool, servers: Option<Map<String, Value>>) -> std::io::Result<Profile> {
+    fn new(all: &Path, project: Option<&Path>, may_change: bool, servers: Option<Map<String, Value>>, skills_home: Option<&Path>) -> std::io::Result<Profile> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(all)?;
         // One at a time, in all apps: a profile that is made but not locked yet must not look like a left one.
@@ -107,6 +273,9 @@ impl Profile {
             std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
             let mut file = how.write(true).create_new(true).open(profile.0.join("config/mcp_config.json"))?;
             std::io::Write::write_all(&mut file, json!({ "mcpServers": servers }).to_string().as_bytes())?;
+        }
+        if let Some(home) = skills_home {
+            copy_skills(home, &profile.0)?;
         }
         Ok(profile)
     }
@@ -191,7 +360,8 @@ impl Adapter for Gemini {
             all.extend(shared);
             all
         });
-        let profile = Profile::new(&self.profile, project, may_change, servers).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
+        let skills_home = self.home.as_deref().filter(|_| request.connectors);
+        let profile = Profile::new(&self.profile, project, may_change, servers, skills_home).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         let mut command = Command::new(program);
         command.args(["acp", "--process-per-session", "--disable-telemetry", "--gemini-dir"]).arg(&profile.0).current_dir(profile.empty());
         let place = project.map(|p| about(p, may_change, asks_for_servers) + "\n\n").unwrap_or_default();
