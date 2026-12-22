@@ -24,9 +24,9 @@ const DEV: bool = cfg!(feature = "dev");
 /// `scripts/pack-archives.mjs` reads these two lines, and its test names the texts that have to follow. Who adds
 /// `Kind::Voice` also gives production the feature `engine` in release.yml.
 pub const ON_THE_MAC: &[Kind] = &[Kind::Browser, Kind::Voice, Kind::Computer, Kind::Connected];
-/// Chrome on Windows finds a program by a key in the person's registry, one for all its folders. No build writes it
-/// before the owner has said yes: `Kind::Browser` in this line is that yes, also for a DEV build.
-pub const ON_WINDOWS: &[Kind] = &[Kind::Computer, Kind::Connected];
+/// Chrome on Windows finds a program by a key in the person's registry, one for all its folders. Approved by the
+/// owner for 1.3.1 (D75), along with Windows dictation (with `engine` in release.yml).
+pub const ON_WINDOWS: &[Kind] = &[Kind::Browser, Kind::Voice, Kind::Computer, Kind::Connected];
 /// The archive and what is in it, at most: there must be room for both.
 const ROOM: u64 = 2 * MOST_BYTES;
 /// What stays free after a speech model has come.
