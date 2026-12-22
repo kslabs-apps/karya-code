@@ -131,7 +131,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(heading("logs-title", l.with("logs.heading", "project", &name)))
+                .child(div().flex().items_center().justify_between().gap_2().child(heading("logs-title", l.with("logs.heading", "project", &name))).child(self.settings_button(l, c, cx)))
                 .child(self.logs_place.clone())
                 .child(self.logs_filter.clone())
                 .child(div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(l.t("logs.plain"))).child(

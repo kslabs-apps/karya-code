@@ -538,7 +538,14 @@ impl Shell {
             .py_2()
             .border_b_1()
             .border_color(c.hairline)
-            .child(div().flex().items_center().gap_2().child(div().id("thread-title").role(Role::Heading).aria_label(title.clone()).flex_1().min_w_0().truncate().text_size(px(16.)).child(title)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().id("thread-title").role(Role::Heading).aria_label(title.clone()).flex_1().min_w_0().truncate().text_size(px(16.)).child(title))
+                    .child(self.settings_button(l, c, cx)),
+            )
             .child(small("there-state", state))
             .children(said.map(|said| small("there-handover", said)))
             .children(note.map(|note| small("there-note", note)))

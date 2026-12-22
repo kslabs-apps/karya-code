@@ -1371,9 +1371,16 @@ impl Shell {
                     .border_t_1()
                     .border_color(c.hairline)
                     .child(button("open-folder", l.t("sidebar.open_folder"), c).on_click(cx.listener(|this, _, window, cx| this.open_folder(&OpenFolder, window, cx))))
-                    .children(self.logs_button(l, c, cx))
-                    .child(button("settings", l.t("sidebar.settings"), c).on_click(cx.listener(|this, _, window, cx| this.show_settings(&ShowSettings, window, cx)))),
+                    .children(self.logs_button(l, c, cx)),
             )
+    }
+
+    pub(super) fn settings_button(&self, l: Language, c: Colors, cx: &Context<Self>) -> Stateful<Div> {
+        button("settings", l.t("sidebar.settings"), c)
+            .whitespace_nowrap()
+            .text_size(px(13.))
+            .border_color(c.border)
+            .on_click(cx.listener(|this, _, window, cx| this.show_settings(&ShowSettings, window, cx)))
     }
 
     /// The helpers of the open thread's answer, one line each.
@@ -1477,7 +1484,8 @@ impl Shell {
                     .gap_2()
                     .child(div().id("thread-title").role(Role::Heading).aria_label(title.clone()).flex_1().min_w_0().truncate().text_size(px(16.)).child(title))
                     .child(div().flex_none().text_size(px(13.)).text_color(c.subtle).child(l.t("thread.private")))
-                    .child(switch("private", l.t("thread.private.label"), thread.private, c).on_click(cx.listener(|this, _, _, cx| this.switch_private(cx)))),
+                    .child(switch("private", l.t("thread.private.label"), thread.private, c).on_click(cx.listener(|this, _, _, cx| this.switch_private(cx))))
+                    .child(self.settings_button(l, c, cx)),
             )
             .children(self.parent.as_ref().map(|p| div().truncate().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("thread.branch", "title", p)))))
             // What came of "Continue here" or a copy, with the thread it is about.
@@ -1653,8 +1661,16 @@ impl Shell {
     }
 
     fn welcome(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
-        let el = div().flex().flex_col().size_full().items_center().justify_center().gap_2().p_6();
-        if self.projects.is_empty() {
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_end()
+            .px_4()
+            .py_2()
+            .child(self.settings_button(l, c, cx));
+        let el = div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_2().p_6();
+        let body = if self.projects.is_empty() {
             el.child(heading("welcome", l.t("welcome.title")))
                 .child(div().max_w(px(440.)).text_center().text_color(c.subtle).child(text!(l.t("welcome.text"))))
                 .child(
@@ -1663,7 +1679,8 @@ impl Shell {
                 )
         } else {
             el.text_color(c.subtle).child(text!(l.t("welcome.pick")))
-        }
+        };
+        div().flex().flex_col().size_full().child(header).child(body)
     }
 }
 
