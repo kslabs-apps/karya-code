@@ -23,8 +23,26 @@ void silent(ggml_log_level, const char *, void *) {}
 // The most likely of English, Hindi and Sanskrit. Hindi is often taken for Urdu, which is the same when spoken, so
 // Urdu counts for Hindi and is never written in its own script. Sanskrit has to be more likely than both.
 const char * of_three(whisper_context * model, const float * sound, int count, int threads) {
+    // 5.12 s (256 encoder frames) is enough to tell English, Hindi and Sanskrit apart, and avoids encoding a full
+    // 30 s window (1500 frames) before transcription runs.
+    constexpr int LANG_CTX = 256;
+    constexpr int LANG_SAMPLES = LANG_CTX * 320; // 256 * 20 ms at 16 kHz = 5.12 s
+    const int used = count < LANG_SAMPLES ? count : LANG_SAMPLES;
+    if (whisper_pcm_to_mel(model, sound, used, threads) != 0) return nullptr;
+    // Set state->exp_n_audio_ctx = LANG_CTX without modifying vendored whisper.cpp or encoding yet:
+    // n_samples == 0 keeps the mel buffer above, language = "en" skips auto-detect, and encoder_begin_callback
+    // returns false immediately after exp_n_audio_ctx is assigned (returning 0).
+    auto set_ctx = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    set_ctx.n_threads = threads;
+    set_ctx.no_context = true;
+    set_ctx.no_timestamps = true;
+    set_ctx.print_progress = set_ctx.print_realtime = set_ctx.print_timestamps = set_ctx.print_special = false;
+    set_ctx.language = "en";
+    set_ctx.audio_ctx = LANG_CTX;
+    set_ctx.encoder_begin_callback = [](whisper_context *, whisper_state *, void *) { return false; };
+    if (whisper_full(model, set_ctx, nullptr, 0) != 0) return nullptr;
+
     std::vector<float> likely(whisper_lang_max_id() + 1);
-    if (whisper_pcm_to_mel(model, sound, count, threads) != 0) return nullptr;
     if (whisper_lang_auto_detect(model, 0, threads, likely.data()) < 0) return nullptr;
     const float english = likely[whisper_lang_id("en")];
     const float hindi = likely[whisper_lang_id("hi")] + likely[whisper_lang_id("ur")];

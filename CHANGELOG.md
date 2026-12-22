@@ -4,6 +4,18 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-22
+
+### Added
+- Windows: the browser helper and dictation are now available in Settings, Extensions.
+- Gemini (Antigravity): turning on Antigravity connectors in Settings now also loads your user skills and enabled plugin skills for the turn (without hooks, rules, or auth files).
+
+### Changed
+- Moved the Settings button to the top-right header of the main pane, keeping Open folder and Logs at the bottom of the left sidebar.
+
+### Fixed
+- Dictation: Automatic language detection now inspects the first 5 seconds instead of a full 30-second encoder window, cutting Windows CPU wait time roughly in half.
+
 ## [1.3.0] - 2026-12-22
 
 ### Added

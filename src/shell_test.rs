@@ -338,6 +338,49 @@ fn settings_show_one_section_at_a_time(cx: &mut TestAppContext) {
     assert_eq!(shell.read_with(cx, |s, _| s.settings_section()), Section::Updates);
 }
 
+#[gpui::test]
+fn settings_button_is_in_main_pane_header_and_not_duplicated_in_settings(cx: &mut TestAppContext) {
+    fn count_settings_buttons(tree: &serde_json::Value) -> usize {
+        tree["nodes"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, node)| {
+                node["aria"]["role"].as_str().is_some_and(|r| r.eq_ignore_ascii_case("button"))
+                    && node["aria"]["label"].as_str() == Some("Settings")
+            })
+            .count()
+    }
+    let check = |cx: &mut VisualTestContext, expected: usize, view: &str| {
+        let tree: serde_json::Value = serde_json::from_str(&spoken(cx)).unwrap();
+        assert_eq!(count_settings_buttons(&tree), expected, "view={view}: {tree}");
+    };
+    let (shell, cx) = open_with(cx, Ledger::in_memory().unwrap(), fake(), Settings::default(), None);
+    check(cx, 1, "welcome-empty");
+
+    // Open a project -> conversation view
+    cx.simulate_keystrokes("secondary-o");
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files);
+        Some(vec!["/work/demo".into()])
+    });
+    cx.run_until_parked();
+    check(cx, 1, "conversation");
+
+    // File preview header
+    shell.update(cx, |s, cx| s.open_preview("README.md", cx));
+    check(cx, 1, "preview");
+    shell.update_in(cx, |s, window, cx| s.close_preview(window, cx));
+
+    // Logs page header
+    shell.update_in(cx, |s, window, cx| s.open_logs(window, cx));
+    check(cx, 1, "logs");
+
+    // Settings page itself has Back, not a duplicate Settings button
+    shell.update_in(cx, |s, window, cx| s.show_settings(&ShowSettings, window, cx));
+    check(cx, 0, "settings");
+}
+
 // issue: CD-101
 /// A rail beside the section in a wide window, a strip above it in one narrower than 720.
 #[gpui::test]

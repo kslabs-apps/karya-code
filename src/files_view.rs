@@ -268,7 +268,8 @@ impl Shell {
             .border_color(c.hairline)
             .child(div().id("preview-title").role(Role::Heading).aria_label(path.clone()).flex_1().min_w_0().truncate().text_size(px(14.)).child(path))
             .child(button("add-path", l.t("files.add_path"), c).whitespace_nowrap().text_size(px(13.)).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.add_path(window, cx))))
-            .child(button("close-preview", l.t("files.close"), c).whitespace_nowrap().text_size(px(13.)).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.close_preview(window, cx))));
+            .child(button("close-preview", l.t("files.close"), c).whitespace_nowrap().text_size(px(13.)).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.close_preview(window, cx))))
+            .child(self.settings_button(l, c, cx));
         let middle = div().id("preview").role(Role::Document).aria_label(l.t("files.preview")).flex_1().min_h_0();
         let said = |said: SharedString| div().size_full().flex().items_center().justify_center().p_4().text_color(c.subtle).child(text!(said));
         let middle = match &shown.lines {
