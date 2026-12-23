@@ -1372,10 +1372,11 @@ fn a_model_of_ones_own_is_added_chosen_and_removed(cx: &mut TestAppContext) {
     type_in(cx, |o| &o.key, "two words");
     assert!(add(cx).0.contains("not a key"));
     // A key that cannot be saved: then the model is not there either.
+    const TEST_KEY: &str = "sk-sentinel-test-key-never-in-toml";
     std::fs::write(dir.join("model-keys.json"), "half a fi").unwrap();
-    type_in(cx, |o| &o.key, "sk-4711");
+    type_in(cx, |o| &o.key, TEST_KEY);
     let (said, count) = add(cx);
-    assert!(said.contains("could not be saved") && !said.contains("4711") && count == 0, "{said}");
+    assert!(said.contains("could not be saved") && !said.contains(TEST_KEY) && count == 0, "{said}");
     type_in(cx, |o| &o.key, "");
     assert_eq!(add(cx), ("Ollama: Some Model 7B can now be chosen below a message.".into(), 1));
     // Another model at an address with a key uses that key. Here it is gone: the model is not added, and it
@@ -1397,13 +1398,13 @@ fn a_model_of_ones_own_is_added_chosen_and_removed(cx: &mut TestAppContext) {
     // With its key there, the second model gets it without a word typed; both go again with their models.
     let keys = |cx: &mut VisualTestContext| shell.read_with(cx, |s, _| s.settings.own.iter().map(|o| crate::keys::model_key(&s.ledger, &dir, o).map(|k| k.reveal().to_owned())).collect::<Vec<_>>());
     type_in(cx, |o| &o.address, "https://one.example/v1");
-    for (model, key) in [("first", "sk-4711"), ("second", "")] {
+    for (model, key) in [("first", TEST_KEY), ("second", "")] {
         type_in(cx, |o| &o.model, model);
         type_in(cx, |o| &o.key, key);
         add(cx);
     }
-    assert_eq!(keys(cx), [None, Some("sk-4711".into()), Some("sk-4711".into())]);
-    assert!(!std::fs::read_to_string(&path).unwrap().contains("4711"));
+    assert_eq!(keys(cx), [None, Some(TEST_KEY.into()), Some(TEST_KEY.into())]);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains(TEST_KEY));
     shell.update(cx, |s, cx| {
         for _ in 0..2 {
             let id = s.settings.own[1].id.clone();
