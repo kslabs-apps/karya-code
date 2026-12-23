@@ -18,7 +18,7 @@ jobs:
     permissions:
       contents: write
       issues: write
-    uses: kslabs-apps/ks-utility/.github/workflows/ks-utility-bump.yml@release
+    uses: kslabs-apps/ks-core/.github/workflows/ks-utility-bump.yml@release
     with:
       kind: tauri
       # Only what needs no window system runs here: gpui is never compiled on Linux. The app itself is
