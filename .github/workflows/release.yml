@@ -73,7 +73,7 @@ jobs:
   mac:
     needs: version
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.version.outputs.platform != 'windows'
-    runs-on: ${{ vars.KS_RELEASE_RUNNERS == 'self-hosted' && fromJSON('["self-hosted","macOS","ARM64"]') || (vars.KS_MAC_RUNNER || 'macos-15') }}
+    runs-on: ${{ vars.KS_MAC_RUNNER || 'macos-15' }}
     environment: ${{ needs.version.outputs.rehearsal != 'true' && 'production' || '' }}
     permissions:
       contents: read
@@ -184,7 +184,7 @@ jobs:
   windows:
     needs: [version, approve]
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'mac' }}
-    runs-on: ${{ vars.KS_RELEASE_RUNNERS == 'self-hosted' && fromJSON('["self-hosted","Windows","X64"]') || (vars.KS_WINDOWS_RUNNER || 'windows-2025') }}
+    runs-on: windows-2025
     permissions:
       contents: read
     outputs:
