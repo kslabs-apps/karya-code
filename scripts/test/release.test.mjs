@@ -118,7 +118,8 @@ test("release workflow splits mac and windows into parallel test and package job
   };
   for (const [name, runner] of Object.entries(expected)) {
     const body = jobBlock(wf, name);
-    assert.match(body, /^    needs: \[version, approve\]$/m, `${name} must start after version and approve`);
+    const wantedNeeds = name === "package-mac" ? /^    needs: version$/m : /^    needs: \[version, approve\]$/m;
+    assert.match(body, wantedNeeds, `${name} must have expected needs (${name === "package-mac" ? "waits alongside approve on production for one click" : "starts after version and approve"})`);
     assert.match(body, new RegExp(`^    runs-on: ${runner}$`, "m"), `${name} must run on ${runner}`);
     assert.ok(body.includes("github.event_name == 'push' || github.event_name == 'workflow_dispatch'"), `${name} must keep allowlist event guard`);
   }

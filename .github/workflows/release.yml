@@ -96,8 +96,8 @@ jobs:
           cargo test --locked --workspace --quiet --features ks-selftest
 
   package-mac:
-    needs: [version, approve]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'windows' }}
+    needs: version
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.version.outputs.platform != 'windows'
     runs-on: macos-15
     environment: ${{ needs.version.outputs.rehearsal != 'true' && 'production' || '' }}
     permissions:
