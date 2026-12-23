@@ -70,10 +70,35 @@ jobs:
       platform: ${{ needs.version.outputs.platform }}
     secrets: inherit
 
-  mac:
-    needs: version
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.version.outputs.platform != 'windows'
-    runs-on: ${{ vars.KS_MAC_RUNNER || 'macos-15' }}
+  test-mac:
+    needs: [version, approve]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'windows' }}
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.version.outputs.production-commit }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      # Before the version is written: the release-script tests copy the unversioned files.
+      - name: Tests
+        run: |
+          npm test
+          npm run test:lang
+          node scripts/licences.mjs check
+          cargo test --locked --workspace --quiet
+          cargo test --locked --workspace --quiet --features ks-selftest
+
+  package-mac:
+    needs: [version, approve]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'windows' }}
+    runs-on: macos-15
     environment: ${{ needs.version.outputs.rehearsal != 'true' && 'production' || '' }}
     permissions:
       contents: read
@@ -109,16 +134,6 @@ jobs:
           variant: ${{ needs.version.outputs.variant }}
           workspaces: . -> target
       - run: npm ci
-      # Before the version is written: the release-script tests copy the unversioned files.
-      - name: Tests
-        # A push's CI has no Mac job, so a green CI only counts here when its macOS job ran.
-        if: needs.version.outputs.variant != 'dev' || needs.version.outputs.ci-passed-mac != 'true'
-        run: |
-          npm test
-          npm run test:lang
-          node scripts/licences.mjs check
-          cargo test --locked --workspace --quiet
-          cargo test --locked --workspace --quiet --features ks-selftest
       - run: node scripts/set-version.mjs "$KSC_TAG"
       # make-app.sh refuses a program that is not the variant the app is named after: a production app
       # with a self-test stops here.
@@ -181,7 +196,34 @@ jobs:
           version: ${{ needs.version.outputs.version }}
           variant: ${{ needs.version.outputs.variant }}
 
-  windows:
+  test-windows:
+    needs: [version, approve]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'mac' }}
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.version.outputs.production-commit }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      # Before the version is written: the release-script tests copy the unversioned files.
+      - name: Tests
+        run: |
+          npm test
+          npm run test:lang
+          cargo test --locked --workspace --quiet
+          cargo test --locked --workspace --quiet --features ks-selftest
+
+  package-windows:
     needs: [version, approve]
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'mac' }}
     runs-on: windows-2025
@@ -222,14 +264,6 @@ jobs:
           variant: ${{ needs.version.outputs.variant }}
           workspaces: . -> target
       - run: npm ci
-      # Before the version is written: the release-script tests copy the unversioned files.
-      - name: Tests
-        if: needs.version.outputs.variant != 'dev' || needs.version.outputs.ci-passed != 'true'
-        run: |
-          npm test
-          npm run test:lang
-          cargo test --locked --workspace --quiet
-          cargo test --locked --workspace --quiet --features ks-selftest
       - run: node scripts/set-version.mjs "$KSC_TAG"
       # Not signed for Windows. make-msi.sh refuses a program that is not the variant the installer is
       # named after: a production installer with a self-test stops here.
@@ -265,8 +299,13 @@ jobs:
   # Attests every file (not in a rehearsal), checks they arrived unchanged and publishes:
   # a plain tag's release is marked latest, a platform tag's is not.
   publish:
-    needs: [version, approve, mac, windows]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    needs: [version, approve, test-mac, package-mac, test-windows, package-windows]
+    if: >-
+      ${{ !cancelled()
+      && needs.version.result == 'success'
+      && needs.approve.result == 'success'
+      && (needs.version.outputs.platform == 'windows' || (needs.test-mac.result == 'success' && needs.package-mac.result == 'success'))
+      && (needs.version.outputs.platform == 'mac' || (needs.test-windows.result == 'success' && needs.package-windows.result == 'success')) }}
     permissions:
       contents: write
       id-token: write
@@ -280,12 +319,12 @@ jobs:
       rehearsal: ${{ needs.version.outputs.rehearsal }}
       production-commit: ${{ inputs.production-commit }}
       ks-utility: ${{ needs.version.outputs.ks-utility }}
-      # Checked in the build jobs themselves, so publish starts no Mac and no Windows runner.
-      verified: ${{ needs.mac.outputs.verified }}${{ needs.windows.outputs.verified }}
+      # Checked in the package jobs themselves, so publish starts no Mac and no Windows runner.
+      verified: ${{ needs.package-mac.outputs.verified }}${{ needs.package-windows.outputs.verified }}
       signing: "macOS: signed with the suite's own certificate, not by Apple. Windows: not signed."
       files: >-
         ${{ needs.version.outputs.platform != 'windows' && format('{0}-macos-arm64.dmg', needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version)) || '' }}
         ${{ needs.version.outputs.platform != 'mac' && format('{0}-windows-x64.msi', needs.version.outputs.dev-version && format('ks-code-dev-{0}', needs.version.outputs.dev-version) || format('ks-code-v{0}', needs.version.outputs.version)) || '' }}
-        ${{ needs.mac.outputs.archives }} ${{ needs.windows.outputs.archives }}
+        ${{ needs.package-mac.outputs.archives }} ${{ needs.package-windows.outputs.archives }}
       title: Karya Code ${{ needs.version.outputs.heading }}
       notes: node scripts/release-notes.mjs "$KS_TAG" > notes.md
