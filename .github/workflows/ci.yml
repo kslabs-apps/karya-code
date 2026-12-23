@@ -28,6 +28,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-15", "windows-2025"]' || '["windows-2025"]') }}
+        variant: [prod, dev]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -38,6 +39,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.variant == 'prod'
         with:
           node-version: "26"
           cache: npm
@@ -45,18 +47,44 @@ jobs:
         uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: npm ci
+      - if: matrix.variant == 'prod'
+        run: npm ci
       - name: Suite rules, language files, release scripts, licences
+        if: matrix.variant == 'prod'
         run: |
           node node_modules/ks-utility/typescript/tools/suite-check.mjs .
           npm run test:lang
           npm test
           node scripts/licences.mjs check
       - name: Tests of the production variant
+        if: matrix.variant == 'prod'
         run: cargo test --locked --workspace --quiet
+      - name: Clippy (production variant)
+        if: matrix.variant == 'prod'
+        run: cargo clippy --locked --workspace --all-targets --quiet -- -D warnings
       - name: Tests of the DEV variant
+        if: matrix.variant == 'dev'
         run: cargo test --locked --workspace --quiet --features ks-selftest
-      - name: Clippy
+      - name: Clippy (DEV variant)
+        if: matrix.variant == 'dev'
+        run: cargo clippy --locked --workspace --all-targets --quiet --features ks-selftest -- -D warnings
+
+  ci-pass:
+    name: ci-pass
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: always()
+    needs: [test]
+    env:
+      NEEDS_TEST: ${{ needs.test.result }}
+    steps:
+      - name: Verify all test matrix jobs succeeded
+        shell: bash
         run: |
-          cargo clippy --locked --workspace --all-targets --quiet -- -D warnings
-          cargo clippy --locked --workspace --all-targets --quiet --features ks-selftest -- -D warnings
+          # ci-pass script: begin
+          if [ "$NEEDS_TEST" != "success" ]; then
+            echo "ci-pass failed: needs.test.result=$NEEDS_TEST" >&2
+            exit 1
+          fi
+          echo "ci-pass succeeded: needs.test.result=$NEEDS_TEST"
+          # ci-pass script: end
