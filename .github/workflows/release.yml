@@ -73,6 +73,10 @@ jobs:
   test-mac:
     needs: [version, approve]
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'windows' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [prod, dev]
     runs-on: macos-15
     permissions:
       contents: read
@@ -82,18 +86,23 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.version.outputs.production-commit }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.variant == 'prod'
         with:
           node-version: "26"
           cache: npm
-      - run: npm ci
+      - if: matrix.variant == 'prod'
+        run: npm ci
       # Before the version is written: the release-script tests copy the unversioned files.
-      - name: Tests
+      - name: Tests (prod)
+        if: matrix.variant == 'prod'
         run: |
           npm test
           npm run test:lang
           node scripts/licences.mjs check
           cargo test --locked --workspace --quiet
-          cargo test --locked --workspace --quiet --features ks-selftest
+      - name: Tests (dev)
+        if: matrix.variant == 'dev'
+        run: cargo test --locked --workspace --quiet --features ks-selftest
 
   package-mac:
     needs: version
@@ -199,6 +208,10 @@ jobs:
   test-windows:
     needs: [version, approve]
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'mac' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [prod, dev]
     runs-on: windows-2025
     permissions:
       contents: read
@@ -211,17 +224,22 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.version.outputs.production-commit }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.variant == 'prod'
         with:
           node-version: "26"
           cache: npm
-      - run: npm ci
+      - if: matrix.variant == 'prod'
+        run: npm ci
       # Before the version is written: the release-script tests copy the unversioned files.
-      - name: Tests
+      - name: Tests (prod)
+        if: matrix.variant == 'prod'
         run: |
           npm test
           npm run test:lang
           cargo test --locked --workspace --quiet
-          cargo test --locked --workspace --quiet --features ks-selftest
+      - name: Tests (dev)
+        if: matrix.variant == 'dev'
+        run: cargo test --locked --workspace --quiet --features ks-selftest
 
   package-windows:
     needs: [version, approve]

@@ -132,7 +132,12 @@ test("release workflow splits mac and windows into parallel test and package job
       assert.ok(!body.includes(secretName), `${testJob} must not mention ${secretName}`);
     }
     assert.ok(!/continue-on-error/.test(body), `${testJob} must not use continue-on-error`);
-    assert.ok(!/^\s{6,}if:/m.test(body), `${testJob} steps must have no skip condition`);
+    assert.match(body, /^\s+strategy:\r?\n\s+fail-fast: false\r?\n\s+matrix:\r?\n\s+variant: \[prod, dev\]$/m, `${testJob} must split prod and dev into parallel matrix legs`);
+    const stepIfs = [...body.matchAll(/^\s{6,}if: (.+)$/gm)].map((m) => m[1].trim());
+    assert.ok(stepIfs.length > 0, `${testJob} must gate steps on matrix.variant`);
+    for (const cond of stepIfs) {
+      assert.ok(cond === "matrix.variant == 'prod'" || cond === "matrix.variant == 'dev'", `${testJob} unexpected step condition: ${cond}`);
+    }
     for (const cmd of ["npm test", "npm run test:lang", "cargo test --locked --workspace --quiet", "cargo test --locked --workspace --quiet --features ks-selftest"]) {
       assert.ok(body.includes(cmd), `${testJob} must run ${cmd}`);
     }
