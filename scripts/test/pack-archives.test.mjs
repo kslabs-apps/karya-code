@@ -83,7 +83,8 @@ test("nothing is compiled while the signing key is there", () => {
 test("a green run of ci.yml means that everything was tested", () => {
   const ci = read(".github/workflows/ci.yml");
   assert.doesNotMatch(ci, /inputs/);
-  assert.doesNotMatch(ci, /^    if:/m);
+  const jobIfs = ci.match(/^    if:.*$/gm) ?? [];
+  assert.deepEqual(jobIfs, ["    if: always()"]);
 });
 
 test("a browser program is packed only as the variant it is, and not at all when it names neither", () => {
