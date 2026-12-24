@@ -369,6 +369,91 @@ fn a_model_by_api_has_helpers_by_api_that_read_and_change_a_copy() {
 }
 
 #[test]
+fn a_helper_that_hits_a_limit_after_changing_a_file_keeps_its_change() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let place = Place::new("api-limit");
+    let round1_ran = Arc::new(AtomicBool::new(false));
+    let round2_ran = Arc::new(AtomicBool::new(false));
+    let round2_tool_result = Arc::new(Mutex::new(None::<String>));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (r1, r2, r2_tool) = (round1_ran.clone(), round2_ran.clone(), round2_tool_result.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (r1, r2, r2_tool) = (r1.clone(), r2.clone(), r2_tool.clone());
+            std::thread::spawn(move || {
+                let (mut read, mut length) = (BufReader::new(stream), 0);
+                let mut line = String::new();
+                while read.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                read.read_exact(&mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let tool_messages: Vec<&Value> = messages.iter().filter(|m| m["role"] == "tool").collect();
+                if tool_messages.is_empty() {
+                    r1.store(true, Ordering::SeqCst);
+                    println!("[proof] round 1: responding 200 SSE with Write tool call for saved.txt");
+                    let said = uses(&[("Write", json!({ "path": "saved.txt", "content": "written before limit\n" }))]).unwrap();
+                    let event = json!({ "choices": [{ "delta": said, "finish_reason": "tool_calls" }] });
+                    let _ = write!(read.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\n");
+                } else {
+                    let result_text = tool_messages.last().unwrap()["content"].as_str().unwrap_or_default().to_owned();
+                    println!("[proof] round 2: tool result={result_text:?}; responding HTTP 429");
+                    *r2_tool.lock().unwrap() = Some(result_text);
+                    r2.store(true, Ordering::SeqCst);
+                    let err_body = r#"{"error":{"message":"rate limit reached"}}"#;
+                    let _ = write!(
+                        read.get_mut(),
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                }
+            });
+        }
+    });
+
+    let providers = Providers::default().with_own([by_api("own-1", &address)]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "limit-proof", Vec::new());
+    let spawn = call("spawn_worker", json!({ "title": "write before limit", "task": "write saved.txt", "may_change": true }));
+    assert!(matches!(w.call(&spawn, &providers, None), Wants::Said(true, _)));
+
+    let end = Instant::now() + Duration::from_secs(10);
+    while w.all().iter().any(|h| h.state == HelperState::Running) {
+        assert!(Instant::now() < end, "helper did not finish in time");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(round1_ran.load(Ordering::SeqCst), "round 1 did not run");
+    assert!(round2_ran.load(Ordering::SeqCst), "round 2 did not run");
+    let tool_result = round2_tool_result.lock().unwrap().clone().expect("missing round 2 tool result");
+    assert!(tool_result.contains("saved.txt") || tool_result.to_lowercase().contains("wrote") || tool_result.to_lowercase().contains("written"), "unexpected tool result: {tool_result:?}");
+
+    let (state, report) = {
+        let s = look(&w.shared);
+        (s.workers[0].helper.state, s.workers[0].report.clone())
+    };
+    println!("[proof] helper state={state:?}, report={report:?}");
+    assert_eq!(state, HelperState::Failed);
+    assert!(report.to_lowercase().contains("limit"), "expected limit error in report, got: {report:?}");
+
+    drop(w);
+    place.clean();
+
+    assert_eq!(place.branches(), 1, "the helper's branch with saved.txt must survive a limit error");
+    let branch = place.git(&["branch", "--list", "karya/*", "--format=%(refname:short)"]).trim().to_owned();
+    let saved = place.git(&["show", &format!("{branch}:sub/saved.txt")]);
+    assert_eq!(saved.replace("\r\n", "\n"), "written before limit\n");
+}
+
+#[test]
 fn a_helper_goes_to_nobody_the_person_does_not_know_of() {
     let place = Place::new("agreed");
     let other = by_api("own-2", "https://models.example/v1");
