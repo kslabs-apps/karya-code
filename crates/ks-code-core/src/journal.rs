@@ -954,6 +954,17 @@ mod tests {
     }
 
     #[test]
+    fn handover_records_sanitized_entry() {
+        let dir = temp_dir("handover");
+        record_in(&dir, Place::Handover, Kind::Handover, Some("nvidia"), Some("nvidia/nemotron-3.5-super-vl-120b"), None, 1_500);
+        let dump = read_all_journal_text(&dir);
+        assert!(dump.contains("\"place\":\"handover\""));
+        assert!(dump.contains("\"problem\":\"handover\""));
+        assert!(dump.contains("\"model\":\"nvidia/nemotron-3.5-super-vl-120b\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn freeze_threshold_is_two_seconds() {
         let dir = temp_dir("freeze");
         assert!(!record_freeze_in(&dir, 1.99, 1_000));

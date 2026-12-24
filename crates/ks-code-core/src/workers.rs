@@ -1,7 +1,9 @@
 //! Helpers: other models that a model gives a task of its own (`specs/workers.md`). A helper looks at the
-//! project and reports. One that may change files works in a copy of the last commit; the person
-//! takes its changes over or does not. Helpers end with the turn that started them.
+//! project and reports. One that may change files works in a copy of the last commit; every finished change
+//! is committed to its branch, and again on any exit (done, limit, stop, failure, crash recovery). The person
+//! takes its changes over or hands it to another model.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -9,10 +11,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use serde_json::Value;
 
 use crate::context::{Message, Part, Request};
-use crate::git::{Change, Repository};
+use crate::git::{Change, Copy as WorkCopy, Repository};
+use crate::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
 use crate::ledger::{ModelRef, Role, lock};
 use crate::lookup;
-use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Providers, Replier, Reply, Stopper, Tier, Usage, plainly};
+use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Providers, Replier, Reply, Stopper, Tier, Usage, plainly};
 use crate::tools::{Tool, Use};
 
 /// How many may run at the same time: what the person chooses from, and what it is until then.
@@ -68,23 +71,90 @@ impl Helpers {
 /// A helper for the eyes of the person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Helper {
+    pub id: String,
     pub title: String,
     pub model: ModelRef,
     pub state: HelperState,
+    pub reset_at: Option<String>,
+    pub handed_over_to: Option<String>,
+    pub branch: Option<String>,
+    pub base: Option<String>,
+    pub head_sha: Option<String>,
+    pub files: String,
+    pub applied: bool,
+}
+
+impl Helper {
+    pub fn from_record(r: &HelperRecord) -> Helper {
+        let (state, reset_at, handed_over_to) = match &r.state {
+            HelperRecordState::Running => (HelperState::Running, None, None),
+            HelperRecordState::Done => (HelperState::Done, None, None),
+            HelperRecordState::Waiting { reset_at } => (HelperState::Waiting, reset_at.clone(), None),
+            HelperRecordState::Stopped => (HelperState::Stopped, None, None),
+            HelperRecordState::Failed => (HelperState::Failed, None, None),
+            HelperRecordState::HandedOver { to } => (HelperState::HandedOver, None, Some(to.clone())),
+        };
+        Helper {
+            id: r.id.clone(),
+            title: r.title.clone(),
+            model: r.model.clone(),
+            state,
+            reset_at,
+            handed_over_to,
+            branch: r.branch.clone(),
+            base: r.base.clone(),
+            head_sha: r.head_sha.clone(),
+            files: String::new(),
+            applied: r.applied,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelperState {
     Running,
     Done,
+    Waiting,
+    Stopped,
     Failed,
+    HandedOver,
 }
 
 struct Worker {
     helper: Helper,
+    task: String,
+    steps: Vec<String>,
+    may_change: bool,
     report: String,
     change: Option<Change>,
     stopper: Option<Stopper>,
+}
+
+impl Worker {
+    fn to_record(&self) -> HelperRecord {
+        let state = match self.helper.state {
+            HelperState::Running => HelperRecordState::Running,
+            HelperState::Done => HelperRecordState::Done,
+            HelperState::Waiting => HelperRecordState::Waiting { reset_at: self.helper.reset_at.clone() },
+            HelperState::Stopped => HelperRecordState::Stopped,
+            HelperState::Failed => HelperRecordState::Failed,
+            HelperState::HandedOver => HelperRecordState::HandedOver { to: self.helper.handed_over_to.clone().unwrap_or_default() },
+        };
+        HelperRecord {
+            id: self.helper.id.clone(),
+            title: self.helper.title.clone(),
+            task: self.task.clone(),
+            model: self.helper.model.clone(),
+            steps: self.steps.clone(),
+            last_report: self.report.clone(),
+            base: self.helper.base.clone(),
+            branch: self.helper.branch.clone(),
+            head_sha: self.helper.head_sha.clone(),
+            state,
+            may_change: self.may_change,
+            applied: self.helper.applied,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -94,12 +164,16 @@ struct State {
     stopped: bool,
     /// Threads that still clean up.
     open: usize,
+    /// Providers that hit `LimitReached` during this turn.
+    limited_providers: HashSet<String>,
+    /// Leftover crash folders whose recovery commit failed and were kept intact.
+    recovery_warnings: Vec<(PathBuf, String)>,
 }
 
 type Shared = Arc<(Mutex<State>, Condvar)>;
 
-/// The helpers of one turn. Dropping it ends them.
-pub(crate) struct Workers {
+/// The helpers of one turn. Dropping it ends them cleanly (committing finished changes first).
+pub struct Workers {
     helpers: Helpers,
     folder: PathBuf,
     parent: ModelRef,
@@ -109,6 +183,7 @@ pub(crate) struct Workers {
     /// What the parent may do, they may at most.
     may_change: bool,
     shared: Shared,
+    store: Arc<Mutex<HelperStore>>,
     /// This turn's own place in the helpers' folder, and the sign that it is in use.
     room: Option<(PathBuf, File)>,
     name: String,
@@ -128,9 +203,60 @@ fn look(shared: &Shared) -> MutexGuard<'_, State> {
     shared.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn lock_store(store: &Arc<Mutex<HelperStore>>) -> MutexGuard<'_, HelperStore> {
+    store.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Workers {
     pub fn new(helpers: Helpers, folder: PathBuf, parent: ModelRef, may_change: bool, name: &str, agreed: Vec<String>) -> Workers {
-        Workers { helpers, folder, parent, agreed, may_change, shared: Arc::default(), room: None, name: name.into() }
+        Workers {
+            helpers,
+            folder,
+            parent,
+            agreed,
+            may_change,
+            shared: Arc::default(),
+            store: Arc::new(Mutex::new(HelperStore::in_memory())),
+            room: None,
+            name: name.into(),
+        }
+    }
+
+    pub fn with_store(mut self, store: Arc<Mutex<HelperStore>>) -> Workers {
+        self.store = store;
+        self
+    }
+
+    pub fn store(&self) -> Arc<Mutex<HelperStore>> {
+        Arc::clone(&self.store)
+    }
+
+    /// Replaces the cached project-consented provider list so newly allowed providers apply immediately.
+    pub fn set_agreed(&mut self, agreed: Vec<String>) {
+        self.agreed = agreed;
+    }
+
+    /// Marks any persisted `Running` records that are not actively running in this `Workers` as `Stopped`.
+    pub fn stop_orphans(&self) {
+        let live: HashSet<String> = look(&self.shared)
+            .workers
+            .iter()
+            .filter(|w| w.helper.state == HelperState::Running)
+            .map(|w| w.helper.id.clone())
+            .collect();
+        let _ = lock_store(&self.store).stop_orphaned_except(&live);
+    }
+
+    pub fn is_corrupt(&self) -> bool {
+        lock_store(&self.store).is_corrupt()
+    }
+
+    pub fn is_limited(&self, provider: &str) -> bool {
+        look(&self.shared).limited_providers.contains(provider)
+    }
+
+    pub fn recovery_warnings(&self) -> Vec<(PathBuf, String)> {
+        look(&self.shared).recovery_warnings.clone()
     }
 
     pub fn limits(&self) -> String {
@@ -141,14 +267,20 @@ impl Workers {
         look(&self.shared).workers.iter().map(|w| w.helper.clone()).collect()
     }
 
+    /// All persisted helpers for this thread (including earlier turns).
+    pub fn persisted(&self) -> Vec<HelperRecord> {
+        lock_store(&self.store).file.records.clone()
+    }
+
     /// Looks at a call and does what needs no decision.
-    pub fn call(&mut self, call: &Use, providers: &Providers, replier: Option<&Replier>) -> Wants {
+    pub(crate) fn call(&mut self, call: &Use, providers: &Providers, replier: Option<&Replier>) -> Wants {
         if call.name == WAIT.name {
             return self.wait(call, replier);
         }
         let ask = |kind, what: String, detail: String| Wants::Person(Box::new(Ask { id: format!("own:{}", call.id), call: String::new(), kind, what, also: Vec::new(), detail, files: false, server: None }));
         if call.name == APPLY.name {
-            return match self.change(call) {
+            let _ = self.recover_leftovers();
+            return match self.change(&text(&call.input, "id")) {
                 Err(reason) => Wants::Said(false, reason),
                 Ok((title, change)) if change.diff.len() > MOST_SHOWN => {
                     Wants::Said(false, format!("The change of {title:?} is too long to show to the person. It is kept on the branch {}.", change.branch))
@@ -166,7 +298,7 @@ impl Workers {
     }
 
     /// Does what the person allowed, or what nobody has to.
-    pub fn go(&mut self, call: &Use, providers: &Providers, replier: Option<&Replier>) -> Wants {
+    pub(crate) fn go(&mut self, call: &Use, providers: &Providers, replier: Option<&Replier>) -> Wants {
         if call.name == APPLY.name {
             return self.apply(call, replier);
         }
@@ -177,11 +309,15 @@ impl Workers {
     }
 
     /// What the model is told when the person said no.
-    pub fn refused(&self, call: &Use) -> String {
-        match self.change(call) {
+    pub(crate) fn refused(&self, call: &Use) -> String {
+        match self.change(&text(&call.input, "id")) {
             Ok((_, change)) if call.name == APPLY.name => format!("The person did not take the changes over. They are kept on the branch {}.", change.branch),
             _ => "The person did not allow this helper. Do it yourself, or use a smaller model.".into(),
         }
+    }
+
+    fn model_agreed(&self, model: &ModelRef, providers: &Providers) -> bool {
+        model.provider == self.parent.provider || providers.elsewhere(model).is_none_or(|p| self.agreed.contains(&p.known_as()))
     }
 
     /// The model for a tier: of the parent's provider first, unless the person chose a helper model.
@@ -189,7 +325,7 @@ impl Workers {
         if text(&call.input, "task").trim().is_empty() || text(&call.input, "title").trim().is_empty() {
             return Err("A helper needs a title and a task.".into());
         }
-        let known = |m: &ModelRef| m.provider == self.parent.provider || providers.elsewhere(m).is_none_or(|p| self.agreed.contains(&p.known_as()));
+        let known = |m: &ModelRef| self.model_agreed(m, providers);
         if let Some(target) = &self.helpers.helper_model {
             let Some((_, about)) = providers.models().find(|(m, _)| m == target) else {
                 return Err(format!("The chosen helper model {}/{} is not available. Choose another in Settings, under Helpers.", target.provider, target.model));
@@ -222,7 +358,9 @@ impl Workers {
 
     fn start(&mut self, call: &Use, providers: &Providers) -> Result<String, String> {
         let (model, about, _) = self.choose(call, providers)?;
-        let (adapter, _) = providers.find(&model).ok_or("There is no model for a helper.")?;
+        if self.is_limited(&model.provider) {
+            return Err(format!("Provider {} has reached its limit. Hand waiting helpers over or pick another model.", model.provider));
+        }
         let changes = call.input["may_change"].as_bool() == Some(true);
         if changes && !self.may_change {
             return Err("Nothing may be changed now, so a helper may not change anything either.".into());
@@ -236,47 +374,207 @@ impl Workers {
                 return Err(format!("This answer has had {} helpers. Go on without more.", self.helpers.in_all()));
             }
         }
+        let task = text(&call.input, "task");
+        let title: String = plainly(&text(&call.input, "title")).replace('\n', " ").chars().take(80).collect();
+        self.spawn_job(title, task, Vec::new(), model, about.max_output, changes, None, providers)
+    }
+
+    /// Hands a single waiting/stopped/failed/done helper over to `target_model`, starting a NEW helper
+    /// with the next monotonic id from the old helper's branch while keeping the original `base`.
+    pub fn hand_over(&mut self, id: &str, target_model: &ModelRef, providers: &Providers) -> Result<String, String> {
+        let _ = self.recover_leftovers();
+        let (_, about) = providers.find(target_model).ok_or("There is no such model.")?;
+        if !self.model_agreed(target_model, providers) {
+            return Err(format!("This project has not been allowed to use provider {}.", target_model.provider));
+        }
+        let old = self.find_record(id).ok_or("There is no such helper.")?;
+        match &old.state {
+            HelperRecordState::Running => return Err("This helper is still running.".into()),
+            HelperRecordState::HandedOver { to } => return Err(format!("This helper was already handed over to {to}.")),
+            _ => {}
+        }
+        if old.may_change && !self.may_change {
+            return Err("Nothing may be changed now, so a helper may not change anything either.".into());
+        }
+        let from = match (&old.base, &old.branch) {
+            (Some(base), Some(branch)) if old.may_change => {
+                let repo = Repository::of(&self.folder).map_err(|e| format!("Cannot read repository: {e}"))?;
+                let actual_head = repo
+                    .verify_branch_at(branch, old.head_sha.as_deref())
+                    .map_err(|e| format!("Cannot continue from branch {branch}: {e}"))?;
+                if old.head_sha.as_deref() != Some(actual_head.as_str()) {
+                    self.record_recovered_head(id, &actual_head);
+                }
+                let files = repo
+                    .branch_files(base, branch, Some(&actual_head))
+                    .map_err(|e| format!("Cannot continue from branch {branch}: {e}"))?;
+                Some((base.clone(), branch.clone(), Some(actual_head), files))
+            }
+            _ => None,
+        };
+        let prompt = handover_prompt(&old, from.as_ref().map(|(_, _, _, f)| f.as_str()).unwrap_or(""));
+        let new_id = self.spawn_job(
+            old.title.clone(),
+            prompt,
+            old.steps.clone(),
+            target_model.clone(),
+            about.max_output,
+            old.may_change,
+            from.map(|(base, branch, head_sha, _)| (base, branch, head_sha)),
+            providers,
+        )?;
+        // Mark old helper as HandedOver in memory and store.
+        {
+            let mut state = look(&self.shared);
+            if let Some(at) = find_worker(&state, id) {
+                state.workers[at].helper.state = HelperState::HandedOver;
+                state.workers[at].helper.handed_over_to = Some(new_id.clone());
+            }
+        }
+        {
+            let mut store = lock_store(&self.store);
+            let _ = store.update(id, |r| {
+                r.state = HelperRecordState::HandedOver { to: new_id.clone() };
+            });
+        }
+        crate::journal::record_handover(&target_model.provider, &target_model.model);
+        Ok(new_id)
+    }
+
+    /// Hands every `Waiting` helper (from the current turn or persisted task list) over to `target_model`.
+    pub fn hand_over_all_waiting(&mut self, target_model: &ModelRef, providers: &Providers) -> Result<Vec<String>, String> {
+        let _ = providers.find(target_model).ok_or("There is no such model.")?;
+        if !self.model_agreed(target_model, providers) {
+            return Err(format!("This project has not been allowed to use provider {}.", target_model.provider));
+        }
+        let ids = self.waiting_ids();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut started = Vec::new();
+        for id in ids {
+            started.push(self.hand_over(&id, target_model, providers)?);
+        }
+        Ok(started)
+    }
+
+    /// IDs of all helpers currently in state `Waiting` (current turn + persisted store, deduplicated).
+    pub fn waiting_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for w in &look(&self.shared).workers {
+            if w.helper.state == HelperState::Waiting && !ids.contains(&w.helper.id) {
+                ids.push(w.helper.id.clone());
+            }
+        }
+        for r in &lock_store(&self.store).file.records {
+            if matches!(r.state, HelperRecordState::Waiting { .. }) && !ids.contains(&r.id) {
+                ids.push(r.id.clone());
+            }
+        }
+        ids
+    }
+
+    fn find_record(&self, id: &str) -> Option<HelperRecord> {
+        {
+            let state = look(&self.shared);
+            if let Some(at) = find_worker(&state, id) {
+                return Some(state.workers[at].to_record());
+            }
+        }
+        lock_store(&self.store).record(id).cloned()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_job(
+        &mut self,
+        title: String,
+        task: String,
+        steps: Vec<String>,
+        model: ModelRef,
+        max_output: u32,
+        changes: bool,
+        from_branch: Option<(String, String, Option<String>)>,
+        providers: &Providers,
+    ) -> Result<String, String> {
+        let (adapter, _) = providers.find(&model).ok_or("There is no model for a helper.")?;
         let repository = if changes {
             let found = Repository::of(&self.folder).map_err(|e| format!("A helper can change files only in a git repository with a commit: {e}"))?;
             Some((found, self.room().map_err(|e| format!("There is no place for a copy of the project: {e}"))?))
         } else {
             None
         };
-        let title: String = plainly(&text(&call.input, "title")).replace('\n', " ").chars().take(80).collect();
+        let id = lock_store(&self.store).allocate_id();
+        let copy_plan = repository.map(|(repository, room)| {
+            let to = room.join(&id);
+            let branch = format!("karya/{}-{id}", self.name);
+            match from_branch {
+                Some((base, from, expected_head)) => CopyPlan::FromBranch { repository, to, branch, from_branch: from, base, expected_head },
+                None => CopyPlan::Fresh { repository, to, branch },
+            }
+        });
+        let worker = Worker {
+            helper: Helper {
+                id: id.clone(),
+                title: title.clone(),
+                model: model.clone(),
+                state: HelperState::Running,
+                reset_at: None,
+                handed_over_to: None,
+                branch: copy_plan.as_ref().map(|c| c.branch().to_owned()),
+                base: copy_plan.as_ref().and_then(|c| c.base().map(str::to_owned)),
+                head_sha: None,
+                files: String::new(),
+                applied: false,
+            },
+            task: task.clone(),
+            steps,
+            may_change: changes,
+            report: String::new(),
+            change: None,
+            stopper: None,
+        };
+        let record = worker.to_record();
         let mut state = look(&self.shared);
-        let id = format!("w{}", state.workers.len() + 1);
-        state.workers.push(Worker { helper: Helper { title: title.clone(), model: model.clone(), state: HelperState::Running }, report: String::new(), change: None, stopper: None });
+        let at = state.workers.len();
+        state.workers.push(worker);
         state.open += 1;
+        state.stopped = false;
+        drop(state);
+        let _ = lock_store(&self.store).upsert(record);
         let job = Job {
-            at: state.workers.len() - 1,
+            at,
+            id: id.clone(),
             shared: self.shared.clone(),
+            store: self.store.clone(),
             adapter: adapter.clone(),
             request: Request {
                 model,
-                max_output: about.max_output,
+                max_output,
                 system: INSTRUCTIONS.into(),
-                messages: vec![Message { role: Role::User, parts: vec![Part::Text(text(&call.input, "task"))] }],
+                messages: vec![Message { role: Role::User, parts: vec![Part::Text(task)] }],
                 folder: Some(self.folder.clone()),
                 may_change: changes,
                 // Nobody watches a helper: it gets no more than it needs.
                 connectors: false,
                 tools: if adapter.reads_with_app() { lookup::FILES.iter().collect() } else { Vec::new() },
             },
-            copy: repository.map(|(repository, room)| (repository, room.join(&id), format!("karya/{}-{id}", self.name))),
+            copy: copy_plan,
             title,
         };
-        drop(state);
         std::thread::spawn(move || job.run());
         Ok(id)
     }
 
     fn wait(&self, call: &Use, replier: Option<&Replier>) -> Wants {
-        let count = look(&self.shared).workers.len();
+        let state_ids: Vec<String> = look(&self.shared).workers.iter().map(|w| w.helper.id.clone()).collect();
         let ids: Vec<String> = match call.input["ids"].as_array().filter(|a| !a.is_empty()) {
             Some(ids) => ids.iter().map(|i| i.as_str().unwrap_or_default().to_owned()).collect(),
-            None => (1..=count).map(|n| format!("w{n}")).collect(),
+            None => state_ids,
         };
-        let places: Option<Vec<usize>> = ids.iter().map(|i| place(i, count)).collect();
+        let places: Option<Vec<usize>> = {
+            let state = look(&self.shared);
+            ids.iter().map(|i| find_worker(&state, i)).collect()
+        };
         let (Some(places), Some(replier)) = (places.filter(|p| !p.is_empty()), replier.cloned()) else {
             return Wants::Said(false, "There is no such helper.".into());
         };
@@ -289,8 +587,17 @@ impl Workers {
             let report = |p: &usize| {
                 let w = &state.workers[*p];
                 let change = w.change.as_ref().map_or(String::new(), |c| format!("\n\nChanged, not yet in the project (apply_worker asks for it):\n{}", c.files.trim_end()));
-                let word = if w.helper.state == HelperState::Failed { " (failed)" } else { "" };
-                format!("## w{} {}{word}\n\n{}{change}", p + 1, w.helper.title, w.report)
+                let word = match w.helper.state {
+                    HelperState::Failed => " (failed)".into(),
+                    HelperState::Stopped => " (stopped)".into(),
+                    HelperState::Waiting => match &w.helper.reset_at {
+                        Some(t) => format!(" (waiting until {t})"),
+                        None => " (waiting for provider)".into(),
+                    },
+                    HelperState::HandedOver => format!(" (handed over to {})", w.helper.handed_over_to.as_deref().unwrap_or("?")),
+                    HelperState::Running | HelperState::Done => String::new(),
+                };
+                format!("## {} {}{word}\n\n{}{change}", w.helper.id, w.helper.title, w.report)
             };
             let all = places.iter().map(report).collect::<Vec<_>>().join("\n\n");
             drop(state);
@@ -299,20 +606,50 @@ impl Workers {
         Wants::Nothing
     }
 
-    /// The change a call is about.
-    fn change(&self, call: &Use) -> Result<(String, Change), String> {
-        let state = look(&self.shared);
-        let at = place(&text(&call.input, "id"), state.workers.len()).ok_or("There is no such helper.")?;
-        let worker = &state.workers[at];
-        match &worker.change {
-            Some(change) => Ok((worker.helper.title.clone(), change.clone())),
-            None if worker.helper.state == HelperState::Running => Err("This helper is not done yet.".into()),
-            None => Err("This helper has changed nothing, or its changes are in the project already.".into()),
+    /// Resolves a helper's change (current turn OR persisted earlier turn) by recomputing
+    /// `Repository::diff_branch(base, branch)` right now so missing or modified branches are caught.
+    fn change(&self, id: &str) -> Result<(String, Change), String> {
+        let record = self.find_record(id).ok_or("There is no such helper.")?;
+        match &record.state {
+            HelperRecordState::Running => return Err("This helper is not done yet.".into()),
+            HelperRecordState::HandedOver { to } => return Err(format!("This helper was handed over to {to}.")),
+            _ => {}
         }
+        if record.applied {
+            return Err("This helper has changed nothing, or its changes are in the project already.".into());
+        }
+        let (Some(base), Some(branch)) = (&record.base, &record.branch) else {
+            return Err("This helper has changed nothing, or its changes are in the project already.".into());
+        };
+        let repo = Repository::of(&self.folder).map_err(|e| format!("Cannot read repository: {e}"))?;
+        let change = repo
+            .diff_branch(base, branch, record.head_sha.as_deref())
+            .map_err(|e| format!("The branch {branch} could not be read: {e}"))?;
+        if change.diff.is_empty() {
+            return Err("This helper has changed nothing, or its changes are in the project already.".into());
+        }
+        if record.head_sha.as_deref() != Some(change.head_sha.as_str()) {
+            self.record_recovered_head(id, &change.head_sha);
+        }
+        Ok((record.title, change))
+    }
+
+    fn record_recovered_head(&self, id: &str, head_sha: &str) {
+        {
+            let mut state = look(&self.shared);
+            if let Some(at) = find_worker(&state, id) {
+                state.workers[at].helper.head_sha = Some(head_sha.into());
+            }
+        }
+        let _ = lock_store(&self.store).update(id, |r| {
+            r.head_sha = Some(head_sha.into());
+        });
     }
 
     fn apply(&mut self, call: &Use, replier: Option<&Replier>) -> Wants {
-        let found = self.change(call).and_then(|(_, change)| {
+        let _ = self.recover_leftovers();
+        let worker_id = text(&call.input, "id");
+        let found = self.change(&worker_id).and_then(|(_, change)| {
             let room = self.room().map_err(|e| e.to_string())?;
             Ok((change, Repository::of(&self.folder).map_err(|e| e.to_string())?, room, replier.cloned().ok_or("Nobody waits for this.")?))
         });
@@ -320,40 +657,145 @@ impl Workers {
             Ok(all) => all,
             Err(reason) => return Wants::Said(false, reason),
         };
-        let (shared, id, worker) = (self.shared.clone(), call.id.clone(), text(&call.input, "id"));
-        std::thread::spawn(move || match repository.apply(&change, &room) {
-            Ok(()) => {
-                let mut state = look(&shared);
-                if let Some(at) = place(&worker, state.workers.len()) {
-                    state.workers[at].change = None;
+        let expected_diff = change.diff.clone();
+        let expected_head = change.head_sha.clone();
+        let (shared, store, id) = (self.shared.clone(), self.store.clone(), call.id.clone());
+        std::thread::spawn(move || {
+            let fresh = match repository.diff_branch(&change.base, &change.branch, Some(&expected_head)) {
+                Ok(fresh) => fresh,
+                Err(e) => {
+                    replier.result(&id, false, &format!("The branch {} is no longer available or changed: {e}", change.branch));
+                    return;
                 }
-                drop(state);
-                replier.result(&id, true, "The person took the changes over. They are in the project's files, not committed.");
+            };
+            if fresh.diff != expected_diff {
+                replier.result(&id, false, &format!("The branch {} changed since it was shown, so nothing was applied. Ask again to review the latest changes.", change.branch));
+                return;
             }
-            Err(e) => replier.result(&id, false, &format!("The changes do not fit the project's files as they are now, and nothing was changed. They are kept on the branch {}.\n{e}", change.branch)),
+            match repository.apply(&fresh, &room) {
+                Ok(()) => {
+                    {
+                        let mut state = look(&shared);
+                        if let Some(at) = find_worker(&state, &worker_id) {
+                            state.workers[at].change = None;
+                            state.workers[at].helper.applied = true;
+                        }
+                    }
+                    let _ = lock_store(&store).update(&worker_id, |r| {
+                        r.applied = true;
+                    });
+                    replier.result(&id, true, "The person took the changes over. They are in the project's files, not committed.");
+                }
+                Err(e) => replier.result(&id, false, &format!("The changes do not fit the project's files as they are now, and nothing was changed. They are kept on the branch {}.\n{e}", change.branch)),
+            }
         });
         Wants::Nothing
     }
 
-    /// The folder for this turn's copies. What a crash left of earlier ones is removed.
-    fn room(&mut self) -> std::io::Result<PathBuf> {
+    /// Recovers dirty leftover worktrees from earlier crashed runs (updating `base`, `branch`,
+    /// `head_sha`, and transitioning orphaned `Running` records to `Stopped`).
+    pub fn recover_leftovers(&mut self) -> std::io::Result<()> {
+        let warnings = recover_leftovers_in(&self.helpers.folder, &self.folder, &self.store);
+        if !warnings.is_empty() {
+            let mut state = look(&self.shared);
+            for w in warnings {
+                if !state.recovery_warnings.contains(&w) {
+                    state.recovery_warnings.push(w);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The folder for this turn's copies. Leftover worktrees from a crash are committed before removal;
+    /// if a commit fails, the folder stays in place and a warning is recorded.
+    pub fn room(&mut self) -> std::io::Result<PathBuf> {
         if let Some((room, _)) = &self.room {
             return Ok(room.clone());
         }
         std::fs::create_dir_all(&self.helpers.folder)?;
-        for old in std::fs::read_dir(&self.helpers.folder)?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
-            let path = old.path();
-            if let Ok(Some(free)) = lock(&path.join(IN_USE)) {
-                drop(free);
-                let _ = std::fs::remove_dir_all(path);
-            }
-        }
+        self.recover_leftovers()?;
         let room = self.helpers.folder.join(&self.name);
         std::fs::create_dir_all(&room)?;
         let held = lock(&room.join(IN_USE)).map_err(std::io::Error::other)?.ok_or_else(|| std::io::Error::other("it is in use"))?;
         self.room = Some((room.clone(), held));
         Ok(room)
     }
+}
+
+/// Sweeps unlocked leftover copy rooms under `helpers_folder`, commits any dirty worktrees,
+/// updates matching persisted records (`base`, `branch`, `head_sha`, `Running` -> `Stopped`),
+/// removes cleanly recovered folders, and prunes stale git worktree entries.
+/// Returns any `(path, error)` pairs whose recovery commit failed and were kept intact.
+pub fn recover_leftovers_in(
+    helpers_folder: &Path,
+    project_folder: &Path,
+    store: &Arc<Mutex<HelperStore>>,
+) -> Vec<(PathBuf, String)> {
+    let mut warnings = Vec::new();
+    let Ok(entries) = std::fs::read_dir(helpers_folder) else { return warnings };
+    let repo = Repository::of(project_folder).ok();
+    for old in entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+        let path = old.path();
+        if let Ok(Some(free)) = lock(&path.join(IN_USE)) {
+            let mut keep = false;
+            let mut candidates = vec![path.clone()];
+            if let Ok(children) = std::fs::read_dir(&path) {
+                for entry in children.flatten() {
+                    let child = entry.path();
+                    if child.is_dir() {
+                        candidates.push(child);
+                    }
+                }
+            }
+            for dir in candidates {
+                if dir.join(".git").exists() {
+                    match repo.as_ref() {
+                        Some(repo) => match repo.recover_worktree(&dir) {
+                            Ok(Some(rec)) => {
+                                let mut s = lock_store(store);
+                                let matched = s
+                                    .file
+                                    .records
+                                    .iter()
+                                    .find(|r| r.branch.as_deref() == Some(rec.branch.as_str()))
+                                    .map(|r| r.id.clone());
+                                if let Some(id) = matched {
+                                    let _ = s.update(&id, |r| {
+                                        if r.base.is_none() {
+                                            r.base = rec.base.clone();
+                                        }
+                                        r.branch = Some(rec.branch.clone());
+                                        r.head_sha = Some(rec.head_sha.clone());
+                                        if matches!(r.state, HelperRecordState::Running) {
+                                            r.state = HelperRecordState::Stopped;
+                                        }
+                                    });
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                keep = true;
+                                warnings.push((dir.clone(), e.to_string()));
+                            }
+                        },
+                        None => {
+                            keep = true;
+                            warnings.push((dir.clone(), "repository could not be opened to recover leftover changes".into()));
+                        }
+                    }
+                }
+            }
+            drop(free);
+            if !keep {
+                remove_dir_with_retry(&path);
+                if let Some(repo) = &repo {
+                    repo.prune_worktrees();
+                }
+            }
+        }
+    }
+    warnings
 }
 
 const IN_USE: &str = "in-use.lock";
@@ -373,11 +815,29 @@ impl Drop for Workers {
             while state.open > 0 {
                 state = shared.1.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
+            let keep_room = !state.recovery_warnings.is_empty();
+            drop(state);
             if let Some((room, held)) = room {
                 drop(held);
-                let _ = std::fs::remove_dir_all(room);
+                if !keep_room {
+                    remove_dir_with_retry(&room);
+                }
             }
         });
+    }
+}
+
+/// Bounded retry loop for removing leftover folders (handles transient open-file locks on Windows).
+fn remove_dir_with_retry(path: &Path) {
+    for wait_ms in [0u64, 50, 100, 200, 400] {
+        if wait_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        }
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {}
+        }
     }
 }
 
@@ -385,89 +845,276 @@ fn text(input: &Value, name: &str) -> String {
     input[name].as_str().unwrap_or_default().to_owned()
 }
 
-/// `w1` is the first.
-fn place(id: &str, count: usize) -> Option<usize> {
-    id.strip_prefix('w')?.parse::<usize>().ok()?.checked_sub(1).filter(|n| *n < count)
+fn find_worker(state: &State, id: &str) -> Option<usize> {
+    state.workers.iter().position(|w| w.helper.id == id)
+}
+
+fn handover_prompt(old: &HelperRecord, changed_files: &str) -> String {
+    let mut out = format!("Continue this task from where the previous helper stopped.\n\nOriginal task:\n{}", old.task);
+    if !old.steps.is_empty() {
+        out.push_str("\n\nSteps recorded so far:\n");
+        for step in &old.steps {
+            out.push_str(&format!("- {step}\n"));
+        }
+    }
+    if !old.last_report.trim().is_empty() {
+        out.push_str(&format!("\n\nLast report from the previous helper:\n{}", old.last_report.trim()));
+    }
+    if !changed_files.trim().is_empty() {
+        out.push_str(&format!("\n\nFiles already changed on this branch (preserved in your working copy):\n{}", changed_files.trim_end()));
+    }
+    out
+}
+
+enum CopyPlan {
+    Fresh { repository: Repository, to: PathBuf, branch: String },
+    FromBranch { repository: Repository, to: PathBuf, branch: String, from_branch: String, base: String, expected_head: Option<String> },
+}
+
+impl CopyPlan {
+    fn branch(&self) -> &str {
+        match self {
+            CopyPlan::Fresh { branch, .. } | CopyPlan::FromBranch { branch, .. } => branch,
+        }
+    }
+
+    fn base(&self) -> Option<&str> {
+        match self {
+            CopyPlan::Fresh { .. } => None,
+            CopyPlan::FromBranch { base, .. } => Some(base),
+        }
+    }
+
+    fn open(self) -> std::io::Result<WorkCopy> {
+        match self {
+            CopyPlan::Fresh { repository, to, branch } => repository.copy(&to, &branch),
+            CopyPlan::FromBranch { repository, to, branch, from_branch, base, expected_head } => {
+                repository.copy_from_branch(&to, &branch, &from_branch, &base, expected_head.as_deref())
+            }
+        }
+    }
 }
 
 /// One helper at work, on a thread of its own.
 struct Job {
     at: usize,
+    id: String,
     shared: Shared,
+    store: Arc<Mutex<HelperStore>>,
     adapter: Arc<dyn Adapter>,
     request: Request,
-    /// The repository, where the copy goes, and its branch.
-    copy: Option<(Repository, PathBuf, String)>,
+    copy: Option<CopyPlan>,
     title: String,
 }
 
 impl Job {
     fn run(mut self) {
         let started = std::time::Instant::now();
-        let (state, report, change) = match self.work() {
-            Ok((report, change, usage)) => {
-                crate::journal::record_usage(&self.request.model.provider, &self.request.model.model, usage.unwrap_or_default(), Some(started.elapsed().as_secs_f64()), true);
-                (HelperState::Done, report, change)
-            }
-            Err(reason) => {
-                crate::journal::record_worker_failure(&self.request.model.provider, &self.request.model.model, Some(started.elapsed().as_secs_f64()));
-                (HelperState::Failed, reason, None)
-            }
-        };
-        let mut all = look(&self.shared);
-        let worker = &mut all.workers[self.at];
-        (worker.helper.state, worker.report, worker.change) = (state, shortened(report), change);
-        // Its program has ended, or ends now.
-        let stopper = worker.stopper.take();
-        all.open -= 1;
-        drop(all);
-        self.shared.1.notify_all();
-        drop(stopper);
-    }
-
-    fn work(&mut self) -> Result<(String, Option<Change>, Option<Usage>), String> {
         let mut copy = match self.copy.take() {
-            Some((repository, to, branch)) => Some(repository.copy(&to, &branch).map_err(|e| format!("There is no copy of the project to work in: {e}"))?),
+            Some(plan) => match plan.open() {
+                Ok(copy) => {
+                    self.request.folder = Some(copy.folder.clone());
+                    self.record_branch(&copy.base, &copy.branch);
+                    Some(copy)
+                }
+                Err(e) => {
+                    self.finish_state(HelperState::Failed, format!("There is no copy of the project to work in: {e}"), None, None);
+                    return;
+                }
+            },
             None => None,
         };
-        if let Some(copy) = &copy {
-            self.request.folder = Some(copy.folder.clone());
-        }
-        let (report, usage) = self.answer().map_err(|e| e.to_string())?;
-        let change = match &mut copy {
-            Some(copy) if !look(&self.shared).stopped => copy.keep(&self.title).map_err(|e| format!("{report}\n\nIts changes could not be kept: {e}"))?,
-            _ => None,
+        let answer_result = self.answer(&mut copy);
+        let stopped = look(&self.shared).stopped;
+
+        // Always run a final checkpoint on every exit (done, limit, stop, failure).
+        let mut finish_err = None;
+        let final_change = match &mut copy {
+            Some(c) => match c.finish(&self.title) {
+                Ok(change) => change,
+                Err(e) => {
+                    // Never delete a dirty worktree whose final commit failed!
+                    c.keep_folder = true;
+                    look(&self.shared).recovery_warnings.push((c.folder.clone(), e.to_string()));
+                    finish_err = Some(e.to_string());
+                    None
+                }
+            },
+            None => None,
         };
-        Ok((report, change, usage))
+
+        let elapsed = Some(started.elapsed().as_secs_f64());
+        let (state, mut report, reset_at) = if stopped {
+            let msg = match answer_result {
+                Ok((text, _)) if !text.is_empty() => text,
+                _ => "It was stopped.".into(),
+            };
+            (HelperState::Stopped, msg, None)
+        } else {
+            match answer_result {
+                Ok((text, usage)) => {
+                    crate::journal::record_usage(&self.request.model.provider, &self.request.model.model, usage.unwrap_or_default(), elapsed, true);
+                    (HelperState::Done, text, None)
+                }
+                Err(err) if err.problem == Problem::LimitReached => {
+                    crate::journal::record_turn_failure(&self.request.model.provider, &self.request.model.model, err.problem, elapsed);
+                    look(&self.shared).limited_providers.insert(self.request.model.provider.clone());
+                    (HelperState::Waiting, err.to_string(), err.reset_at)
+                }
+                Err(err) => {
+                    crate::journal::record_worker_failure(&self.request.model.provider, &self.request.model.model, elapsed);
+                    (HelperState::Failed, err.to_string(), None)
+                }
+            }
+        };
+
+        if let Some(err) = finish_err {
+            report = format!("{report}\n\nIts changes could not be kept: {err}");
+        }
+
+        // Keep branch reference and head_sha on record whenever commits exist on it.
+        if let Some(change) = &final_change {
+            self.record_branch_head(&change.base, &change.branch, Some(&change.head_sha));
+        } else if let Some(c) = &copy
+            && !c.has_commits
+            && !c.keep_folder
+        {
+            self.clear_branch();
+        }
+
+        // Remove worktree BEFORE marking the helper finished and notifying waiters,
+        // so callers checking `git worktree list` right after idle see a clean state.
+        drop(copy);
+        self.finish_state(state, report, final_change, reset_at);
     }
 
-    /// The last thing it wrote.
-    fn answer(&self) -> Result<(String, Option<Usage>), String> {
-        let stopped = || "It was stopped.".to_owned();
-        if look(&self.shared).stopped {
-            return Err(stopped());
+    fn record_branch(&self, base: &str, branch: &str) {
+        self.record_branch_head(base, branch, None);
+    }
+
+    fn record_branch_head(&self, base: &str, branch: &str, head_sha: Option<&str>) {
+        {
+            let mut state = look(&self.shared);
+            let w = &mut state.workers[self.at];
+            w.helper.base = Some(base.into());
+            w.helper.branch = Some(branch.into());
+            if let Some(sha) = head_sha {
+                w.helper.head_sha = Some(sha.into());
+            }
         }
-        let mut answer = self.adapter.ask(&self.request).map_err(|e| e.to_string())?;
+        let _ = lock_store(&self.store).update(&self.id, |r| {
+            r.base = Some(base.into());
+            r.branch = Some(branch.into());
+            if let Some(sha) = head_sha {
+                r.head_sha = Some(sha.into());
+            }
+        });
+    }
+
+    fn clear_branch(&self) {
+        {
+            let mut state = look(&self.shared);
+            let w = &mut state.workers[self.at];
+            w.helper.base = None;
+            w.helper.branch = None;
+            w.helper.head_sha = None;
+        }
+        let _ = lock_store(&self.store).update(&self.id, |r| {
+            r.base = None;
+            r.branch = None;
+            r.head_sha = None;
+        });
+    }
+
+    fn on_checkpoint(&self, change: Change) {
+        let (base, branch, head_sha, files) = (change.base.clone(), change.branch.clone(), change.head_sha.clone(), change.files.clone());
+        {
+            let mut state = look(&self.shared);
+            let w = &mut state.workers[self.at];
+            w.helper.base = Some(base.clone());
+            w.helper.branch = Some(branch.clone());
+            w.helper.head_sha = Some(head_sha.clone());
+            w.helper.files = files;
+            w.change = Some(change);
+        }
+        let _ = lock_store(&self.store).update(&self.id, |r| {
+            r.base = Some(base);
+            r.branch = Some(branch);
+            r.head_sha = Some(head_sha);
+        });
+    }
+
+    fn finish_state(&self, state: HelperState, report: String, change: Option<Change>, reset_at: Option<String>) {
+        let short = shortened(report);
+        let record = {
+            let mut all = look(&self.shared);
+            let worker = &mut all.workers[self.at];
+            worker.helper.state = state;
+            worker.helper.reset_at = reset_at;
+            if let Some(c) = &change {
+                worker.helper.base = Some(c.base.clone());
+                worker.helper.branch = Some(c.branch.clone());
+                worker.helper.head_sha = Some(c.head_sha.clone());
+                worker.helper.files = c.files.clone();
+            }
+            worker.report = short;
+            worker.change = change;
+            let stopper = worker.stopper.take();
+            let rec = worker.to_record();
+            all.open -= 1;
+            (stopper, rec)
+        };
+        let _ = lock_store(&self.store).upsert(record.1);
+        self.shared.1.notify_all();
+        drop(record.0);
+    }
+
+    /// The last thing it wrote. Commits checkpoints after app-allowed `AskKind::Change` tool calls end.
+    fn answer(&self, copy: &mut Option<WorkCopy>) -> Result<(String, Option<Usage>), crate::provider::ProviderError> {
+        let stopped_err = || crate::provider::ProviderError { problem: Problem::Unreachable, detail: "It was stopped.".into(), reset_at: None };
+        if look(&self.shared).stopped {
+            return Err(stopped_err());
+        }
+        let mut answer = self.adapter.ask(&self.request)?;
         {
             let mut state = look(&self.shared);
             if state.stopped {
-                return Err(stopped());
+                return Err(stopped_err());
             }
             state.workers[self.at].stopper = answer.stopper();
         }
         let (replier, mut text) = (answer.replier(), String::new());
+        // Tracks app-allowed Change tool calls by call `id` -> ask `id`.
+        let mut in_flight_changes: HashMap<String, String> = HashMap::new();
         loop {
             let piece = answer.next();
             if look(&self.shared).stopped {
-                return Err(stopped());
+                return Err(stopped_err());
             }
-            match piece.map_err(|e| e.to_string())? {
+            match piece? {
                 Some(Delta::Text(more)) => text.push_str(&more),
                 Some(Delta::ToolStarted { .. }) => text.clear(),
                 Some(Delta::Asks(ask)) => {
                     let allowed = self.request.may_change && self.request.folder.as_deref().is_some_and(|f| is_change_in(f, &ask));
+                    if allowed && ask.kind == AskKind::Change && !ask.call.is_empty() {
+                        in_flight_changes.insert(ask.call.clone(), ask.id.clone());
+                    }
                     if let Some(replier) = &replier {
                         replier.reply(&ask, if allowed { Reply::Allow } else { Reply::Deny });
+                    }
+                }
+                Some(Delta::AskGone(ask_id)) => {
+                    in_flight_changes.retain(|_, a| a != &ask_id);
+                }
+                Some(Delta::ToolEnded { id, good, .. }) => {
+                    let was_change = in_flight_changes.remove(&id).is_some();
+                    if was_change
+                        && good
+                        && in_flight_changes.is_empty()
+                        && let Some(c) = copy.as_mut()
+                        && let Ok(Some(change)) = c.checkpoint(&self.title)
+                    {
+                        self.on_checkpoint(change);
                     }
                 }
                 // At most the reading ones. A server may still ask for another, and would wait.
