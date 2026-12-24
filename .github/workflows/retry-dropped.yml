@@ -1,0 +1,23 @@
+# Template: copy to `.github/workflows/retry-dropped.yml` on each app's default branch (Spec 12 §3f).
+# GitHub only triggers `workflow_run` workflows that live on the repository's default branch.
+# No secrets are passed and the caller app repository is never checked out.
+name: Retry dropped release jobs
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion != 'success'
+    uses: kslabs-apps/ks-core/.github/workflows/retry-dropped.yml@release
+    with:
+      run-id: ${{ github.event.workflow_run.id }}
+      app: ${{ github.event.repository.name }}
+      version: ${{ github.event.workflow_run.head_branch }}

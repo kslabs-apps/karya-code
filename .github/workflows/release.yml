@@ -84,7 +84,7 @@ jobs:
 
   package-mac:
     needs: [version, proofs]
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.version.outputs.platform != 'windows'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (vars.KS_BUILD_PLACE || 'github') != 'own' && needs.version.outputs.platform != 'windows'
     runs-on: macos-15
     environment: ${{ needs.version.outputs.rehearsal != 'true' && 'production' || '' }}
     permissions:
@@ -185,7 +185,7 @@ jobs:
 
   package-windows:
     needs: [version, approve, proofs]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.proofs.result == 'success' && needs.version.outputs.platform != 'mac' }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (vars.KS_BUILD_PLACE || 'github') != 'own' && needs.approve.result == 'success' && needs.proofs.result == 'success' && needs.version.outputs.platform != 'mac' }}
     runs-on: windows-2025
     permissions:
       contents: read
@@ -265,8 +265,9 @@ jobs:
       && needs.version.result == 'success'
       && needs.approve.result == 'success'
       && needs.proofs.result == 'success'
-      && (needs.version.outputs.platform == 'windows' || needs.package-mac.result == 'success')
-      && (needs.version.outputs.platform == 'mac' || needs.package-windows.result == 'success') }}
+      && ((vars.KS_BUILD_PLACE || 'github') == 'own'
+        || ((needs.version.outputs.platform == 'windows' || needs.package-mac.result == 'success')
+          && (needs.version.outputs.platform == 'mac' || needs.package-windows.result == 'success'))) }}
     permissions:
       contents: write
       id-token: write
@@ -280,6 +281,7 @@ jobs:
       rehearsal: ${{ needs.version.outputs.rehearsal }}
       production-commit: ${{ inputs.production-commit }}
       ks-utility: ${{ needs.version.outputs.ks-utility }}
+      build-place: ${{ vars.KS_BUILD_PLACE || 'github' }}
       # Checked in the package jobs themselves, so publish starts no Mac and no Windows runner.
       verified: ${{ needs.package-mac.outputs.verified }}${{ needs.package-windows.outputs.verified }}
       signing: "macOS: signed with the suite's own certificate, not by Apple. Windows: not signed."

@@ -149,3 +149,30 @@ test("release workflow uses release-proofs gate (3e/D88), omits test jobs, and k
   assert.ok(publish.includes("needs.package-windows.outputs.archives"), "publish must use package-windows archives output");
   assert.ok(!/needs\.(mac|windows|test-mac|test-windows)\./.test(publish), "publish must not reference old or removed test jobs");
 });
+
+// Spec 23 §4a: KS_BUILD_PLACE defaults to github (identical to 1.5.0); own skips package jobs and publishes the draft.
+test("release workflow supports KS_BUILD_PLACE github (default) and own", () => {
+  const wf = read(".github/workflows/release.yml");
+  for (const name of ["package-mac", "package-windows"]) {
+    const body = jobBlock(wf, name);
+    assert.ok(body.includes("(vars.KS_BUILD_PLACE || 'github') != 'own'"), `${name} must skip when KS_BUILD_PLACE == 'own'`);
+  }
+  const publish = jobBlock(wf, "publish");
+  assert.ok(publish.includes("(vars.KS_BUILD_PLACE || 'github') == 'own'"), "publish must allow skipped package jobs when KS_BUILD_PLACE == 'own'");
+  assert.ok(publish.includes("build-place: ${{ vars.KS_BUILD_PLACE || 'github' }}"), "publish must pass build-place to shared publish workflow");
+});
+
+// Spec 12 §3f: retry-dropped.yml caller watches completed non-success Release runs with no secrets.
+test("retry-dropped.yml matches ks-core caller template", () => {
+  const wf = read(".github/workflows/retry-dropped.yml");
+  assert.match(wf, /workflow_run:/);
+  assert.match(wf, /workflows: \["Release"\]/);
+  assert.match(wf, /types: \[completed\]/);
+  assert.match(wf, /actions: write/);
+  assert.match(wf, /checks: read/);
+  assert.match(wf, /contents: read/);
+  assert.match(wf, /github\.event\.workflow_run\.conclusion != 'success'/);
+  assert.match(wf, /uses: kslabs-apps\/ks-core\/\.github\/workflows\/retry-dropped\.yml@release/);
+  assert.ok(!/secrets\.|secrets:\s*inherit/.test(wf), "retry-dropped.yml must not pass secrets");
+  assert.ok(!/actions\/checkout/.test(wf), "retry-dropped.yml must not check out the app repo");
+});

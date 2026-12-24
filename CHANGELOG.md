@@ -4,7 +4,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
-## [1.6.0] - 2026-12-24
+## [1.6.0] - 2026-12-25
 
 ### Added
 - **Model-written `/compact`:** summarizes older messages off the window thread with a visible **Stop** button, Undo, post-`/clear` safety, token-budget chunking, provider consent check, and optional automatic compacting when a conversation fills up.
