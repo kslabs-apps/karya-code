@@ -591,16 +591,18 @@ fn needs_prune(dir: &Path, path: &Path, now: u64) -> bool {
     value.get("time").and_then(serde_json::Value::as_u64).is_some_and(|t| now.saturating_sub(t) > MAX_AGE_SECS)
 }
 
-/// Sanitizes a provider or model identifier. Rejects paths, URLs, whitespace, and key-like tokens.
+/// Sanitizes a provider or model identifier. Allows at most one interior `/` for vendor-prefixed
+/// model names (e.g. `nvidia/nemotron-3.5-super-vl-120b`), while rejecting paths, URLs, whitespace,
+/// and key-like tokens.
 pub fn sanitize_id(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.is_empty() || s.contains("://") || s.contains("..") {
+    if s.is_empty() || s.contains("://") || s.contains("..") || s.starts_with('/') || s.ends_with('/') || s.matches('/').count() > 1 {
         return None;
     }
-    if KEY_PREFIXES.iter().any(|p| s.starts_with(p)) {
+    if s.split('/').any(|part| part.is_empty() || KEY_PREFIXES.iter().any(|p| part.starts_with(p))) {
         return None;
     }
-    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')) {
         return None;
     }
     let clipped: String = s.chars().take(MAX_ID_CHARS).collect();
@@ -843,6 +845,19 @@ mod tests {
         assert_eq!(note.chars().count(), MAX_NOTE_CHARS);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_id_allows_single_vendor_slash_only() {
+        assert_eq!(sanitize_id("nvidia/nemotron-3.5-super-vl-120b").as_deref(), Some("nvidia/nemotron-3.5-super-vl-120b"));
+        assert_eq!(sanitize_id("qwen/qwen4-35b-a3b").as_deref(), Some("qwen/qwen4-35b-a3b"));
+        assert_eq!(sanitize_id("claude-sonnet-4-5").as_deref(), Some("claude-sonnet-4-5"));
+        assert!(sanitize_id("/Users/alice/secret.txt").is_none());
+        assert!(sanitize_id("a/b/c").is_none());
+        assert!(sanitize_id("nvidia/").is_none());
+        assert!(sanitize_id("/nvidia").is_none());
+        assert!(sanitize_id("nvidia/sk-ant-api03-TESTSECRET").is_none());
+        assert!(sanitize_id("nvidia/..hidden").is_none());
     }
 
     #[test]
