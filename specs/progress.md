@@ -1,3 +1,10 @@
+---
+type: Plan
+title: Progress
+description: Current build status and next actions for Karya Code (ks-code).
+tags: [plan, progress, tracker]
+---
+
 # Progress
 
 - Initialized 2026-12-16 via `new-app.mjs` (`rust-native`, platforms: `macos, windows`).

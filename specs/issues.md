@@ -1,3 +1,10 @@
+---
+type: Reference
+title: Issues
+description: Issue ledger (CD-NNN) for Karya Code (ks-code).
+tags: [issues, testing, regression]
+---
+
 # Issues (ks-code)
 
 Numbers are taken in order. The 1.3.0 tracks that run side by side keep to their own range, so that they never take the same number: the Settings track uses CD-101 to CD-119.
