@@ -916,6 +916,69 @@ fn external_branch_change_refuses_apply_and_handover() {
     place.clean();
 }
 
+#[test]
+fn crashed_running_helper_becomes_stopped_and_recovered_head_sha_applies() {
+    let place = Place::new("crash-running-sha");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let thread = "t-crash-sha";
+
+    // Create a worktree, checkpoint first.txt, then leave second.txt uncommitted to simulate a crash.
+    let repo = Repository::of(&place.project()).unwrap();
+    let crash_dir = place.helpers().folder.join("crashed/w1");
+    let mut wt = repo.copy(&crash_dir, "karya/crashed-w1").unwrap();
+    std::fs::write(wt.folder.join("first.txt"), "one\n").unwrap();
+    let cp = wt.checkpoint("first").unwrap().unwrap();
+    std::fs::write(wt.folder.join("second.txt"), "two\n").unwrap();
+    std::mem::forget(wt);
+
+    // Persist the helper as Running with the pre-crash checkpoint head_sha.
+    {
+        let mut store = crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread));
+        let id = store.allocate_id();
+        assert_eq!(id, "w1");
+        store
+            .upsert(crate::helpers_store::HelperRecord {
+                id,
+                title: "crashed task".into(),
+                task: "write first and second".into(),
+                model: ModelRef::new("own-1", "model"),
+                steps: Vec::new(),
+                last_report: String::new(),
+                base: Some(cp.base.clone()),
+                branch: Some("karya/crashed-w1".into()),
+                head_sha: Some(cp.head_sha.clone()),
+                state: crate::helpers_store::HelperRecordState::Running,
+                may_change: true,
+                applied: false,
+            })
+            .unwrap();
+    }
+
+    // Reopen after crash: room() recovers the dirty worktree and updates the stored record.
+    let store2 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread))));
+    let providers = Providers::default().with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "after-crash", Vec::new()).with_store(store2.clone());
+    w.room().unwrap();
+
+    let rec = lock_store(&store2).record("w1").unwrap().clone();
+    assert_eq!(rec.state, crate::helpers_store::HelperRecordState::Stopped, "orphaned Running helper must become Stopped");
+    let recovered_sha = place.git(&["rev-parse", "karya/crashed-w1"]).trim().to_owned();
+    assert_ne!(recovered_sha, cp.head_sha, "recovery must have created a new commit");
+    assert_eq!(rec.head_sha.as_deref(), Some(recovered_sha.as_str()), "stored head_sha must match recovered commit");
+
+    // Both changes must be offerable via apply_worker without hitting "changed outside Karya Code".
+    let Wants::Person(ask) = w.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None) else {
+        panic!("expected TakeOver ask after crash recovery");
+    };
+    assert!(ask.what.contains("first.txt") && ask.what.contains("second.txt"), "{:?}", ask.what);
+    assert!(ask.detail.contains("+one") && ask.detail.contains("+two"), "{:?}", ask.detail);
+    drop(w);
+    place.clean();
+}
+
 /// Measures; it has nothing to fail at. `cargo test --release -p ks-code-core light_helper -- --ignored --nocapture`
 #[cfg(unix)]
 #[test]
