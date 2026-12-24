@@ -448,6 +448,26 @@ impl Ledger {
         self.folder.as_deref()
     }
 
+    /// Encrypts a thread's compacted summary with this ledger's key, bound to that thread.
+    pub fn close_compact(&self, thread: &ThreadId, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_compact(thread.as_str(), text)
+    }
+
+    /// None when it was changed, belongs to another thread, or belongs to another ledger.
+    pub fn open_compact(&self, thread: &ThreadId, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_compact(thread.as_str(), record)
+    }
+
+    /// Encrypts the 5-day soft-delete list with this ledger's key.
+    pub fn close_deleted(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_deleted(text)
+    }
+
+    /// None when it was changed, or belongs to another ledger.
+    pub fn open_deleted(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_deleted(record)
+    }
+
     /// Whether a plain ledger is still beside this one, because it has something in it that this one has
     /// not, or because it could not be read or removed.
     pub fn plain_left(&self) -> bool {
