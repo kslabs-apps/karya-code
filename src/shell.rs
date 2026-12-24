@@ -15,7 +15,7 @@ use gpui::{
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, SpecChange, Standing, Thread, ThreadId, TurnOutcome};
 use ks_code_core::provider::{Approver, Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
-use ks_code_core::helpers_store::{self, HelperStore};
+use ks_code_core::helpers_store::HelperStore;
 use ks_code_core::workers::{AT_ONCE, Helper, HelperState, Workers};
 use std::sync::Mutex;
 use ks_code_voice_wire::model::Model;
@@ -231,6 +231,8 @@ pub struct Shell {
     limit_resets: HashMap<String, Option<String>>,
     /// Persisted helpers loaded for the currently open thread.
     thread_helpers: Vec<Helper>,
+    /// Single shared `HelperStore` per thread so `Turn` and `standalone_workers` never diverge.
+    helper_stores: HashMap<String, Arc<Mutex<HelperStore>>>,
     /// Helpers handed over after a turn ended, kept alive per thread until done.
     standalone_workers: HashMap<String, Workers>,
     focus: FocusHandle,
@@ -344,6 +346,7 @@ impl Shell {
             handover_target: None,
             limit_resets: HashMap::new(),
             thread_helpers: Vec::new(),
+            helper_stores: HashMap::new(),
             standalone_workers: HashMap::new(),
             focus: cx.focus_handle(),
             error: None,
@@ -524,6 +527,49 @@ impl Shell {
         self.read_elsewhere();
     }
 
+    /// Returns the single shared `HelperStore` for `thread`, opening it once from disk if needed.
+    fn helper_store(&mut self, thread: &ThreadId) -> Option<Arc<Mutex<HelperStore>>> {
+        if let Some(existing) = self.helper_stores.get(thread.as_str()) {
+            return Some(Arc::clone(existing));
+        }
+        let data = self.data_folder()?;
+        let mut store = HelperStore::open(data, thread.as_str().into(), self.ledger.helpers_seal(thread.as_str()));
+        let live = self.live_helper_ids(thread.as_str());
+        let _ = store.stop_orphaned_except(&live);
+        let shared = Arc::new(Mutex::new(store));
+        self.helper_stores.insert(thread.0.clone(), Arc::clone(&shared));
+        Some(shared)
+    }
+
+    fn live_helper_ids(&self, thread: &str) -> std::collections::HashSet<String> {
+        let mut ids = std::collections::HashSet::new();
+        if let Some(running) = self.running.get(thread) {
+            for h in running.turn.helpers() {
+                if h.state == HelperState::Running {
+                    ids.insert(h.id);
+                }
+            }
+        }
+        if let Some(sw) = self.standalone_workers.get(thread) {
+            for h in sw.all() {
+                if h.state == HelperState::Running {
+                    ids.insert(h.id);
+                }
+            }
+        }
+        ids
+    }
+
+    fn refresh_agreed_for(&mut self, thread: &ThreadId, project: &ProjectId) {
+        let Ok(agreed) = self.ledger.agreed(project) else { return };
+        if let Some(running) = self.running.get_mut(thread.as_str()) {
+            running.turn.set_agreed(agreed.clone());
+        }
+        if let Some(sw) = self.standalone_workers.get_mut(thread.as_str()) {
+            sw.set_agreed(agreed);
+        }
+    }
+
     /// Reads the open thread again after something was written to it.
     fn reload_thread(&mut self) {
         if self.connected.viewing.is_some() {
@@ -545,10 +591,13 @@ impl Shell {
             self.spec_change = None;
         }
         self.standing = standing;
-        self.thread_helpers = match self.data_folder() {
-            Some(data) => helpers_store::load(&self.ledger, &data, id.as_str())
-                .map(|f| f.records.iter().map(Helper::from_record).collect())
-                .unwrap_or_default(),
+        self.thread_helpers = match self.helper_store(&id) {
+            Some(store) => {
+                let live = self.live_helper_ids(id.as_str());
+                let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = guard.stop_orphaned_except(&live);
+                guard.file.records.iter().map(Helper::from_record).collect()
+            }
             None => Vec::new(),
         };
         let rows = self.rows();
@@ -768,7 +817,8 @@ impl Shell {
             Some(data) => providers.with_kept(&data, self.settings.memory(&data)).with_approver(approver(data)),
             None => providers,
         };
-        let started = Turn::start(&mut self.ledger, &providers, &thread, question, model, mode);
+        let shared_store = self.helper_store(&thread);
+        let started = Turn::start_with_store(&mut self.ledger, &providers, &thread, question, model, mode, shared_store);
         let Some(Some((turn, next))) = self.ok(started) else {
             cx.notify();
             return false;
@@ -795,6 +845,7 @@ impl Shell {
         let Some(t) = self.telling.take() else { return };
         let agreed = self.ledger.agree(&t.project, &t.provider.0);
         if self.ok(agreed).is_some() {
+            self.refresh_agreed_for(&t.thread, &t.project);
             if let Some(target) = t.handover {
                 self.execute_handover(target, t.model, window, cx);
             } else if self.begin(&t.question, &t.model, t.mode, window, cx) {
@@ -1560,17 +1611,20 @@ impl Shell {
             .iter()
             .find(|(p, _)| p.id == thread.project)
             .and_then(|(p, _)| p.folder.as_deref())
+            .map(PathBuf::from)
             .ok_or_else(|| "This project has no folder.".to_owned())?;
         let agreed = self.ledger.agreed(&thread.project).map_err(|e| e.to_string())?;
         let providers = self.providers.clone().with_helpers(Some(helpers.clone()));
         let key = thread.id.0.clone();
         if !self.standalone_workers.contains_key(&key) {
-            let store = HelperStore::open(data, thread.id.as_str().into(), self.ledger.helpers_seal(thread.id.as_str()));
-            let w = Workers::new(helpers, PathBuf::from(folder), model.clone(), true, &format!("ho-{}", thread.id.as_str()), agreed)
-                .with_store(Arc::new(Mutex::new(store)));
+            let store = self.helper_store(&thread.id).ok_or_else(|| "No data folder.".to_owned())?;
+            let w = Workers::new(helpers, folder, model.clone(), true, &format!("ho-{}", thread.id.as_str()), agreed.clone())
+                .with_store(store);
             self.standalone_workers.insert(key.clone(), w);
         }
         let w = self.standalone_workers.get_mut(&key).expect("inserted above");
+        // Always refresh project consent so newly agreed providers work immediately.
+        w.set_agreed(agreed);
         f(w, &providers)
     }
 

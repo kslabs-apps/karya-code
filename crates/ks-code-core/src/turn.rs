@@ -105,6 +105,20 @@ impl Turn {
     /// Writes the question down and compiles the first request. None when this build does not have
     /// the model: nothing is written then.
     pub fn start(ledger: &mut Ledger, providers: &Providers, thread: &ThreadId, question: &str, model: &ModelRef, mode: Mode) -> Result<Option<(Turn, Next)>> {
+        Self::start_with_store(ledger, providers, thread, question, model, mode, None)
+    }
+
+    /// Like [`Turn::start`], but reuses a caller-owned shared `HelperStore` so a turn and any
+    /// standalone hand-over helpers never maintain competing copies of `<data>/helpers/<thread>`.
+    pub fn start_with_store(
+        ledger: &mut Ledger,
+        providers: &Providers,
+        thread: &ThreadId,
+        question: &str,
+        model: &ModelRef,
+        mode: Mode,
+        shared_store: Option<Arc<Mutex<HelperStore>>>,
+    ) -> Result<Option<(Turn, Next)>> {
         let Some((adapter, description)) = providers.find(model) else { return Ok(None) };
         if question.trim().is_empty() {
             return Err(LedgerError::Refused("an empty question"));
@@ -138,11 +152,14 @@ impl Turn {
             over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
-            let store = match ledger.data_folder() {
-                Some(data) => HelperStore::open(data.to_path_buf(), thread.as_str().into(), ledger.helpers_seal(thread.as_str())),
-                None => HelperStore::in_memory(),
+            let store = match shared_store {
+                Some(existing) => existing,
+                None => Arc::new(Mutex::new(match ledger.data_folder() {
+                    Some(data) => HelperStore::open(data.to_path_buf(), thread.as_str().into(), ledger.helpers_seal(thread.as_str())),
+                    None => HelperStore::in_memory(),
+                })),
             };
-            turn.workers = Some(Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str(), agreed).with_store(Arc::new(Mutex::new(store))));
+            turn.workers = Some(Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str(), agreed).with_store(store));
         }
         let next = turn.ask(ledger)?;
         Ok(Some((turn, next)))
@@ -218,6 +235,13 @@ impl Turn {
     /// Any leftover crash folders whose recovery commit failed during this turn.
     pub fn recovery_warnings(&self) -> Vec<(PathBuf, String)> {
         self.workers.as_ref().map(Workers::recovery_warnings).unwrap_or_default()
+    }
+
+    /// Refreshes project provider consent on this turn's helpers (after the person agrees to a new provider).
+    pub fn set_agreed(&mut self, agreed: Vec<String>) {
+        if let Some(w) = &mut self.workers {
+            w.set_agreed(agreed);
+        }
     }
 
     /// Hands one helper over to `target_model` inside the active turn.

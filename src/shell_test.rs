@@ -1961,7 +1961,7 @@ fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn single_helper_store_and_fresh_consent_across_turn_and_handover(cx: &mut TestAppContext) {
-    use ks_code_core::helpers_store::{HelperFile, HelperRecord, HelperRecordState};
+    use ks_code_core::helpers_store::{self, HelperFile, HelperRecord, HelperRecordState};
     use ks_code_core::provider::{Kind, Source, Web};
 
     let dir = std::env::temp_dir().join(format!("ks-code-window-single-store-{}", std::process::id()));
