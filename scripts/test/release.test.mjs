@@ -99,8 +99,8 @@ const jobBlock = (yaml, name) => {
   return match[1];
 };
 
-// D88: no test jobs in release.yml; package jobs run on macos-15/windows-2025 with a strict publish gate.
-test("release workflow omits test jobs (D88) and keeps parallel package jobs with strict publish gate", () => {
+// Spec 12 §3e / D88: release-proofs gate replaces test jobs; package jobs run on macos-15/windows-2025 with a strict publish gate.
+test("release workflow uses release-proofs gate (3e/D88), omits test jobs, and keeps parallel package jobs", () => {
   const wf = read(".github/workflows/release.yml");
   assert.ok(!/self-hosted/i.test(wf), "no self-hosted runners");
   assert.ok(!wf.includes("KS_RELEASE_RUNNERS"), "no KS_RELEASE_RUNNERS toggle");
@@ -110,23 +110,31 @@ test("release workflow omits test jobs (D88) and keeps parallel package jobs wit
     assert.ok(!new RegExp(`^  ${oldJob}:`, "m").test(wf), `job ${oldJob} should be removed`);
   }
 
+  const proofs = jobBlock(wf, "proofs");
+  assert.match(proofs, /^    needs: version$/m, "proofs must depend on version");
+  assert.ok(proofs.includes("uses: kslabs-apps/ks-core/.github/workflows/release-proofs.yml@release"), "proofs must call shared release-proofs workflow");
+  assert.ok(proofs.includes('platforms: "mac windows"'), "proofs must require mac windows");
+  assert.ok(!/secrets\./.test(proofs), "proofs must not reference any secrets");
+  assert.ok(!/^\s+environment:/m.test(proofs), "proofs must not enter an environment");
+
   const expected = {
     "package-mac": "macos-15",
     "package-windows": "windows-2025",
   };
   for (const [name, runner] of Object.entries(expected)) {
     const body = jobBlock(wf, name);
-    const wantedNeeds = name === "package-mac" ? /^    needs: version$/m : /^    needs: \[version, approve\]$/m;
-    assert.match(body, wantedNeeds, `${name} must have expected needs (${name === "package-mac" ? "waits alongside approve on production for one click" : "starts after version and approve"})`);
+    const wantedNeeds = name === "package-mac" ? /^    needs: \[version, proofs\]$/m : /^    needs: \[version, approve, proofs\]$/m;
+    assert.match(body, wantedNeeds, `${name} must depend on proofs (${name === "package-mac" ? "[version, proofs]" : "[version, approve, proofs]"})`);
     assert.match(body, new RegExp(`^    runs-on: ${runner}$`, "m"), `${name} must run on ${runner}`);
     assert.ok(body.includes("github.event_name == 'push' || github.event_name == 'workflow_dispatch'"), `${name} must keep allowlist event guard`);
   }
 
   const publish = jobBlock(wf, "publish");
-  assert.match(publish, /^    needs: \[version, approve, package-mac, package-windows\]$/m, "publish must depend on version, approve, and package jobs");
+  assert.match(publish, /^    needs: \[version, approve, proofs, package-mac, package-windows\]$/m, "publish must depend on version, approve, proofs, and package jobs");
   for (const check of [
     "needs.version.result == 'success'",
     "needs.approve.result == 'success'",
+    "needs.proofs.result == 'success'",
     "needs.version.outputs.platform == 'windows' || needs.package-mac.result == 'success'",
     "needs.version.outputs.platform == 'mac' || needs.package-windows.result == 'success'",
   ]) {

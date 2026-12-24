@@ -1,0 +1,15 @@
+{
+  "id": "03-gui-selftest",
+  "title": "Isolated DEV app/exe GUI self-test (19/19 steps) with prod data untouched",
+  "devices": ["mac", "windows"],
+  "run": "test-suite/run-gui-selftest.sh",
+  "expect": [
+    "KS_SELFTEST ks-code PASS (all 19 steps)",
+    "production Karya Code settings.toml and conversations.db hashes unchanged",
+    "temporary DEV folders and processes cleaned up"
+  ],
+  "seconds": 360,
+  "level": "core",
+  "paths": [],
+  "from": "Spec 12 §3e / D88"
+}

@@ -70,8 +70,20 @@ jobs:
       platform: ${{ needs.version.outputs.platform }}
     secrets: inherit
 
-  package-mac:
+  proofs:
     needs: version
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
+    uses: kslabs-apps/ks-core/.github/workflows/release-proofs.yml@release
+    with:
+      platforms: "mac windows"
+      variant: ${{ needs.version.outputs.variant }}
+      target-sha: ${{ needs.version.outputs.production-commit || github.sha }}
+
+  package-mac:
+    needs: [version, proofs]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.version.outputs.platform != 'windows'
     runs-on: macos-15
     environment: ${{ needs.version.outputs.rehearsal != 'true' && 'production' || '' }}
@@ -172,7 +184,7 @@ jobs:
           variant: ${{ needs.version.outputs.variant }}
 
   package-windows:
-    needs: [version, approve]
+    needs: [version, approve, proofs]
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'mac' }}
     runs-on: windows-2025
     permissions:
@@ -247,11 +259,12 @@ jobs:
   # Attests every file (not in a rehearsal), checks they arrived unchanged and publishes:
   # a plain tag's release is marked latest, a platform tag's is not.
   publish:
-    needs: [version, approve, package-mac, package-windows]
+    needs: [version, approve, proofs, package-mac, package-windows]
     if: >-
       ${{ !cancelled()
       && needs.version.result == 'success'
       && needs.approve.result == 'success'
+      && needs.proofs.result == 'success'
       && (needs.version.outputs.platform == 'windows' || needs.package-mac.result == 'success')
       && (needs.version.outputs.platform == 'mac' || needs.package-windows.result == 'success') }}
     permissions:
