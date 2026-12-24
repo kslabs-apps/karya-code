@@ -965,24 +965,77 @@ fn crashed_running_helper_becomes_stopped_and_recovered_head_sha_applies() {
             .unwrap();
     }
 
-    // Reopen after crash: room() recovers the dirty worktree and updates the stored record.
+    // Reopen after crash: call apply_worker directly WITHOUT calling w.room() manually first.
     let store2 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread))));
     let providers = Providers::default().with_helpers(Some(place.helpers()));
     let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "after-crash", Vec::new()).with_store(store2.clone());
-    w.room().unwrap();
 
+    // Both changes must be recovered and offerable via apply_worker without hitting "changed outside Karya Code".
+    let Wants::Person(ask) = w.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None) else {
+        panic!("expected TakeOver ask after crash recovery");
+    };
     let rec = lock_store(&store2).record("w1").unwrap().clone();
     assert_eq!(rec.state, crate::helpers_store::HelperRecordState::Stopped, "orphaned Running helper must become Stopped");
     let recovered_sha = place.git(&["rev-parse", "karya/crashed-w1"]).trim().to_owned();
     assert_ne!(recovered_sha, cp.head_sha, "recovery must have created a new commit");
     assert_eq!(rec.head_sha.as_deref(), Some(recovered_sha.as_str()), "stored head_sha must match recovered commit");
-
-    // Both changes must be offerable via apply_worker without hitting "changed outside Karya Code".
-    let Wants::Person(ask) = w.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None) else {
-        panic!("expected TakeOver ask after crash recovery");
-    };
     assert!(ask.what.contains("first.txt") && ask.what.contains("second.txt"), "{:?}", ask.what);
     assert!(ask.detail.contains("+one") && ask.detail.contains("+two"), "{:?}", ask.detail);
+    drop(w);
+    place.clean();
+}
+
+#[test]
+fn crash_before_first_checkpoint_recovers_base_branch_and_head_sha() {
+    let place = Place::new("crash-no-base");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let thread = "t-crash-no-base";
+    let main_base = place.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Create a worktree, write first.txt WITHOUT any prior checkpoint, and simulate crash.
+    let repo = Repository::of(&place.project()).unwrap();
+    let crash_dir = place.helpers().folder.join("crashed/w1");
+    let wt = repo.copy(&crash_dir, "karya/crashed-nobase-w1").unwrap();
+    std::fs::write(wt.folder.join("first.txt"), "before first checkpoint\n").unwrap();
+    std::mem::forget(wt);
+
+    // Persist record with base: None and head_sha: None (crashed before first checkpoint).
+    {
+        let mut store = crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread));
+        let id = store.allocate_id();
+        store
+            .upsert(crate::helpers_store::HelperRecord {
+                id,
+                title: "early crash".into(),
+                task: "write first".into(),
+                model: ModelRef::new("own-1", "model"),
+                steps: Vec::new(),
+                last_report: String::new(),
+                base: None,
+                branch: Some("karya/crashed-nobase-w1".into()),
+                head_sha: None,
+                state: crate::helpers_store::HelperRecordState::Running,
+                may_change: true,
+                applied: false,
+            })
+            .unwrap();
+    }
+
+    let store2 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread))));
+    let providers = Providers::default().with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "after-early-crash", Vec::new()).with_store(store2.clone());
+
+    let Wants::Person(ask) = w.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None) else {
+        panic!("expected TakeOver ask after early crash recovery");
+    };
+    let rec = lock_store(&store2).record("w1").unwrap().clone();
+    assert_eq!(rec.state, crate::helpers_store::HelperRecordState::Stopped);
+    assert_eq!(rec.base.as_deref(), Some(main_base.as_str()), "base must be recovered when missing");
+    assert!(rec.head_sha.is_some(), "head_sha must be recovered");
+    assert!(ask.what.contains("first.txt") && ask.detail.contains("+before first checkpoint"), "{:?}", ask);
     drop(w);
     place.clean();
 }
