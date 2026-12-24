@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod memory;
 pub mod provider;
 mod spec_file;
+pub mod swarm;
 pub mod text;
 pub mod tools;
 pub mod turn;
