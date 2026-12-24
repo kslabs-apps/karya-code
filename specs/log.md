@@ -1,3 +1,10 @@
+---
+type: Log
+title: Log
+description: Dated log of changes to Karya Code (ks-code) specifications.
+tags: [log, changelog]
+---
+
 # 2026-12-16
 
 * **Initialization**: Scaffolded `ks-code` with OKF v0.2 specs, 5 platform folders, and suite conformance stubs.
