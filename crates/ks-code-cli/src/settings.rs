@@ -245,4 +245,70 @@ mod tests {
         assert_eq!(APP_ID.ends_with(".dev"), cfg!(feature = "dev"));
         assert_eq!(APP_NAME.ends_with(" DEV"), cfg!(feature = "dev"));
     }
+
+    #[test]
+    fn v1_3_1_opens_settings_saved_with_helper_model() {
+        // Exact v1.3.1 File shape (no helper_model field, #[serde(default)], no deny_unknown_fields).
+        #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+        #[serde(default)]
+        struct V131File {
+            language: String,
+            theme: String,
+            thread: Option<String>,
+            model: Option<ModelRef>,
+            window: Option<Place>,
+            updates: Memory,
+            no_helpers: bool,
+            max_helpers: usize,
+            helpers_unasked: bool,
+            logs: Extension,
+            voice: Voice,
+            connected: ConnectedSwitch,
+            connectors: Connectors,
+            own: Vec<Source>,
+            pinned: Vec<String>,
+        }
+
+        let dir = std::env::temp_dir().join(format!("ks-code-settings-v131-{}", std::process::id()));
+        make_private(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let s = Settings {
+            language: LanguageChoice::Fixed(Language::Hindi),
+            theme: ThemeMode::Dark,
+            thread: Some("t".into()),
+            model: Some(ModelRef::new("a", "b")),
+            window: Some(Place { display: Some("d".into()), x: 1.5, y: -20.0, width: 900.0, height: 600.0, shape: Shape::Maximized }),
+            updates: toml::from_str("automatic = true\nlast_success = 5").unwrap(),
+            no_helpers: false,
+            max_helpers: 8,
+            helpers_unasked: true,
+            helper_model: Some(ModelRef::new("own-1", "model")),
+            logs: Extension::Off,
+            voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
+            connected: ConnectedSwitch { on: true },
+            connectors: Connectors { gemini: true, ..Default::default() },
+            own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
+            pinned: vec!["n1".into()],
+        };
+        s.save(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("[helper_model]"), "expected helper_model in saved TOML:\n{raw}");
+        let old: V131File = toml::from_str(&raw).expect("v1.3.1 must ignore helper_model");
+        assert_eq!(old.language, s.language.word());
+        assert_eq!(old.theme, s.theme.stored_value());
+        assert_eq!(old.thread, s.thread);
+        assert_eq!(old.model, s.model);
+        assert_eq!(old.window, s.window);
+        assert_eq!(old.updates, s.updates);
+        assert_eq!(old.no_helpers, s.no_helpers);
+        assert_eq!(old.max_helpers, s.max_helpers);
+        assert_eq!(old.helpers_unasked, s.helpers_unasked);
+        assert_eq!(old.logs, s.logs);
+        assert_eq!(old.voice, s.voice);
+        assert_eq!(old.connected, s.connected);
+        assert_eq!(old.connectors, s.connectors);
+        assert_eq!(old.own, s.own);
+        assert_eq!(old.pinned, s.pinned);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
