@@ -418,6 +418,16 @@ impl Ledger {
         self.seal.open_computers(record)
     }
 
+    /// Encrypts a user-written problem report note for the local journal with this ledger's key.
+    pub fn close_note(&self, note: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_note(note)
+    }
+
+    /// None when it was changed, or belongs to another ledger.
+    pub fn open_note(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_note(record)
+    }
+
     /// Encrypts the helper task list of `thread` with this ledger's key.
     pub fn close_helpers(&self, thread: &str, text: &[u8]) -> Result<Vec<u8>> {
         self.seal.close_helpers(thread, text)

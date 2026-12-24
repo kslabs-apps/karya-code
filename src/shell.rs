@@ -221,6 +221,14 @@ pub struct Shell {
     logs_place: Entity<Field>,
     /// Settings, Dictation: words and names that the person adds to the dictionary.
     voice_words: Entity<Field>,
+    /// Settings, Updates & Support: one-sentence "Report a problem" note for the local journal.
+    journal_note: Entity<Field>,
+    report_open: bool,
+    report_severity: ks_code_core::journal::Severity,
+    report_status: Option<SharedString>,
+    saved_reports: Vec<ks_code_core::journal::SavedReport>,
+    recent_journal: Vec<ks_code_core::journal::Entry>,
+    journal_loaded: bool,
     own: OwnForm,
     updating: Updating,
     popup: Option<(Popup, usize)>,
@@ -254,6 +262,7 @@ impl Shell {
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
         let voice_words = cx.new(|cx| Field::new("voice-words", 4, cx));
+        let journal_note = cx.new(|cx| Field::new("journal-note", 1, cx));
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
@@ -287,6 +296,11 @@ impl Shell {
             cx.subscribe_in(&voice_words, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.add_voice_words(cx),
+                FieldEvent::Cancel => this.dismiss(window, cx),
+            }),
+            cx.subscribe_in(&journal_note, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => {}
+                FieldEvent::Submit => this.save_journal_note(cx),
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
@@ -339,6 +353,13 @@ impl Shell {
             logs_filter,
             logs_place,
             voice_words,
+            journal_note,
+            report_open: false,
+            report_severity: ks_code_core::journal::Severity::default(),
+            report_status: None,
+            saved_reports: Vec::new(),
+            recent_journal: Vec::new(),
+            journal_loaded: false,
             own,
             updating: Updating::new(updater, cx),
             popup: None,
@@ -402,6 +423,7 @@ impl Shell {
         self.logs_filter.update(cx, |f, cx| f.set_words(l.t("logs.filter"), l.t("logs.filter"), cx));
         self.logs_place.update(cx, |f, cx| f.set_words(l.t("logs.add"), l.t("logs.add.example"), cx));
         self.voice_words.update(cx, |f, cx| f.set_words(l.t("extensions.voice.words"), l.t("extensions.voice.words_example"), cx));
+        self.journal_note.update(cx, |f, cx| f.set_words(l.t("journal.note.label"), l.t("journal.note.placeholder"), cx));
         set_menus(l, cx);
         self.set_title(window);
         self.list.remeasure();
@@ -1039,7 +1061,7 @@ impl Shell {
                     answer = same;
                     let after = this.update(cx, |this, cx| match piece {
                         Ok(Some(piece)) => this.arrived(&thread, piece, cx).then_some(None),
-                        Ok(None) => this.complete(&thread, cx).map(Some),
+                        Ok(None) => this.complete(&thread, answer.usage(), cx).map(Some),
                         Err(e) => {
                             this.failed(&thread, &e, cx);
                             None
@@ -1082,8 +1104,10 @@ impl Shell {
     }
 
     /// The model has said everything: what to ask next, or none when the turn is over.
-    fn complete(&mut self, thread: &ThreadId, cx: &mut Context<Self>) -> Option<Next> {
-        let finished = self.running.get_mut(thread.as_str())?.turn.finish(&mut self.ledger);
+    fn complete(&mut self, thread: &ThreadId, usage: Option<ks_code_core::provider::Usage>, cx: &mut Context<Self>) -> Option<Next> {
+        let turn = &mut self.running.get_mut(thread.as_str())?.turn;
+        turn.record_usage(usage);
+        let finished = turn.finish(&mut self.ledger);
         let next = self.ok(finished).filter(|n| matches!(n, Next::Ask(..)));
         if next.is_none() {
             self.running.remove(thread.as_str());
@@ -1588,6 +1612,7 @@ impl Shell {
             HandOverTarget::Leader => {
                 let switched = self.ledger.switch_model(&thread.id, &model);
                 if self.ok(switched).is_some() {
+                    ks_code_core::journal::record_handover(&model.provider, &model.model);
                     self.settings.model = Some(model.clone());
                     let q = self.language().t("handover.continue_question").to_string();
                     self.begin(&q, &model, self.mode(), window, cx);

@@ -218,6 +218,10 @@ impl Answer for Reading {
             }
         }))
     }
+
+    fn usage(&self) -> Option<super::Usage> {
+        self.script.usage
+    }
 }
 
 /// What the program has said so far.
@@ -230,6 +234,8 @@ struct Script {
     calls: HashSet<String>,
     /// The last question of the program to the person, whole.
     asked: Option<Value>,
+    /// Token usage from the `result` event, when present.
+    usage: Option<super::Usage>,
     /// Exhausted window reset time from the most recent `rate_limit_event`.
     reset_at: Option<String>,
 }
@@ -289,6 +295,18 @@ impl Script {
                 self.reset_at = reset_from_rate_limit_event(&said);
             }
             Some("result") => {
+                let u = &said["usage"];
+                if u.is_object() {
+                    let usage = super::Usage {
+                        input_tokens: u["input_tokens"].as_u64(),
+                        cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(),
+                        cache_read_input_tokens: u["cache_read_input_tokens"].as_u64(),
+                        output_tokens: u["output_tokens"].as_u64(),
+                    };
+                    if !usage.is_empty() {
+                        self.usage.get_or_insert_default().add_assign(usage);
+                    }
+                }
                 if said["is_error"].as_bool() == Some(true) {
                     let detail = said["result"].as_str().or_else(|| said["subtype"].as_str()).unwrap_or_default();
                     let err = problem("", detail);

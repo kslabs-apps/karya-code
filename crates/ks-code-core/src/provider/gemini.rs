@@ -383,6 +383,7 @@ impl Adapter for Gemini {
             open: HashSet::new(),
             questions: Questions::default(),
             over: false,
+            usage: None,
             profile,
         }))
     }
@@ -412,6 +413,7 @@ struct Talk {
     open: HashSet<String>,
     questions: Questions,
     over: bool,
+    usage: Option<super::Usage>,
     /// After `running`, which ends the program that uses it.
     profile: Profile,
 }
@@ -429,6 +431,18 @@ impl Answer for Talk {
                 return Ok(None);
             }
             if let Some(result) = self.read()? {
+                let u = &result["usage"];
+                if u.is_object() {
+                    let parsed = super::Usage {
+                        input_tokens: u["input_tokens"].as_u64().or_else(|| u["prompt_tokens"].as_u64()).or_else(|| u["inputTokens"].as_u64()),
+                        cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(),
+                        cache_read_input_tokens: u["cache_read_input_tokens"].as_u64().or_else(|| u["cached_tokens"].as_u64()),
+                        output_tokens: u["output_tokens"].as_u64().or_else(|| u["completion_tokens"].as_u64()).or_else(|| u["outputTokens"].as_u64()),
+                    };
+                    if !parsed.is_empty() {
+                        self.usage.get_or_insert_default().add_assign(parsed);
+                    }
+                }
                 match result["stopReason"].as_str() {
                     Some("end_turn") => self.over = true,
                     Some(why) => return Err(error(Problem::Rejected, why)),
@@ -452,6 +466,10 @@ impl Answer for Talk {
                 let _ = input.send(reply_line(&number, &options, reply != Reply::Deny));
             }
         }))
+    }
+
+    fn usage(&self) -> Option<super::Usage> {
+        self.usage
     }
 }
 

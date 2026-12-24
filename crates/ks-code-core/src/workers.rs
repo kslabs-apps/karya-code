@@ -15,7 +15,7 @@ use crate::git::{Change, Copy as WorkCopy, Repository};
 use crate::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
 use crate::ledger::{ModelRef, Role, lock};
 use crate::lookup;
-use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Providers, Replier, Reply, Stopper, Tier, plainly};
+use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Providers, Replier, Reply, Stopper, Tier, Usage, plainly};
 use crate::tools::{Tool, Use};
 
 /// How many may run at the same time: what the person chooses from, and what it is until then.
@@ -437,6 +437,7 @@ impl Workers {
                 r.state = HelperRecordState::HandedOver { to: new_id.clone() };
             });
         }
+        crate::journal::record_handover(&target_model.provider, &target_model.model);
         Ok(new_id)
     }
 
@@ -908,6 +909,7 @@ struct Job {
 
 impl Job {
     fn run(mut self) {
+        let started = std::time::Instant::now();
         let mut copy = match self.copy.take() {
             Some(plan) => match plan.open() {
                 Ok(copy) => {
@@ -922,7 +924,6 @@ impl Job {
             },
             None => None,
         };
-
         let answer_result = self.answer(&mut copy);
         let stopped = look(&self.shared).stopped;
 
@@ -942,20 +943,28 @@ impl Job {
             None => None,
         };
 
+        let elapsed = Some(started.elapsed().as_secs_f64());
         let (state, mut report, reset_at) = if stopped {
             let msg = match answer_result {
-                Ok(text) if !text.is_empty() => text,
+                Ok((text, _)) if !text.is_empty() => text,
                 _ => "It was stopped.".into(),
             };
             (HelperState::Stopped, msg, None)
         } else {
             match answer_result {
-                Ok(text) => (HelperState::Done, text, None),
+                Ok((text, usage)) => {
+                    crate::journal::record_usage(&self.request.model.provider, &self.request.model.model, usage.unwrap_or_default(), elapsed, true);
+                    (HelperState::Done, text, None)
+                }
                 Err(err) if err.problem == Problem::LimitReached => {
+                    crate::journal::record_turn_failure(&self.request.model.provider, &self.request.model.model, err.problem, elapsed);
                     look(&self.shared).limited_providers.insert(self.request.model.provider.clone());
                     (HelperState::Waiting, err.to_string(), err.reset_at)
                 }
-                Err(err) => (HelperState::Failed, err.to_string(), None),
+                Err(err) => {
+                    crate::journal::record_worker_failure(&self.request.model.provider, &self.request.model.model, elapsed);
+                    (HelperState::Failed, err.to_string(), None)
+                }
             }
         };
 
@@ -1061,7 +1070,7 @@ impl Job {
     }
 
     /// The last thing it wrote. Commits checkpoints after app-allowed `AskKind::Change` tool calls end.
-    fn answer(&self, copy: &mut Option<WorkCopy>) -> Result<String, crate::provider::ProviderError> {
+    fn answer(&self, copy: &mut Option<WorkCopy>) -> Result<(String, Option<Usage>), crate::provider::ProviderError> {
         let stopped_err = || crate::provider::ProviderError { problem: Problem::Unreachable, detail: "It was stopped.".into(), reset_at: None };
         if look(&self.shared).stopped {
             return Err(stopped_err());
@@ -1117,7 +1126,7 @@ impl Job {
                     }
                 }
                 Some(_) => {}
-                None => return Ok(text),
+                None => return Ok((text, answer.usage())),
             }
         }
     }
