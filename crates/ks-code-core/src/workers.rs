@@ -277,6 +277,7 @@ impl Workers {
         }
         let ask = |kind, what: String, detail: String| Wants::Person(Box::new(Ask { id: format!("own:{}", call.id), call: String::new(), kind, what, also: Vec::new(), detail, files: false, server: None }));
         if call.name == APPLY.name {
+            let _ = self.recover_leftovers();
             return match self.change(&text(&call.input, "id")) {
                 Err(reason) => Wants::Said(false, reason),
                 Ok((title, change)) if change.diff.len() > MOST_SHOWN => {
@@ -370,6 +371,7 @@ impl Workers {
     /// Hands a single waiting/stopped/failed/done helper over to `target_model`, starting a NEW helper
     /// with the next monotonic id from the old helper's branch while keeping the original `base`.
     pub fn hand_over(&mut self, id: &str, target_model: &ModelRef, providers: &Providers) -> Result<String, String> {
+        let _ = self.recover_leftovers();
         let (_, about) = providers.find(target_model).ok_or("There is no such model.")?;
         if !self.model_agreed(target_model, providers) {
             return Err(format!("This project has not been allowed to use provider {}.", target_model.provider));
@@ -612,6 +614,7 @@ impl Workers {
     }
 
     fn apply(&mut self, call: &Use, replier: Option<&Replier>) -> Wants {
+        let _ = self.recover_leftovers();
         let worker_id = text(&call.input, "id");
         let found = self.change(&worker_id).and_then(|(_, change)| {
             let room = self.room().map_err(|e| e.to_string())?;
@@ -656,6 +659,21 @@ impl Workers {
         Wants::Nothing
     }
 
+    /// Recovers dirty leftover worktrees from earlier crashed runs (updating `base`, `branch`,
+    /// `head_sha`, and transitioning orphaned `Running` records to `Stopped`).
+    pub fn recover_leftovers(&mut self) -> std::io::Result<()> {
+        let warnings = recover_leftovers_in(&self.helpers.folder, &self.folder, &self.store);
+        if !warnings.is_empty() {
+            let mut state = look(&self.shared);
+            for w in warnings {
+                if !state.recovery_warnings.contains(&w) {
+                    state.recovery_warnings.push(w);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The folder for this turn's copies. Leftover worktrees from a crash are committed before removal;
     /// if a commit fails, the folder stays in place and a warning is recorded.
     pub fn room(&mut self) -> std::io::Result<PathBuf> {
@@ -663,70 +681,88 @@ impl Workers {
             return Ok(room.clone());
         }
         std::fs::create_dir_all(&self.helpers.folder)?;
-        let repo = Repository::of(&self.folder).ok();
-        for old in std::fs::read_dir(&self.helpers.folder)?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
-            let path = old.path();
-            if let Ok(Some(free)) = lock(&path.join(IN_USE)) {
-                let mut keep = false;
-                let mut candidates = vec![path.clone()];
-                if let Ok(entries) = std::fs::read_dir(&path) {
-                    for entry in entries.flatten() {
-                        let child = entry.path();
-                        if child.is_dir() {
-                            candidates.push(child);
-                        }
-                    }
-                }
-                for dir in candidates {
-                    if dir.join(".git").exists() {
-                        match repo.as_ref() {
-                            Some(repo) => match repo.recover_worktree(&dir) {
-                                Ok(Some(rec)) => {
-                                    let mut store = lock_store(&self.store);
-                                    let matched = store
-                                        .file
-                                        .records
-                                        .iter()
-                                        .find(|r| r.branch.as_deref() == Some(rec.branch.as_str()))
-                                        .map(|r| r.id.clone());
-                                    if let Some(id) = matched {
-                                        let _ = store.update(&id, |r| {
-                                            r.branch = Some(rec.branch.clone());
-                                            r.head_sha = Some(rec.head_sha.clone());
-                                            if matches!(r.state, HelperRecordState::Running) {
-                                                r.state = HelperRecordState::Stopped;
-                                            }
-                                        });
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    keep = true;
-                                    look(&self.shared).recovery_warnings.push((dir.clone(), e.to_string()));
-                                }
-                            },
-                            None => {
-                                keep = true;
-                                look(&self.shared).recovery_warnings.push((dir.clone(), "repository could not be opened to recover leftover changes".into()));
-                            }
-                        }
-                    }
-                }
-                drop(free);
-                if !keep {
-                    remove_dir_with_retry(&path);
-                    if let Some(repo) = &repo {
-                        repo.prune_worktrees();
-                    }
-                }
-            }
-        }
+        self.recover_leftovers()?;
         let room = self.helpers.folder.join(&self.name);
         std::fs::create_dir_all(&room)?;
         let held = lock(&room.join(IN_USE)).map_err(std::io::Error::other)?.ok_or_else(|| std::io::Error::other("it is in use"))?;
         self.room = Some((room.clone(), held));
         Ok(room)
     }
+}
+
+/// Sweeps unlocked leftover copy rooms under `helpers_folder`, commits any dirty worktrees,
+/// updates matching persisted records (`base`, `branch`, `head_sha`, `Running` -> `Stopped`),
+/// removes cleanly recovered folders, and prunes stale git worktree entries.
+/// Returns any `(path, error)` pairs whose recovery commit failed and were kept intact.
+pub fn recover_leftovers_in(
+    helpers_folder: &Path,
+    project_folder: &Path,
+    store: &Arc<Mutex<HelperStore>>,
+) -> Vec<(PathBuf, String)> {
+    let mut warnings = Vec::new();
+    let Ok(entries) = std::fs::read_dir(helpers_folder) else { return warnings };
+    let repo = Repository::of(project_folder).ok();
+    for old in entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+        let path = old.path();
+        if let Ok(Some(free)) = lock(&path.join(IN_USE)) {
+            let mut keep = false;
+            let mut candidates = vec![path.clone()];
+            if let Ok(children) = std::fs::read_dir(&path) {
+                for entry in children.flatten() {
+                    let child = entry.path();
+                    if child.is_dir() {
+                        candidates.push(child);
+                    }
+                }
+            }
+            for dir in candidates {
+                if dir.join(".git").exists() {
+                    match repo.as_ref() {
+                        Some(repo) => match repo.recover_worktree(&dir) {
+                            Ok(Some(rec)) => {
+                                let mut s = lock_store(store);
+                                let matched = s
+                                    .file
+                                    .records
+                                    .iter()
+                                    .find(|r| r.branch.as_deref() == Some(rec.branch.as_str()))
+                                    .map(|r| r.id.clone());
+                                if let Some(id) = matched {
+                                    let _ = s.update(&id, |r| {
+                                        if r.base.is_none() {
+                                            r.base = rec.base.clone();
+                                        }
+                                        r.branch = Some(rec.branch.clone());
+                                        r.head_sha = Some(rec.head_sha.clone());
+                                        if matches!(r.state, HelperRecordState::Running) {
+                                            r.state = HelperRecordState::Stopped;
+                                        }
+                                    });
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                keep = true;
+                                warnings.push((dir.clone(), e.to_string()));
+                            }
+                        },
+                        None => {
+                            keep = true;
+                            warnings.push((dir.clone(), "repository could not be opened to recover leftover changes".into()));
+                        }
+                    }
+                }
+            }
+            drop(free);
+            if !keep {
+                remove_dir_with_retry(&path);
+                if let Some(repo) = &repo {
+                    repo.prune_worktrees();
+                }
+            }
+        }
+    }
+    warnings
 }
 
 const IN_USE: &str = "in-use.lock";

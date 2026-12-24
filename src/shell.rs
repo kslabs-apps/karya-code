@@ -591,8 +591,21 @@ impl Shell {
             self.spec_change = None;
         }
         self.standing = standing;
+        let project_folder = self
+            .projects
+            .iter()
+            .find(|(p, _)| self.open.as_ref().is_some_and(|t| p.id == t.project))
+            .and_then(|(p, _)| p.folder.as_deref())
+            .map(PathBuf::from);
+        let helpers_folder = self.data_folder().and_then(|d| self.settings.helpers(&d)).map(|h| h.folder);
         self.thread_helpers = match self.helper_store(&id) {
             Some(store) => {
+                if let (Some(hf), Some(pf)) = (helpers_folder.as_deref(), project_folder.as_deref())
+                    && !self.running.contains_key(id.as_str())
+                    && !self.standalone_workers.contains_key(id.as_str())
+                {
+                    let _ = ks_code_core::workers::recover_leftovers_in(hf, pf, &store);
+                }
                 let live = self.live_helper_ids(id.as_str());
                 let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let _ = guard.stop_orphaned_except(&live);

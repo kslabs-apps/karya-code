@@ -45,6 +45,7 @@ pub(crate) struct Change {
 /// What `Repository::recover_worktree` found (and committed if dirty) in a leftover worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Recovered {
+    pub base: Option<String>,
     pub branch: String,
     pub head_sha: String,
     #[allow(dead_code)]
@@ -184,7 +185,17 @@ impl Repository {
         };
         let branch = git(folder, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_owned();
         let head_sha = git(folder, &["rev-parse", "--verify", "HEAD"])?.trim().to_owned();
-        Ok(Some(Recovered { branch, head_sha, committed }))
+        let base = if branch != "HEAD" {
+            git(&self.root, &["merge-base", "HEAD", &branch]).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+        .or_else(|| {
+            committed
+                .then(|| git(folder, &["rev-parse", "--verify", "HEAD~1"]).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
+                .flatten()
+        });
+        Ok(Some(Recovered { base, branch, head_sha, committed }))
     }
 
     /// Forgets administrative entries of worktrees whose folders were removed.
