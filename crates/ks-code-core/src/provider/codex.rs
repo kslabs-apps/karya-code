@@ -66,7 +66,7 @@ impl Codex {
 }
 
 fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into() }
+    ProviderError { problem, detail: detail.into(), reset_at: None }
 }
 
 /// The servers in the person's own settings, and nothing else of them. What they allowed there for good does not

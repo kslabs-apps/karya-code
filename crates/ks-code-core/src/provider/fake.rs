@@ -177,7 +177,7 @@ impl Answer for FakeAnswer {
             }
         }
         match self.pieces.pop_front() {
-            None if self.fails => Err(ProviderError { problem: Problem::Unreachable, detail: "test failure".into() }),
+            None if self.fails => Err(ProviderError { problem: Problem::Unreachable, detail: "test failure".into(), reset_at: None }),
             piece => {
                 self.waits = match &piece {
                     Some(Delta::Asks(ask)) => Some((ask.call.clone(), true)),

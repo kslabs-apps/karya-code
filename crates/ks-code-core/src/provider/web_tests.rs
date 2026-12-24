@@ -117,6 +117,7 @@ fn openais_way_with_two_tools_and_a_second_round() {
     let (head, body) = asked.recv().unwrap();
     assert!(head.starts_with("POST /v1/chat/completions ") && head.contains(&format!("Authorization: Bearer {KEY}\r\n")), "{head}");
     assert!(head.contains("\r\nAccept: text/event-stream\r\n"), "{head}");
+    assert!(head.contains(&format!("\r\nUser-Agent: Karya-Code/{}\r\n", env!("CARGO_PKG_VERSION"))), "{head}");
     assert_eq!(body["messages"][3]["content"], "look \"there\"\n\\ हाँ");
     assert!(body["messages"][0]["content"].as_str().unwrap().starts_with("Be short."));
     assert_eq!((&body["max_tokens"], &body["tools"][0]["function"]["name"]), (&json!(100), &json!("look")));
@@ -243,6 +244,44 @@ fn a_stop_ends_the_wait_for_the_server_and_for_a_tool() {
     while !matches!(answer.next().unwrap(), Some(Delta::Uses(_))) {}
     drop(replier);
     assert!(answer.next().is_err());
+}
+
+#[test]
+fn rate_limit_reset_headers_are_parsed_from_allowlist_only() {
+    assert_eq!(parse_reset_headers("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nAuthorization: Bearer secret\r\n"), Some("in 45s".into()));
+    assert_eq!(parse_reset_headers("HTTP/1.1 429 Too Many Requests\r\nX-RateLimit-Reset-Tokens: 1m30s\r\n"), Some("in 1m30s".into()));
+    assert_eq!(parse_reset_headers("HTTP/1.1 429 Too Many Requests\r\nanthropic-ratelimit-unified-reset: 1766549200\r\n"), Some("2025-12-24 04:06 UTC".into()));
+    assert_eq!(parse_reset_headers("HTTP/1.1 429 Too Many Requests\r\nX-Custom-Secret: 123\r\n"), None);
+    // Earlier block header is cleared when a newer HTTP status line arrives.
+    assert_eq!(parse_reset_headers("HTTP/1.1 100 Continue\r\nRetry-After: 10\r\n\r\nHTTP/1.1 429 Too Many Requests\r\n"), None);
+
+    // End-to-end through curl --dump-header.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut read = BufReader::new(stream);
+        let mut len = 0usize;
+        let mut line = String::new();
+        while read.read_line(&mut line).is_ok_and(|n| n > 2) {
+            if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                len = n.trim().parse().unwrap();
+            }
+            line.clear();
+        }
+        let mut body = vec![0; len];
+        let _ = read.read_exact(&mut body);
+        let err_body = r#"{"error":{"message":"slow down"}}"#;
+        let _ = write!(
+            read.get_mut(),
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nX-Secret: must-not-leak\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+            err_body.len()
+        );
+    });
+    let err = run(&web(Kind::OpenAi, &address, false), "q").1.unwrap();
+    assert_eq!(err.problem, Problem::LimitReached);
+    assert_eq!(err.reset_at.as_deref(), Some("in 2m"));
+    assert!(!err.detail.contains("must-not-leak"));
 }
 
 #[test]
@@ -583,4 +622,72 @@ fn a_stop_counts_while_a_shared_server_starts_or_is_called() {
         });
         assert!(answer.next().is_err() && began.elapsed() < Duration::from_secs(5));
     }
+}
+
+#[test]
+fn openai_requests_stream_usage_and_retry_without_stream_options_on_400() {
+    // (a) `stream_options.include_usage: true` is sent and final-chunk usage is parsed.
+    let stream = events(&[
+        json!({ "choices": [{ "delta": { "content": "hi" }, "finish_reason": "stop" }] }),
+        json!({ "choices": [], "usage": { "prompt_tokens": 11, "prompt_tokens_details": { "cached_tokens": 4 }, "completion_tokens": 3 } }),
+    ]);
+    let (address, heard) = server(vec![(200, stream)]);
+    let mut answer = web(Kind::OpenAi, &address, false).ask(&question("q")).unwrap();
+    while answer.next().unwrap().is_some() {}
+    let (_, body) = heard.recv().unwrap();
+    assert_eq!(body["stream_options"], json!({ "include_usage": true }), "sent: {body}");
+    let usage = answer.usage().expect("expected final-chunk usage");
+    assert_eq!(usage.input_tokens, Some(11));
+    assert_eq!(usage.cache_read_input_tokens, Some(4));
+    assert_eq!(usage.output_tokens, Some(3));
+
+    // (b) HTTP 400 and 422 rejecting stream_options trigger a single retry without it.
+    for status in [400u32, 422u32] {
+        let (address, heard) = server(vec![
+            (status, json!({ "error": { "message": "Unknown parameter: stream_options" } }).to_string()),
+            ends("recovered"),
+        ]);
+        let mut answer = web(Kind::OpenAi, &address, false).ask(&question("q")).unwrap();
+        let mut text = String::new();
+        while let Some(piece) = answer.next().unwrap() {
+            if let Delta::Text(t) = piece {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "recovered");
+        let (_, first) = heard.recv().unwrap();
+        let (_, second) = heard.recv().unwrap();
+        assert_eq!(first["stream_options"], json!({ "include_usage": true }));
+        assert!(second.get("stream_options").is_none(), "status {status}: second request must omit stream_options: {second}");
+        assert!(heard.try_recv().is_err(), "expected exactly 2 requests");
+    }
+}
+
+#[test]
+fn openai_accumulates_token_usage_across_multiple_tool_rounds() {
+    let tool = &crate::lookup::FILES[0];
+    let round1 = events(&[
+        json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": tool.name, "arguments": "{\"path\":\"a.txt\"}" } }] }, "finish_reason": "tool_calls" }] }),
+        json!({ "choices": [], "usage": { "prompt_tokens": 100, "prompt_tokens_details": { "cached_tokens": 20 }, "completion_tokens": 10 } }),
+    ]);
+    let round2 = events(&[
+        json!({ "choices": [{ "delta": { "content": "done" }, "finish_reason": "stop" }] }),
+        json!({ "choices": [], "usage": { "prompt_tokens": 150, "prompt_tokens_details": { "cached_tokens": 80 }, "completion_tokens": 25 } }),
+    ]);
+    let (address, _heard) = server(vec![(200, round1), (200, round2)]);
+    let place = Place::new("usage-rounds");
+    let mut req = question("q");
+    req.folder = Some(place.0.clone());
+    req.tools = vec![tool];
+    let mut answer = web(Kind::OpenAi, &address, false).ask(&req).unwrap();
+    let replier = answer.replier().unwrap();
+    while let Some(piece) = answer.next().unwrap() {
+        if let Delta::Uses(call) = piece {
+            replier.result(&call.id, true, "one\n");
+        }
+    }
+    let usage = answer.usage().expect("expected accumulated usage across rounds");
+    assert_eq!(usage.input_tokens, Some(250));
+    assert_eq!(usage.cache_read_input_tokens, Some(100));
+    assert_eq!(usage.output_tokens, Some(35));
 }

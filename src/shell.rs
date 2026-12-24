@@ -15,7 +15,9 @@ use gpui::{
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, SpecChange, Standing, Thread, ThreadId, TurnOutcome};
 use ks_code_core::provider::{Approver, Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
-use ks_code_core::workers::{AT_ONCE, HelperState};
+use ks_code_core::helpers_store::HelperStore;
+use ks_code_core::workers::{AT_ONCE, Helper, HelperState, Workers};
+use std::sync::Mutex;
 use ks_code_voice_wire::model::Model;
 use ks_utility::theme::ThemeMode;
 
@@ -91,9 +93,11 @@ enum Popup {
     Mode,
     Trust,
     Model,
+    HandOver,
     Language,
     Theme,
     Helpers,
+    HelperModel,
     Preset,
     VoiceLanguage,
     VoiceModel,
@@ -151,6 +155,13 @@ struct Running {
     _task: Task<()>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HandOverTarget {
+    Leader,
+    Helper(String),
+    AllWaiting,
+}
+
 struct Telling {
     thread: ThreadId,
     project: ProjectId,
@@ -159,6 +170,7 @@ struct Telling {
     question: String,
     model: ModelRef,
     mode: Mode,
+    handover: Option<HandOverTarget>,
 }
 
 pub struct Shell {
@@ -209,12 +221,29 @@ pub struct Shell {
     logs_place: Entity<Field>,
     /// Settings, Dictation: words and names that the person adds to the dictionary.
     voice_words: Entity<Field>,
+    /// Settings, Updates & Support: one-sentence "Report a problem" note for the local journal.
+    journal_note: Entity<Field>,
+    report_open: bool,
+    report_severity: ks_code_core::journal::Severity,
+    report_status: Option<SharedString>,
+    saved_reports: Vec<ks_code_core::journal::SavedReport>,
+    recent_journal: Vec<ks_code_core::journal::Entry>,
+    journal_loaded: bool,
     own: OwnForm,
     updating: Updating,
     popup: Option<(Popup, usize)>,
     popup_focus: FocusHandle,
     /// Where the focus goes when the popup closes.
     before_popup: Option<FocusHandle>,
+    handover_target: Option<HandOverTarget>,
+    /// Reset times reported on the most recent limit-reached failure per thread.
+    limit_resets: HashMap<String, Option<String>>,
+    /// Persisted helpers loaded for the currently open thread.
+    thread_helpers: Vec<Helper>,
+    /// Single shared `HelperStore` per thread so `Turn` and `standalone_workers` never diverge.
+    helper_stores: HashMap<String, Arc<Mutex<HelperStore>>>,
+    /// Helpers handed over after a turn ended, kept alive per thread until done.
+    standalone_workers: HashMap<String, Workers>,
     focus: FocusHandle,
     error: Option<SharedString>,
     ended: bool,
@@ -233,6 +262,7 @@ impl Shell {
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
         let voice_words = cx.new(|cx| Field::new("voice-words", 4, cx));
+        let journal_note = cx.new(|cx| Field::new("journal-note", 1, cx));
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
@@ -266,6 +296,11 @@ impl Shell {
             cx.subscribe_in(&voice_words, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.add_voice_words(cx),
+                FieldEvent::Cancel => this.dismiss(window, cx),
+            }),
+            cx.subscribe_in(&journal_note, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => {}
+                FieldEvent::Submit => this.save_journal_note(cx),
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
@@ -318,11 +353,23 @@ impl Shell {
             logs_filter,
             logs_place,
             voice_words,
+            journal_note,
+            report_open: false,
+            report_severity: ks_code_core::journal::Severity::default(),
+            report_status: None,
+            saved_reports: Vec::new(),
+            recent_journal: Vec::new(),
+            journal_loaded: false,
             own,
             updating: Updating::new(updater, cx),
             popup: None,
             popup_focus: cx.focus_handle(),
             before_popup: None,
+            handover_target: None,
+            limit_resets: HashMap::new(),
+            thread_helpers: Vec::new(),
+            helper_stores: HashMap::new(),
+            standalone_workers: HashMap::new(),
             focus: cx.focus_handle(),
             error: None,
             ended: false,
@@ -376,6 +423,7 @@ impl Shell {
         self.logs_filter.update(cx, |f, cx| f.set_words(l.t("logs.filter"), l.t("logs.filter"), cx));
         self.logs_place.update(cx, |f, cx| f.set_words(l.t("logs.add"), l.t("logs.add.example"), cx));
         self.voice_words.update(cx, |f, cx| f.set_words(l.t("extensions.voice.words"), l.t("extensions.voice.words_example"), cx));
+        self.journal_note.update(cx, |f, cx| f.set_words(l.t("journal.note.label"), l.t("journal.note.placeholder"), cx));
         set_menus(l, cx);
         self.set_title(window);
         self.list.remeasure();
@@ -468,7 +516,9 @@ impl Shell {
         }
         self.connected_look(cx);
         // Helpers come to an end without a word to the window.
-        if self.open_turn().is_some_and(|t| !t.helpers().is_empty()) {
+        let has_active_helpers = self.open_turn().is_some_and(|t| !t.helpers().is_empty())
+            || self.open.as_ref().is_some_and(|t| self.standalone_workers.contains_key(t.id.as_str()));
+        if has_active_helpers {
             cx.notify();
         }
     }
@@ -500,6 +550,49 @@ impl Shell {
         self.read_elsewhere();
     }
 
+    /// Returns the single shared `HelperStore` for `thread`, opening it once from disk if needed.
+    fn helper_store(&mut self, thread: &ThreadId) -> Option<Arc<Mutex<HelperStore>>> {
+        if let Some(existing) = self.helper_stores.get(thread.as_str()) {
+            return Some(Arc::clone(existing));
+        }
+        let data = self.data_folder()?;
+        let mut store = HelperStore::open(data, thread.as_str().into(), self.ledger.helpers_seal(thread.as_str()));
+        let live = self.live_helper_ids(thread.as_str());
+        let _ = store.stop_orphaned_except(&live);
+        let shared = Arc::new(Mutex::new(store));
+        self.helper_stores.insert(thread.0.clone(), Arc::clone(&shared));
+        Some(shared)
+    }
+
+    fn live_helper_ids(&self, thread: &str) -> std::collections::HashSet<String> {
+        let mut ids = std::collections::HashSet::new();
+        if let Some(running) = self.running.get(thread) {
+            for h in running.turn.helpers() {
+                if h.state == HelperState::Running {
+                    ids.insert(h.id);
+                }
+            }
+        }
+        if let Some(sw) = self.standalone_workers.get(thread) {
+            for h in sw.all() {
+                if h.state == HelperState::Running {
+                    ids.insert(h.id);
+                }
+            }
+        }
+        ids
+    }
+
+    fn refresh_agreed_for(&mut self, thread: &ThreadId, project: &ProjectId) {
+        let Ok(agreed) = self.ledger.agreed(project) else { return };
+        if let Some(running) = self.running.get_mut(thread.as_str()) {
+            running.turn.set_agreed(agreed.clone());
+        }
+        if let Some(sw) = self.standalone_workers.get_mut(thread.as_str()) {
+            sw.set_agreed(agreed);
+        }
+    }
+
     /// Reads the open thread again after something was written to it.
     fn reload_thread(&mut self) {
         if self.connected.viewing.is_some() {
@@ -521,6 +614,28 @@ impl Shell {
             self.spec_change = None;
         }
         self.standing = standing;
+        let project_folder = self
+            .projects
+            .iter()
+            .find(|(p, _)| self.open.as_ref().is_some_and(|t| p.id == t.project))
+            .and_then(|(p, _)| p.folder.as_deref())
+            .map(PathBuf::from);
+        let helpers_folder = self.data_folder().and_then(|d| self.settings.helpers(&d)).map(|h| h.folder);
+        self.thread_helpers = match self.helper_store(&id) {
+            Some(store) => {
+                if let (Some(hf), Some(pf)) = (helpers_folder.as_deref(), project_folder.as_deref())
+                    && !self.running.contains_key(id.as_str())
+                    && !self.standalone_workers.contains_key(id.as_str())
+                {
+                    let _ = ks_code_core::workers::recover_leftovers_in(hf, pf, &store);
+                }
+                let live = self.live_helper_ids(id.as_str());
+                let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = guard.stop_orphaned_except(&live);
+                guard.file.records.iter().map(Helper::from_record).collect()
+            }
+            None => Vec::new(),
+        };
         let rows = self.rows();
         self.list.splice(same..self.list.item_count(), rows - same);
     }
@@ -726,7 +841,7 @@ impl Shell {
         match self.ok(untold) {
             None => return false,
             Some(Some((project, provider))) => {
-                self.telling = Some(Telling { thread, project, provider, question: question.into(), model: model.clone(), mode });
+                self.telling = Some(Telling { thread, project, provider, question: question.into(), model: model.clone(), mode, handover: None });
                 cx.notify();
                 return false;
             }
@@ -738,7 +853,8 @@ impl Shell {
             Some(data) => providers.with_kept(&data, self.settings.memory(&data)).with_approver(approver(data)),
             None => providers,
         };
-        let started = Turn::start(&mut self.ledger, &providers, &thread, question, model, mode);
+        let shared_store = self.helper_store(&thread);
+        let started = Turn::start_with_store(&mut self.ledger, &providers, &thread, question, model, mode, shared_store);
         let Some(Some((turn, next))) = self.ok(started) else {
             cx.notify();
             return false;
@@ -764,12 +880,17 @@ impl Shell {
         }
         let Some(t) = self.telling.take() else { return };
         let agreed = self.ledger.agree(&t.project, &t.provider.0);
-        if self.ok(agreed).is_some() && self.begin(&t.question, &t.model, t.mode, window, cx) {
-            self.composer.update(cx, |f, cx| {
-                if f.text() == t.question {
-                    f.set("", cx);
-                }
-            });
+        if self.ok(agreed).is_some() {
+            self.refresh_agreed_for(&t.thread, &t.project);
+            if let Some(target) = t.handover {
+                self.execute_handover(target, t.model, window, cx);
+            } else if self.begin(&t.question, &t.model, t.mode, window, cx) {
+                self.composer.update(cx, |f, cx| {
+                    if f.text() == t.question {
+                        f.set("", cx);
+                    }
+                });
+            }
         }
     }
 
@@ -940,7 +1061,7 @@ impl Shell {
                     answer = same;
                     let after = this.update(cx, |this, cx| match piece {
                         Ok(Some(piece)) => this.arrived(&thread, piece, cx).then_some(None),
-                        Ok(None) => this.complete(&thread, cx).map(Some),
+                        Ok(None) => this.complete(&thread, answer.usage(), cx).map(Some),
                         Err(e) => {
                             this.failed(&thread, &e, cx);
                             None
@@ -983,8 +1104,10 @@ impl Shell {
     }
 
     /// The model has said everything: what to ask next, or none when the turn is over.
-    fn complete(&mut self, thread: &ThreadId, cx: &mut Context<Self>) -> Option<Next> {
-        let finished = self.running.get_mut(thread.as_str())?.turn.finish(&mut self.ledger);
+    fn complete(&mut self, thread: &ThreadId, usage: Option<ks_code_core::provider::Usage>, cx: &mut Context<Self>) -> Option<Next> {
+        let turn = &mut self.running.get_mut(thread.as_str())?.turn;
+        turn.record_usage(usage);
+        let finished = turn.finish(&mut self.ledger);
         let next = self.ok(finished).filter(|n| matches!(n, Next::Ask(..)));
         if next.is_none() {
             self.running.remove(thread.as_str());
@@ -994,6 +1117,11 @@ impl Shell {
     }
 
     fn failed(&mut self, thread: &ThreadId, error: &ProviderError, cx: &mut Context<Self>) {
+        if error.problem == ks_code_core::provider::Problem::LimitReached {
+            self.limit_resets.insert(thread.0.clone(), error.reset_at.clone());
+        } else {
+            self.limit_resets.remove(thread.as_str());
+        }
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.fail(&mut self.ledger, error);
             self.ok(written);
@@ -1036,6 +1164,7 @@ impl Shell {
         }
         self.end_dictation();
         self.end_connected();
+        self.standalone_workers.clear();
         for (_, mut running) in self.running.drain() {
             // If this cannot be written, the next start marks the turn as interrupted.
             let _ = running.turn.cancel(&mut self.ledger);
@@ -1137,9 +1266,17 @@ impl Shell {
                 let now = self.model();
                 self.providers.models().map(|(m, d)| (SharedString::from(d.name.clone()), Some(&m) == now.as_ref())).collect()
             }
+            Popup::HandOver => {
+                self.providers.models().map(|(_, d)| (SharedString::from(d.name.clone()), false)).collect()
+            }
             Popup::Language => LanguageChoice::ALL.map(|c| (l.t(&format!("settings.language.{}", c.word())), c == self.settings.language)).to_vec(),
             Popup::Theme => THEMES.map(|t| (theme_name(l, t), t == self.settings.theme)).to_vec(),
             Popup::Helpers => AT_ONCE.map(|n| (n.to_string().into(), n == self.settings.at_once())).to_vec(),
+            Popup::HelperModel => {
+                let mut list = vec![(l.t("helpers.model.default"), self.settings.helper_model.is_none())];
+                list.extend(self.providers.models().map(|(m, d)| (SharedString::from(d.name.clone()), self.settings.helper_model.as_ref() == Some(&m))));
+                list
+            }
             Popup::Preset => PRESETS.iter().enumerate().map(|(n, p)| (p.name.into(), n == self.own.preset)).collect(),
             Popup::VoiceLanguage => VOICE_LANGUAGES.map(|v| (voice_language(l, v), v == self.settings.voice.language)).to_vec(),
             Popup::VoiceModel => Model::ALL.map(|m| (voice_model(l, m), m == self.settings.voice.model)).to_vec(),
@@ -1177,9 +1314,18 @@ impl Shell {
                     self.settings.model = Some(model);
                 }
             }
+            Popup::HandOver => {
+                let model = self.providers.models().nth(at).map(|(m, _)| m);
+                if let (Some(model), Some(target)) = (model, self.handover_target.take()) {
+                    self.request_handover(target, model, window, cx);
+                }
+            }
             Popup::Language => self.settings.language = LanguageChoice::ALL[at],
             Popup::Theme => self.settings.theme = THEMES[at],
             Popup::Helpers => self.settings.max_helpers = AT_ONCE[at],
+            Popup::HelperModel => {
+                self.settings.helper_model = if at == 0 { None } else { self.providers.models().nth(at - 1).map(|(m, _)| m) };
+            }
             Popup::Preset => self.own.choose(at, cx),
             Popup::VoiceLanguage => self.settings.voice.language = VOICE_LANGUAGES[at],
             Popup::VoiceModel => self.settings.voice.model = Model::ALL[at],
@@ -1199,9 +1345,11 @@ impl Shell {
             Popup::Mode => ("mode", l.t("composer.mode"), true),
             Popup::Trust => ("trust", l.t("composer.trust"), true),
             Popup::Model => ("model", l.t("composer.model"), true),
+            Popup::HandOver => ("handover", l.t("handover.go_on"), true),
             Popup::Language => ("language", l.t("settings.language"), false),
             Popup::Theme => ("theme", l.t("settings.theme"), false),
             Popup::Helpers => ("helpers-most", l.t("helpers.most"), false),
+            Popup::HelperModel => ("helpers-model", l.t("helpers.model"), false),
             Popup::Preset => ("preset", l.t("models.from"), false),
             Popup::VoiceLanguage => ("voice-language", l.t("extensions.voice.language"), false),
             Popup::VoiceModel => ("voice-model", l.t("extensions.voice.model"), false),
@@ -1383,20 +1531,213 @@ impl Shell {
             .on_click(cx.listener(|this, _, window, cx| this.show_settings(&ShowSettings, window, cx)))
     }
 
-    /// The helpers of the open thread's answer, one line each.
-    fn helpers_line(&self, l: Language, c: Colors) -> Option<Stateful<Div>> {
-        let all = self.open_turn()?.helpers();
-        let said = all.iter().enumerate().map(|(n, h)| {
-            let state = l.t(&format!("helpers.{}", match h.state {
-                HelperState::Running => "running",
-                HelperState::Done => "done",
-                HelperState::Failed => "failed",
-            }));
+    fn current_helpers(&self) -> Vec<Helper> {
+        let mut out: Vec<Helper> = self.open_turn().map(Turn::helpers).unwrap_or_default();
+        if let Some(thread) = &self.open {
+            if let Some(sw) = self.standalone_workers.get(thread.id.as_str()) {
+                for h in sw.all() {
+                    if let Some(existing) = out.iter_mut().find(|e| e.id == h.id) {
+                        *existing = h;
+                    } else {
+                        out.push(h);
+                    }
+                }
+            }
+            for p in &self.thread_helpers {
+                if out.iter().any(|e| e.id == p.id) {
+                    continue;
+                }
+                let relevant = matches!(p.state, HelperState::Waiting | HelperState::Running)
+                    || (p.branch.is_some() && !p.applied && !matches!(p.state, HelperState::HandedOver));
+                if relevant {
+                    out.push(p.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn current_recovery_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(turn) = self.open_turn() {
+            for (path, _) in turn.recovery_warnings() {
+                out.push(path.display().to_string());
+            }
+        }
+        if let Some(thread) = &self.open
+            && let Some(sw) = self.standalone_workers.get(thread.id.as_str())
+        {
+            for (path, _) in sw.recovery_warnings() {
+                out.push(path.display().to_string());
+            }
+        }
+        out
+    }
+
+    fn open_handover_picker(&mut self, target: HandOverTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.handover_target = Some(target);
+        self.open_popup(Popup::HandOver, window, cx);
+    }
+
+    fn request_handover(&mut self, target: HandOverTarget, model: ModelRef, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        if !self.may_write() {
+            return cx.notify();
+        }
+        let untold = Turn::untold(&self.ledger, &self.providers, &thread, &model)
+            .map(|u| u.map(|(project, p)| (project, (p.known_as(), p.name.clone()))));
+        match self.ok(untold) {
+            None => return,
+            Some(Some((project, provider))) => {
+                self.telling = Some(Telling {
+                    thread,
+                    project,
+                    provider,
+                    question: String::new(),
+                    model,
+                    mode: self.mode(),
+                    handover: Some(target),
+                });
+                cx.notify();
+                return;
+            }
+            Some(None) => {}
+        }
+        self.execute_handover(target, model, window, cx);
+    }
+
+    fn execute_handover(&mut self, target: HandOverTarget, model: ModelRef, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.open.as_ref().cloned() else { return };
+        match target {
+            HandOverTarget::Leader => {
+                let switched = self.ledger.switch_model(&thread.id, &model);
+                if self.ok(switched).is_some() {
+                    ks_code_core::journal::record_handover(&model.provider, &model.model);
+                    self.settings.model = Some(model.clone());
+                    let q = self.language().t("handover.continue_question").to_string();
+                    self.begin(&q, &model, self.mode(), window, cx);
+                }
+            }
+            HandOverTarget::Helper(id) => {
+                let res = if let Some(running) = self.running.get_mut(thread.id.as_str()) {
+                    running.turn.hand_over_helper(&id, &model).map(|_| ())
+                } else {
+                    self.with_thread_workers(&thread, &model, |w, p| w.hand_over(&id, &model, p).map(|_| ()))
+                };
+                if let Err(reason) = res {
+                    self.error = Some(reason.into());
+                }
+                self.reload_thread();
+            }
+            HandOverTarget::AllWaiting => {
+                let res = if let Some(running) = self.running.get_mut(thread.id.as_str()) {
+                    running.turn.hand_over_all_waiting(&model).map(|_| ())
+                } else {
+                    self.with_thread_workers(&thread, &model, |w, p| w.hand_over_all_waiting(&model, p).map(|_| ()))
+                };
+                if let Err(reason) = res {
+                    self.error = Some(reason.into());
+                }
+                self.reload_thread();
+            }
+        }
+        cx.notify();
+    }
+
+    fn with_thread_workers<F>(&mut self, thread: &Thread, model: &ModelRef, f: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut Workers, &Providers) -> Result<(), String>,
+    {
+        let Some(data) = self.data_folder() else {
+            return Err("No data folder.".into());
+        };
+        let Some(helpers) = self.settings.helpers(&data) else {
+            return Err("Helpers are turned off in Settings.".into());
+        };
+        let folder = self
+            .projects
+            .iter()
+            .find(|(p, _)| p.id == thread.project)
+            .and_then(|(p, _)| p.folder.as_deref())
+            .map(PathBuf::from)
+            .ok_or_else(|| "This project has no folder.".to_owned())?;
+        let agreed = self.ledger.agreed(&thread.project).map_err(|e| e.to_string())?;
+        let providers = self.providers.clone().with_helpers(Some(helpers.clone()));
+        let key = thread.id.0.clone();
+        if !self.standalone_workers.contains_key(&key) {
+            let store = self.helper_store(&thread.id).ok_or_else(|| "No data folder.".to_owned())?;
+            let w = Workers::new(helpers, folder, model.clone(), true, &format!("ho-{}", thread.id.as_str()), agreed.clone())
+                .with_store(store);
+            self.standalone_workers.insert(key.clone(), w);
+        }
+        let w = self.standalone_workers.get_mut(&key).expect("inserted above");
+        // Always refresh project consent so newly agreed providers work immediately.
+        w.set_agreed(agreed);
+        f(w, &providers)
+    }
+
+    /// The helpers of the open thread's answer (plus persisted waiting/unapplied ones), one line each.
+    fn helpers_line(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let all = self.current_helpers();
+        let warnings = self.current_recovery_warnings();
+        if all.is_empty() && warnings.is_empty() {
+            return None;
+        }
+        let waiting_count = all.iter().filter(|h| h.state == HelperState::Waiting).count();
+        let mut lines: Vec<AnyElement> = Vec::new();
+        for (n, path) in warnings.iter().enumerate() {
+            let said = l.with("helpers.recovery_failed", "path", path);
+            lines.push(div().flex_none().text_color(c.warning).child(text!(id = ("helper-warn", n), said)).into_any_element());
+        }
+        for (n, h) in all.iter().enumerate() {
+            let state = match h.state {
+                HelperState::Running => l.t("helpers.running"),
+                HelperState::Done => l.t("helpers.done"),
+                HelperState::Waiting => l.t("helpers.waiting"),
+                HelperState::Stopped => l.t("helpers.stopped"),
+                HelperState::Failed => l.t("helpers.failed"),
+                HelperState::HandedOver => match &h.handed_over_to {
+                    Some(to) => l.with("helpers.handed_over_to", "id", to),
+                    None => l.t("helpers.handed_over"),
+                },
+            };
+            let reset_note = (h.state == HelperState::Waiting).then(|| {
+                match &h.reset_at {
+                    Some(t) => l.with("handover.reset_at", "time", t),
+                    None => l.t("handover.no_reset_time"),
+                }
+            });
             let line = SharedString::from(format!("{}: {} ({})", h.title, state, self.model_name(&h.model)));
-            div().flex_none().truncate().child(text!(id = ("helper", n), line))
-        });
-        let lines: Vec<_> = said.collect();
-        (!lines.is_empty()).then(|| div().id("helpers").role(Role::Status).aria_label(l.t("helpers.title")).max_h(px(120.)).overflow_y_scroll().flex().flex_col().text_size(px(13.)).text_color(c.subtle).children(lines))
+            let row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().flex_none().truncate().child(text!(id = ("helper", n), line)))
+                .children(reset_note.map(|r| div().flex_none().text_color(c.subtle).child(text!(r))))
+                .when(h.state == HelperState::Waiting, |d| {
+                    let hid = h.id.clone();
+                    d.child(
+                        button(("helper-go-on", n), l.t("handover.go_on"), c)
+                            .border_color(c.border)
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_handover_picker(HandOverTarget::Helper(hid.clone()), window, cx))),
+                    )
+                });
+            lines.push(row.into_any_element());
+        }
+        if waiting_count >= 1 {
+            lines.push(
+                div()
+                    .pt_1()
+                    .child(
+                        button("helpers-hand-all", l.t("handover.all_waiting"), c)
+                            .border_color(c.border)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_handover_picker(HandOverTarget::AllWaiting, window, cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        Some(div().id("helpers").role(Role::Status).aria_label(l.t("helpers.title")).max_h(px(160.)).overflow_y_scroll().flex().flex_col().gap_1().text_size(px(13.)).text_color(c.subtle).children(lines))
     }
 
     fn entry(&mut self, n: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1455,7 +1796,44 @@ impl Shell {
                     if *outcome == TurnOutcome::Failed {
                         said = l.failure(detail).to_string();
                     }
-                    note(said.into()).text_color(if *outcome == TurnOutcome::Failed { c.text } else { c.subtle }).when(*outcome == TurnOutcome::Failed, |d| d.pl_2().border_l_2().border_color(c.warning))
+                    let is_latest_limit = *outcome == TurnOutcome::Failed
+                        && detail.starts_with("limit-reached")
+                        && n + 1 == self.entries.len()
+                        && self.open_turn().is_none();
+                    let line = note(said.into())
+                        .text_color(if *outcome == TurnOutcome::Failed { c.text } else { c.subtle })
+                        .when(*outcome == TurnOutcome::Failed, |d| d.pl_2().border_l_2().border_color(c.warning));
+                    if is_latest_limit {
+                        let reset_msg = self
+                            .open
+                            .as_ref()
+                            .and_then(|t| self.limit_resets.get(t.id.as_str()))
+                            .and_then(|r| r.as_deref())
+                            .map_or_else(|| l.t("handover.no_reset_time"), |t| l.with("handover.reset_at", "time", t));
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(line)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .pl_2()
+                                    .text_size(px(13.))
+                                    .text_color(c.subtle)
+                                    .child(text!(reset_msg))
+                                    .child(
+                                        button("limit-go-on", l.t("handover.go_on"), c)
+                                            .border_color(c.border)
+                                            .on_click(cx.listener(|this, _, window, cx| this.open_handover_picker(HandOverTarget::Leader, window, cx))),
+                                    ),
+                            )
+                    } else {
+                        line
+                    }
                 }
             },
         };
@@ -1523,7 +1901,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()

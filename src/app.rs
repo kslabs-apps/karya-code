@@ -117,6 +117,8 @@ fn open(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App)
         Err(e) => return open_window(None, None, showing, cx, move |window, cx| Trouble::new(system, "error.open", &e.to_string(), window, cx)),
     };
     let settings = Settings::load(&folder.join("settings.toml"));
+    ks_code_core::journal::configure(folder.clone(), !settings.journal_off);
+    ks_code_core::journal::install_panic_hook();
     let language = settings.language.language(system);
     let at = settings.window.clone();
     cx.spawn(async move |cx| {

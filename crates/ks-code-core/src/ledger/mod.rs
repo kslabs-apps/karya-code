@@ -18,6 +18,7 @@ mod views;
 use std::fmt;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
@@ -189,7 +190,7 @@ const TITLE_LENGTH: usize = 60;
 pub struct Ledger {
     /// The views in memory, and the file as `disk`.
     conn: Connection,
-    seal: Seal,
+    seal: Arc<Seal>,
     end: End,
     /// This app's number while it is the owner.
     number: Option<i64>,
@@ -363,7 +364,7 @@ impl Locked {
         let in_memory = self.folder.as_os_str().is_empty();
         let first = in_memory || self.lock.is_some();
         let mut ledger = Ledger {
-            conn: self.conn, seal, end, number: None, lock: self.lock, pen: None, folder: (!in_memory).then_some(self.folder),
+            conn: self.conn, seal: Arc::new(seal), end, number: None, lock: self.lock, pen: None, folder: (!in_memory).then_some(self.folder),
             seen, plain_left, clock: self.clock, recovered: 0, replica,
         };
         // The first lock may be free while the owner runs: it took over, and the one before has just let go.
@@ -415,6 +416,36 @@ impl Ledger {
     /// None when it was changed, or belongs to another ledger.
     pub fn open_computers(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         self.seal.open_computers(record)
+    }
+
+    /// Encrypts a user-written problem report note for the local journal with this ledger's key.
+    pub fn close_note(&self, note: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_note(note)
+    }
+
+    /// None when it was changed, or belongs to another ledger.
+    pub fn open_note(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_note(record)
+    }
+
+    /// Encrypts the helper task list of `thread` with this ledger's key.
+    pub fn close_helpers(&self, thread: &str, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_helpers(thread, text)
+    }
+
+    /// None when it was changed, or belongs to another thread or ledger.
+    pub fn open_helpers(&self, thread: &str, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_helpers(thread, record)
+    }
+
+    /// A thread-safe sealer bound to this ledger and `thread` for persisting helpers from worker threads.
+    pub fn helpers_seal(&self, thread: &str) -> HelpersSeal {
+        HelpersSeal { seal: Arc::clone(&self.seal), thread: thread.into() }
+    }
+
+    /// The app's data folder for this ledger; `None` for in-memory ledgers.
+    pub fn data_folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
     }
 
     /// Whether a plain ledger is still beside this one, because it has something in it that this one has
@@ -1010,6 +1041,23 @@ fn title_from(text: &str) -> String {
     match line.grapheme_indices(true).nth(TITLE_LENGTH) {
         Some((cut, _)) => format!("{}…", line[..cut].trim_end()),
         None => line.to_owned(),
+    }
+}
+
+/// Thread-safe handle to seal and unseal one thread's helper task list without borrowing [`Ledger`].
+#[derive(Clone)]
+pub struct HelpersSeal {
+    seal: Arc<Seal>,
+    thread: String,
+}
+
+impl HelpersSeal {
+    pub fn close(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_helpers(&self.thread, text)
+    }
+
+    pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_helpers(&self.thread, record)
     }
 }
 

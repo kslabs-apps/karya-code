@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 
 use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
-use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, ServerCall, as_text, plainly};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, ServerCall, plainly};
 use crate::context::Request;
+use crate::ledger::Role;
 use crate::mcp::{self, Server};
 use crate::tools::{self, Heard, Tool, Use};
 
@@ -61,7 +62,7 @@ fn has_servers(file: &Path) -> bool {
 }
 
 fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into() }
+    ProviderError { problem, detail: detail.into(), reset_at: None }
 }
 
 impl Adapter for Claude {
@@ -127,7 +128,7 @@ impl Adapter for Claude {
         command.current_dir(request.folder.clone().unwrap_or_else(std::env::temp_dir));
         // Set when the app itself was started from Claude Code, which then refuses to start another one.
         command.env_remove("CLAUDECODE");
-        let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": as_text(request) }] } }));
+        let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content_blocks(request) } }));
         let running = Running::start(&mut command, input, asks || servers || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asks, may_ask, asked: Arc::default(), tools: ours }))
     }
@@ -217,6 +218,10 @@ impl Answer for Reading {
             }
         }))
     }
+
+    fn usage(&self) -> Option<super::Usage> {
+        self.script.usage
+    }
 }
 
 /// What the program has said so far.
@@ -229,6 +234,10 @@ struct Script {
     calls: HashSet<String>,
     /// The last question of the program to the person, whole.
     asked: Option<Value>,
+    /// Token usage from the `result` event, when present.
+    usage: Option<super::Usage>,
+    /// Exhausted window reset time from the most recent `rate_limit_event`.
+    reset_at: Option<String>,
 }
 
 impl Script {
@@ -245,7 +254,12 @@ impl Script {
             Some("stream_event") => self.piece(&said["event"], out),
             Some("assistant") => {
                 if let Some(word) = said["error"].as_str() {
-                    return Err(problem(word, blocks().find_map(|b| b["text"].as_str()).unwrap_or(word)));
+                    let detail = blocks().find_map(|b| b["text"].as_str()).unwrap_or(word);
+                    let err = problem(word, detail);
+                    let reset = (err.problem == Problem::LimitReached)
+                        .then(|| reset_from_claude(&said).or_else(|| self.reset_at.clone()))
+                        .flatten();
+                    return Err(err.with_reset(reset));
                 }
                 for block in blocks() {
                     match block["type"].as_str() {
@@ -277,10 +291,29 @@ impl Script {
             }
             Some("control_request") if said["request"]["subtype"] == "mcp_message" => self.asked = Some(said),
             Some("control_cancel_request") => out.push_back(Delta::AskGone(said["request_id"].as_str().unwrap_or_default().into())),
+            Some("rate_limit_event") => {
+                self.reset_at = reset_from_rate_limit_event(&said);
+            }
             Some("result") => {
+                let u = &said["usage"];
+                if u.is_object() {
+                    let usage = super::Usage {
+                        input_tokens: u["input_tokens"].as_u64(),
+                        cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(),
+                        cache_read_input_tokens: u["cache_read_input_tokens"].as_u64(),
+                        output_tokens: u["output_tokens"].as_u64(),
+                    };
+                    if !usage.is_empty() {
+                        self.usage.get_or_insert_default().add_assign(usage);
+                    }
+                }
                 if said["is_error"].as_bool() == Some(true) {
                     let detail = said["result"].as_str().or_else(|| said["subtype"].as_str()).unwrap_or_default();
-                    return Err(problem("", detail));
+                    let err = problem("", detail);
+                    let reset = (err.problem == Problem::LimitReached)
+                        .then(|| reset_from_claude(&said).or_else(|| self.reset_at.clone()))
+                        .flatten();
+                    return Err(err.with_reset(reset));
                 }
                 return Ok(true);
             }
@@ -306,6 +339,26 @@ impl Script {
             out.push_back(Delta::Text(text.into()));
         }
     }
+}
+
+/// Sends one text block per non-empty message so prior blocks stay byte-for-byte
+/// identical across turns and Anthropic's prompt cache hits on the unchanged prefix.
+fn content_blocks(request: &Request) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    for message in &request.messages {
+        let body = super::text(&message.parts);
+        if body.is_empty() {
+            continue;
+        }
+        let text = if blocks.is_empty() {
+            body
+        } else {
+            let who = if message.role == Role::User { "Person" } else { "You" };
+            format!("{who}:\n{body}")
+        };
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    blocks
 }
 
 /// The program's question in the app's words.
@@ -366,6 +419,64 @@ fn output(content: &Value) -> String {
     }
 }
 
+/// Extracts the reset time of the actually exhausted window from Claude Code's `rate_limit_event`.
+/// Returns `None` when no window is exhausted (never blindly falls back to an allowed window).
+fn reset_from_rate_limit_event(said: &Value) -> Option<String> {
+    let info = &said["rate_limit_info"];
+    let windows = said["unifiedWindows"]
+        .as_object()
+        .or_else(|| info["unifiedWindows"].as_object());
+    if let Some(windows) = windows {
+        for win in windows.values() {
+            if is_window_exhausted(win)
+                && let Some(formatted) = format_json_reset(&win["resetsAt"])
+            {
+                return Some(formatted);
+            }
+        }
+        return None;
+    }
+    if is_window_exhausted(info) {
+        return format_json_reset(&info["resetsAt"]);
+    }
+    None
+}
+
+fn is_window_exhausted(window: &Value) -> bool {
+    let status = window["status"].as_str();
+    let status_exhausted = matches!(status, Some(s) if !matches!(s, "allowed" | "allowed_warning" | "ok"));
+    let util_exhausted = window["utilization"].as_f64().is_some_and(|u| u >= 1.0);
+    status_exhausted || util_exhausted
+}
+
+fn format_json_reset(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return super::format_reset_value(text);
+    }
+    if let Some(secs) = value.as_u64() {
+        return super::format_reset_value(&secs.to_string());
+    }
+    None
+}
+
+/// Reads reset time ONLY from known rate-limit fields in Claude's stream; never logs values.
+fn reset_from_claude(said: &Value) -> Option<String> {
+    let candidates = [
+        &said["rate_limit_info"]["resetsAt"],
+        &said["resetsAt"],
+        &said["reset_at"],
+        &said["retry_after"],
+        &said["unifiedWindows"]["five_hour"]["resetsAt"],
+        &said["unifiedWindows"]["seven_day"]["resetsAt"],
+    ];
+    for value in candidates {
+        if let Some(formatted) = format_json_reset(value) {
+            return Some(formatted);
+        }
+    }
+    None
+}
+
 /// The program's word for what went wrong, as the app's.
 fn problem(word: &str, detail: &str) -> ProviderError {
     let problem = match word {
@@ -380,6 +491,7 @@ fn problem(word: &str, detail: &str) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::as_text;
     use crate::context::{Message, Part};
     use crate::ledger::{ModelRef, Role};
 
@@ -458,6 +570,53 @@ mod tests {
         }
         let end = read(&[json!({ "type": "result", "subtype": "error_max_turns", "is_error": true })]).1.unwrap_err();
         assert_eq!((end.problem, end.detail.as_str()), (Problem::Rejected, "error_max_turns"));
+        let mut limited = said(json!([{ "type": "text", "text": "hit limit" }]));
+        limited["error"] = json!("rate_limit");
+        limited["rate_limit_info"] = json!({ "resetsAt": 1766549200 });
+        let end = read(&[limited]).1.unwrap_err();
+        assert_eq!((end.problem, end.reset_at.as_deref()), (Problem::LimitReached, Some("2025-12-24 04:06 UTC")));
+        let mut unified = said(json!([{ "type": "text", "text": "hit limit" }]));
+        unified["error"] = json!("rate_limit");
+        unified["unifiedWindows"] = json!({ "five_hour": { "resetsAt": 1766549200 } });
+        let end = read(&[unified]).1.unwrap_err();
+        assert_eq!((end.problem, end.reset_at.as_deref()), (Problem::LimitReached, Some("2025-12-24 04:06 UTC")));
+    }
+
+    /// Exact `rate_limit_event` shape emitted by Claude Code 2.1.332 (Stage 0 probe #48):
+    /// must read the exhausted window's `resetsAt`, not blindly pick `five_hour`.
+    #[test]
+    fn rate_limit_event_picks_the_exhausted_window() {
+        let mut five_err = said(json!([{ "type": "text", "text": "limit" }]));
+        five_err["error"] = json!("rate_limit");
+        let five_event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "resetsAt": 1766549200,
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 1.0, "resetsAt": 1766549200, "status": "rejected" },
+                    "seven_day": { "utilization": 0.25, "resetsAt": 1767154000, "status": "allowed" }
+                }
+            }
+        });
+        let err = read(&[five_event, five_err.clone()]).1.unwrap_err();
+        assert_eq!(err.problem, Problem::LimitReached);
+        assert_eq!(err.reset_at.as_deref(), Some("2025-12-24 04:06 UTC"));
+
+        // Seven-day window exhausted while five_hour is still allowed: must pick seven_day!
+        let seven_event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 0.58, "resetsAt": 1766549200, "status": "allowed" },
+                    "seven_day": { "utilization": 1.0, "resetsAt": 1767154000, "status": "rejected" }
+                }
+            }
+        });
+        let err = read(&[seven_event, five_err]).1.unwrap_err();
+        assert_eq!(err.problem, Problem::LimitReached);
+        assert_eq!(err.reset_at.as_deref(), Some("2025-12-31 04:06 UTC"));
     }
 
     fn request(messages: Vec<Message>) -> Request {
@@ -473,6 +632,96 @@ mod tests {
         assert_eq!(as_text(&request(vec![message(Role::User, "नमस्ते")])), "नमस्ते");
         let all = as_text(&request(vec![message(Role::User, "a"), message(Role::Assistant, "b"), message(Role::User, "c")]));
         assert!(all.contains("Person:\na\n\nYou:\nb\n\n") && all.ends_with("to answer now:\n\nc"), "{all}");
+    }
+
+    #[test]
+    fn content_blocks_preserve_exact_prefix_across_turns() {
+        let t1 = content_blocks(&request(vec![message(Role::User, "first question")]));
+        let t2 = content_blocks(&request(vec![
+            message(Role::User, "first question"),
+            message(Role::Assistant, "first answer"),
+            message(Role::User, "second question"),
+        ]));
+        let t3 = content_blocks(&request(vec![
+            message(Role::User, "first question"),
+            message(Role::Assistant, "first answer"),
+            message(Role::User, "second question"),
+            message(Role::Assistant, "second answer"),
+            message(Role::User, "third question"),
+        ]));
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0], json!({ "type": "text", "text": "first question" }));
+        assert_eq!(t2.len(), 3);
+        assert_eq!(t2[0], t1[0], "block 0 must stay byte-for-byte identical from turn 1 to turn 2");
+        assert_eq!(t2[1], json!({ "type": "text", "text": "You:\nfirst answer" }));
+        assert_eq!(t2[2], json!({ "type": "text", "text": "Person:\nsecond question" }));
+        assert_eq!(t3.len(), 5);
+        assert_eq!(&t3[..3], &t2[..3], "all prior blocks must stay identical from turn 2 to turn 3");
+        assert_eq!(t3[3], json!({ "type": "text", "text": "You:\nsecond answer" }));
+        assert_eq!(t3[4], json!({ "type": "text", "text": "Person:\nthird question" }));
+    }
+
+    #[test]
+    fn content_blocks_skip_empty_messages_and_produce_valid_stream_json() {
+        let req = request(vec![
+            message(Role::User, ""),
+            message(Role::User, "hello"),
+            message(Role::Assistant, ""),
+            message(Role::Assistant, "hi"),
+            message(Role::User, "follow up"),
+        ]);
+        let blocks = content_blocks(&req);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0], json!({ "type": "text", "text": "hello" }));
+        assert_eq!(blocks[1], json!({ "type": "text", "text": "You:\nhi" }));
+        assert_eq!(blocks[2], json!({ "type": "text", "text": "Person:\nfollow up" }));
+        let line = json!({ "type": "user", "message": { "role": "user", "content": blocks } }).to_string();
+        let parsed: Value = serde_json::from_str(&line).expect("valid stream-json");
+        assert_eq!(parsed["type"], "user");
+        assert_eq!(parsed["message"]["content"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn content_blocks_stay_byte_identical_when_old_results_are_shortened() {
+        use crate::context;
+        use crate::ledger::{Body, CallId, Entry, MessageId, ToolStatus};
+        use crate::provider::Model;
+
+        let big_output = "old log line ".repeat(6_000);
+        let entry = |seq, body| Entry { seq, at_ms: 0, inherited: false, body };
+        let user = |text: &str| Body::Message { id: MessageId(String::new()), role: Role::User, text: text.into(), model: None };
+        let says = |text: &str| Body::Message { id: MessageId(String::new()), role: Role::Assistant, text: text.into(), model: Some(ModelRef::new("claude", "haiku")) };
+        let tool = Body::Tool { id: CallId("c1".into()), name: "Read".into(), input: "{\"path\":\"a.rs\"}".into(), result: Some((ToolStatus::Done, big_output)) };
+
+        // Model window fits everything above LEAN once the old tool result is shortened.
+        let model = Model { id: "haiku".into(), name: "Haiku".into(), context_window: 20_000, max_output: 4_000, tools: false, tier: Default::default() };
+        let target = ModelRef::new("claude", "haiku");
+
+        let entries_n = vec![
+            entry(1, user("first question")),
+            entry(2, tool.clone()),
+            entry(3, says("first answer")),
+            entry(4, user("second question")),
+        ];
+        let mut entries_n1 = entries_n.clone();
+        entries_n1.push(entry(5, says("second answer")));
+        entries_n1.push(entry(6, user("third question")));
+
+        let compiled_n = context::compile(&entries_n, &model, &target, "Help.", None).expect("compile n");
+        let compiled_n1 = context::compile(&entries_n1, &model, &target, "Help.", None).expect("compile n+1");
+        assert!(compiled_n.shortened > 0, "turn n should shorten the old tool result");
+        assert!(compiled_n1.shortened > 0, "turn n+1 should shorten the old tool result");
+
+        let blocks_n = content_blocks(&compiled_n.request);
+        let blocks_n1 = content_blocks(&compiled_n1.request);
+        assert!(blocks_n1.len() > blocks_n.len(), "follow-up turn must append blocks");
+        for (i, earlier) in blocks_n.iter().enumerate() {
+            assert_eq!(
+                blocks_n1[i].to_string().as_bytes(),
+                earlier.to_string().as_bytes(),
+                "earlier block {i} must remain byte-for-byte identical after shortening old results and adding a question"
+            );
+        }
     }
 
     /// Programs of our own that stand for the real one.

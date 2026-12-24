@@ -335,7 +335,7 @@ impl Web {
 }
 
 pub(super) fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into() }
+    ProviderError { problem, detail: detail.into(), reset_at: None }
 }
 
 impl Adapter for Web {
@@ -376,7 +376,9 @@ impl Adapter for Web {
             all_files: false,
             place: Shared::default(),
             running: None,
+            headers: None,
             heard: Heard::default(),
+            total_usage: None,
             ready: VecDeque::new(),
             calls: VecDeque::new(),
             results: Vec::new(),
@@ -386,6 +388,7 @@ impl Adapter for Web {
             next: None,
             rounds: 0,
             bytes: 0,
+            include_usage: true,
             over: false,
         };
         if let (Kind::Anthropic, Some(last)) = (self.source.kind, talk.messages.last_mut()) {
@@ -468,7 +471,10 @@ struct Talk {
     all_files: bool,
     place: Shared,
     running: Option<Running>,
+    headers: Option<HeaderFile>,
     heard: Heard,
+    /// Usage accumulated across earlier rounds of this answer.
+    total_usage: Option<super::Usage>,
     ready: VecDeque<Delta>,
     calls: VecDeque<Call>,
     results: Vec<(Call, bool, String)>,
@@ -481,6 +487,8 @@ struct Talk {
     rounds: usize,
     /// What has arrived in all rounds.
     bytes: usize,
+    /// Request OpenAI-compatible servers to include final-chunk token usage (`stream_options`).
+    include_usage: bool,
     over: bool,
 }
 
@@ -493,7 +501,11 @@ impl Talk {
                 let messages: Vec<Value> = std::iter::once(json!({ "role": "system", "content": system })).chain(self.messages.iter().cloned()).collect();
                 // OpenAI's own newer models refuse the older name, which is the only one that others know.
                 let most = if self.source.host() == "api.openai.com" { "max_completion_tokens" } else { "max_tokens" };
-                json!({ "model": self.source.model, "stream": true, "messages": messages, most: self.max_output })
+                let mut req = json!({ "model": self.source.model, "stream": true, "messages": messages, most: self.max_output });
+                if self.include_usage {
+                    req["stream_options"] = json!({ "include_usage": true });
+                }
+                req
             }
             Kind::Anthropic => json!({
                 "model": self.source.model, "stream": true, "max_tokens": self.max_output,
@@ -522,6 +534,10 @@ impl Talk {
         }
         // The one before has to be gone first: they share a place.
         self.running = None;
+        self.headers = None;
+        if let Some(u) = self.heard.usage.take() {
+            self.total_usage.get_or_insert_default().add_assign(u);
+        }
         self.heard = Heard::default();
         let mut input = settings(&self.source.url(), self.source.kind, self.key.as_ref());
         header(&mut input, "Content-Type: application/json");
@@ -537,6 +553,10 @@ impl Talk {
         }
         input.push_str(&format!("data-raw = {body}\n"));
         let mut command = sender(&self.source.host())?;
+        if let Ok(hdr) = HeaderFile::create() {
+            command.args(["--dump-header", &hdr.0.to_string_lossy()]);
+            self.headers = Some(hdr);
+        }
         // A model may think for long without a word.
         command.args(["--speed-limit", "1", "--speed-time", "900"]);
         self.running = Some(Running::start_in(&self.place, &mut command, input.to_string(), false).map_err(|e| error(Problem::Unreachable, e.to_string()))?);
@@ -551,6 +571,9 @@ impl Talk {
     fn next_round(&mut self) -> Result<(), ProviderError> {
         let results = std::mem::take(&mut self.results);
         let said = std::mem::take(&mut self.heard);
+        if let Some(u) = said.usage {
+            self.total_usage.get_or_insert_default().add_assign(u);
+        }
         match self.source.kind {
             Kind::OpenAi => {
                 let calls: Vec<Value> =
@@ -675,6 +698,21 @@ impl Talk {
             let status = status.trim().parse().unwrap_or(0);
             if !(200..300).contains(&status) {
                 let said = complaint_of(&self.heard.rest);
+                // Some OpenAI-compatible servers reject `stream_options.include_usage` with 400 or 422. Retry once without it.
+                if matches!(status, 400 | 422)
+                    && self.source.kind == Kind::OpenAi
+                    && self.include_usage
+                    && self.rounds == 1
+                    && {
+                        let lower = said.to_lowercase();
+                        lower.contains("stream_options") || lower.contains("include_usage")
+                    }
+                {
+                    self.include_usage = false;
+                    self.rounds = 0;
+                    self.send_round()?;
+                    return Ok(false);
+                }
                 // Some models on this computer know no tools, and their program says so instead of answering.
                 if status == 400 && self.rounds == 1 && !self.tools.is_empty() && said.to_lowercase().contains("tool") {
                     self.tools.clear();
@@ -685,10 +723,18 @@ impl Talk {
                     return Ok(false);
                 }
                 if status == 0 {
+                    self.headers = None;
                     let why = self.running.as_mut().map(Running::complaint).unwrap_or_default();
                     return Err(self.refusal(0, why.trim_start_matches("curl: ")));
                 }
-                return Err(self.refusal(status, &said));
+                let err = self.refusal(status, &said);
+                let reset_at = if err.problem == Problem::LimitReached {
+                    self.headers.take().and_then(|h| h.read_reset())
+                } else {
+                    self.headers = None;
+                    None
+                };
+                return Err(err.with_reset(reset_at));
             }
             if let Some(why) = self.heard.stopped.take() {
                 return Err(error(Problem::Rejected, why));
@@ -717,7 +763,13 @@ impl Talk {
                 Some("overloaded_error" | "api_error") => 503,
                 _ => 400,
             };
-            return Err(ProviderError { problem: self.refusal(problem, "").problem, ..self.refusal(400, &complaint_in(&said)) });
+            let p = self.refusal(problem, "").problem;
+            let reset_at = if p == Problem::LimitReached {
+                self.headers.take().and_then(|h| h.read_reset())
+            } else {
+                None
+            };
+            return Err(ProviderError { problem: p, reset_at, ..self.refusal(400, &complaint_in(&said)) });
         }
         if let Some(text) = self.heard.take(self.source.kind, &said).filter(|t| !t.is_empty()) {
             self.ready.push_back(Delta::Text(text));
@@ -793,6 +845,14 @@ impl Answer for Talk {
             });
         }))
     }
+
+    fn usage(&self) -> Option<super::Usage> {
+        let mut total = self.total_usage;
+        if let Some(u) = self.heard.usage {
+            total.get_or_insert_default().add_assign(u);
+        }
+        total
+    }
 }
 
 /// What has arrived of one round.
@@ -808,11 +868,13 @@ struct Heard {
     /// Why it stopped before it was done.
     stopped: Option<String>,
     rest: String,
+    usage: Option<super::Usage>,
 }
 
 impl Heard {
     /// Takes one event and gives the text that is new in it.
     fn take(&mut self, kind: Kind, said: &Value) -> Option<String> {
+        self.record_usage(kind, said);
         match kind {
             Kind::OpenAi => {
                 let choice = &said["choices"][0];
@@ -896,6 +958,57 @@ impl Heard {
         }
     }
 
+    fn record_usage(&mut self, kind: Kind, said: &Value) {
+        let parsed = match kind {
+            Kind::OpenAi => {
+                let u = &said["usage"];
+                u.is_object().then(|| super::Usage {
+                    input_tokens: u["prompt_tokens"].as_u64(),
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: u["prompt_tokens_details"]["cached_tokens"].as_u64(),
+                    output_tokens: u["completion_tokens"].as_u64(),
+                })
+            }
+            Kind::Anthropic => {
+                let u = match said["type"].as_str() {
+                    Some("message_start") => &said["message"]["usage"],
+                    Some("message_delta") => &said["usage"],
+                    _ => return,
+                };
+                u.is_object().then(|| super::Usage {
+                    input_tokens: u["input_tokens"].as_u64(),
+                    cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(),
+                    cache_read_input_tokens: u["cache_read_input_tokens"].as_u64(),
+                    output_tokens: u["output_tokens"].as_u64(),
+                })
+            }
+            Kind::Google => {
+                let u = &said["usageMetadata"];
+                u.is_object().then(|| super::Usage {
+                    input_tokens: u["promptTokenCount"].as_u64(),
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: u["cachedContentTokenCount"].as_u64(),
+                    output_tokens: u["candidatesTokenCount"].as_u64(),
+                })
+            }
+        };
+        if let Some(u) = parsed.filter(|u| !u.is_empty()) {
+            let cur = self.usage.get_or_insert_default();
+            if u.input_tokens.is_some() {
+                cur.input_tokens = u.input_tokens;
+            }
+            if u.cache_creation_input_tokens.is_some() {
+                cur.cache_creation_input_tokens = u.cache_creation_input_tokens;
+            }
+            if u.cache_read_input_tokens.is_some() {
+                cur.cache_read_input_tokens = u.cache_read_input_tokens;
+            }
+            if u.output_tokens.is_some() {
+                cur.output_tokens = u.output_tokens;
+            }
+        }
+    }
+
     fn stop(&mut self, word: Option<&str>, good: &[&str]) {
         // Some servers write an empty word where others write nothing.
         let Some(word) = word.filter(|w| !w.is_empty()) else { return };
@@ -973,6 +1086,7 @@ pub(super) fn sender(host: &str) -> Result<Command, ProviderError> {
 /// What `curl` reads from its input: where to, and the key.
 pub(super) fn settings(url: &str, kind: Kind, key: Option<&Secret>) -> Zeroizing<String> {
     let mut input = Zeroizing::new(format!("url = {}\n", quoted(url)));
+    header(&mut input, &format!("User-Agent: Karya-Code/{}", env!("CARGO_PKG_VERSION")));
     if kind == Kind::Anthropic {
         header(&mut input, "anthropic-version: 2023-06-01");
     }
@@ -1034,6 +1148,71 @@ fn ascii(json: &str) -> String {
         }
     }
     out
+}
+
+/// Temporary `0600` file for `curl --dump-header`, deleted immediately when dropped or read.
+/// Only allowlisted rate-limit reset headers are parsed; nothing else is retained or logged.
+struct HeaderFile(PathBuf);
+
+impl HeaderFile {
+    fn create() -> std::io::Result<HeaderFile> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("ks-code-hdr-{pid}-{n}"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            match opts.open(&path) {
+                Ok(_) => return Ok(HeaderFile(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::other("could not create header file"))
+    }
+
+    fn read_reset(self) -> Option<String> {
+        let bytes = std::fs::read(&self.0).ok()?;
+        let _ = std::fs::remove_file(&self.0);
+        let text = String::from_utf8_lossy(&bytes);
+        parse_reset_headers(&text)
+    }
+}
+
+impl Drop for HeaderFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Parses ONLY allowlisted rate-limit reset headers from the final HTTP response header block.
+fn parse_reset_headers(raw: &str) -> Option<String> {
+    const ALLOWED: [&str; 4] = [
+        "retry-after",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+        "anthropic-ratelimit-unified-reset",
+    ];
+    let mut found: [Option<String>; 4] = [None, None, None, None];
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("HTTP/") {
+            found = [None, None, None, None];
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else { continue };
+        let lower = name.trim().to_ascii_lowercase();
+        if let Some(at) = ALLOWED.iter().position(|a| *a == lower)
+            && let Some(formatted) = super::format_reset_value(val)
+        {
+            found[at] = Some(formatted);
+        }
+    }
+    found.into_iter().flatten().next()
 }
 
 fn curl() -> std::io::Result<PathBuf> {

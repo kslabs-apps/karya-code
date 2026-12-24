@@ -31,3 +31,4 @@ okf_version: "0.2"
 * [Self-test](self-test.md) - The built-in self-test of a DEV build, what it leaves unproven, and the proof that production has none.
 * [Building and releasing](release.md) - CI, the macOS disk image, the Windows installer, the release workflow, and what of it has never run.
 * [Dependencies](dependencies.md) - Why each direct dependency is there, and the licence audit of shipped, build-only and test-only crates.
+* [Log](log.md) - Dated log of changes to the specifications.

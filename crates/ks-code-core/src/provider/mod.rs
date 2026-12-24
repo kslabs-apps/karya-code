@@ -224,6 +224,15 @@ pub enum Problem {
 pub struct ProviderError {
     pub problem: Problem,
     pub detail: String,
+    /// When the provider said the limit resets (e.g. from `Retry-After`). Never holds keys or raw headers.
+    pub reset_at: Option<String>,
+}
+
+impl ProviderError {
+    pub fn with_reset(mut self, reset_at: Option<String>) -> Self {
+        self.reset_at = reset_at;
+        self
+    }
 }
 
 impl Problem {
@@ -257,9 +266,106 @@ impl std::error::Error for ProviderError {}
 /// does not start at all, and that would look as if the program were missing.
 pub(crate) fn folder_is_there(request: &Request) -> Result<(), ProviderError> {
     match &request.folder {
-        Some(folder) if !folder.is_dir() => Err(ProviderError { problem: Problem::NoFolder, detail: folder.display().to_string() }),
+        Some(folder) if !folder.is_dir() => Err(ProviderError { problem: Problem::NoFolder, detail: folder.display().to_string(), reset_at: None }),
         _ => Ok(()),
     }
+}
+
+/// Token counts reported by a provider for one answer or helper run (numbers only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+impl Usage {
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.cache_creation_input_tokens.is_none()
+            && self.cache_read_input_tokens.is_none()
+            && self.output_tokens.is_none()
+    }
+
+    pub fn add_assign(&mut self, other: Usage) {
+        let sum = |a: &mut Option<u64>, b: Option<u64>| {
+            if let Some(n) = b {
+                *a = Some(a.unwrap_or(0).saturating_add(n));
+            }
+        };
+        sum(&mut self.input_tokens, other.input_tokens);
+        sum(&mut self.cache_creation_input_tokens, other.cache_creation_input_tokens);
+        sum(&mut self.cache_read_input_tokens, other.cache_read_input_tokens);
+        sum(&mut self.output_tokens, other.output_tokens);
+    }
+}
+
+/// Converts a raw reset-time value from an allowlisted header or rate-limit field into a short,
+/// safe display string. Never returns control characters or arbitrarily long text.
+pub(crate) fn format_reset_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 80 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(format_reset_seconds(secs));
+    }
+    if let Ok(secs) = trimmed.parse::<f64>()
+        && secs.is_finite()
+        && secs >= 0.0
+    {
+        return Some(format_reset_seconds(secs.ceil() as u64));
+    }
+    let clean = plainly(trimmed);
+    if is_duration(&clean) {
+        return Some(format!("in {clean}"));
+    }
+    Some(clean)
+}
+
+fn is_duration(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'h' | b'm' | b's' | b'.'))
+        && s.bytes().any(|b| b.is_ascii_digit())
+        && s.bytes().any(|b| matches!(b, b'h' | b'm' | b's'))
+}
+
+fn format_reset_seconds(secs: u64) -> String {
+    if secs >= 1_000_000_000 {
+        let days = secs / 86_400;
+        let tod = secs % 86_400;
+        let hour = tod / 3_600;
+        let minute = (tod % 3_600) / 60;
+        let (y, m, d) = civil_from_days(days as i64);
+        return format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC");
+    }
+    if secs < 60 {
+        return format!("in {secs}s");
+    }
+    if secs < 3_600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        return if s == 0 { format!("in {m}m") } else { format!("in {m}m {s}s") };
+    }
+    let h = secs / 3_600;
+    let m = (secs % 3_600) / 60;
+    if m == 0 { format!("in {h}h") } else { format!("in {h}h {m}m") }
+}
+
+/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
 }
 
 /// An answer that is arriving. [`next`](Answer::next) waits for the next piece, so it is called away
@@ -272,6 +378,10 @@ pub trait Answer: Send {
     }
     /// What takes replies to [`Delta::Asks`] while `next` waits.
     fn replier(&self) -> Option<Replier> {
+        None
+    }
+    /// Token usage reported by the provider, when available.
+    fn usage(&self) -> Option<Usage> {
         None
     }
 }
