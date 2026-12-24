@@ -35,7 +35,7 @@ const FAULT: &str = "KS_CODE_SELFTEST_FAULT";
 /// Each start of the app, and the steps it must report, in this order. The app can end without an
 /// error and without having done anything, so the steps count and not how it ended.
 const PARTS: [(&str, &[&str]); 5] = [
-    ("first", &["start", "project", "hindi-answer", "model-switch", "search", "themes", "languages", "window-resized"]),
+    ("first", &["start", "project", "hindi-answer", "model-switch", "search", "handover-popup", "themes", "languages", "window-resized"]),
     ("second", &["restart-threads", "restart-look", "restart-window", "one-copy"]),
     ("crash", &[CUT]),
     ("after", &["crash-recovered"]),
@@ -513,7 +513,67 @@ impl Drive {
         self.keys("enter")?;
         check(self.messages()?.first().is_some_and(|m| m.0 == HINDI), "the thread that was found is open")?;
         self.keys("secondary-f escape")?;
-        self.passed("search", "themes")?;
+        self.passed("search", "handover-popup")?;
+
+        // Verify the drawn Popup::HandOver panel actually exists in the rendered dispatch tree
+        // (context_stack contains "Popup" and MenuDown moves the selection), and Escape removes it.
+        // Seeded purely in memory so ledger message counts stay unchanged for `second()`.
+        self.shell(|s, window, cx| {
+            s.thread_helpers = vec![ks_code_core::workers::Helper {
+                id: "w-selftest".into(),
+                title: "waiting".into(),
+                task: String::new(),
+                model: ModelRef::new("fake", "wide"),
+                state: ks_code_core::workers::HelperState::Waiting,
+                reset_at: None,
+                handed_over_to: None,
+                branch: None,
+                base: None,
+                head_sha: None,
+                files: String::new(),
+                applied: false,
+                steps: Vec::new(),
+                usage: None,
+                current_action: String::new(),
+                started_at_ms: 0,
+                ended_at_ms: None,
+                report: String::new(),
+                changed_stats: Vec::new(),
+                redirects: Vec::new(),
+                is_swarm: false,
+            }];
+            s.open_handover_picker(HandOverTarget::Helper("w-selftest".into()), window, cx);
+        })?;
+        let (popup_open, has_popup_context, has_options) = self.window_do(|shell, window, cx| {
+            let s = shell.read(cx);
+            let opts = s.choices(Popup::HandOver);
+            let ctxs = window.context_stack();
+            let in_tree = ctxs.iter().any(|c| c.contains("Popup"));
+            (
+                s.popup == Some((Popup::HandOver, 0))
+                    && s.handover_target == Some(HandOverTarget::Helper("w-selftest".into())),
+                in_tree,
+                opts.iter().any(|(name, _)| name.contains("Test Narrow")),
+            )
+        })?;
+        check(
+            popup_open && has_popup_context && has_options,
+            ("drawn Popup::HandOver must be in dispatch tree with model options", popup_open, has_popup_context, has_options),
+        )?;
+        self.keys("down")?;
+        let moved = self.shell(|s, _, _| s.popup == Some((Popup::HandOver, 1)))?;
+        check(moved, "MenuDown on drawn Popup::HandOver must advance selection from 0 to 1")?;
+        self.keys("escape")?;
+        let (closed, ctx_gone) = self.window_do(|shell, window, cx| {
+            let s = shell.update(cx, |s, _| {
+                s.thread_helpers.clear();
+                s.popup.is_none() && s.handover_target.is_none()
+            });
+            let ctxs = window.context_stack();
+            (s, !ctxs.iter().any(|c| c.contains("Popup")))
+        })?;
+        check(closed && ctx_gone, ("Escape must close drawn Popup::HandOver and clear handover_target", closed, ctx_gone))?;
+        self.passed("handover-popup", "themes")?;
 
         self.keys("secondary-,")?;
         for (keys, theme, dark) in [("down enter", ThemeMode::Dark, true), ("up enter", ThemeMode::Light, false), ("down enter", ThemeMode::Dark, true)] {
