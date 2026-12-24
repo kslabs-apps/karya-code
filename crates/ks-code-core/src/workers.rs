@@ -53,6 +53,8 @@ pub struct Helpers {
     pub ask_first: bool,
     /// How many run at the same time. [`AT_ONCE`] has the choices.
     pub at_once: usize,
+    /// Optional fixed model for every helper, overriding tier/provider selection.
+    pub helper_model: Option<ModelRef>,
 }
 
 impl Helpers {
@@ -385,13 +387,22 @@ impl Workers {
         model.provider == self.parent.provider || providers.elsewhere(model).is_none_or(|p| self.agreed.contains(&p.known_as()))
     }
 
-    /// The model for a tier: of the parent's provider first.
+    /// The model for a tier: of the parent's provider first, unless the person chose a helper model.
     fn choose<'a>(&self, call: &Use, providers: &'a Providers) -> Result<(ModelRef, &'a Model, Tier), String> {
         if text(&call.input, "task").trim().is_empty() || text(&call.input, "title").trim().is_empty() {
             return Err("A helper needs a title and a task.".into());
         }
-        let word = text(&call.input, "tier");
         let known = |m: &ModelRef| self.model_agreed(m, providers);
+        if let Some(target) = &self.helpers.helper_model {
+            let Some((_, about)) = providers.models().find(|(m, _)| m == target) else {
+                return Err(format!("The chosen helper model {}/{} is not available. Choose another in Settings, under Helpers.", target.provider, target.model));
+            };
+            if !known(target) {
+                return Err(format!("The chosen helper model {}/{} is on an external provider that is not approved for this project. Approve it or choose another in Settings, under Helpers.", target.provider, target.model));
+            }
+            return Ok((target.clone(), about, about.tier));
+        }
+        let word = text(&call.input, "tier");
         let all: Vec<(ModelRef, &Model)> = providers.models().filter(|(m, _)| known(m)).collect();
         let found = if word == "review" {
             let other = all.iter().find(|(m, _)| m.provider != self.parent.provider).or(all.iter().find(|(m, _)| *m != self.parent));
@@ -455,10 +466,16 @@ impl Workers {
         let from = match (&old.base, &old.branch) {
             (Some(base), Some(branch)) if old.may_change => {
                 let repo = Repository::of(&self.folder).map_err(|e| format!("Cannot read repository: {e}"))?;
-                let files = repo
-                    .branch_files(base, branch, old.head_sha.as_deref())
+                let actual_head = repo
+                    .verify_branch_at(branch, old.head_sha.as_deref())
                     .map_err(|e| format!("Cannot continue from branch {branch}: {e}"))?;
-                Some((base.clone(), branch.clone(), old.head_sha.clone(), files))
+                if old.head_sha.as_deref() != Some(actual_head.as_str()) {
+                    self.record_recovered_head(id, &actual_head);
+                }
+                let files = repo
+                    .branch_files(base, branch, Some(&actual_head))
+                    .map_err(|e| format!("Cannot continue from branch {branch}: {e}"))?;
+                Some((base.clone(), branch.clone(), Some(actual_head), files))
             }
             _ => None,
         };
@@ -703,7 +720,22 @@ impl Workers {
         if change.diff.is_empty() {
             return Err("This helper has changed nothing, or its changes are in the project already.".into());
         }
+        if record.head_sha.as_deref() != Some(change.head_sha.as_str()) {
+            self.record_recovered_head(id, &change.head_sha);
+        }
         Ok((record.title, change))
+    }
+
+    fn record_recovered_head(&self, id: &str, head_sha: &str) {
+        {
+            let mut state = look(&self.shared);
+            if let Some(at) = find_worker(&state, id) {
+                state.workers[at].helper.head_sha = Some(head_sha.into());
+            }
+        }
+        let _ = lock_store(&self.store).update(id, |r| {
+            r.head_sha = Some(head_sha.into());
+        });
     }
 
     fn apply(&mut self, call: &Use, replier: Option<&Replier>) -> Wants {

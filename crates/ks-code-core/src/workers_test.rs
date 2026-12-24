@@ -38,7 +38,7 @@ impl Place {
     }
 
     fn helpers(&self) -> Helpers {
-        Helpers { folder: self.0.join("helpers"), ask_first: true, at_once: AT_ONCE[0] }
+        Helpers { folder: self.0.join("helpers"), ask_first: true, at_once: AT_ONCE[0], helper_model: None }
     }
 
     /// Nothing of the copies is left.
@@ -673,7 +673,8 @@ fn leader_with_five_helpers_limit_stop_and_crash_recovery() {
 fn hundred_random_stops_lose_zero_finished_changes() {
     let place = Place::new("rand-stops");
     let finished_writes: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
-    let fw = finished_writes.clone();
+    let write_signals: Arc<Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<()>>>> = Arc::default();
+    let (fw, ws) = (finished_writes.clone(), write_signals.clone());
     let addr = scripted_server(move |_, body| {
         let msgs = body["messages"].as_array().unwrap();
         let done = msgs.iter().filter(|m| m["role"] == "tool").count();
@@ -682,27 +683,42 @@ fn hundred_random_stops_lose_zero_finished_changes() {
             (200, String::new(), sse_tool("Write", json!({ "path": format!("{task}.txt"), "content": "finished\n" })))
         } else {
             // By the time round 2 arrives, Write has completed and ToolEnded + checkpoint already ran.
-            fw.lock().unwrap().insert(task);
+            fw.lock().unwrap().insert(task.clone());
+            if let Some(tx) = ws.lock().unwrap().remove(&task) {
+                let _ = tx.send(());
+            }
             std::thread::sleep(Duration::from_millis(80));
             (200, String::new(), sse_text("done"))
         }
     });
     let providers = Providers::default().with_own([by_api("own-1", &addr)]).with_helpers(Some(place.helpers()));
     let mut seed: u64 = 0x5eed_cafe_1234;
-    let mut next_ms = || {
+    let mut next_ms = |bound: u64| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (seed >> 33) % 120
+        (seed >> 33) % bound
     };
     let mut checked_branches = 0usize;
     let mut completed_verified = 0usize;
+    let mut pre_write = 0usize;
     for i in 0..100 {
         let task = format!("r{i}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        write_signals.lock().unwrap().insert(task.clone(), tx);
         let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, &format!("s{i}"), Vec::new());
         assert!(matches!(w.call(&call("spawn_worker", json!({ "title": task, "task": task, "may_change": true })), &providers, None), Wants::Said(true, _)));
-        let delay = next_ms();
-        std::thread::sleep(Duration::from_millis(delay));
+        let jitter = if i % 2 == 0 {
+            // Deterministic half: wait until Write has completed + checkpoint ran, then add small jitter.
+            rx.recv_timeout(Duration::from_secs(30)).expect("round 2 never arrived for deterministic completed-write half");
+            let j = next_ms(15);
+            std::thread::sleep(Duration::from_millis(j));
+            j
+        } else {
+            // Pre-write half: stop immediately before the write completes.
+            0
+        };
         let had_branch_before_drop = w.all().first().and_then(|h| h.branch.clone());
         drop(w);
+        write_signals.lock().unwrap().remove(&task);
         // Wait for cleanup thread to finish.
         let end = Instant::now() + Duration::from_secs(10);
         while place.helpers().folder.join(format!("s{i}")).exists() {
@@ -713,17 +729,20 @@ fn hundred_random_stops_lose_zero_finished_changes() {
         let exists = place.git(&["branch", "--list", &branch]).trim() != "";
         let write_ended = finished_writes.lock().unwrap().contains(&task);
         if write_ended {
-            assert!(exists, "completed write {task} lost its branch {branch} (delay {delay}ms, before={had_branch_before_drop:?})");
+            assert!(exists, "completed write {task} lost its branch {branch} (jitter {jitter}ms, before={had_branch_before_drop:?})");
             completed_verified += 1;
+        } else {
+            pre_write += 1;
         }
         if exists {
             checked_branches += 1;
             let content = place.git(&["show", &format!("{branch}:sub/{task}.txt")]);
-            assert_eq!(content.replace("\r\n", "\n"), "finished\n", "lost finished edit on round {i} (delay {delay}ms, before={had_branch_before_drop:?})");
+            assert_eq!(content.replace("\r\n", "\n"), "finished\n", "lost finished edit on round {i} (jitter {jitter}ms, before={had_branch_before_drop:?})");
         }
     }
-    println!("[bench] 100 random stops: {completed_verified} completed writes verified on branch, {checked_branches} total branches kept with intact changes, 0 lost");
-    assert!(completed_verified > 0, "expected at least some writes to complete before Stop");
+    println!("[bench] 100 random stops: {completed_verified} completed writes verified on branch, {pre_write} pre-write stops, {checked_branches} total branches kept with intact changes, 0 lost");
+    assert!(completed_verified > 0, "expected completed writes to be verified");
+    assert!(pre_write > 0, "expected pre-write stops to run");
 }
 
 #[test]
@@ -1112,6 +1131,103 @@ fn crash_before_first_checkpoint_recovers_base_branch_and_head_sha() {
     assert!(ask.what.contains("first.txt") && ask.detail.contains("+before first checkpoint"), "{:?}", ask);
     drop(w);
     place.clean();
+}
+
+#[test]
+fn cross_conversation_recovery_allows_apply_and_handover() {
+    let place = Place::new("cross-conv-recover");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+
+    // Conversation t1 creates a worktree, checkpoints first.txt, writes second.txt, and crashes.
+    let repo = Repository::of(&place.project()).unwrap();
+    let crash_dir = place.helpers().folder.join("crashed/w1");
+    let mut wt = repo.copy(&crash_dir, "karya/t1-w1").unwrap();
+    std::fs::write(wt.folder.join("first.txt"), "one\n").unwrap();
+    let cp = wt.checkpoint("first").unwrap().unwrap();
+    std::fs::write(wt.folder.join("second.txt"), "two\n").unwrap();
+    std::mem::forget(wt);
+
+    {
+        let mut s1 = crate::helpers_store::HelperStore::open(data.clone(), "t1".into(), ledger.helpers_seal("t1"));
+        let id = s1.allocate_id();
+        assert_eq!(id, "w1");
+        s1.upsert(crate::helpers_store::HelperRecord {
+            id,
+            title: "t1 task".into(),
+            task: "write first and second".into(),
+            model: ModelRef::new("own-1", "model"),
+            steps: Vec::new(),
+            last_report: String::new(),
+            base: Some(cp.base.clone()),
+            branch: Some("karya/t1-w1".into()),
+            head_sha: Some(cp.head_sha.clone()),
+            state: crate::helpers_store::HelperRecordState::Stopped,
+            may_change: true,
+            applied: false,
+        })
+        .unwrap();
+    }
+
+    // Conversation t2 opens FIRST and recovers t1's dirty leftover worktree.
+    // t1's HelperStore still holds the pre-crash cp.head_sha!
+    let s2 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), "t2".into(), ledger.helpers_seal("t2"))));
+    let warnings = recover_leftovers_in(&place.helpers().folder, &place.project(), &s2);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let recovered_sha = place.git(&["rev-parse", "karya/t1-w1"]).trim().to_owned();
+    assert_ne!(recovered_sha, cp.head_sha);
+
+    // Later, t1 opens and calls apply_worker (and hand_over) with its stale head_sha.
+    let s1 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), "t1".into(), ledger.helpers_seal("t1"))));
+    let providers = Providers::default().with_own([by_api("own-1", &models(|_| Some(json!({ "content": "ok" }))))]).with_helpers(Some(place.helpers()));
+    let mut w1 = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "t1-reopen", Vec::new()).with_store(s1.clone());
+
+    let Wants::Person(ask) = w1.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None) else {
+        panic!("expected TakeOver ask after cross-conversation recovery");
+    };
+    assert!(ask.what.contains("first.txt") && ask.what.contains("second.txt"), "{:?}", ask.what);
+    assert!(ask.detail.contains("+one") && ask.detail.contains("+two"), "{:?}", ask.detail);
+    assert_eq!(lock_store(&s1).record("w1").unwrap().head_sha.as_deref(), Some(recovered_sha.as_str()), "t1 store head_sha must be updated");
+
+    // hand_over must also succeed cleanly.
+    let new_id = w1.hand_over("w1", &ModelRef::new("own-1", "model"), &providers).expect("hand_over after cross-conversation recovery must succeed");
+    assert_eq!(new_id, "w2");
+    wait_until_idle(&w1, Duration::from_secs(10));
+    drop(w1);
+    place.clean();
+}
+
+#[test]
+fn a_chosen_helper_model_is_used_if_agreed_and_available_and_refused_otherwise() {
+    let place = Place::new("helper-model");
+    let other = by_api("own-2", "https://models.example/v1");
+    let known_as = crate::provider::Adapter::provider(&other).known_as();
+    let providers = Providers::default().with_own([by_api("own-1", "http://127.0.0.1:9/v1"), other]);
+    let target = ModelRef::new("own-2", "model");
+    let missing = ModelRef::new("own-2", "m:gone");
+
+    // Without helper_model, existing default behavior stays unchanged.
+    let w_default = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), false, "t", vec![known_as.clone()]);
+    assert_eq!(w_default.choose(&call("spawn_worker", json!({ "title": "t", "task": "t", "tier": "standard" })), &providers).unwrap().0, ModelRef::new("own-1", "model"));
+
+    // With helper_model set and provider approved, every tier uses the exact target model.
+    let helpers = Helpers { helper_model: Some(target.clone()), ..place.helpers() };
+    let w_agreed = Workers::new(helpers.clone(), place.project(), ModelRef::new("own-1", "model"), false, "t", vec![known_as]);
+    for tier in ["", "fast", "standard", "deep", "review"] {
+        assert_eq!(w_agreed.choose(&call("spawn_worker", json!({ "title": "t", "task": "t", "tier": tier })), &providers).unwrap().0, target, "{tier}");
+    }
+
+    // With helper_model on an unapproved external provider, refuse clearly instead of falling back.
+    let w_unagreed = Workers::new(helpers, place.project(), ModelRef::new("own-1", "model"), false, "t", Vec::new());
+    let err = w_unagreed.choose(&call("spawn_worker", json!({ "title": "t", "task": "t" })), &providers).unwrap_err();
+    assert!(err.contains("own-2/model") && err.contains("not approved"), "{err}");
+
+    // With helper_model missing from providers, refuse clearly instead of falling back.
+    let w_missing = Workers::new(Helpers { helper_model: Some(missing), ..place.helpers() }, place.project(), ModelRef::new("own-1", "model"), false, "t", Vec::new());
+    let err = w_missing.choose(&call("spawn_worker", json!({ "title": "t", "task": "t" })), &providers).unwrap_err();
+    assert!(err.contains("own-2/m:gone") && err.contains("not available"), "{err}");
 }
 
 /// Measures; it has nothing to fail at. `cargo test --release -p ks-code-core light_helper -- --ignored --nocapture`

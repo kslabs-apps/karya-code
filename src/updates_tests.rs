@@ -216,3 +216,150 @@ fn the_real_network_answers() {
     assert!(Curl.get(&format!("{base}nothing-here"), &[], 10).unwrap_err().to_string().contains("404"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn models_keys_and_settings_survive_an_in_app_update() {
+    use std::cell::RefCell;
+    use ks_code_cli::credentials::{Store, key_for, target};
+    use ks_code_cli::logs::Extension;
+    use ks_code_cli::place::{Place, Shape};
+    use ks_code_cli::settings::{APP_ID, APP_NAME, ConnectedSwitch, Settings};
+    use ks_code_cli::strings::{Language, LanguageChoice};
+    use ks_code_core::ledger::{Body, Locked, Mode, ModelRef, Role, TurnOutcome};
+    use ks_code_core::provider::{Connectors, Kind, Secret, Source};
+    use ks_utility::theme::ThemeMode;
+    use zeroize::Zeroizing;
+
+    #[derive(Default)]
+    struct FakeStore(RefCell<HashMap<String, (String, Vec<u8>)>>);
+
+    impl Store for FakeStore {
+        fn read(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+            Ok(self.0.borrow().get(name).map(|(_, v)| Zeroizing::new(v.clone())))
+        }
+
+        fn write(&self, name: &str, user: &str, secret: &[u8]) -> Result<(), String> {
+            assert_eq!(user, APP_NAME);
+            self.0.borrow_mut().insert(name.to_owned(), (user.to_owned(), secret.to_vec()));
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("ks-code-update-preserve-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_path = dir.join("settings.toml");
+    let dl_dir = dir.join("update-download");
+    let fake_key = "sk-fake-update-test-123456";
+    let store = FakeStore::default();
+
+    // Version 1.3.1: create ledger, store ledger key, save all settings + custom model + made-up key.
+    let source = Source::new("own-131", Kind::OpenAi, "https://api.example.org/v1", "test-model", "32000", true).unwrap();
+    let before = Settings {
+        language: LanguageChoice::Fixed(Language::Hindi),
+        theme: ThemeMode::Dark,
+        thread: Some("thread-131".into()),
+        model: Some(ModelRef::new("own-131", "test-model")),
+        window: Some(Place { display: Some("main".into()), x: 40.0, y: 50.0, width: 1200.0, height: 800.0, shape: Shape::Maximized }),
+        updates: Memory { automatic: true, ..Memory::default() },
+        no_helpers: false,
+        max_helpers: 8,
+        helpers_unasked: true,
+        logs: Extension::Off,
+        connected: ConnectedSwitch { on: true },
+        connectors: Connectors { claude: true, gemini: true, ..Default::default() },
+        own: vec![source.clone()],
+        pinned: vec!["note-1".into()],
+        ..Settings::default()
+    };
+
+    let user_text = "Remember this chat across the update.";
+    let assistant_text = "I will still be here after the update.";
+    let (key_id, project_id, thread_id) = {
+        let locked = Locked::open(&dir).unwrap();
+        let key = key_for(&locked, &store).unwrap();
+        let key_name = crate::keys::name(key.id());
+        assert_eq!(key_name, format!("{APP_ID}/ledger-key/{}", key.id()), "key name must not contain a version");
+        assert_eq!(target(&key_name), format!("zed:url={APP_ID}/ledger-key/{}", key.id()), "Windows target must stay stable");
+        let mut ledger = locked.unlock(&key).unwrap();
+        let project_id = ledger.add_project("kept-project", None).unwrap();
+        let model_ref = ModelRef::new("own-131", "test-model");
+        let thread_id = ledger.start_thread(&project_id, Some(model_ref.clone())).unwrap();
+        let turn_id = ledger.begin_turn(&thread_id, user_text, &model_ref, Mode::Quick).unwrap();
+        ledger.end_turn(&thread_id, &turn_id, &model_ref, assistant_text, TurnOutcome::Done, "").unwrap();
+        before.save(&settings_path).unwrap();
+        crate::keys::keep_model_key(&ledger, &dir, &source, &Secret::new(fake_key).unwrap()).unwrap();
+        (key.id().to_owned(), project_id, thread_id)
+    };
+
+    let model_keys_path = dir.join("model-keys.json");
+    let raw_model_keys = std::fs::read(&model_keys_path).unwrap();
+    assert!(!String::from_utf8_lossy(&raw_model_keys).contains(fake_key));
+    assert!(!std::fs::read_to_string(&settings_path).unwrap().contains(fake_key));
+
+    // Perform check + download of signed update from 1.3.1 -> 2.0.0.
+    let net = release_two();
+    let mut running_131 = Settings::load(&settings_path);
+    let found_update = check(&net, &running_131.updates, "1.3.1", MAC, true, at(0));
+    assert_eq!(found_update.answer, Answer::Available);
+    running_131.updates.learn(found_update);
+    running_131.save(&settings_path).unwrap();
+    let verified = download(&net, running_131.updates.known("1.3.1").unwrap(), &dl_dir, &[KEY.to_owned()], &Progress::default()).unwrap();
+    assert!(verified.file.exists());
+
+    // After update (2.0.0 starts against the same data folder and key store).
+    assert_eq!(store.0.borrow().len(), 1, "no duplicate ledger key created");
+    let reopened = Locked::open(&dir).unwrap();
+    assert_eq!(reopened.key_id(), Some(key_id.as_str()));
+    let same_key = key_for(&reopened, &store).unwrap();
+    let reopened_ledger = reopened.unlock(&same_key).unwrap();
+
+    // Project, thread, and both chat messages survive unchanged.
+    let projects = reopened_ledger.projects().unwrap();
+    assert!(projects.iter().any(|p| p.id == project_id && p.name == "kept-project"), "project missing after update");
+    let threads = reopened_ledger.threads(&project_id, false).unwrap();
+    assert!(threads.iter().any(|t| t.id == thread_id), "thread missing after update");
+    let messages: Vec<(Role, String)> = reopened_ledger
+        .entries(&thread_id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.body {
+            Body::Message { role, text, .. } => Some((role, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages, vec![(Role::User, user_text.to_owned()), (Role::Assistant, assistant_text.to_owned())]);
+
+    let mut after = Settings::load(&settings_path);
+    assert_eq!(after.language, before.language);
+    assert_eq!(after.theme, before.theme);
+    assert_eq!(after.thread, before.thread);
+    assert_eq!(after.model, before.model);
+    assert_eq!(after.window, before.window);
+    assert_eq!(after.max_helpers, before.max_helpers);
+    assert_eq!(after.helpers_unasked, before.helpers_unasked);
+    assert_eq!(after.logs, before.logs);
+    assert_eq!(after.connected, before.connected);
+    assert_eq!(after.connectors, before.connectors);
+    assert_eq!(after.own, before.own);
+    assert_eq!(after.pinned, before.pinned);
+    assert!(after.updates.automatic);
+    assert!(after.updates.known("2.0.0").is_none());
+
+    // Subsequent update check on the new version saves cleanly without touching models or keys.
+    let up_to_date = check(&net, &after.updates, "2.0.0", MAC, false, at(1));
+    assert_eq!(up_to_date.answer, Answer::UpToDate);
+    after.updates.learn(up_to_date);
+    after.save(&settings_path).unwrap();
+
+    let reloaded = Settings::load(&settings_path);
+    assert_eq!(reloaded.own, before.own);
+    assert_eq!(reloaded.connectors, before.connectors);
+    assert_eq!(reloaded.pinned, before.pinned);
+    assert_eq!(std::fs::read(&model_keys_path).unwrap(), raw_model_keys, "model-keys.json untouched by update");
+    assert_eq!(crate::keys::model_key(&reopened_ledger, &dir, &reloaded.own[0]).unwrap().reveal(), fake_key);
+    assert_eq!(crate::keys::own_models(&reopened_ledger, &dir, &reloaded.own).len(), 1);
+
+    drop(reopened_ledger);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
