@@ -27,7 +27,7 @@ elif [ "$DEVICE" = "windows" ]; then
 
   run_win_ps() {
     local enc prefix
-    prefix='$ProgressPreference="SilentlyContinue"; $env:PATH="$env:USERPROFILE\.cargo\bin;C:\Program Files\nodejs;C:\Program Files\Git\cmd;$env:PATH"; '
+    prefix='$ProgressPreference="SilentlyContinue"; $env:PATH="$env:USERPROFILE\.cargo\bin;C:\Program Files\nodejs;C:\Program Files\Git\bin;C:\Program Files\Git\cmd;$env:PATH"; '
     enc="$(printf '%s%s' "$prefix" "$1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
     ssh win-test "powershell -NoProfile -NonInteractive -EncodedCommand $enc"
   }
@@ -47,7 +47,7 @@ elif [ "$DEVICE" = "windows" ]; then
   node "$WIN_TEST_JS" run-ui-task \
     test-suite/win-selftest.ps1 \
     "$REMOTE_STATUS" \
-    180 \
+    150 \
     -- \
     -RepoDir "C:\\ks-windows-test\\dev\\karya-round-${SHORT}" \
     -DataDir "C:\\ks-windows-test\\dev\\karya-round-data-${SHORT}"

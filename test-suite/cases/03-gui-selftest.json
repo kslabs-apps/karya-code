@@ -8,7 +8,7 @@
     "production Karya Code settings.toml and conversations.db hashes unchanged",
     "temporary DEV folders and processes cleaned up"
   ],
-  "seconds": 300,
+  "seconds": 180,
   "level": "core",
   "paths": [],
   "from": "Spec 12 §3e / D88"
