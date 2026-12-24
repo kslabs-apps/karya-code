@@ -1123,7 +1123,7 @@ impl Shell {
                 let mut answer = match asked {
                     Ok(answer) => answer,
                     Err(e) => {
-                        match this.update(cx, |this, cx| this.failed(&thread, &e, None, 0, cx)) {
+                        match this.update(cx, |this, cx| this.failed(&thread, &e, None, 0, None, cx)) {
                             Ok(Some(retry)) => {
                                 next = retry;
                                 continue;
@@ -1170,17 +1170,29 @@ impl Shell {
                     }
                     let after = this.update(cx, |this, cx| match piece {
                         Ok(Some(piece)) => {
+                            let is_text = matches!(&piece, Delta::Text(_));
+                            let is_tool = matches!(&piece, Delta::ToolCall { .. } | Delta::ToolStarted { .. } | Delta::Asks(_) | Delta::Uses(_));
                             if billed_delta > 0
                                 && let Some(hit) = this.record_billable_delta(&thread, billed_delta)
                             {
-                                // Keep the piece in hand and remaining buffered pieces of this
-                                // already-paid response; stop cleanly in `complete()` before any next request.
+                                // Keep remaining text of this already-paid round; prevent any tool or next round.
                                 cap_reached = Some(hit);
+                            }
+                            if cap_reached.is_some() {
+                                let stops_round = answer.stop_next_round();
+                                if is_tool && !stops_round {
+                                    // Adapter cannot block the next round itself: stop cleanly at the first tool piece.
+                                    return this.complete(&thread, cur_usage, 0, cap_reached, cx).map(Some);
+                                }
+                                if !is_text {
+                                    // Skip tool-starting pieces emitted in the same round after crossing the cap.
+                                    return Some(None);
+                                }
                             }
                             this.arrived(&thread, piece, cx).then_some(None)
                         }
                         Ok(None) => this.complete(&thread, cur_usage, billed_delta, cap_reached, cx).map(Some),
-                        Err(e) => this.failed(&thread, &e, cur_usage, billed_delta, cx).map(Some),
+                        Err(e) => this.failed(&thread, &e, cur_usage, billed_delta, cap_reached, cx).map(Some),
                     });
                     match after {
                         Ok(Some(None)) => {}
@@ -1289,7 +1301,15 @@ impl Shell {
         next
     }
 
-    fn failed(&mut self, thread: &ThreadId, error: &ProviderError, usage: Option<ks_code_core::provider::Usage>, billed_delta: u64, cx: &mut Context<Self>) -> Option<Next> {
+    fn failed(
+        &mut self,
+        thread: &ThreadId,
+        error: &ProviderError,
+        usage: Option<ks_code_core::provider::Usage>,
+        billed_delta: u64,
+        prior_cap: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) -> Option<Next> {
         let is_limit = error.problem == ks_code_core::provider::Problem::LimitReached;
         if is_limit {
             self.limit_resets.insert(thread.0.clone(), error.reset_at.clone());
@@ -1297,6 +1317,7 @@ impl Shell {
             self.limit_resets.remove(thread.as_str());
         }
         let list = self.effective_fallback(thread).to_vec();
+        let mut recorded_cap: Option<(u64, u64)> = None;
         if is_limit && !list.is_empty() {
             let est_delta = if billed_delta > 0 {
                 billed_delta
@@ -1307,7 +1328,7 @@ impl Shell {
             } else {
                 0
             };
-            let _ = self.record_billable_delta(thread, est_delta);
+            recorded_cap = self.record_billable_delta(thread, est_delta);
             let fb = self.fallback_states.entry(thread.0.clone()).or_default();
             let result = {
                 let running = self.running.get_mut(thread.as_str())?;
@@ -1354,6 +1375,14 @@ impl Shell {
                     FallbackDecision::NotLimit | FallbackDecision::Disabled => {}
                 }
             }
+        } else if billed_delta > 0 {
+            recorded_cap = self.record_billable_delta(thread, billed_delta);
+        }
+        if let Some((used, limit)) = recorded_cap.or(prior_cap)
+            && !list.is_empty()
+            && let Some(model) = self.running.get(thread.as_str()).map(|r| r.turn.model.clone())
+        {
+            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
         }
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.fail(&mut self.ledger, error);

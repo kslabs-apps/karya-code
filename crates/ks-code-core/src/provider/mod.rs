@@ -444,6 +444,11 @@ pub trait Answer: Send {
     fn usage(&self) -> Option<Usage> {
         None
     }
+    /// Tells the answer not to start any tool or send any further round after the current paid
+    /// round finishes delivering its remaining text. Returns `true` when the adapter honors it.
+    fn stop_next_round(&self) -> bool {
+        false
+    }
 }
 
 /// How the app speaks to one provider. It gets the neutral request and nothing else of the ledger.
