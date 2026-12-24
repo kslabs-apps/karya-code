@@ -7,7 +7,7 @@
     "cargo test --locked --workspace --quiet exits 0",
     "cargo test --locked --workspace --quiet --features ks-selftest exits 0"
   ],
-  "seconds": 540,
+  "seconds": 480,
   "level": "core",
   "paths": [],
   "from": "Spec 12 §3e / D88"
