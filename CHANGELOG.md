@@ -9,7 +9,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 ### Added
 - **Hand-over at a limit:** when a leader or helper hits a provider limit mid-task, finished file edits stay safely saved on its branch and can be handed over to another model without losing work (including across restarts and crashes).
 - **Model for helpers:** choose a separate model for background helpers in Settings.
-- **Problem journal & Report a problem:** opt-in local encrypted journal recording crashes, failed turns, hand-overs, and token counts (no prompts, answers, file paths, or keys ever stored or sent), plus a private `"Report a problem"` note saved locally (and viewable under `"Your saved reports"` in Settings for 30 days) alongside the public GitHub issue form.
+- **Problem journal & Report a problem:** local encrypted journal (on by default, can be turned off in Settings) recording crashes, failed turns, hand-overs, and token counts (no prompts, answers, file paths, or keys ever stored or sent), plus a private `"Report a problem"` note saved locally (and viewable under `"Your saved reports"` in Settings for 30 days) alongside the public GitHub issue form.
 
 ### Changed
 - **Lower Claude token use:** sends earlier conversation turns as separate content blocks so Claude reuses its prompt cache instead of rewriting it on follow-up turns.
@@ -18,7 +18,6 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ### Fixed
 - In-app updates preserve chats, models, keys, and settings (covered by automated update test).
-- Removed a flaky random collision in the settings redaction test.
 
 ## [1.3.1] - 2026-12-22
 
