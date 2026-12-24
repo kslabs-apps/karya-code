@@ -699,8 +699,6 @@
   "compact.view.level.calm": "काफ़ी जगह है",
   "compact.view.level.warm": "भर रहा है",
   "compact.view.level.high": "लगभग भर गया",
-  "compact.view.compact_at": "सार बनाएं यहाँ पर",
-  "compact.view.compact_now": "अभी सार बनाएं",
   "compact.view.largest_items": "सबसे बड़ी फ़ाइलें और टूल",
   "compact.view.last_question": "आख़िरी सवाल",
   "compact.view.tokens_new": "नए: {count}",

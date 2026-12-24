@@ -699,8 +699,6 @@
   "compact.view.level.calm": "Plenty of room",
   "compact.view.level.warm": "Getting full",
   "compact.view.level.high": "Almost full",
-  "compact.view.compact_at": "Compact at",
-  "compact.view.compact_now": "Compact now",
   "compact.view.largest_items": "Largest files and tools",
   "compact.view.last_question": "Last question",
   "compact.view.tokens_new": "New: {count}",
