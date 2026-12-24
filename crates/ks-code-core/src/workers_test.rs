@@ -673,7 +673,8 @@ fn leader_with_five_helpers_limit_stop_and_crash_recovery() {
 fn hundred_random_stops_lose_zero_finished_changes() {
     let place = Place::new("rand-stops");
     let finished_writes: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
-    let fw = finished_writes.clone();
+    let write_signals: Arc<Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<()>>>> = Arc::default();
+    let (fw, ws) = (finished_writes.clone(), write_signals.clone());
     let addr = scripted_server(move |_, body| {
         let msgs = body["messages"].as_array().unwrap();
         let done = msgs.iter().filter(|m| m["role"] == "tool").count();
@@ -682,27 +683,42 @@ fn hundred_random_stops_lose_zero_finished_changes() {
             (200, String::new(), sse_tool("Write", json!({ "path": format!("{task}.txt"), "content": "finished\n" })))
         } else {
             // By the time round 2 arrives, Write has completed and ToolEnded + checkpoint already ran.
-            fw.lock().unwrap().insert(task);
+            fw.lock().unwrap().insert(task.clone());
+            if let Some(tx) = ws.lock().unwrap().remove(&task) {
+                let _ = tx.send(());
+            }
             std::thread::sleep(Duration::from_millis(80));
             (200, String::new(), sse_text("done"))
         }
     });
     let providers = Providers::default().with_own([by_api("own-1", &addr)]).with_helpers(Some(place.helpers()));
     let mut seed: u64 = 0x5eed_cafe_1234;
-    let mut next_ms = || {
+    let mut next_ms = |bound: u64| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (seed >> 33) % 120
+        (seed >> 33) % bound
     };
     let mut checked_branches = 0usize;
     let mut completed_verified = 0usize;
+    let mut pre_write = 0usize;
     for i in 0..100 {
         let task = format!("r{i}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        write_signals.lock().unwrap().insert(task.clone(), tx);
         let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, &format!("s{i}"), Vec::new());
         assert!(matches!(w.call(&call("spawn_worker", json!({ "title": task, "task": task, "may_change": true })), &providers, None), Wants::Said(true, _)));
-        let delay = next_ms();
-        std::thread::sleep(Duration::from_millis(delay));
+        let jitter = if i % 2 == 0 {
+            // Deterministic half: wait until Write has completed + checkpoint ran, then add small jitter.
+            rx.recv_timeout(Duration::from_secs(30)).expect("round 2 never arrived for deterministic completed-write half");
+            let j = next_ms(15);
+            std::thread::sleep(Duration::from_millis(j));
+            j
+        } else {
+            // Pre-write half: stop immediately before the write completes.
+            0
+        };
         let had_branch_before_drop = w.all().first().and_then(|h| h.branch.clone());
         drop(w);
+        write_signals.lock().unwrap().remove(&task);
         // Wait for cleanup thread to finish.
         let end = Instant::now() + Duration::from_secs(10);
         while place.helpers().folder.join(format!("s{i}")).exists() {
@@ -713,17 +729,20 @@ fn hundred_random_stops_lose_zero_finished_changes() {
         let exists = place.git(&["branch", "--list", &branch]).trim() != "";
         let write_ended = finished_writes.lock().unwrap().contains(&task);
         if write_ended {
-            assert!(exists, "completed write {task} lost its branch {branch} (delay {delay}ms, before={had_branch_before_drop:?})");
+            assert!(exists, "completed write {task} lost its branch {branch} (jitter {jitter}ms, before={had_branch_before_drop:?})");
             completed_verified += 1;
+        } else {
+            pre_write += 1;
         }
         if exists {
             checked_branches += 1;
             let content = place.git(&["show", &format!("{branch}:sub/{task}.txt")]);
-            assert_eq!(content.replace("\r\n", "\n"), "finished\n", "lost finished edit on round {i} (delay {delay}ms, before={had_branch_before_drop:?})");
+            assert_eq!(content.replace("\r\n", "\n"), "finished\n", "lost finished edit on round {i} (jitter {jitter}ms, before={had_branch_before_drop:?})");
         }
     }
-    println!("[bench] 100 random stops: {completed_verified} completed writes verified on branch, {checked_branches} total branches kept with intact changes, 0 lost");
-    assert!(completed_verified > 0, "expected at least some writes to complete before Stop");
+    println!("[bench] 100 random stops: {completed_verified} completed writes verified on branch, {pre_write} pre-write stops, {checked_branches} total branches kept with intact changes, 0 lost");
+    assert!(completed_verified > 0, "expected completed writes to be verified");
+    assert!(pre_write > 0, "expected pre-write stops to run");
 }
 
 #[test]
