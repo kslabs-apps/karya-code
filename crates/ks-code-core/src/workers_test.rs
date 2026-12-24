@@ -672,14 +672,17 @@ fn leader_with_five_helpers_limit_stop_and_crash_recovery() {
 #[test]
 fn hundred_random_stops_lose_zero_finished_changes() {
     let place = Place::new("rand-stops");
-    let addr = scripted_server(|_, body| {
+    let finished_writes: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
+    let fw = finished_writes.clone();
+    let addr = scripted_server(move |_, body| {
         let msgs = body["messages"].as_array().unwrap();
         let done = msgs.iter().filter(|m| m["role"] == "tool").count();
-        let task = msgs[1]["content"].as_str().unwrap_or("x");
+        let task = msgs[1]["content"].as_str().unwrap_or("x").to_owned();
         if done == 0 {
             (200, String::new(), sse_tool("Write", json!({ "path": format!("{task}.txt"), "content": "finished\n" })))
         } else {
-            // Pause briefly after tool result so Stop lands at varied moments.
+            // By the time round 2 arrives, Write has completed and ToolEnded + checkpoint already ran.
+            fw.lock().unwrap().insert(task);
             std::thread::sleep(Duration::from_millis(80));
             (200, String::new(), sse_text("done"))
         }
@@ -688,9 +691,10 @@ fn hundred_random_stops_lose_zero_finished_changes() {
     let mut seed: u64 = 0x5eed_cafe_1234;
     let mut next_ms = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (seed >> 33) % 60
+        (seed >> 33) % 120
     };
     let mut checked_branches = 0usize;
+    let mut completed_verified = 0usize;
     for i in 0..100 {
         let task = format!("r{i}");
         let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, &format!("s{i}"), Vec::new());
@@ -705,17 +709,21 @@ fn hundred_random_stops_lose_zero_finished_changes() {
             assert!(Instant::now() < end, "cleanup stalled on round {i}");
             std::thread::sleep(Duration::from_millis(5));
         }
-        // If a checkpoint happened (branch kept), the file MUST be intact on that branch!
         let branch = format!("karya/s{i}-w1");
         let exists = place.git(&["branch", "--list", &branch]).trim() != "";
+        let write_ended = finished_writes.lock().unwrap().contains(&task);
+        if write_ended {
+            assert!(exists, "completed write {task} lost its branch {branch} (delay {delay}ms, before={had_branch_before_drop:?})");
+            completed_verified += 1;
+        }
         if exists {
             checked_branches += 1;
             let content = place.git(&["show", &format!("{branch}:sub/{task}.txt")]);
             assert_eq!(content.replace("\r\n", "\n"), "finished\n", "lost finished edit on round {i} (delay {delay}ms, before={had_branch_before_drop:?})");
         }
     }
-    println!("[bench] 100 random stops: {checked_branches} branches kept with intact finished changes, 0 lost");
-    assert!(checked_branches > 0, "expected at least some stops after Write completed");
+    println!("[bench] 100 random stops: {completed_verified} completed writes verified on branch, {checked_branches} total branches kept with intact changes, 0 lost");
+    assert!(completed_verified > 0, "expected at least some writes to complete before Stop");
 }
 
 #[test]
