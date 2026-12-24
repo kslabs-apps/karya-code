@@ -83,12 +83,14 @@ pub struct Turn {
     helper: Option<String>,
     /// External providers agreed for this project when the turn began.
     agreed: Vec<String>,
-    /// Partial text segments flushed to the ledger during mid-answer fallback switches (not stored
-    /// in `conversations.db` as extra user turns; used only to compile the continuation request).
-    partial_before_switch: Vec<(ModelRef, String)>,
-    /// Approximate character length of the last compiled request (used for conservative token
-    /// estimation when a provider omits usage).
-    last_request_chars: usize,
+    /// Project owning this turn (used for consent checks even when another project is open).
+    project: ProjectId,
+    /// True right after a mid-answer fallback switch so `Turn::ask` compiles the trailing
+    /// persisted assistant text as a transient continuation without duplicating earlier text
+    /// or adding a fake user turn to `conversations.db`.
+    needs_continuation: bool,
+    /// Estimated token count of the last compiled request via [`context::Request::estimate`].
+    last_request_tokens: u64,
     over: Over,
 }
 
@@ -159,8 +161,9 @@ impl Turn {
             uses: HashMap::new(),
             helper,
             agreed: agreed.clone(),
-            partial_before_switch: Vec::new(),
-            last_request_chars: 0,
+            project: project.clone().unwrap_or_else(|| ProjectId(String::new())),
+            needs_continuation: false,
+            last_request_tokens: 0,
             over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
@@ -207,41 +210,43 @@ impl Turn {
             }
         }
         let entries = ledger.entries(&self.thread)?;
-        let (compile_entries, continuation) = if !self.partial_before_switch.is_empty()
+        let (compile_entries, continuation) = if self.needs_continuation
             && matches!(entries.last().map(|e| &e.body), Some(Body::Message { role: Role::Assistant, .. } | Body::ModelSwitched { .. }))
         {
-            // Keep the ledger pure (no fake user message) while compiling a valid continuation request.
+            // Keep the ledger pure (no fake user message) and include ONLY trailing assistant text
+            // since the last tool/user boundary so earlier text before a tool call is NEVER duplicated.
             let mut trimmed = entries.len();
-            while trimmed > 0 && matches!(entries[trimmed - 1].body, Body::Message { role: Role::Assistant, .. } | Body::ModelSwitched { .. }) {
-                trimmed -= 1;
+            let mut trailing_texts: Vec<&str> = Vec::new();
+            while trimmed > 0 {
+                match &entries[trimmed - 1].body {
+                    Body::Message { role: Role::Assistant, text, .. } => {
+                        trailing_texts.push(text.as_str());
+                        trimmed -= 1;
+                    }
+                    Body::ModelSwitched { .. } => {
+                        trimmed -= 1;
+                    }
+                    _ => break,
+                }
             }
-            let joined = self
-                .partial_before_switch
-                .iter()
-                .map(|(_, t)| t.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            (&entries[..trimmed], Some(joined))
+            trailing_texts.reverse();
+            let joined = if trailing_texts.is_empty() {
+                None
+            } else {
+                Some(trailing_texts.join("\n\n"))
+            };
+            (&entries[..trimmed], joined)
         } else {
             (&entries[..], None)
         };
+        self.needs_continuation = false;
         match context::compile(compile_entries, &self.description, &self.model, &system, spec.as_deref()) {
             Ok(mut compiled) => {
                 if let Some(partial) = continuation {
                     compiled.request.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text(partial)] });
                     compiled.request.messages.push(Message { role: Role::User, parts: vec![Part::Text("Continue from where the previous model stopped.".into())] });
                 }
-                self.last_request_chars = compiled.request.system.len()
-                    + compiled
-                        .request
-                        .messages
-                        .iter()
-                        .map(|m| m.parts.iter().map(|p| match p {
-                            Part::Text(t) => t.len(),
-                            Part::ToolCall { name, input, .. } => name.len() + input.len(),
-                            Part::ToolResult { output, .. } => output.len(),
-                        }).sum::<usize>())
-                        .sum::<usize>();
+                self.last_request_tokens = compiled.request.estimate() as u64;
                 Ok(Next::Ask(self.adapter.clone(), Request { folder: self.folder.clone(), may_change: self.mode.may_change(), connectors: self.providers.connectors().of(&self.model.provider), tools: self.tools(), ..compiled.request }))
             }
             Err(e) => {
@@ -314,10 +319,14 @@ impl Turn {
         self.workers.as_ref().map(Workers::waiting_ids).unwrap_or_default()
     }
 
-    /// Character count of the last compiled request (used for conservative token estimation when
-    /// a provider omits usage).
-    pub fn last_request_chars(&self) -> usize {
-        self.last_request_chars
+    /// Project owning this turn (used for consent checks instead of `Shell.open`).
+    pub fn project(&self) -> &ProjectId {
+        &self.project
+    }
+
+    /// Estimated token count of the last compiled request via [`context::Request::estimate`].
+    pub fn last_request_tokens(&self) -> u64 {
+        self.last_request_tokens
     }
 
     /// External providers agreed for this project when this turn started.
@@ -345,8 +354,8 @@ impl Turn {
         if !self.text.is_empty() {
             let partial = std::mem::take(&mut self.text);
             ledger.save_model_text(&self.thread, &self.model, &partial)?;
-            self.partial_before_switch.push((self.model.clone(), partial));
         }
+        self.needs_continuation = true;
         ledger.switch_model(&self.thread, target)?;
         let (with_servers, helper) = self.providers.for_turn(&adapter, self.id.as_str());
         self.model = target.clone();
@@ -428,12 +437,14 @@ impl Turn {
             Delta::ToolCall { name, input } => {
                 let call = ledger.call_tool(&self.thread, &self.model, &self.text, &name, &input)?;
                 self.text.clear();
+                self.needs_continuation = false;
                 self.called = true;
                 ledger.finish_tool(&self.thread, &call, ToolStatus::NotRun, NO_TOOLS)?;
             }
             Delta::ToolStarted { id, name, input } => {
                 let call = ledger.call_tool(&self.thread, &self.model, &self.text, &name, &input)?;
                 self.text.clear();
+                self.needs_continuation = false;
                 self.runs.insert(id, call);
             }
             Delta::ToolEnded { id, good, output } => {
@@ -1252,5 +1263,95 @@ mod tests {
             .collect();
         assert_eq!(switches, vec!["pa", "pb", "pc"]);
         assert_eq!(ledger.thread(&thread).unwrap().unwrap().model, Some(ModelRef::new("pc", "m")));
+    }
+
+    #[test]
+    fn fallback_after_tool_call_sends_first_text_exactly_once() {
+        struct Once {
+            provider: Provider,
+            seen: Arc<Mutex<Vec<Request>>>,
+            pieces: Vec<Delta>,
+            err: Option<ProviderError>,
+        }
+        impl Adapter for Once {
+            fn provider(&self) -> &Provider {
+                &self.provider
+            }
+            fn ask(&self, request: &Request) -> std::result::Result<Box<dyn Answer>, ProviderError> {
+                self.seen.lock().unwrap().push(request.clone());
+                struct S {
+                    pieces: std::collections::VecDeque<Delta>,
+                    err: Option<ProviderError>,
+                }
+                impl Answer for S {
+                    fn next(&mut self) -> std::result::Result<Option<Delta>, ProviderError> {
+                        match self.pieces.pop_front() {
+                            Some(d) => Ok(Some(d)),
+                            None => match self.err.take() {
+                                Some(e) => Err(e),
+                                None => Ok(None),
+                            },
+                        }
+                    }
+                }
+                Ok(Box::new(S { pieces: std::collections::VecDeque::from(self.pieces.clone()), err: self.err.clone() }))
+            }
+        }
+        let mk = |id: &str| {
+            Provider::parse(&format!(
+                "format = 1\nid = \"{id}\"\nname = \"{id}\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"{id}\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n"
+            ))
+            .unwrap()
+        };
+        let seen_b = Arc::new(Mutex::new(Vec::new()));
+        let limit_err = ProviderError {
+            problem: Problem::LimitReached,
+            detail: "limit".into(),
+            reset_at: None,
+            scope: crate::provider::LimitScope::Provider,
+        };
+        let a = Arc::new(Once {
+            provider: mk("pa"),
+            seen: Arc::new(Mutex::new(Vec::new())),
+            pieces: vec![
+                Delta::Text("UNIQUE_TEXT_ONE".into()),
+                Delta::ToolStarted { id: "c1".into(), name: "Read".into(), input: "{}".into() },
+                Delta::ToolEnded { id: "c1".into(), good: true, output: "ok".into() },
+                Delta::Text("UNIQUE_TEXT_TWO".into()),
+            ],
+            err: Some(limit_err),
+        });
+        let b = Arc::new(Once {
+            provider: mk("pb"),
+            seen: seen_b.clone(),
+            pieces: vec![Delta::Text("Finished".into())],
+            err: None,
+        });
+        let mut ledger = Ledger::in_memory().unwrap();
+        let project = ledger.add_project("p", None).unwrap();
+        let thread = ledger.start_thread(&project, None).unwrap();
+        let providers = Providers::new(vec![a, b]);
+        let list = [FallbackEntry::new(ModelRef::new("pb", "m"), None)];
+        let mut fb = FallbackState::new();
+        fb.begin_answer();
+
+        let (mut turn, Next::Ask(ad, req)) = Turn::start(&mut ledger, &providers, &thread, "go", &ModelRef::new("pa", "m"), Mode::Quick).unwrap().unwrap() else {
+            panic!("expected ask");
+        };
+        let mut ans = ad.ask(&req).unwrap();
+        let err = loop {
+            match ans.next() {
+                Ok(Some(d)) => turn.add(&mut ledger, d).unwrap(),
+                Err(e) => break e,
+                Ok(None) => panic!("expected limit error"),
+            }
+        };
+        let (dec, Some(Next::Ask(_, req_b))) = turn.switch_with_fallback(&mut ledger, &mut fb, &list, &err, 1_000).unwrap() else {
+            panic!("expected switch");
+        };
+        assert_eq!(dec, FallbackDecision::Switch { next: ModelRef::new("pb", "m"), index: 0, original: ModelRef::new("pa", "m") });
+        let dump = format!("{:?}", req_b.messages);
+        assert_eq!(dump.matches("UNIQUE_TEXT_ONE").count(), 1, "text1 must appear exactly once: {dump}");
+        assert_eq!(dump.matches("UNIQUE_TEXT_TWO").count(), 1, "text2 must appear exactly once: {dump}");
     }
 }
