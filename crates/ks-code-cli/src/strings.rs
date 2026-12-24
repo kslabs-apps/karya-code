@@ -180,24 +180,30 @@ mod tests {
     #[test]
     fn the_code_and_the_files_agree() {
         // The texts are asked for in the window (`src`) and in the command (this crate).
-        let mut source = String::new();
         // Also in folders such as `src/settings_view`.
-        let mut folders: Vec<std::path::PathBuf> = ["/src", "/../../src"].map(|f| format!("{}{f}", env!("CARGO_MANIFEST_DIR")).into()).to_vec();
-        while let Some(folder) = folders.pop() {
-            for file in std::fs::read_dir(folder).unwrap() {
-                let path = file.unwrap().path();
-                if path.is_dir() {
-                    folders.push(path);
-                    continue;
+        let read_rs = |roots: &[&str]| {
+            let mut out = String::new();
+            let mut folders: Vec<std::path::PathBuf> = roots.iter().map(|f| format!("{}{f}", env!("CARGO_MANIFEST_DIR")).into()).collect();
+            while let Some(folder) = folders.pop() {
+                for file in std::fs::read_dir(folder).unwrap() {
+                    let path = file.unwrap().path();
+                    if path.is_dir() {
+                        folders.push(path);
+                        continue;
+                    }
+                    if path.extension().is_none_or(|e| e != "rs") {
+                        continue;
+                    }
+                    let text = std::fs::read_to_string(path).unwrap();
+                    out.push_str(text.split("#[cfg(test)]").next().unwrap());
                 }
-                if path.extension().is_none_or(|e| e != "rs") {
-                    continue;
-                }
-                let text = std::fs::read_to_string(path).unwrap();
-                source.push_str(text.split("#[cfg(test)]").next().unwrap());
             }
-        }
-        let quoted: BTreeSet<&str> = source.split('"').collect();
+            out
+        };
+        let source = read_rs(&["/src", "/../../src"]);
+        // Core modules reference translation keys as quoted strings without calling UI `.t()` / `.text()`.
+        let core_source = read_rs(&["/../ks-code-core/src"]);
+        let quoted: BTreeSet<&str> = source.split('"').chain(core_source.split('"')).collect();
         let begins = ["connectors.", "mode.", "helpers.", "logs.problem.", "models.field.", "models.wrong.", "problem.", "tool.", "turn.", "settings.language.", "settings.theme.", "trust."];
         for key in parse(own(Language::English)).unwrap().keys() {
             let part = key.strip_suffix(".title").or_else(|| key.strip_suffix(".text")).unwrap_or(key);

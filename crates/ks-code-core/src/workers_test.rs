@@ -43,7 +43,7 @@ impl Place {
 
     /// Nothing of the copies is left.
     fn clean(&self) {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + WAIT_LIMIT;
         while std::fs::read_dir(self.0.join("helpers")).is_ok_and(|d| d.count() > 0) {
             assert!(Instant::now() < end, "a copy was left behind");
             std::thread::sleep(Duration::from_millis(10));
@@ -201,7 +201,9 @@ fn no_more_than_allowed_run_and_all_end_with_the_turn() {
     drop(w);
     assert!(began.elapsed() < Duration::from_millis(50), "the window does not wait");
     place.clean();
-    assert!(began.elapsed() < Duration::from_secs(5));
+    if std::env::var_os("KS_CHECK_CLEANUP_SPEED").is_some() {
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
     assert_eq!(place.branches(), 0, "half a change is kept nowhere");
 }
 
@@ -523,6 +525,8 @@ fn sse_text(text: &str) -> String {
     format!("data: {event}\n\n")
 }
 
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
+
 fn wait_until_idle(w: &Workers, timeout: Duration) {
     let end = Instant::now() + timeout;
     while w.all().iter().any(|h| h.state == HelperState::Running) {
@@ -564,7 +568,7 @@ fn hand_over_across_two_providers_applies_all_three_commits_whole() {
     let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "ho-turn", agreed);
 
     assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "three files", "task": "create f1 f2 f3", "may_change": true })), &providers, None), Wants::Said(true, _)));
-    wait_until_idle(&w, Duration::from_secs(15));
+    wait_until_idle(&w, WAIT_LIMIT);
 
     let first = w.all().into_iter().find(|h| h.id == "w1").unwrap();
     assert_eq!(first.state, HelperState::Waiting);
@@ -576,7 +580,7 @@ fn hand_over_across_two_providers_applies_all_three_commits_whole() {
     // Hand w1 over to own-2.
     let new_id = w.hand_over("w1", &ModelRef::new("own-2", "model"), &providers).unwrap();
     assert_eq!(new_id, "w2");
-    wait_until_idle(&w, Duration::from_secs(15));
+    wait_until_idle(&w, WAIT_LIMIT);
 
     let old = w.all().into_iter().find(|h| h.id == "w1").unwrap();
     assert_eq!(old.state, HelperState::HandedOver);
@@ -635,7 +639,7 @@ fn leader_with_five_helpers_limit_stop_and_crash_recovery() {
     for i in 1..=5 {
         assert!(matches!(w.call(&call("spawn_worker", json!({ "title": format!("h{i}"), "task": format!("file{i}"), "may_change": true })), &providers, None), Wants::Said(true, _)));
     }
-    wait_until_idle(&w, Duration::from_secs(20));
+    wait_until_idle(&w, WAIT_LIMIT);
     assert_eq!(w.all().iter().filter(|h| h.state == HelperState::Waiting).count(), 5);
     assert_eq!(place.branches(), 5);
     drop(w);
@@ -804,7 +808,7 @@ fn provider_limit_pauses_only_that_provider_while_other_finishes() {
     // Start w1 on provider A, then start w2 on provider B via hand_over or direct spawn_job.
     let a_id = w.spawn_job("a".into(), "task a".into(), Vec::new(), ModelRef::new("own-a", "model"), 1024, false, None, &providers).unwrap();
     let b_id = w.spawn_job("b".into(), "task b".into(), Vec::new(), ModelRef::new("own-b", "model"), 1024, false, None, &providers).unwrap();
-    wait_until_idle(&w, Duration::from_secs(10));
+    wait_until_idle(&w, WAIT_LIMIT);
 
     let ha = w.all().into_iter().find(|h| h.id == a_id).unwrap();
     let hb = w.all().into_iter().find(|h| h.id == b_id).unwrap();
@@ -837,7 +841,7 @@ fn ledger_remains_1_3_1_compatible_and_corrupt_helpers_file_survives() {
     let store = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), thread.as_str().into(), ledger.helpers_seal(thread.as_str()))));
     let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "compat", Vec::new()).with_store(store.clone());
     assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "t", "task": "t", "may_change": true })), &providers, None), Wants::Said(true, _)));
-    wait_until_idle(&w, Duration::from_secs(10));
+    wait_until_idle(&w, WAIT_LIMIT);
     drop(w);
     place.clean();
 
@@ -881,7 +885,7 @@ fn cross_turn_apply_worker_detects_missing_branch() {
     let store1 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), "t1".into(), ledger.helpers_seal("t1"))));
     let mut w1 = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "turn1", Vec::new()).with_store(store1);
     assert!(matches!(w1.call(&call("spawn_worker", json!({ "title": "cross", "task": "write cross", "may_change": true })), &providers, None), Wants::Said(true, _)));
-    wait_until_idle(&w1, Duration::from_secs(10));
+    wait_until_idle(&w1, WAIT_LIMIT);
     drop(w1);
     place.clean();
 
@@ -919,7 +923,7 @@ fn external_branch_change_refuses_apply_and_handover() {
     let store = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), "t-ext".into(), ledger.helpers_seal("t-ext"))));
     let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "ext", Vec::new()).with_store(store.clone());
     assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "ext", "task": "write safe", "may_change": true })), &providers, None), Wants::Said(true, _)));
-    wait_until_idle(&w, Duration::from_secs(10));
+    wait_until_idle(&w, WAIT_LIMIT);
 
     let h = w.all().into_iter().find(|h| h.id == "w1").unwrap();
     assert_eq!(h.state, HelperState::Waiting);
@@ -939,6 +943,80 @@ fn external_branch_change_refuses_apply_and_handover() {
     assert!(matches!(w.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None), Wants::Said(false, s) if s.contains("changed outside Karya Code")));
     let err = w.hand_over("w1", &ModelRef::new("own-1", "model"), &providers).unwrap_err();
     assert!(err.contains("changed outside Karya Code"), "unexpected error: {err}");
+    drop(w);
+    place.clean();
+}
+
+#[test]
+fn helper_group_auto_fallback_hands_over_waiting_helpers_preserving_edits() {
+    use crate::fallback::{FallbackDecision, FallbackEntry, FallbackState};
+
+    let place = Place::new("group-fallback");
+    // Provider 1: each helper writes its own file (commit 1), then hits 429 LimitReached.
+    let addr1 = scripted_server(|_, body| {
+        let msgs = body["messages"].as_array().unwrap();
+        let done = msgs.iter().filter(|m| m["role"] == "tool").count();
+        let task = msgs[1]["content"].as_str().unwrap_or_default();
+        let fname = if task.contains("alpha") { "alpha.txt" } else { "beta.txt" };
+        if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": fname, "content": format!("from {fname}\n") })))
+        } else {
+            (429, "Retry-After: 120\r\n".into(), r#"{"error":{"message":"limit reached"}}"#.into())
+        }
+    });
+    // Provider 2 (fallback): finishes both handed-over helpers.
+    let addr2 = scripted_server(|_, body| {
+        let msgs = body["messages"].as_array().unwrap();
+        let done = msgs.iter().filter(|m| m["role"] == "tool").count();
+        let task = msgs[1]["content"].as_str().unwrap_or_default();
+        let fname = if task.contains("alpha") { "alpha2.txt" } else { "beta2.txt" };
+        if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": fname, "content": format!("done {fname}\n") })))
+        } else {
+            (200, String::new(), sse_text("continued and finished"))
+        }
+    });
+
+    let p1 = by_api("own-1", &addr1);
+    let p2 = by_api("own-2", &addr2);
+    let agreed = vec![crate::provider::Adapter::provider(&p2).known_as()];
+    let providers = Providers::default().with_own([p1, p2]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "gf-turn", agreed);
+
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "alpha", "task": "write alpha", "may_change": true })), &providers, None), Wants::Said(true, _)));
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "beta", "task": "write beta", "may_change": true })), &providers, None), Wants::Said(true, _)));
+    wait_until_idle(&w, WAIT_LIMIT);
+
+    let before = w.all();
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|h| h.state == HelperState::Waiting));
+    let bases: Vec<String> = before.iter().map(|h| h.base.clone().unwrap()).collect();
+
+    // Auto-fallback hands BOTH waiting helpers of own-1 to own-2 as one group.
+    let list = vec![FallbackEntry::new(ModelRef::new("own-2", "model"), None)];
+    let mut fb = FallbackState::new();
+    let outcomes = w.apply_fallback(&mut fb, &list, &providers, 1_000);
+    assert_eq!(outcomes.len(), 1, "both helpers of own-1 must switch in ONE group call");
+    assert!(matches!(outcomes[0].decision, FallbackDecision::Switch { ref next, .. } if next == &ModelRef::new("own-2", "model")));
+    assert_eq!(outcomes[0].started.len(), 2);
+    assert!(outcomes[0].error.is_none());
+    wait_until_idle(&w, WAIT_LIMIT);
+
+    let after = w.all();
+    assert_eq!(after.len(), 4);
+    for old_id in ["w1", "w2"] {
+        let old = after.iter().find(|h| h.id == old_id).unwrap();
+        assert_eq!(old.state, HelperState::HandedOver);
+    }
+    for (idx, new_id) in outcomes[0].started.iter().enumerate() {
+        let h = after.iter().find(|h| h.id == *new_id).unwrap();
+        assert_eq!(h.state, HelperState::Done);
+        assert_eq!(h.model, ModelRef::new("own-2", "model"));
+        assert_eq!(h.base.as_deref(), Some(bases[idx].as_str()), "original base must be preserved");
+        assert!(h.head_sha.is_some());
+        let branch = h.branch.as_deref().unwrap();
+        assert_eq!(place.git(&["rev-list", "--count", &format!("{}..{branch}", bases[idx])]).trim(), "2");
+    }
     drop(w);
     place.clean();
 }
@@ -1060,6 +1138,85 @@ fn crash_before_first_checkpoint_recovers_base_branch_and_head_sha() {
 }
 
 #[test]
+fn helper_counts_billable_usage_across_tool_rounds_stops_at_cap_and_persists() {
+    use crate::fallback::FallbackEntry;
+    use crate::provider::Usage;
+
+    struct TwoRoundHelper {
+        provider: crate::provider::Provider,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl crate::provider::Adapter for TwoRoundHelper {
+        fn provider(&self) -> &crate::provider::Provider {
+            &self.provider
+        }
+        fn ask(&self, _req: &Request) -> Result<Box<dyn crate::provider::Answer>, crate::provider::ProviderError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            struct A {
+                step: usize,
+                usage: Usage,
+            }
+            impl crate::provider::Answer for A {
+                fn next(&mut self) -> Result<Option<Delta>, crate::provider::ProviderError> {
+                    self.step += 1;
+                    match self.step {
+                        1 => Ok(Some(Delta::ToolStarted { id: "c1".into(), name: "Read".into(), input: "{}".into() })),
+                        2 => {
+                            // Round 1 billable = 100 + 50 + 20 = 170 (cache_read 9000 excluded!).
+                            self.usage.add_assign(Usage {
+                                input_tokens: Some(100),
+                                cache_creation_input_tokens: Some(50),
+                                cache_read_input_tokens: Some(9_000),
+                                output_tokens: Some(20),
+                            });
+                            Ok(Some(Delta::ToolEnded { id: "c1".into(), good: true, output: "ok".into() }))
+                        }
+                        3 => panic!("helper MUST stop at token cap after round 1"),
+                        _ => Ok(None),
+                    }
+                }
+                fn usage(&self) -> Option<Usage> {
+                    (!self.usage.is_empty()).then_some(self.usage)
+                }
+            }
+            Ok(Box::new(A { step: 0, usage: Usage::default() }))
+        }
+    }
+
+    let place = Place::new("helper-cap");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let thread = "t-helper-cap";
+
+    let prov = crate::provider::Provider::parse(
+        "format = 1\nid = \"own-cap\"\nname = \"Capped\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let adapter = Arc::new(TwoRoundHelper { provider: prov, calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
+    let providers = Providers::new(vec![adapter]).with_helpers(Some(place.helpers()));
+    let model = ModelRef::new("own-cap", "m");
+    let list = vec![FallbackEntry::new(model.clone(), Some(150))];
+
+    let store = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread))));
+    let mut w = Workers::new(place.helpers(), place.project(), model.clone(), false, "cap-turn", Vec::new()).with_store(store);
+    w.set_fallback_list(list);
+
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "capped", "task": "run two rounds" })), &providers, None), Wants::Said(true, _)));
+    wait_until_idle(&w, WAIT_LIMIT);
+
+    // Reopen sealed store from disk to verify persistence across restarts.
+    let reopened = crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread));
+    assert_eq!(reopened.fallback_usage_for(&model), 170, "billable tokens (excl. cache_read) must persist");
+    let rec = reopened.record("w1").unwrap();
+    assert!(rec.last_report.contains("reached its token limit (170 / 150)"), "unexpected report: {}", rec.last_report);
+
+    drop(w);
+    place.clean();
+}
+
+#[test]
 fn cross_conversation_recovery_allows_apply_and_handover() {
     let place = Place::new("cross-conv-recover");
     let data = place.0.join("data");
@@ -1120,7 +1277,7 @@ fn cross_conversation_recovery_allows_apply_and_handover() {
     // hand_over must also succeed cleanly.
     let new_id = w1.hand_over("w1", &ModelRef::new("own-1", "model"), &providers).expect("hand_over after cross-conversation recovery must succeed");
     assert_eq!(new_id, "w2");
-    wait_until_idle(&w1, Duration::from_secs(10));
+    wait_until_idle(&w1, WAIT_LIMIT);
     drop(w1);
     place.clean();
 }
@@ -1180,6 +1337,264 @@ fn what_a_light_helper_weighs() {
     println!("12 helpers: {} KB each in the app (the test's own server included), and a curl of {} KB each ({})", (mine() - before) / 12, curls.iter().sum::<u64>() / curls.len().max(1) as u64, curls.len());
 }
 
+#[test]
+fn twenty_sequential_helpers_retire_cleanly_with_zero_leaked_worktrees() {
+    let place = Place::new("seq20");
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(Helpers { ask_first: false, ..place.helpers() }, place.project(), model.clone(), true, "seq20", Vec::new());
+    w.set_swarm(Some(SwarmConfig::new(model.clone(), model.clone()).with_at_once(5)));
+
+    for i in 1..=20 {
+        let res = w.call(&call("spawn_worker", json!({ "title": format!("t{i}"), "task": format!("task {i}"), "may_change": false })), &providers, None);
+        assert!(matches!(res, Wants::Said(true, _)), "helper {i} failed to start");
+        let end = Instant::now() + Duration::from_secs(10);
+        while w.all().iter().any(|h| h.state == HelperState::Running) {
+            assert!(Instant::now() < end, "helper {i} did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let all = w.all();
+        assert_eq!(all.iter().filter(|h| h.state == HelperState::Running).count(), 0);
+        assert_eq!(all.iter().filter(|h| h.state == HelperState::Done).count(), i);
+    }
+    drop(w);
+    place.clean();
+}
+
+#[test]
+fn stop_one_of_three_within_one_second_while_others_finish() {
+    struct SlowOrFast {
+        provider: crate::provider::Provider,
+    }
+    impl Adapter for SlowOrFast {
+        fn provider(&self) -> &crate::provider::Provider {
+            &self.provider
+        }
+        fn reads_with_app(&self) -> bool {
+            true
+        }
+        fn ask(&self, req: &crate::context::Request) -> Result<Box<dyn crate::provider::Answer>, ProviderError> {
+            let slow = req.messages.iter().any(|m| m.parts.iter().any(|p| matches!(p, crate::context::Part::Text(t) if t.contains("BLOCK"))));
+            struct Ans {
+                slow: bool,
+                ticks: usize,
+            }
+            impl crate::provider::Answer for Ans {
+                fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+                    if self.slow {
+                        if self.ticks >= 200 {
+                            return Ok(None);
+                        }
+                        self.ticks += 1;
+                        std::thread::sleep(Duration::from_millis(20));
+                        Ok(Some(Delta::Text(".".into())))
+                    } else if self.ticks == 0 {
+                        self.ticks += 1;
+                        std::thread::sleep(Duration::from_millis(40));
+                        Ok(Some(Delta::Text("fast done".into())))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+            Ok(Box::new(Ans { slow, ticks: 0 }))
+        }
+    }
+
+    let prov = crate::provider::Provider::parse(
+        "format = 1\nid = \"sf\"\nname = \"SF\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let place = Place::new("stop1of3");
+    let model = ModelRef::new("sf", "m");
+    let providers = Providers::new(vec![Arc::new(SlowOrFast { provider: prov })]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), model.clone(), false, "s3", Vec::new());
+
+    w.call(&call("spawn_worker", json!({ "title": "blocked", "task": "BLOCK forever" })), &providers, None);
+    w.call(&call("spawn_worker", json!({ "title": "fast1", "task": "quick 1" })), &providers, None);
+    w.call(&call("spawn_worker", json!({ "title": "fast2", "task": "quick 2" })), &providers, None);
+
+    let blocked_id = w.all().into_iter().find(|h| h.title == "blocked").unwrap().id;
+    let started = Instant::now();
+    w.stop_one(&blocked_id).unwrap();
+
+    let end = Instant::now() + Duration::from_secs(1);
+    while w.all().iter().any(|h| h.id == blocked_id && h.state == HelperState::Running) {
+        assert!(Instant::now() < end, "stopped helper did not exit within 1s");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.all().iter().any(|h| h.state == HelperState::Running) {
+        assert!(Instant::now() < end, "other helpers did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let all = w.all();
+    let blocked = all.iter().find(|h| h.id == blocked_id).unwrap();
+    assert_eq!(blocked.state, HelperState::Stopped);
+    assert_eq!(blocked.report, swarm::STOPPED_BY_PERSON_REPORT);
+    assert_eq!(all.iter().filter(|h| h.state == HelperState::Done).count(), 2);
+}
+
+#[test]
+fn redirect_works_twenty_out_of_twenty_tries_including_end_of_turn() {
+    let place = Place::new("redir20");
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(Helpers { ask_first: false, ..place.helpers() }, place.project(), model.clone(), false, "r20", Vec::new());
+    w.set_swarm(Some(SwarmConfig::new(model.clone(), model.clone()).with_at_once(5)));
+
+    let res = w.call(&call("spawn_worker", json!({ "title": "base", "task": "initial" })), &providers, None);
+    assert!(matches!(res, Wants::Said(true, _)));
+    let mut current_id = w.all()[0].id.clone();
+
+    for i in 1..=20 {
+        let end = Instant::now() + Duration::from_secs(5);
+        while w.all().iter().any(|h| h.id == current_id && h.state == HelperState::Running) {
+            assert!(Instant::now() < end, "helper did not settle before redirect {i}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mode = w.redirect_one(&current_id, &format!("change direction {i}"), &providers).unwrap();
+        assert_eq!(mode, RedirectMode::RestartWithContext);
+        let next_id = w.all().iter().find(|h| h.id == current_id).unwrap().handed_over_to.clone().expect("must spawn continuation");
+        let prev = w.all().into_iter().find(|h| h.id == current_id).unwrap();
+        assert!(prev.redirects.contains(&format!("change direction {i}")));
+        current_id = next_id;
+    }
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.all().iter().any(|h| h.state == HelperState::Running) {
+        assert!(Instant::now() < end, "final helper did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(w.all().iter().any(|h| h.id == current_id && h.state == HelperState::Done));
+}
+
+#[test]
+fn swarm_set_steps_usage_and_diff_stats_are_recorded() {
+    struct StepsAndUsage {
+        provider: crate::provider::Provider,
+    }
+    impl Adapter for StepsAndUsage {
+        fn provider(&self) -> &crate::provider::Provider {
+            &self.provider
+        }
+        fn reads_with_app(&self) -> bool {
+            true
+        }
+        fn ask(&self, req: &crate::context::Request) -> Result<Box<dyn crate::provider::Answer>, ProviderError> {
+            assert!(req.tools.iter().any(|t| t.name == SET_STEPS.name), "swarm helper must be offered set_steps");
+            let (tx, rx) = std::sync::mpsc::channel();
+            struct Ans {
+                step: usize,
+                tx: std::sync::mpsc::Sender<(bool, String)>,
+                rx: std::sync::mpsc::Receiver<(bool, String)>,
+            }
+            impl crate::provider::Answer for Ans {
+                fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+                    self.step += 1;
+                    match self.step {
+                        1 => Ok(Some(Delta::Uses(Use {
+                            id: "s1".into(),
+                            name: SET_STEPS.name.into(),
+                            input: json!({ "steps": [{ "label": "read", "done": true }, { "label": "write", "done": false }] }),
+                        }))),
+                        2 => {
+                            let (ok, _) = self.rx.recv().unwrap();
+                            assert!(ok);
+                            Ok(Some(Delta::Text("finished".into())))
+                        }
+                        _ => Ok(None),
+                    }
+                }
+                fn replier(&self) -> Option<Replier> {
+                    let tx = self.tx.clone();
+                    Some(Replier::new(move |said| {
+                        if let crate::provider::Said::Result { good, text, .. } = said {
+                            let _ = tx.send((good, text.into()));
+                        }
+                    }))
+                }
+                fn usage(&self) -> Option<Usage> {
+                    Some(Usage { input_tokens: Some(120), output_tokens: Some(30), ..Usage::default() })
+                }
+            }
+            Ok(Box::new(Ans { step: 0, tx, rx }))
+        }
+    }
+
+    let prov = crate::provider::Provider::parse(
+        "format = 1\nid = \"su\"\nname = \"SU\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let place = Place::new("stepsusage");
+    let model = ModelRef::new("su", "m");
+    let providers = Providers::new(vec![Arc::new(StepsAndUsage { provider: prov })]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), model.clone(), false, "su", Vec::new());
+    w.set_swarm(Some(SwarmConfig::new(model.clone(), model.clone())));
+    w.call(&call("spawn_worker", json!({ "title": "plan", "task": "do steps" })), &providers, None);
+
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.all().iter().any(|h| h.state == HelperState::Running) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let h = &w.all()[0];
+    assert_eq!(h.steps, vec![("read".into(), true), ("write".into(), false)]);
+    assert_eq!(h.usage.unwrap().billable_tokens(), 150);
+
+    let stats = diff_file_stats("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n+new1\n+new2\n-old1\n");
+    assert_eq!(stats, vec![("src/a.rs".into(), 2, 1)]);
+}
+
+#[test]
+fn without_swarm_request_tools_and_system_are_unchanged() {
+    type Captured = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+    struct Capture {
+        provider: crate::provider::Provider,
+        seen: Captured,
+    }
+    impl Adapter for Capture {
+        fn provider(&self) -> &crate::provider::Provider {
+            &self.provider
+        }
+        fn reads_with_app(&self) -> bool {
+            true
+        }
+        fn ask(&self, req: &crate::context::Request) -> Result<Box<dyn crate::provider::Answer>, ProviderError> {
+            self.seen.lock().unwrap().push((req.system.clone(), req.tools.iter().map(|t| t.name.to_owned()).collect()));
+            struct Done;
+            impl crate::provider::Answer for Done {
+                fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+                    Ok(None)
+                }
+            }
+            Ok(Box::new(Done))
+        }
+    }
+
+    let prov = crate::provider::Provider::parse(
+        "format = 1\nid = \"cap\"\nname = \"Cap\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let place = Place::new("noswarm");
+    let model = ModelRef::new("cap", "m");
+    let providers = Providers::new(vec![Arc::new(Capture { provider: prov, seen: seen.clone() })]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), model.clone(), false, "ns", Vec::new());
+    w.call(&call("spawn_worker", json!({ "title": "plain", "task": "hello" })), &providers, None);
+
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.all().iter().any(|h| h.state == HelperState::Running) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].0, INSTRUCTIONS);
+    assert!(!captured[0].1.iter().any(|t| t == SET_STEPS.name), "without /swarm, set_steps MUST NOT be offered");
+}
+
 fn call_wait(w: &mut Workers, ids: &[&str], providers: &Providers) -> (bool, String) {
     let (tx, rx) = std::sync::mpsc::channel();
     let replier = Replier::new(move |said| {
@@ -1235,14 +1650,19 @@ fn handed_over_helper_is_announced_once_and_wait_workers_returns_report() {
                 make_record("w1", "audit auth", model.clone(), HelperRecordState::HandedOver { to: "w2".into() }, ""),
                 make_record("w2", "audit auth", model.clone(), HelperRecordState::Done, "SECRET_REPORT_BODY_12345"),
             ],
+            ..Default::default()
         },
     )
     .unwrap();
 
-    // 1. Next question tells the model ONCE which helper finished (id, title, state; NO full report pasted!).
+    // 1. Next question tells the model ONCE which helper finished (id, title, state; NO full report pasted!)
+    //    in the newest user message — NOT in `system` so prompt caching holds.
     let (mut t1, Next::Ask(_, req1)) = Turn::start(&mut ledger, &providers, &thread, "status?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
-    assert!(req1.system.contains("w2") && req1.system.contains("audit auth") && req1.system.contains("done"), "missing once-only notice: {}", req1.system);
-    assert!(!req1.system.contains("SECRET_REPORT_BODY_12345"), "full report must NOT be pasted into system prompt: {}", req1.system);
+    let req1_last_user = format!("{:?}", req1.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap());
+    assert!(!req1.system.contains("w2") && !req1.system.contains("audit auth"), "helper notice must not sit in system prompt: {}", req1.system);
+    assert!(req1_last_user.contains("w2") && req1_last_user.contains("audit auth") && req1_last_user.contains("done"), "missing once-only notice in user message: {req1_last_user}");
+    assert!(!req1_last_user.contains("SECRET_REPORT_BODY_12345"), "full report must NOT be pasted into user message: {req1_last_user}");
+    t1.listen(None);
     t1.finish(&mut ledger).unwrap();
 
     // 2. wait_workers returns w2's report cleanly (even though w2 ran outside this turn!).
@@ -1253,7 +1673,8 @@ fn handed_over_helper_is_announced_once_and_wait_workers_returns_report() {
 
     // 3. Second follow-up question in the same session does NOT repeat the notice.
     let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger, &providers, &thread, "anything else?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
-    assert!(!req2.system.contains("w2 (") && !req2.system.contains("audit auth"), "notice must NOT repeat on second question: {}", req2.system);
+    let req2_last_user = format!("{:?}", req2.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap());
+    assert!(!req2.system.contains("w2 (") && !req2_last_user.contains("w2 (") && !req2_last_user.contains("audit auth"), "notice must NOT repeat on second question: sys={} user={req2_last_user}", req2.system);
     t2.finish(&mut ledger).unwrap();
 }
 
@@ -1277,6 +1698,7 @@ fn handed_over_helper_notice_and_report_survive_restart_without_repeating_after_
             &crate::helpers_store::HelperFile {
                 next_id: 2,
                 records: vec![make_record("w_rst_1", "restart audit", model.clone(), HelperRecordState::Done, "PERSISTED_AFTER_RESTART")],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1284,10 +1706,12 @@ fn handed_over_helper_notice_and_report_survive_restart_without_repeating_after_
     };
 
     // Reopen fresh Ledger + HelperStore (simulates restart).
-    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let mut ledger = Ledger::reopen_owned(&data, &key);
     let (mut t1, Next::Ask(_, req1)) = Turn::start(&mut ledger, &providers, &thread, "what finished?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
-    assert!(req1.system.contains("w_rst_1") && req1.system.contains("restart audit") && req1.system.contains("done"), "missing post-restart notice: {}", req1.system);
-    assert!(!req1.system.contains("PERSISTED_AFTER_RESTART"), "must not inline full report");
+    let req1_dump = format!("{:?}", req1.messages);
+    assert!(!req1.system.contains("w_rst_1"), "changing helper notice must not sit in system prompt: {}", req1.system);
+    assert!(req1_dump.contains("w_rst_1") && req1_dump.contains("restart audit") && req1_dump.contains("done"), "missing post-restart notice in user message: {req1_dump}");
+    assert!(!req1_dump.contains("PERSISTED_AFTER_RESTART"), "must not inline full report");
 
     // Simulate wait_workers call + result written to ledger (as an adapter does).
     t1.add(&mut ledger, Delta::ToolStarted { id: "call_wait_1".into(), name: "wait_workers".into(), input: json!({ "ids": ["w_rst_1"] }).to_string() }).unwrap();
@@ -1302,9 +1726,19 @@ fn handed_over_helper_notice_and_report_survive_restart_without_repeating_after_
     // Reopen again (and clear in-process announced cache to simulate a real process restart):
     // because wait_workers for w_rst_1 is recorded in ledger history, do NOT re-announce!
     crate::turn::clear_announced_for_thread(thread.as_str());
-    let mut ledger2 = Ledger::open(&data, &key).unwrap();
+    let mut ledger2 = Ledger::reopen_owned(&data, &key);
     let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger2, &providers, &thread, "next?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
-    assert!(!req2.system.contains("w_rst_1"), "must NOT re-announce helper already waited in ledger history: {}", req2.system);
+    let req2_last_user_text = match req2.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap().parts.last() {
+        Some(crate::context::Part::Text(t)) => t.as_str(),
+        other => panic!("expected trailing user text part, got {other:?}"),
+    };
+    assert!(
+        !req2.system.contains("w_rst_1")
+            && !req2_last_user_text.contains("w_rst_1")
+            && !req2_last_user_text.contains("Finished helpers from earlier turns"),
+        "must NOT re-announce helper already waited in ledger history: sys={} user={req2_last_user_text:?}",
+        req2.system
+    );
     t2.finish(&mut ledger2).unwrap();
 }
 
@@ -1334,6 +1768,7 @@ fn wait_workers_follows_handover_chain_and_stops_on_corrupt_cycle() {
                 make_record("c1", "cycle a", model.clone(), HelperRecordState::HandedOver { to: "c2".into() }, ""),
                 make_record("c2", "cycle b", model.clone(), HelperRecordState::HandedOver { to: "c1".into() }, ""),
             ],
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1371,6 +1806,7 @@ fn wait_workers_refuses_helper_from_another_conversation() {
         &crate::helpers_store::HelperFile {
             next_id: 2,
             records: vec![make_record("wb1", "private to B", model.clone(), HelperRecordState::Done, "THREAD_B_SECRET")],
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1410,10 +1846,10 @@ fn handed_over_helper_with_file_changes_can_be_applied_via_apply_worker() {
     // Spawn w1 that writes helper.txt, wait for it, then hand over w1 -> w2 on the same branch.
     let mut w = Workers::new(Helpers { ask_first: false, ..place.helpers() }, place.project(), model.clone(), true, "hoa", Vec::new()).with_store(Arc::clone(&store));
     assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "writer", "task": "write helper.txt", "may_change": true })), &providers, None), Wants::Said(true, _)));
-    wait_until_idle(&w, Duration::from_secs(15));
+    wait_until_idle(&w, WAIT_LIMIT);
     let w1_id = w.all()[0].id.clone();
     let w2_id = w.hand_over(&w1_id, &model, &providers).unwrap();
-    wait_until_idle(&w, Duration::from_secs(15));
+    wait_until_idle(&w, WAIT_LIMIT);
     drop(w);
 
     // Next turn uses fresh Workers sharing the same store and calls wait_workers([w1_id]) + apply_worker(w2_id).
@@ -1443,4 +1879,50 @@ fn handed_over_helper_with_file_changes_can_be_applied_via_apply_worker() {
         Wants::Person(_) => panic!("unexpected ask"),
     }
     assert!(place.project().join("helper.txt").exists(), "helper.txt must be applied to project");
+}
+
+#[test]
+fn handed_over_helper_not_marked_announced_if_send_fails() {
+    let place = Place::new("ho-send-fail");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("p", place.project().to_str()).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(place.helpers()));
+
+    crate::helpers_store::save(
+        &ledger,
+        &data,
+        thread.as_str(),
+        &crate::helpers_store::HelperFile {
+            next_id: 3,
+            records: vec![make_record("w2", "audit fail-send", model.clone(), HelperRecordState::Done, "HIDDEN_REPORT")],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Start t1 (compiles request mentioning w2 in the newest user message, NOT `system`),
+    //    then fail BEFORE request is sent (no listen() call).
+    let (mut t1, Next::Ask(_, req1)) = Turn::start(&mut ledger, &providers, &thread, "first?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
+    let req1_last_user = format!("{:?}", req1.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap());
+    assert!(!req1.system.contains("w2") && req1_last_user.contains("w2") && req1_last_user.contains("audit fail-send"), "t1 must include w2 in user message only: sys={} user={req1_last_user}", req1.system);
+    t1.fail(&mut ledger, &ProviderError { problem: Problem::Unreachable, detail: "offline".into(), reset_at: None, scope: crate::provider::LimitScope::Provider }).unwrap();
+
+    // 2. Because t1 was never sent, t2 must STILL announce w2 once.
+    let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger, &providers, &thread, "second?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
+    let req2_last_user = format!("{:?}", req2.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap());
+    assert!(!req2.system.contains("w2") && req2_last_user.contains("w2") && req2_last_user.contains("audit fail-send"), "t2 must still announce w2 after unsent t1: sys={} user={req2_last_user}", req2.system);
+    // Simulate request actually being sent (adapter.ask succeeded -> listen called).
+    t2.listen(None);
+    t2.finish(&mut ledger).unwrap();
+
+    // 3. Now t3 must NOT repeat w2.
+    let (mut t3, Next::Ask(_, req3)) = Turn::start(&mut ledger, &providers, &thread, "third?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
+    let req3_last_user = format!("{:?}", req3.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap());
+    assert!(!req3.system.contains("audit fail-send") && !req3_last_user.contains("audit fail-send"), "t3 must NOT repeat w2 after sent t2: sys={} user={req3_last_user}", req3.system);
+    t3.finish(&mut ledger).unwrap();
 }

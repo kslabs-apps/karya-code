@@ -19,6 +19,31 @@ pub struct Offered {
     pub window: Option<u32>,
 }
 
+impl Offered {
+    /// Whether the model's name marks it as probably not for chat (embedding, rerank, reward, safety, guard, or video
+    /// detector). Only the name is looked at; when in doubt it stays in the normal list.
+    pub fn is_probably_non_chat(&self) -> bool {
+        is_probably_non_chat(&self.model)
+    }
+}
+
+fn is_probably_non_chat(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("embedding") || lower.contains("rerank") || lower.contains("reward") || lower.contains("safety") || lower.contains("videodetector") {
+        return true;
+    }
+    let tokens: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    if tokens.iter().any(|t| {
+        (t.starts_with("embed") && !t.starts_with("embedded"))
+            || matches!(*t, "guard" | "guards" | "guardian" | "safeguard")
+            || t.starts_with("guardrail")
+            || (t.ends_with("guard") && !matches!(*t, "vanguard" | "bodyguard" | "coastguard" | "lifeguard" | "rearguard" | "avantguard"))
+    }) {
+        return true;
+    }
+    tokens.contains(&"video") && tokens.iter().any(|t| matches!(*t, "detector" | "detection" | "detect"))
+}
+
 /// Waits up to 30 seconds, so it is called away from the window's thread.
 pub fn offered(kind: Kind, address: &str, key: Option<&Secret>) -> Result<Vec<Offered>, ProviderError> {
     let (address, host) = check(address).map_err(|_| error(Problem::Rejected, "this is no address"))?;
@@ -120,5 +145,47 @@ mod tests {
         assert_eq!(offered(Kind::OpenAi, "http://192.168.1.5/v1", Some(&key)).unwrap_err().problem, Problem::Rejected);
         let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         assert_eq!(offered(Kind::OpenAi, &format!("http://{free}"), None).unwrap_err().problem, Problem::Unreachable);
+    }
+
+    #[test]
+    fn non_chat_models_are_classified_by_name_only() {
+        let check = |name: &str| Offered { model: name.into(), window: None }.is_probably_non_chat();
+        for non_chat in [
+            "openai/text-embedding-3-small",
+            "nvidia/nv-embedqa-e5-v5",
+            "nvidia/llama-3.2-nv-embedqa-1b-v2",
+            "baai/bge-m3-embed",
+            "snowflake/arctic-embed-l",
+            "nvidia/nv-rerankqa-mistral-4b-v3",
+            "cohere/rerank-english-v3.0",
+            "nvidia/llama-3.1-nemotron-70b-reward",
+            "nvidia/nemotron-content-safety-reasoning-4b",
+            "nvidia/llama-3.1-nemoguard-8b-topic-control",
+            "meta/Llama-Guard-4-12B",
+            "qwen/qwen3guard-gen-8b",
+            "openai/gpt-oss-safeguard-20b",
+            "ibm/granite-guardian-3.2-8b",
+            "nvidia/nemotron-guardrail-8b",
+            "nvidia/video-detector",
+            "hive/ai-generated-video-detection",
+            "nvidia/nemotron-3.5-video-detect",
+            "some/videodetector-v1",
+        ] {
+            assert!(check(non_chat), "expected non-chat: {non_chat}");
+        }
+        for chat in [
+            "nvidia/nemotron-3.5-super-vl-120b",
+            "nvidia/nemotron-3.5-lightning-30b",
+            "meta/llama-3.3-70b-instruct",
+            "deepseek-ai/deepseek-r1",
+            "qwen/qwen2.5-vl-72b-instruct",
+            "qwen/qwen2.5-video-7b",
+            "org/vanguard-70b-instruct",
+            "org/embedded-assistant-7b",
+            "openai/gpt-4o",
+            "mistralai/mixtral-8x7b-instruct-v0.1",
+        ] {
+            assert!(!check(chat), "expected normal chat: {chat}");
+        }
     }
 }

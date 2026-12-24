@@ -153,7 +153,7 @@ fn anthropics_way_keeps_the_models_own_signs() {
     let (_, body) = asked.recv().unwrap();
     assert_eq!(body["messages"][3]["content"][0], json!({ "type": "thinking", "thinking": "hm", "signature": "xyz" }));
     assert_eq!(body["messages"][3]["content"][1]["input"], json!({ "at": "x" }));
-    assert_eq!(body["messages"][4]["content"][0], json!({ "type": "tool_result", "tool_use_id": "t1", "content": "seen x", "is_error": false }));
+    assert_eq!(body["messages"][4]["content"][0], json!({ "type": "tool_result", "tool_use_id": "t1", "content": "seen x", "is_error": false, "cache_control": { "type": "ephemeral" } }));
 }
 
 #[test]
@@ -690,4 +690,116 @@ fn openai_accumulates_token_usage_across_multiple_tool_rounds() {
     assert_eq!(usage.input_tokens, Some(250));
     assert_eq!(usage.cache_read_input_tokens, Some(100));
     assert_eq!(usage.output_tokens, Some(35));
+}
+
+#[test]
+fn tell_redirect_is_injected_into_next_round_without_adding_rights() {
+    let tool = &crate::lookup::FILES[0];
+    let round1 = events(&[
+        json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": tool.name, "arguments": "{\"path\":\"a.txt\"}" } }] }, "finish_reason": "tool_calls" }] }),
+    ]) + "data: [DONE]\n\n";
+    let round2 = events(&[
+        json!({ "choices": [{ "delta": { "content": "redirected ok" }, "finish_reason": "stop" }] }),
+    ]) + "data: [DONE]\n\n";
+    let (address, heard) = server(vec![(200, round1), (200, round2)]);
+    let place = Place::new("tell-redirect");
+    let mut req = question("q");
+    req.folder = Some(place.0.clone());
+    req.may_change = false;
+    req.tools = vec![tool];
+    let mut answer = web(Kind::OpenAi, &address, false).ask(&req).unwrap();
+    let replier = answer.replier().unwrap();
+    assert!(replier.supports_tell());
+    let mut got_text = String::new();
+    while let Some(piece) = answer.next().unwrap() {
+        match piece {
+            Delta::Uses(call) => {
+                replier.tell("Focus only on foo.rs");
+                replier.result(&call.id, true, "one\n");
+            }
+            Delta::Text(t) => got_text.push_str(&t),
+            _ => {}
+        }
+    }
+    assert_eq!(got_text, "redirected ok");
+    let (_, _first) = heard.recv().unwrap();
+    let (_, second) = heard.recv().unwrap();
+    let msgs = second["messages"].as_array().unwrap();
+    assert!(msgs.iter().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("Focus only on foo.rs"))), "{msgs:?}");
+    assert!(second["messages"][0]["content"].as_str().unwrap().contains("You cannot change files"), "redirect must never add rights");
+}
+
+#[test]
+fn anthropic_cache_mark_moves_across_five_tool_rounds_capped_at_four() {
+    let tool_round = |id: &str| {
+        events(&[
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": id, "name": "look", "input": {} } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"at\":\"x\"}" } }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" } }),
+            json!({ "type": "message_stop" }),
+        ])
+    };
+    let final_round = events(&[
+        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "all done" } }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" } }),
+        json!({ "type": "message_stop" }),
+    ]);
+    let answers = vec![
+        (200, tool_round("t1")),
+        (200, tool_round("t2")),
+        (200, tool_round("t3")),
+        (200, tool_round("t4")),
+        (200, final_round),
+    ];
+    let (address, asked) = server(answers);
+    let (all, problem) = run(&web(Kind::Anthropic, &address, true), "start");
+    assert_eq!((texts(&all).as_str(), problem), ("all done", None));
+
+    fn count_cache_controls(val: &Value) -> usize {
+        match val {
+            Value::Object(map) => {
+                usize::from(map.contains_key("cache_control")) + map.values().map(count_cache_controls).sum::<usize>()
+            }
+            Value::Array(arr) => arr.iter().map(count_cache_controls).sum(),
+            _ => 0,
+        }
+    }
+    fn last_block_marked(body: &Value) -> bool {
+        body["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .and_then(|m| m["content"].as_array())
+            .and_then(|b| b.last())
+            .is_some_and(|b| b["cache_control"]["type"] == "ephemeral")
+    }
+    fn prev_user_last_block_marked(body: &Value) -> bool {
+        let msgs = body["messages"].as_array().unwrap();
+        msgs.len() >= 3
+            && msgs[msgs.len() - 3]["content"]
+                .as_array()
+                .and_then(|b| b.last())
+                .is_some_and(|b| b["cache_control"]["type"] == "ephemeral")
+    }
+
+    let mut bodies = Vec::new();
+    for _ in 0..5 {
+        bodies.push(asked.recv().unwrap().1);
+    }
+    // Round 1: initial mark only (1).
+    assert_eq!(count_cache_controls(&bodies[0]), 1);
+    assert!(last_block_marked(&bodies[0]));
+    // Rounds 2-4: newest added while previous kept (2, 3, 4).
+    for (idx, expected) in [(1, 2), (2, 3), (3, 4)] {
+        assert_eq!(count_cache_controls(&bodies[idx]), expected, "round {}", idx + 1);
+        assert!(last_block_marked(&bodies[idx]), "newest must be marked on round {}", idx + 1);
+        assert!(prev_user_last_block_marked(&bodies[idx]), "previous must stay marked on round {}", idx + 1);
+    }
+    // Round 5: capped at 4 total, newest marked, previous kept, oldest evicted!
+    assert_eq!(count_cache_controls(&bodies[4]), 4, "round 5 must stay <= 4 cache_control blocks");
+    assert!(last_block_marked(&bodies[4]), "newest must be marked on round 5");
+    assert!(prev_user_last_block_marked(&bodies[4]), "previous must stay marked on round 5");
+    assert!(bodies[4]["messages"][2]["content"][0].get("cache_control").is_none(), "oldest mark must be evicted on round 5");
 }

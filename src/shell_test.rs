@@ -529,8 +529,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, chats, files, new thread, one thread, open folder, logs, settings, private, copy and branch twice, composer, model, mode, trust, review, send.
-    assert_eq!(stops, 19);
+    // Search, chats, files, new thread, one thread, open folder, logs, private, agents, settings, copy and branch twice, composer, model, mode, trust, review, send.
+    assert_eq!(stops, 20);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }
@@ -1996,6 +1996,8 @@ fn single_helper_store_and_fresh_consent_across_turn_and_handover(cx: &mut TestA
                 may_change: false,
                 applied: false,
             }],
+            fallback_override: None,
+            fallback_usage: std::collections::BTreeMap::new(),
         },
     )
     .unwrap();
@@ -2040,6 +2042,72 @@ fn single_helper_store_and_fresh_consent_across_turn_and_handover(cx: &mut TestA
     });
     let err = shell.read_with(cx, |s, _| s.error.as_ref().map(|e| e.to_string()));
     assert!(!err.as_deref().unwrap_or_default().contains("has not been allowed"), "stale agreed list refused newly allowed provider: {err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn background_fallback_consent_stays_on_project_a_when_project_b_is_open(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-bg-consent-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let proj_a_dir = dir.join("proj-a");
+    let proj_b_dir = dir.join("proj-b");
+    std::fs::create_dir_all(&proj_a_dir).unwrap();
+    std::fs::create_dir_all(&proj_b_dir).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj_a = ledger.add_project("A", proj_a_dir.to_str()).unwrap();
+    let proj_b = ledger.add_project("B", proj_b_dir.to_str()).unwrap();
+    let thread_a = ledger.start_thread(&proj_a, Some(ModelRef::new("fake", "wide"))).unwrap();
+    let thread_b = ledger.start_thread(&proj_b, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    let ext = ks_code_core::provider::Web::new(
+        ks_code_core::provider::Source::new("own-2", ks_code_core::provider::Kind::OpenAi, "https://models.example/v1", "m", "32000", false).unwrap(),
+        None,
+    );
+    let ext_known = ks_code_core::provider::Adapter::provider(&ext).known_as();
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_own([ext]);
+    let settings = Settings {
+        fallback: vec![FallbackEntry::new(ModelRef::new("own-2", "model"), Some(50_000))],
+        ..Settings::default()
+    };
+
+    let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+    // Start a turn on thread A (project A), then switch the open view to thread B (project B).
+    shell.update_in(cx, |s, window, cx| {
+        s.show(&thread_a, window, cx);
+        let helpers = s.settings.helpers(&data);
+        let p = s.providers.clone().with_helpers(helpers);
+        let (turn, _) = Turn::start(&mut s.ledger, &p, &thread_a, "work in A", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
+        let dummy = cx.spawn(async move |_, _| {});
+        s.running.insert(thread_a.0.clone(), Running { turn, stopper: None, decided: None, _task: dummy });
+        s.show(&thread_b, window, cx);
+    });
+
+    // Fail thread A in the background with LimitReached while project B is open.
+    let limit_err = ProviderError {
+        problem: ks_code_core::provider::Problem::LimitReached,
+        detail: "rate limited".into(),
+        reset_at: None,
+        scope: ks_code_core::provider::LimitScope::Provider,
+    };
+    shell.update(cx, |s, cx| {
+        s.failed(&thread_a, &limit_err, None, 0, None, cx);
+    });
+
+    // Project B must NOT have consent written or pending; consent MUST be keyed to thread A / project A.
+    shell.read_with(cx, |s, _| {
+        assert!(s.telling.is_none(), "background consent must not hijack active telling slot");
+        assert!(!s.background_consents.contains_key(thread_b.as_str()), "project B must not get thread A's consent");
+        let pending = s.background_consents.get(thread_a.as_str()).expect("thread A must hold pending consent");
+        assert_eq!(pending.project, proj_a);
+        assert_eq!(pending.provider.0, ext_known);
+        assert!(!s.ledger.agreed(&proj_b).unwrap().contains(&ext_known));
+        assert!(!s.ledger.agreed(&proj_a).unwrap().contains(&ext_known));
+    });
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2110,6 +2178,8 @@ fn handover_popup_renders_for_all_three_triggers_and_handles_mouse_keyboard_and_
         thread.as_str(),
         &HelperFile {
             next_id: 3,
+            fallback_override: None,
+            fallback_usage: std::collections::BTreeMap::new(),
             records: vec![
                 HelperRecord {
                     id: "w1".into(),
@@ -2210,6 +2280,8 @@ fn handover_popup_renders_for_all_three_triggers_and_handles_mouse_keyboard_and_
             thread.as_str(),
             &HelperFile {
                 next_id: 10,
+                fallback_override: None,
+                fallback_usage: std::collections::BTreeMap::new(),
                 records: vec![HelperRecord {
                     id: "w9".into(),
                     title: "mouse target".into(),
@@ -2243,6 +2315,372 @@ fn handover_popup_renders_for_all_three_triggers_and_handles_mouse_keyboard_and_
     });
     until(&shell, cx, "mouse handover spawned w10", |s| {
         s.standalone_workers.get(thread.as_str()).is_some_and(|w| w.all().iter().any(|h| h.id == "w10"))
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn begin_refuses_sending_when_persisted_paid_token_cap_is_reached(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-begin-cap-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("P", proj_dir.to_str()).unwrap();
+    let thread = ledger.start_thread(&proj, Some(ModelRef::new("own-paid", "model"))).unwrap();
+
+    let paid_src = ks_code_core::provider::Source::new("own-paid", ks_code_core::provider::Kind::OpenAi, "https://api.example.org/v1", "gpt-x", "32000", false).unwrap();
+    let paid = ks_code_core::provider::Web::new(paid_src.clone(), None);
+    let known_as = ks_code_core::provider::Adapter::provider(&paid).known_as();
+    ledger.agree(&proj, &known_as).unwrap();
+
+    // Persist usage at the cap in <data>/helpers/<thread> BEFORE opening the app (simulates restart).
+    {
+        let mut store = ks_code_core::helpers_store::HelperStore::open(data.clone(), thread.as_str().into(), ledger.helpers_seal(thread.as_str()));
+        store.add_fallback_usage(&ModelRef::new("own-paid", "model"), 500).unwrap();
+    }
+
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_own([paid]);
+    let settings = Settings {
+        own: vec![paid_src],
+        fallback: vec![FallbackEntry::new(ModelRef::new("own-paid", "model"), Some(500))],
+        ..Settings::default()
+    };
+
+    let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+    let started = shell.update_in(cx, |s, window, cx| {
+        s.show(&thread, window, cx);
+        s.begin("should not send", &ModelRef::new("own-paid", "model"), Mode::Quick, window, cx)
+    });
+    assert!(!started, "Shell::begin must refuse sending when persisted paid token cap is reached");
+    shell.read_with(cx, |s, _| {
+        assert!(s.running.is_empty());
+        assert!(matches!(
+            s.fallback_notices.get(thread.as_str()),
+            Some(FallbackNotice::TokenLimitReached { model, used: 500, limit: 500 }) if model == &ModelRef::new("own-paid", "model")
+        ));
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn mid_stream_token_cap_keeps_final_text_and_sends_no_next_request(cx: &mut TestAppContext) {
+    use ks_code_core::provider::{Adapter, Answer, Provider, Usage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CappedStream {
+        provider: Provider,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Adapter for CappedStream {
+        fn provider(&self) -> &Provider {
+            &self.provider
+        }
+        fn ask(&self, _req: &ks_code_core::context::Request) -> Result<Box<dyn Answer>, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            struct Stream {
+                step: usize,
+                usage: Usage,
+            }
+            impl Answer for Stream {
+                fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+                    self.step += 1;
+                    match self.step {
+                        1 => {
+                            self.usage = Usage { input_tokens: Some(50), ..Usage::default() };
+                            Ok(Some(Delta::Text("First part. ".into())))
+                        }
+                        2 => {
+                            // Usage crosses the 100-token cap BEFORE the final text piece arrives.
+                            self.usage = Usage { input_tokens: Some(150), ..Usage::default() };
+                            Ok(Some(Delta::Text("Middle part. ".into())))
+                        }
+                        3 => Ok(Some(Delta::Text("Final paid part.".into()))),
+                        // Tool call triggers a second Next::Ask round if complete() doesn't stop it.
+                        4 => Ok(Some(Delta::ToolCall { name: "next_tool".into(), input: "{}".into() })),
+                        _ => Ok(None),
+                    }
+                }
+                fn usage(&self) -> Option<Usage> {
+                    (!self.usage.is_empty()).then_some(self.usage)
+                }
+            }
+            Ok(Box::new(Stream { step: 0, usage: Usage::default() }))
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("ks-code-midstream-cap-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("P", proj_dir.to_str()).unwrap();
+    let model = ModelRef::new("capped", "m");
+    let thread = ledger.start_thread(&proj, Some(model.clone())).unwrap();
+
+    let prov = Provider::parse(
+        "format = 1\nid = \"capped\"\nname = \"Capped\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let providers = Providers::new(vec![Arc::new(CappedStream { provider: prov, calls: calls.clone() })]);
+    let settings = Settings {
+        fallback: vec![FallbackEntry::new(model.clone(), Some(100))],
+        ..Settings::default()
+    };
+
+    let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+    let started = shell.update_in(cx, |s, window, cx| {
+        s.show(&thread, window, cx);
+        s.begin("go", &model, Mode::Quick, window, cx)
+    });
+    assert!(started);
+    until(&shell, cx, "mid-stream capped turn finishes", |s| s.running.is_empty());
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "must NOT send a follow-up request after crossing cap");
+    shell.read_with(cx, |s, _| {
+        let assistant_text: String = s
+            .ledger
+            .entries(&thread)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Message { role: Writer::Assistant, text, .. } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(assistant_text, "First part. Middle part. Final paid part.", "all already-paid text must be kept");
+        assert!(matches!(
+            s.fallback_notices.get(thread.as_str()),
+            Some(FallbackNotice::TokenLimitReached { model: m, used: 150, limit: 100 }) if m == &model
+        ));
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn web_round_above_token_cap_keeps_text_skips_tool_and_sends_one_request(cx: &mut TestAppContext) {
+    use ks_code_core::provider::{Kind, Source, Web};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sse_events = |all: &[serde_json::Value]| -> String {
+        all.iter().map(|e| format!("event: x\ndata: {e}\n\n")).collect()
+    };
+    let start_server = |responses: Vec<String>| -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}/v1", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_bg = count.clone();
+        std::thread::spawn(move || {
+            for body_out in responses {
+                let Ok((stream, _)) = listener.accept() else { return };
+                count_bg.fetch_add(1, Ordering::SeqCst);
+                let mut read = BufReader::new(stream);
+                let (mut len, mut line) = (0usize, String::new());
+                while read.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut req_body = vec![0; len];
+                let _ = read.read_exact(&mut req_body);
+                let _ = write!(
+                    read.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body_out}"
+                );
+            }
+        });
+        (addr, count)
+    };
+
+    // Case 1: OpenAI-style stream where usage arrives in the final chunk alongside a tool call.
+    let openai_round1 = sse_events(&[
+        serde_json::json!({ "choices": [{ "delta": { "content": "Paid round one text." }, "finish_reason": null }] }),
+        serde_json::json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": "read_lines", "arguments": "{\"path\":\"a.txt\"}" } }] }, "finish_reason": "tool_calls" }] }),
+        serde_json::json!({ "choices": [], "usage": { "prompt_tokens": 150, "completion_tokens": 10 } }),
+    ]) + "data: [DONE]\n\n";
+    let openai_round2 = sse_events(&[
+        serde_json::json!({ "choices": [{ "delta": { "content": "MUST NOT BE SENT" }, "finish_reason": "stop" }] }),
+    ]) + "data: [DONE]\n\n";
+    let (openai_addr, openai_reqs) = start_server(vec![openai_round1, openai_round2]);
+
+    // Case 2: Anthropic-style stream where message_start crosses the cap BEFORE trailing text and tool_use.
+    let anthropic_round1 = sse_events(&[
+        serde_json::json!({ "type": "message_start", "message": { "usage": { "input_tokens": 140, "output_tokens": 0 } } }),
+        serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+        serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Part one. " } }),
+        serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Part two." } }),
+        serde_json::json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "t1", "name": "read_lines", "input": {} } }),
+        serde_json::json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"a.txt\"}" } }),
+        serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" }, "usage": { "output_tokens": 20 } }),
+        serde_json::json!({ "type": "message_stop" }),
+    ]);
+    let anthropic_round2 = sse_events(&[
+        serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+        serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "MUST NOT BE SENT" } }),
+        serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" } }),
+        serde_json::json!({ "type": "message_stop" }),
+    ]);
+    let (anthropic_addr, anthropic_reqs) = start_server(vec![anthropic_round1, anthropic_round2]);
+
+    for (label, kind, addr, reqs, expected_text, expected_used) in [
+        ("openai", Kind::OpenAi, openai_addr, openai_reqs, "Paid round one text.", 160u64),
+        ("anthropic", Kind::Anthropic, anthropic_addr, anthropic_reqs, "Part one. Part two.", 160u64),
+    ] {
+        let dir = std::env::temp_dir().join(format!("ks-code-web-cap-{label}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let proj_dir = dir.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(proj_dir.join("a.txt"), "secret\n").unwrap();
+
+        let key = ks_code_core::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("P", proj_dir.to_str()).unwrap();
+        let model = ModelRef::new("own-1", "model");
+        let thread = ledger.start_thread(&proj, Some(model.clone())).unwrap();
+
+        let source = Source::new("own-1", kind, &addr, "test-model", "32000", false).unwrap();
+        let providers = Providers::default().with_own([Web::new(source, None)]);
+        let settings = Settings {
+            fallback: vec![FallbackEntry::new(model.clone(), Some(100))],
+            ..Settings::default()
+        };
+
+        let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+        let started = shell.update_in(cx, |s, window, cx| {
+            s.show(&thread, window, cx);
+            s.begin("go", &model, Mode::Quick, window, cx)
+        });
+        assert!(started, "{label}: turn must start");
+        until(&shell, cx, "web capped turn finishes", |s| s.running.is_empty());
+
+        assert_eq!(reqs.load(Ordering::SeqCst), 1, "{label}: must send exactly 1 HTTP request");
+        shell.read_with(cx, |s, _| {
+            let entries = s.ledger.entries(&thread).unwrap();
+            let assistant_text: String = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::Assistant, text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("");
+            assert_eq!(assistant_text, expected_text, "{label}: all round-1 text must be kept");
+            assert!(
+                entries.iter().all(|e| !matches!(e.body, Body::Tool { .. })),
+                "{label}: tool must NOT be run after crossing cap: {entries:?}"
+            );
+            assert!(
+                matches!(
+                    s.fallback_notices.get(thread.as_str()),
+                    Some(FallbackNotice::TokenLimitReached { model: m, used, limit: 100 }) if m == &model && *used == expected_used
+                ),
+                "{label}: expected TokenLimitReached({expected_used}/100), got {:?}",
+                s.fallback_notices.get(thread.as_str())
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[gpui::test]
+fn error_after_token_cap_still_shows_token_limit_notice(cx: &mut TestAppContext) {
+    use ks_code_core::provider::{Adapter, Answer, Provider, Usage};
+
+    struct CapThenErr {
+        provider: Provider,
+    }
+    impl Adapter for CapThenErr {
+        fn provider(&self) -> &Provider {
+            &self.provider
+        }
+        fn ask(&self, _req: &ks_code_core::context::Request) -> Result<Box<dyn Answer>, ProviderError> {
+            struct Stream {
+                step: usize,
+                usage: Usage,
+            }
+            impl Answer for Stream {
+                fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+                    self.step += 1;
+                    match self.step {
+                        1 => {
+                            self.usage = Usage { input_tokens: Some(150), ..Usage::default() };
+                            Ok(Some(Delta::Text("Paid before error.".into())))
+                        }
+                        _ => Err(ProviderError {
+                            problem: ks_code_core::provider::Problem::Unreachable,
+                            detail: "stream dropped".into(),
+                            reset_at: None,
+                            scope: ks_code_core::provider::LimitScope::Provider,
+                        }),
+                    }
+                }
+                fn usage(&self) -> Option<Usage> {
+                    (!self.usage.is_empty()).then_some(self.usage)
+                }
+            }
+            Ok(Box::new(Stream { step: 0, usage: Usage::default() }))
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("ks-code-err-after-cap-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("P", proj_dir.to_str()).unwrap();
+    let model = ModelRef::new("capped", "m");
+    let thread = ledger.start_thread(&proj, Some(model.clone())).unwrap();
+
+    let prov = Provider::parse(
+        "format = 1\nid = \"capped\"\nname = \"Capped\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let providers = Providers::new(vec![Arc::new(CapThenErr { provider: prov })]);
+    let settings = Settings {
+        fallback: vec![FallbackEntry::new(model.clone(), Some(100))],
+        ..Settings::default()
+    };
+
+    let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+    let started = shell.update_in(cx, |s, window, cx| {
+        s.show(&thread, window, cx);
+        s.begin("go", &model, Mode::Quick, window, cx)
+    });
+    assert!(started);
+    until(&shell, cx, "error after cap turn finishes", |s| s.running.is_empty());
+
+    shell.read_with(cx, |s, _| {
+        assert!(
+            matches!(
+                s.fallback_notices.get(thread.as_str()),
+                Some(FallbackNotice::TokenLimitReached { model: m, used: 150, limit: 100 }) if m == &model
+            ),
+            "expected TokenLimitReached after mid-stream error, got {:?}",
+            s.fallback_notices.get(thread.as_str())
+        );
     });
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2327,5 +2765,692 @@ fn popup_with_35_models_is_bounded_scrollable_and_reachable(cx: &mut TestAppCont
         assert!(s.handover_target.is_none(), "clicking option-0 must clear handover_target");
     });
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn usable_models_sort_first_in_model_helper_and_handover_popups(cx: &mut gpui::TestAppContext) {
+    struct ReadyStub {
+        provider: ks_code_core::provider::Provider,
+        ready: bool,
+    }
+    impl ks_code_core::provider::Adapter for ReadyStub {
+        fn provider(&self) -> &ks_code_core::provider::Provider {
+            &self.provider
+        }
+        fn is_ready(&self) -> bool {
+            self.ready
+        }
+        fn ask(&self, _: &ks_code_core::context::Request) -> Result<Box<dyn ks_code_core::provider::Answer>, ks_code_core::provider::ProviderError> {
+            Err(ks_code_core::provider::ProviderError {
+                problem: ks_code_core::provider::Problem::NoProgram,
+                detail: "stub".into(),
+                reset_at: None,
+                scope: ks_code_core::provider::LimitScope::Provider,
+            })
+        }
+    }
+    let make = |id: &str, name: &str, ready: bool| -> Arc<dyn ks_code_core::provider::Adapter> {
+        let toml = format!(
+            "format = 1\nid = \"{id}\"\nname = \"{name}\"\n[[models]]\nid = \"m1\"\nname = \"{name} Model\"\ntier = \"standard\"\ntools = true\ncontext_window = 32000\nmax_output = 4096\n"
+        );
+        Arc::new(ReadyStub { provider: ks_code_core::provider::Provider::parse(&toml).unwrap(), ready })
+    };
+    let dir = std::env::temp_dir().join(format!("ks-code-usable-first-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    // Put the unconnected provider FIRST and the usable provider SECOND.
+    let providers = Providers::new(vec![
+        make("offline", "Offline", false),
+        make("ready", "Ready", true),
+        make("flaky", "Flaky", true),
+    ]);
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+    });
+    cx.run_until_parked();
+
+    shell.read_with(cx, |s, _| {
+        let ids: Vec<String> = s.ordered_models().into_iter().map(|(m, _)| m.provider).collect();
+        assert_eq!(ids, vec!["ready", "flaky", "offline"], "usable providers must sort before unconnected ones");
+        let model_names: Vec<String> = s.choices(Popup::Model).into_iter().map(|(n, _)| n.to_string()).collect();
+        assert_eq!(model_names, vec!["Ready Model", "Flaky Model", "Offline Model"]);
+        let handover_names: Vec<String> = s.choices(Popup::HandOver).into_iter().map(|(n, _)| n.to_string()).collect();
+        assert_eq!(handover_names, vec!["Ready Model", "Flaky Model", "Offline Model"]);
+        let helper_names: Vec<String> = s.choices(Popup::HelperModel).into_iter().map(|(n, _)| n.to_string()).collect();
+        assert_eq!(helper_names[1..], ["Ready Model", "Flaky Model", "Offline Model"]);
+    });
+
+    // Choosing index 0 in Popup::Model picks "ready" (not raw index 0 "offline").
+    shell.update_in(cx, |s, window, cx| {
+        s.popup = Some((Popup::Model, 0));
+        s.choose(window, cx);
+        assert_eq!(s.settings.model.as_ref().map(|m| m.provider.as_str()), Some("ready"));
+        // Choosing index 1 in Popup::HelperModel (0 is Default) picks "ready".
+        s.popup = Some((Popup::HelperModel, 1));
+        s.choose(window, cx);
+        assert_eq!(s.settings.helper_model.as_ref().map(|m| m.provider.as_str()), Some("ready"));
+        // Marking "ready" unusable (e.g. after Problem::NoProgram/NotAllowed) sorts it after "flaky".
+        s.unusable_providers.insert("ready".into());
+        let ids: Vec<String> = s.ordered_models().into_iter().map(|(m, _)| m.provider).collect();
+        assert_eq!(ids, vec!["flaky", "offline", "ready"]);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn handed_over_helper_report_works_with_agents_pane(cx: &mut gpui::TestAppContext) {
+    use ks_code_core::helpers_store::{self, HelperFile, HelperRecord, HelperRecordState};
+    let dir = std::env::temp_dir().join(format!("ks-code-ho-agents-pane-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(ks_code_core::workers::Helpers {
+        folder: dir.join("helpers"),
+        ask_first: false,
+        at_once: 3,
+        helper_model: None,
+    }));
+    helpers_store::save(
+        &ledger,
+        &data,
+        thread.as_str(),
+        &HelperFile {
+            next_id: 3,
+            fallback_override: None,
+            fallback_usage: std::collections::BTreeMap::new(),
+            records: vec![
+                HelperRecord {
+                    id: "w1".into(),
+                    title: "audit routes".into(),
+                    task: "check routes".into(),
+                    model: model.clone(),
+                    steps: Vec::new(),
+                    last_report: String::new(),
+                    base: None,
+                    branch: None,
+                    head_sha: None,
+                    state: HelperRecordState::HandedOver { to: "w2".into() },
+                    may_change: false,
+                    applied: false,
+                },
+                HelperRecord {
+                    id: "w2".into(),
+                    title: "audit routes".into(),
+                    task: "check routes".into(),
+                    model: model.clone(),
+                    steps: Vec::new(),
+                    last_report: "AGENTS_PANE_REPORT_OK".into(),
+                    base: None,
+                    branch: None,
+                    head_sha: None,
+                    state: HelperRecordState::Done,
+                    may_change: false,
+                    applied: false,
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        s.swarm_ui.open = true;
+        s.swarm_ui.wide = true;
+        s.swarm_ui.retired_expanded = true;
+        s.swarm_ui.selected = Some("w2".into());
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.thread_helpers.len(), 2);
+        assert!(s.thread_helpers.iter().any(|h| h.id == "w1" && h.state == HelperState::HandedOver));
+        assert!(s.thread_helpers.iter().any(|h| h.id == "w2" && h.state == HelperState::Done));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a1_1_clear_excludes_pre_clear_entries_from_context_view(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-a1-clear-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let thread = ledger.start_thread(&project, Some(ModelRef::new("fake", "wide"))).unwrap();
+    let t1 = ledger.begin_turn(&thread, &"x".repeat(400), &ModelRef::new("fake", "wide"), Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t1, &ModelRef::new("fake", "wide"), &"y".repeat(400), TurnOutcome::Done, "").unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+    });
+    cx.run_until_parked();
+
+    let before_tokens = shell.read_with(cx, |s, _| s.current_context_view().used);
+    shell.update_in(cx, |s, _, cx| {
+        s.apply_clear_now(cx);
+    });
+    cx.run_until_parked();
+    let after_tokens = shell.read_with(cx, |s, _| s.current_context_view().used);
+    assert!(after_tokens < before_tokens, "expected /clear to exclude pre-clear entries from context view: before={before_tokens} after={after_tokens}");
+
+    // Undo /clear restores pre-clear entries in context view.
+    shell.update_in(cx, |s, window, cx| {
+        s.handle_compact_action(crate::compact_view::CompactViewAction::UndoClear, window, cx);
+    });
+    cx.run_until_parked();
+    let undone_tokens = shell.read_with(cx, |s, _| s.current_context_view().used);
+    assert_eq!(undone_tokens, before_tokens, "Undo /clear must restore pre-clear context count");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a1_4_finished_standalone_workers_pruned_and_stop_redraw(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-a1-redraw-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", proj_dir.to_str()).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let helpers_cfg = ks_code_core::workers::Helpers {
+        folder: dir.join("helpers"),
+        ask_first: false,
+        at_once: 3,
+        helper_model: None,
+    };
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(helpers_cfg.clone()));
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        let store = s.helper_store(&thread).unwrap();
+        let w = ks_code_core::workers::Workers::new(helpers_cfg, proj_dir, model, false, "idle-check", Vec::new()).with_store(store);
+        s.standalone_workers.insert(thread.0.clone(), w);
+        assert!(s.standalone_workers.contains_key(thread.as_str()));
+        assert!(!s.has_running_helpers(), "idle standalone_workers must not report running helpers");
+        s.prune_finished_standalone_workers();
+        assert!(!s.standalone_workers.contains_key(thread.as_str()), "finished standalone_workers entry must be pruned");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a1_5_fallback_usage_accumulates_in_memory_and_flushes_once_off_thread(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-a1-usage-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+
+    // Case 1: Empty fallback list -> no pending entry, no disk write.
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "hi", &model, Mode::Quick).unwrap().unwrap();
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        assert_eq!(s.record_billable_delta(&thread, 500), None);
+        assert!(s.pending_fallback_usage.is_empty(), "empty fallback list must skip queuing usage");
+        s.flush_fallback_usage(&thread);
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    shell.update_in(cx, |s, _, _| {
+        let store = s.helper_store(&thread).unwrap();
+        assert_eq!(store.lock().unwrap().fallback_usage_for(&model), 0, "empty fallback list must not write disk");
+    });
+
+    // Case 2: Fallback list configured -> accumulates in memory with 0 disk writes until flush_fallback_usage.
+    shell.update_in(cx, |s, _, _| {
+        s.settings.fallback = vec![ks_code_core::fallback::FallbackEntry { model: model.clone(), token_limit: Some(1_000) }];
+        assert_eq!(s.record_billable_delta(&thread, 300), None);
+        assert_eq!(s.record_billable_delta(&thread, 400), None);
+        let store = s.helper_store(&thread).unwrap();
+        assert_eq!(store.lock().unwrap().fallback_usage_for(&model), 0, "usage must NOT hit disk mid-answer");
+        assert_eq!(s.fallback_states.get(thread.as_str()).unwrap().used_tokens(&model), 700);
+        // Reaching cap in memory still triggers immediately.
+        assert_eq!(s.record_billable_delta(&thread, 400), Some((1_100, 1_000)));
+        s.flush_fallback_usage(&thread);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let written = shell.update_in(cx, |s, _, _| {
+            s.helper_store(&thread).unwrap().lock().unwrap().fallback_usage_for(&model)
+        });
+        if written == 1_100 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "expected off-thread flush to persist 1100, got {written}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn end_flushes_pending_fallback_usage_synchronously_before_quit(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-end-flush-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        s.settings.fallback = vec![ks_code_core::fallback::FallbackEntry { model: model.clone(), token_limit: Some(5_000) }];
+        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "mid-answer", &model, Mode::Quick).unwrap().unwrap();
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        assert_eq!(s.record_billable_delta(&thread, 350), None);
+        assert_eq!(s.record_billable_delta(&thread, 450), None);
+        // Simulate quit during an answer.
+        s.end();
+    });
+    drop(shell);
+
+    // Reopen fresh Ledger + HelperStore immediately after end() returns: exact 800 tokens MUST be on disk!
+    let ledger2 = Ledger::open(&data, &key).unwrap();
+    let store2 = ks_code_core::helpers_store::HelperStore::open(data.clone(), thread.as_str().into(), ledger2.helpers_seal(thread.as_str()));
+    assert_eq!(store2.fallback_usage_for(&model), 800, "end() must persist all pending fallback tokens before quit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rules_consent_allow_and_skip_send_edited_composer_text_and_clear_field(cx: &mut gpui::TestAppContext) {
+    for allow in [true, false] {
+        let dir = std::env::temp_dir().join(format!("ks-code-rules-edit-{allow}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let proj_dir = dir.join("proj");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(proj_dir.join("AGENTS.md"), "# Project rules\nKeep it small.\n").unwrap();
+        let key = ks_code_core::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let project = ledger.add_project("p", proj_dir.to_str()).unwrap();
+        let model = ModelRef::new("fake", "wide");
+        let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+        let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+        shell.update_in(cx, |s, window, cx| {
+            s.reload_sidebar();
+            s.show(&thread, window, cx);
+            s.composer.update(cx, |f, cx| f.set("ORIGINAL_TEXT", cx));
+            s.send(window, cx);
+            assert!(s.rules_pending.contains_key(thread.as_str()), "expected rules prompt for AGENTS.md");
+            // Edit the composer text while the rules prompt is open.
+            s.composer.update(cx, |f, cx| f.set("EDITED_NEW_TEXT", cx));
+            s.answer_rules_consent(allow, window, cx);
+            assert!(s.composer.read(cx).text().is_empty(), "composer must be cleared after sending edited text");
+        });
+        until(&shell, cx, "turn finished", |s| s.running.is_empty());
+        shell.read_with(cx, |s, _| {
+            let entries = s.ledger.entries(&thread).unwrap();
+            let user_texts: Vec<&str> = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::User, text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(user_texts, vec!["EDITED_NEW_TEXT"], "allow={allow} must send edited text, not original");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[gpui::test]
+fn clear_divider_renders_at_up_to_seq_above_newer_messages(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-clear-pos-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let t1 = ledger.begin_turn(&thread, "BEFORE_CLEAR", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t1, &model, "BEFORE_REPLY", TurnOutcome::Done, "").unwrap();
+    let cutoff_seq = ledger.entries(&thread).unwrap().last().unwrap().seq;
+    let t2 = ledger.begin_turn(&thread, "AFTER_CLEAR", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t2, &model, "AFTER_REPLY", TurnOutcome::Done, "").unwrap();
+    let rec = ks_code_core::compact::CompactRecord::new_clear(cutoff_seq, None);
+    ks_code_core::compact::save(&ledger, &data, &thread, &rec).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        let idx = clear_divider_after_index(&s.entries, cutoff_seq);
+        assert_eq!(idx, Some(1), "New start divider must follow pre-clear reply (index 1), before post-clear messages (2, 3)");
+        assert!(idx.unwrap() < s.entries.len() - 1, "divider must NOT sit at the bottom below newer messages");
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let div_bounds = cx.debug_bounds("compact-clear-undo");
+    let _ = div_bounds;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn settings_window_alerts_row_stays_visible_with_agents_pane_open(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-notices-1080-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, _, _| {
+        s.settings_shown = true;
+        s.settings_at = crate::shell::settings_view::Section::General;
+        s.swarm_ui.open = true;
+        s.swarm_ui.wide = true;
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let a11y = spoken(cx);
+    assert!(a11y.contains("Notify when window is in background"), "notices switch must remain rendered and reachable with Agents pane open: {a11y}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rules_consent_is_tied_to_its_conversation_and_cannot_leak_across_threads(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-rules-thread-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(proj_dir.join("AGENTS.md"), "# Rules\nKeep edits small.\n").unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", proj_dir.to_str()).unwrap();
+    let model_a = ModelRef::new("fake", "wide");
+    let model_b = ModelRef::new("fake", "narrow");
+    let thread_a = ledger.start_thread(&project, Some(model_a.clone())).unwrap();
+    let thread_b = ledger.start_thread(&project, Some(model_b.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    // 1. A asks, switch to B: no panel, answering on B is a strict no-op.
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread_a, window, cx);
+        s.composer.update(cx, |f, cx| f.set("WRONG PLACE TEST", cx));
+        s.send(window, cx);
+        assert!(s.rules_pending.contains_key(thread_a.as_str()));
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_some(), "panel must show on thread A");
+
+        s.show(&thread_b, window, cx);
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_none(), "panel must hide on thread B");
+        s.answer_rules_consent(true, window, cx);
+        assert!(s.rules_pending.contains_key(thread_a.as_str()), "answering on B must not consume A's prompt");
+        assert!(s.ledger.entries(&thread_b).unwrap().is_empty(), "answering on B must not send into B");
+        let store = ks_code_core::rules::ConsentStore::open(&s.ledger, &data);
+        let found = ks_code_core::rules::load_project_rules(&proj_dir);
+        assert!(store.needs_consent(project.as_str(), &found), "project must not be approved while answering on B");
+
+        // 2. Back to A: panel returns with A's draft, Allow sends into A with A's model.
+        s.show(&thread_a, window, cx);
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_some(), "panel must return on thread A");
+        assert_eq!(s.composer.read(cx).text(), "WRONG PLACE TEST");
+        s.answer_rules_consent(true, window, cx);
+    });
+    until(&shell, cx, "thread A turn finished", |s| s.running.is_empty());
+    shell.read_with(cx, |s, _| {
+        assert!(s.ledger.entries(&thread_b).unwrap().is_empty(), "thread B must remain untouched");
+        let entries_a = s.ledger.entries(&thread_a).unwrap();
+        let user_texts: Vec<&str> = entries_a
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Message { role: Writer::User, text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let assistant_models: Vec<Option<&ModelRef>> = entries_a
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Message { role: Writer::Assistant, model, .. } => Some(model.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_texts, vec!["WRONG PLACE TEST"]);
+        assert_eq!(assistant_models, vec![Some(&model_a)]);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rules_consent_two_threads_same_project_do_not_overwrite(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-rules-both-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(proj_dir.join("AGENTS.md"), "# Rules\nOne prompt per thread.\n").unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", proj_dir.to_str()).unwrap();
+    let model_a = ModelRef::new("fake", "wide");
+    let model_b = ModelRef::new("fake", "narrow");
+    let thread_a = ledger.start_thread(&project, Some(model_a.clone())).unwrap();
+    let thread_b = ledger.start_thread(&project, Some(model_b.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread_a, window, cx);
+        s.composer.update(cx, |f, cx| f.set("MSG_A", cx));
+        s.send(window, cx);
+        s.show(&thread_b, window, cx);
+        s.composer.update(cx, |f, cx| f.set("MSG_B", cx));
+        s.send(window, cx);
+        assert_eq!(s.rules_pending.len(), 2, "B must not overwrite A's pending question");
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_some());
+        s.answer_rules_consent(true, window, cx);
+        assert_eq!(s.rules_pending.len(), 1, "answering B must leave A pending");
+        assert!(s.rules_pending.contains_key(thread_a.as_str()));
+    });
+    until(&shell, cx, "thread B turn finished", |s| s.running.is_empty());
+    shell.update_in(cx, |s, window, cx| {
+        s.show(&thread_a, window, cx);
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_some(), "A's panel must still show");
+        assert_eq!(s.composer.read(cx).text(), "MSG_A");
+        s.answer_rules_consent(true, window, cx);
+    });
+    until(&shell, cx, "thread A turn finished", |s| s.running.is_empty());
+    shell.read_with(cx, |s, _| {
+        for (thread, expected_text, expected_model) in [
+            (&thread_a, "MSG_A", &model_a),
+            (&thread_b, "MSG_B", &model_b),
+        ] {
+            let entries = s.ledger.entries(thread).unwrap();
+            let user_texts: Vec<&str> = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::User, text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let assistant_models: Vec<Option<&ModelRef>> = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::Assistant, model, .. } => Some(model.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(user_texts, vec![expected_text]);
+            assert_eq!(assistant_models, vec![Some(expected_model)]);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rules_consent_two_projects_stay_isolated(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-rules-proj-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let proj_a_dir = dir.join("proj_a");
+    let proj_b_dir = dir.join("proj_b");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj_a_dir).unwrap();
+    std::fs::create_dir_all(&proj_b_dir).unwrap();
+    std::fs::write(proj_a_dir.join("AGENTS.md"), "# Project A rules\n").unwrap();
+    std::fs::write(proj_b_dir.join("AGENTS.md"), "# Project B rules\n").unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj_a = ledger.add_project("pa", proj_a_dir.to_str()).unwrap();
+    let proj_b = ledger.add_project("pb", proj_b_dir.to_str()).unwrap();
+    let model_a = ModelRef::new("fake", "wide");
+    let model_b = ModelRef::new("fake", "narrow");
+    let thread_a = ledger.start_thread(&proj_a, Some(model_a.clone())).unwrap();
+    let thread_b = ledger.start_thread(&proj_b, Some(model_b.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread_a, window, cx);
+        s.composer.update(cx, |f, cx| f.set("FROM_PROJ_A", cx));
+        s.send(window, cx);
+        assert!(s.rules_pending.contains_key(thread_a.as_str()));
+
+        s.show(&thread_b, window, cx);
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_none(), "B must not show A's project prompt");
+        s.composer.update(cx, |f, cx| f.set("FROM_PROJ_B", cx));
+        s.send(window, cx);
+        assert_eq!(s.rules_pending.len(), 2);
+        s.answer_rules_consent(true, window, cx);
+
+        let store = ks_code_core::rules::ConsentStore::open(&s.ledger, &data);
+        let rules_a = ks_code_core::rules::load_project_rules(&proj_a_dir);
+        let rules_b = ks_code_core::rules::load_project_rules(&proj_b_dir);
+        assert!(!store.needs_consent(proj_b.as_str(), &rules_b), "project B should be approved");
+        assert!(store.needs_consent(proj_a.as_str(), &rules_a), "project A must remain unapproved");
+    });
+    until(&shell, cx, "project B turn finished", |s| s.running.is_empty());
+    shell.update_in(cx, |s, window, cx| {
+        s.show(&thread_a, window, cx);
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_some(), "A's prompt must return");
+        assert_eq!(s.composer.read(cx).text(), "FROM_PROJ_A");
+        s.answer_rules_consent(true, window, cx);
+    });
+    until(&shell, cx, "project A turn finished", |s| s.running.is_empty());
+    shell.read_with(cx, |s, _| {
+        let store = ks_code_core::rules::ConsentStore::open(&s.ledger, &data);
+        let rules_a = ks_code_core::rules::load_project_rules(&proj_a_dir);
+        assert!(!store.needs_consent(proj_a.as_str(), &rules_a), "project A should now be approved");
+        for (thread, expected_text, expected_model) in [
+            (&thread_a, "FROM_PROJ_A", &model_a),
+            (&thread_b, "FROM_PROJ_B", &model_b),
+        ] {
+            let entries = s.ledger.entries(thread).unwrap();
+            let user_texts: Vec<&str> = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::User, text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let assistant_models: Vec<Option<&ModelRef>> = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::Assistant, model, .. } => Some(model.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(user_texts, vec![expected_text]);
+            assert_eq!(assistant_models, vec![Some(expected_model)]);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rules_consent_pruned_when_thread_removed_from_sidebar(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-rules-prune-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(proj_dir.join("AGENTS.md"), "# Rules\n").unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", proj_dir.to_str()).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread_a = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread_a, window, cx);
+        s.composer.update(cx, |f, cx| f.set("LIVE", cx));
+        s.send(window, cx);
+        assert!(s.rules_pending.contains_key(thread_a.as_str()));
+
+        let (proj_id, found, t) = s.rules_pending.get(thread_a.as_str()).unwrap();
+        let orphan = (
+            proj_id.clone(),
+            found.clone(),
+            Telling {
+                thread: ThreadId("deleted-thread".into()),
+                project: proj_id.clone(),
+                provider: t.provider.clone(),
+                question: t.question.clone(),
+                model: t.model.clone(),
+                mode: t.mode,
+                handover: None,
+            },
+        );
+        s.rules_pending.insert("deleted-thread".into(), orphan);
+        assert_eq!(s.rules_pending.len(), 2);
+
+        s.reload_sidebar();
+        assert!(!s.rules_pending.contains_key("deleted-thread"), "removed thread's pending rules prompt must be pruned");
+        assert!(s.rules_pending.contains_key(thread_a.as_str()), "live thread's pending rules prompt must remain");
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }

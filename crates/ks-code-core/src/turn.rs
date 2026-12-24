@@ -3,19 +3,22 @@
 //! the steps, away from its own thread, so stopping is only not going on.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::context::{self, CompileError, Request};
+use crate::compact::{self, CompactRecord};
+use crate::context::{self, CompileError, Message, Part, Request};
+use crate::fallback::{FallbackDecision, FallbackEntry, FallbackState};
 use crate::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
-use crate::ledger::{Body, CallId, Entry, Ledger, LedgerError, Mode, ModelRef, ProjectId, Result, Standing, ThreadId, ToolStatus, TurnId, TurnOutcome};
+use crate::ledger::{Body, CallId, Entry, Ledger, LedgerError, Mode, ModelRef, ProjectId, Result, Role, Standing, Thread, ThreadId, ToolStatus, TurnId, TurnOutcome};
 use crate::lookup;
-use crate::memory;
+use crate::rules::{self, RuleDoc};
 use crate::spec_file;
+use crate::swarm::{RedirectMode, SwarmConfig};
 use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply, Usage};
 use crate::tools::{Tool, Use};
-use crate::workers::{self, Helper, Wants, Workers};
+use crate::workers::{self, Helper, HelperFallbackOutcome, Wants, Workers};
 use std::sync::{Mutex, OnceLock};
 
 /// The app's own system text. It names no person, folder or machine.
@@ -64,6 +67,16 @@ pub struct Turn {
     folder: Option<PathBuf>,
     /// What every model is told at the start, as it was when the turn began.
     memory: String,
+    /// Approved project/parent rules (placed immediately after `memory`).
+    rules: Vec<RuleDoc>,
+    /// Whether project rules consent covers this turn (enables sub-folder `AGENTS.md` loading).
+    rules_allowed: bool,
+    /// Canonical paths of sub-folder `AGENTS.md` files already sent in this turn.
+    sent_subfolder_rules: HashSet<PathBuf>,
+    /// Newly encountered sub-folder rules queued for the next user message or tool result (never `system`).
+    pending_subfolder_rules: Vec<RuleDoc>,
+    /// Active `/clear` cutoff loaded at turn start (non-clear `/compact` records are ignored in 1.5.0).
+    clear_cutoff: Option<CompactRecord>,
     /// Tools that a provider's own program runs now, by its names for the calls.
     runs: HashMap<String, CallId>,
     pub mode: Mode,
@@ -80,8 +93,22 @@ pub struct Turn {
     uses: HashMap<String, Use>,
     /// The name of the browser helper, when this turn has it.
     helper: Option<String>,
+    /// External providers agreed for this project when the turn began.
+    agreed: Vec<String>,
+    /// Project owning this turn (used for consent checks even when another project is open).
+    project: ProjectId,
+    /// True right after a mid-answer fallback switch so `Turn::ask` compiles the trailing
+    /// persisted assistant text as a transient continuation without duplicating earlier text
+    /// or adding a fake user turn to `conversations.db`.
+    needs_continuation: bool,
+    /// Estimated token count of the last compiled request via [`context::Request::estimate`].
+    last_request_tokens: u64,
     started: std::time::Instant,
     usage: Option<Usage>,
+    swarm: Option<SwarmConfig>,
+    /// Handed-over / finished helpers included in the current compiled request, committed to
+    /// `ANNOUNCED` only once the request is actually sent (via [`Turn::listen`]).
+    pending_announced: Vec<(String, &'static str)>,
     over: Over,
 }
 
@@ -121,16 +148,55 @@ impl Turn {
         mode: Mode,
         shared_store: Option<Arc<Mutex<HelperStore>>>,
     ) -> Result<Option<(Turn, Next)>> {
+        Self::start_with_store_and_swarm(ledger, providers, thread, question, model, mode, shared_store, None)
+    }
+
+    /// Like [`Turn::start_with_store`], with an optional `/swarm` configuration.
+    /// Passing `None` keeps 100% identical behavior and request bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_store_and_swarm(
+        ledger: &mut Ledger,
+        providers: &Providers,
+        thread: &ThreadId,
+        question: &str,
+        model: &ModelRef,
+        mode: Mode,
+        shared_store: Option<Arc<Mutex<HelperStore>>>,
+        swarm: Option<SwarmConfig>,
+    ) -> Result<Option<(Turn, Next)>> {
+        Self::start_full(ledger, providers, thread, question, model, mode, shared_store, swarm, Vec::new())
+    }
+
+    /// Full turn entry point including approved project/parent rules (zero ledger events).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_full(
+        ledger: &mut Ledger,
+        providers: &Providers,
+        thread: &ThreadId,
+        question: &str,
+        model: &ModelRef,
+        mode: Mode,
+        shared_store: Option<Arc<Mutex<HelperStore>>>,
+        swarm: Option<SwarmConfig>,
+        approved_rules: Vec<RuleDoc>,
+    ) -> Result<Option<(Turn, Next)>> {
         let Some((adapter, description)) = providers.find(model) else { return Ok(None) };
         if question.trim().is_empty() {
             return Err(LedgerError::Refused("an empty question"));
         }
-        let project = ledger.thread(thread)?.map(|t| t.project);
+        let thread_meta = ledger.thread(thread)?;
+        let project = thread_meta.as_ref().map(|t| t.project.clone());
+        let clear_cutoff = match thread_meta.as_ref() {
+            Some(t) => resolve_clear_cutoff(ledger, t)
+                .map_err(|msg| LedgerError::File(std::io::Error::other(msg)))?,
+            None => None,
+        };
         let folder = ledger.projects()?.into_iter().find(|p| Some(&p.id) == project.as_ref()).and_then(|p| p.folder);
         let agreed = project.as_ref().map_or(Ok(Vec::new()), |p| ledger.agreed(p))?;
         let memory = providers.memory().snapshot(ledger, thread)?;
         let id = ledger.begin_turn(thread, question, model, mode)?;
         let (with_servers, helper) = providers.for_turn(adapter, id.as_str());
+        let rules_allowed = !approved_rules.is_empty();
         let mut turn = Turn {
             thread: thread.clone(),
             model: model.clone(),
@@ -142,6 +208,11 @@ impl Turn {
             called: false,
             folder: folder.map(PathBuf::from),
             memory,
+            rules: approved_rules.clone(),
+            rules_allowed,
+            sent_subfolder_rules: HashSet::new(),
+            pending_subfolder_rules: Vec::new(),
+            clear_cutoff,
             runs: HashMap::new(),
             mode,
             asks: VecDeque::new(),
@@ -151,8 +222,14 @@ impl Turn {
             workers: None,
             uses: HashMap::new(),
             helper,
+            agreed: agreed.clone(),
+            project: project.clone().unwrap_or_else(|| ProjectId(String::new())),
+            needs_continuation: false,
+            last_request_tokens: 0,
             started: std::time::Instant::now(),
             usage: None,
+            swarm: swarm.clone(),
+            pending_announced: Vec::new(),
             over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
@@ -163,7 +240,14 @@ impl Turn {
                     None => HelperStore::in_memory(),
                 })),
             };
-            turn.workers = Some(Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str(), agreed).with_store(store));
+            let mut w = Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str(), agreed).with_store(store);
+            if swarm.is_some() {
+                w.set_swarm(swarm);
+            }
+            if !approved_rules.is_empty() {
+                w.set_rules(approved_rules);
+            }
+            turn.workers = Some(w);
         }
         let next = turn.ask(ledger)?;
         Ok(Some((turn, next)))
@@ -191,17 +275,76 @@ impl Turn {
             Some((text, file)) => (Some(text), Some(file)),
             None => (standing.spec.filter(|_| self.mode != Mode::Spec), None),
         };
-        let mut system = memory::within(&instructions(self.mode, spec.is_some(), file.as_deref()), &self.memory);
+        // Keep `system` static for the whole turn so prompt caching holds across rounds and helper updates.
+        let rule_refs: Vec<&RuleDoc> = self.rules.iter().collect();
+        let mut system = rules::append_after_memory(&instructions(self.mode, spec.is_some(), file.as_deref()), &self.memory, &rule_refs);
         if let Some(workers) = &self.workers {
             system = format!("{system}\n\n{}", workers.limits());
+        }
+        let entries = ledger.entries(&self.thread)?;
+        let mut notices = Vec::new();
+        if let Some(workers) = &self.workers {
             let persisted = workers.persisted();
-            let entries = ledger.entries(&self.thread)?;
-            if let Some(summary) = persisted_helpers_summary(&self.thread, &persisted, &entries) {
-                system = format!("{system}\n\n{summary}");
+            let (summary, pending) = persisted_helpers_summary(&self.thread, &persisted, &entries);
+            self.pending_announced = pending;
+            if let Some(summary) = summary {
+                notices.push(summary);
             }
         }
-        match context::compile(&ledger.entries(&self.thread)?, &self.description, &self.model, &system, spec.as_deref()) {
-            Ok(compiled) => Ok(Next::Ask(self.adapter.clone(), Request { folder: self.folder.clone(), may_change: self.mode.may_change(), connectors: self.providers.connectors().of(&self.model.provider), tools: self.tools(), ..compiled.request })),
+        if !self.pending_subfolder_rules.is_empty() {
+            notices.push(rules::format_subfolder_rules(&self.pending_subfolder_rules));
+        }
+        let filtered_entries: Vec<Entry>;
+        let visible_entries: &[Entry] = match &self.clear_cutoff {
+            Some(rec) if rec.is_clear() => {
+                filtered_entries = compact::entries_after_cutoff(&entries, rec).into_iter().cloned().collect();
+                &filtered_entries
+            }
+            _ => &entries,
+        };
+        let (compile_entries, continuation) = if self.needs_continuation
+            && matches!(visible_entries.last().map(|e| &e.body), Some(Body::Message { role: Role::Assistant, .. } | Body::ModelSwitched { .. }))
+        {
+            // Keep the ledger pure (no fake user message) and include ONLY trailing assistant text
+            // since the last tool/user boundary so earlier text before a tool call is NEVER duplicated.
+            let mut trimmed = visible_entries.len();
+            let mut trailing_texts: Vec<&str> = Vec::new();
+            while trimmed > 0 {
+                match &visible_entries[trimmed - 1].body {
+                    Body::Message { role: Role::Assistant, text, .. } => {
+                        trailing_texts.push(text.as_str());
+                        trimmed -= 1;
+                    }
+                    Body::ModelSwitched { .. } => {
+                        trimmed -= 1;
+                    }
+                    _ => break,
+                }
+            }
+            trailing_texts.reverse();
+            let joined = if trailing_texts.is_empty() {
+                None
+            } else {
+                Some(trailing_texts.join("\n\n"))
+            };
+            (&visible_entries[..trimmed], joined)
+        } else {
+            (visible_entries, None)
+        };
+        self.needs_continuation = false;
+        match context::compile(compile_entries, &self.description, &self.model, &system, spec.as_deref()) {
+            Ok(mut compiled) => {
+                if let Some(partial) = continuation {
+                    compiled.request.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text(partial)] });
+                    compiled.request.messages.push(Message { role: Role::User, parts: vec![Part::Text("Continue from where the previous model stopped.".into())] });
+                }
+                if !notices.is_empty() {
+                    append_to_last_user_message(&mut compiled.request.messages, &notices.join("\n\n"));
+                    self.pending_subfolder_rules.clear();
+                }
+                self.last_request_tokens = compiled.request.estimate() as u64;
+                Ok(Next::Ask(self.adapter.clone(), Request { folder: self.folder.clone(), may_change: self.mode.may_change(), connectors: self.providers.connectors().of(&self.model.provider), tools: self.tools(), ..compiled.request }))
+            }
             Err(e) => {
                 let word = match e {
                     CompileError::TooLong { .. } => TOO_LONG,
@@ -231,7 +374,21 @@ impl Turn {
     }
 
     pub fn listen(&mut self, replier: Option<Replier>) {
+        self.confirm_announced();
         self.replier = replier;
+    }
+
+    /// Commits any finished-helper notices included in the last compiled request to the
+    /// in-process `ANNOUNCED` map once the request has actually been sent.
+    pub fn confirm_announced(&mut self) {
+        if self.pending_announced.is_empty() {
+            return;
+        }
+        let mut announced = announced_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = announced.entry(self.thread.as_str().to_owned()).or_default();
+        for pair in self.pending_announced.drain(..) {
+            seen.insert(pair);
+        }
     }
 
     /// The helpers of this turn, the first one first.
@@ -239,13 +396,54 @@ impl Turn {
         self.workers.as_ref().map(Workers::all).unwrap_or_default()
     }
 
+    /// Stops one running helper in this turn while leaving all others running.
+    pub fn stop_helper(&self, id: &str) -> std::result::Result<(), String> {
+        match &self.workers {
+            Some(w) => w.stop_one(id),
+            None => Err("Helpers are not enabled in this turn.".into()),
+        }
+    }
+
+    /// Redirects one helper (inline `Replier::tell` when supported, or stop+restart on same branch).
+    pub fn redirect_helper(&mut self, id: &str, message: &str) -> std::result::Result<RedirectMode, String> {
+        match &mut self.workers {
+            Some(w) => w.redirect_one(id, message, &self.providers),
+            None => Err("Helpers are not enabled in this turn.".into()),
+        }
+    }
+
+    pub fn started_elapsed(&self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+
+    /// Enables or disables loading sub-folder `AGENTS.md` files for this turn based on project consent.
+    pub fn set_rules_allowed(&mut self, allowed: bool) {
+        self.rules_allowed = allowed;
+    }
+
+    /// Loads sub-folder `AGENTS.md` files once for a file read inside this turn's project.
+    pub fn note_file_read(&mut self, path: &Path) {
+        if !self.rules_allowed {
+            return;
+        }
+        if let Some(root) = &self.folder {
+            let found = rules::subfolder_rules_for(root, path, &mut self.sent_subfolder_rules);
+            self.pending_subfolder_rules.extend(found);
+        }
+    }
+
+    pub fn swarm_config(&self) -> Option<&SwarmConfig> {
+        self.swarm.as_ref()
+    }
+
     /// Any leftover crash folders whose recovery commit failed during this turn.
     pub fn recovery_warnings(&self) -> Vec<(PathBuf, String)> {
         self.workers.as_ref().map(Workers::recovery_warnings).unwrap_or_default()
     }
 
-    /// Refreshes project provider consent on this turn's helpers (after the person agrees to a new provider).
+    /// Refreshes project provider consent on this turn and its helpers (after the person agrees to a new provider).
     pub fn set_agreed(&mut self, agreed: Vec<String>) {
+        self.agreed = agreed.clone();
         if let Some(w) = &mut self.workers {
             w.set_agreed(agreed);
         }
@@ -272,14 +470,125 @@ impl Turn {
         self.workers.as_ref().map(Workers::waiting_ids).unwrap_or_default()
     }
 
+    /// Project owning this turn (used for consent checks instead of `Shell.open`).
+    pub fn project(&self) -> &ProjectId {
+        &self.project
+    }
+
+    /// Estimated token count of the last compiled request via [`context::Request::estimate`].
+    pub fn last_request_tokens(&self) -> u64 {
+        self.last_request_tokens
+    }
+
+    /// External providers agreed for this project when this turn started.
+    pub fn agreed(&self) -> &[String] {
+        &self.agreed
+    }
+
+    /// Evaluates queued helper `LimitReached` events against `list`, handing waiting helpers of
+    /// each limited provider over as one group.
+    pub fn apply_helper_fallback(&mut self, fallback: &mut FallbackState, list: &[FallbackEntry], now: u64) -> Vec<HelperFallbackOutcome> {
+        match &mut self.workers {
+            Some(w) => w.apply_fallback(fallback, list, &self.providers, now),
+            None => Vec::new(),
+        }
+    }
+
+    /// Passes the effective fallback cap list to this turn's helper pool so helpers count and
+    /// enforce paid-model token caps across every tool round.
+    pub fn set_fallback_list(&mut self, list: Vec<FallbackEntry>) {
+        if let Some(w) = &mut self.workers {
+            w.set_fallback_list(list);
+        }
+    }
+
+    /// Cumulative provider-reported usage recorded on this turn so far.
+    pub fn usage(&self) -> Option<Usage> {
+        self.usage
+    }
+
+    /// Shared sealed helper store attached to this turn's workers, if any.
+    pub fn helper_store(&self) -> Option<Arc<Mutex<HelperStore>>> {
+        self.workers.as_ref().map(Workers::store)
+    }
+
+    /// Switches this running turn cleanly to `target` after `LimitReached`, keeping any partial
+    /// text attributed to the old model in the ledger without inserting a fake user message.
+    pub fn switch_on_limit(&mut self, ledger: &mut Ledger, target: &ModelRef) -> Result<Option<Next>> {
+        let Some((adapter, description)) = self.providers.find(target) else { return Ok(None) };
+        let (adapter, description) = (adapter.clone(), description.clone());
+        for (_, call) in self.runs.drain() {
+            ledger.finish_tool(&self.thread, &call, ToolStatus::Failed, "")?;
+        }
+        if !self.text.is_empty() {
+            let partial = std::mem::take(&mut self.text);
+            ledger.save_model_text(&self.thread, &self.model, &partial)?;
+        }
+        self.needs_continuation = true;
+        ledger.switch_model(&self.thread, target)?;
+        let (with_servers, helper) = self.providers.for_turn(&adapter, self.id.as_str());
+        self.model = target.clone();
+        self.adapter = with_servers;
+        self.description = description;
+        self.helper = helper;
+        self.asks.clear();
+        self.uses.clear();
+        self.replier = None;
+        self.called = false;
+        if let Some(w) = &mut self.workers {
+            w.set_parent(target.clone());
+        }
+        // Switching due to a limit does not consume a tool round.
+        self.rounds = self.rounds.saturating_sub(1);
+        let next = self.ask(ledger)?;
+        Ok(Some(next))
+    }
+
+    /// Evaluates `error` against `list` and automatically switches this turn mid-answer when
+    /// `FallbackDecision::Switch` is returned. Returns the decision and (when switched) the next
+    /// request to send.
+    pub fn switch_with_fallback(
+        &mut self,
+        ledger: &mut Ledger,
+        fallback: &mut FallbackState,
+        list: &[FallbackEntry],
+        error: &ProviderError,
+        now: u64,
+    ) -> Result<(FallbackDecision, Option<Next>)> {
+        let failed = self.model.clone();
+        let decision = fallback.decide_after_error(&failed, error, list, &self.providers, &self.agreed, now);
+        let next = match &decision {
+            FallbackDecision::Switch { next, .. } => self.switch_on_limit(ledger, next)?,
+            _ => None,
+        };
+        Ok((decision, next))
+    }
+
     fn use_tool(&mut self, ledger: &mut Ledger, call: Use) -> Result<()> {
         if let Some((good, text)) = lookup::of_chats(ledger, &self.thread, &call)? {
             self.after(call, Wants::Said(good, text));
             return Ok(());
         }
         if let (true, Some(folder), Some(replier)) = (lookup::is_of_files(&call.name), self.folder.clone(), self.replier.clone()) {
+            let extra = if self.rules_allowed
+                && let Some(p) = lookup_file_path(&call.name, &call.input)
+                && lookup::inside(&folder, p).is_ok()
+            {
+                self.note_file_read(Path::new(p));
+                if self.pending_subfolder_rules.is_empty() {
+                    String::new()
+                } else {
+                    rules::format_subfolder_rules(&std::mem::take(&mut self.pending_subfolder_rules))
+                }
+            } else {
+                String::new()
+            };
             std::thread::spawn(move || {
-                let (good, text) = lookup::of_files(&folder, &call.name, &call.input);
+                let (good, mut text) = lookup::of_files(&folder, &call.name, &call.input);
+                if good && !extra.is_empty() {
+                    text.push_str("\n\n");
+                    text.push_str(&extra);
+                }
                 replier.result(&call.id, good, &text);
             });
             return Ok(());
@@ -314,12 +623,17 @@ impl Turn {
             Delta::ToolCall { name, input } => {
                 let call = ledger.call_tool(&self.thread, &self.model, &self.text, &name, &input)?;
                 self.text.clear();
+                self.needs_continuation = false;
                 self.called = true;
                 ledger.finish_tool(&self.thread, &call, ToolStatus::NotRun, NO_TOOLS)?;
             }
             Delta::ToolStarted { id, name, input } => {
+                if let Some(path) = native_file_read_path(&name, &input) {
+                    self.note_file_read(Path::new(&path));
+                }
                 let call = ledger.call_tool(&self.thread, &self.model, &self.text, &name, &input)?;
                 self.text.clear();
+                self.needs_continuation = false;
                 self.runs.insert(id, call);
             }
             Delta::ToolEnded { id, good, output } => {
@@ -434,6 +748,66 @@ impl Turn {
     }
 }
 
+fn resolve_clear_cutoff(ledger: &Ledger, thread: &Thread) -> std::result::Result<Option<CompactRecord>, String> {
+    let Some(data) = ledger.data_folder() else {
+        return Ok(None);
+    };
+    if let Some(rec) = compact::read_for_branch_checked(ledger, data, &thread.id, None)?
+        && rec.is_clear()
+    {
+        return Ok(Some(rec));
+    }
+    let mut next = thread.branch.clone();
+    let mut effective_at: Option<crate::ledger::Seq> = None;
+    let mut seen = HashSet::new();
+    while let Some((parent_id, at_seq)) = next {
+        if !seen.insert(parent_id.clone()) || seen.len() > 32 {
+            break;
+        }
+        let bound = effective_at.map_or(at_seq, |prev| prev.min(at_seq));
+        effective_at = Some(bound);
+        if let Some(rec) = compact::read_for_branch_checked(ledger, data, &parent_id, Some(bound))?
+            && rec.is_clear()
+        {
+            return Ok(Some(rec));
+        }
+        next = ledger.thread(&parent_id).ok().flatten().and_then(|t| t.branch);
+    }
+    Ok(None)
+}
+
+fn append_to_last_user_message(messages: &mut Vec<Message>, text: &str) {
+    if let Some(msg) = messages.iter_mut().rev().find(|m| m.role == Role::User) {
+        if let Some(Part::Text(last)) = msg.parts.last_mut() {
+            if !last.is_empty() {
+                last.push_str("\n\n");
+            }
+            last.push_str(text);
+        } else {
+            msg.parts.push(Part::Text(text.to_owned()));
+        }
+    } else {
+        messages.push(Message { role: Role::User, parts: vec![Part::Text(text.to_owned())] });
+    }
+}
+
+fn lookup_file_path<'a>(name: &str, input: &'a serde_json::Value) -> Option<&'a str> {
+    if !matches!(name, "read_index" | "read_section" | "read_lines") {
+        return None;
+    }
+    input["path"].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn native_file_read_path(name: &str, input: &str) -> Option<String> {
+    if !matches!(name, "Read" | "View" | "read_lines" | "read_index" | "read_section") {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(input).ok()?;
+    ["file_path", "path"]
+        .into_iter()
+        .find_map(|key| value[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+}
+
 type AnnouncedMap = HashMap<String, HashSet<(String, &'static str)>>;
 
 fn announced_map() -> &'static Mutex<AnnouncedMap> {
@@ -471,12 +845,13 @@ fn waited_helper_ids(records: &[HelperRecord], entries: &[Entry]) -> HashSet<Str
     waited
 }
 
-fn persisted_helpers_summary(thread: &ThreadId, records: &[HelperRecord], entries: &[Entry]) -> Option<String> {
+fn persisted_helpers_summary(thread: &ThreadId, records: &[HelperRecord], entries: &[Entry]) -> (Option<String>, Vec<(String, &'static str)>) {
     let waited = waited_helper_ids(records, entries);
     let mut active_or_unapplied = Vec::new();
     let mut newly_finished = Vec::new();
-    let mut announced = announced_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let seen = announced.entry(thread.as_str().to_owned()).or_default();
+    let mut pending = Vec::new();
+    let announced = announced_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seen = announced.get(thread.as_str());
     for r in records {
         match &r.state {
             HelperRecordState::Running | HelperRecordState::Waiting { .. } => active_or_unapplied.push(r),
@@ -494,15 +869,17 @@ fn persisted_helpers_summary(thread: &ThreadId, records: &[HelperRecord], entrie
                     HelperRecordState::Failed => "failed",
                     _ => unreachable!(),
                 };
-                if seen.insert((r.id.clone(), state_word)) {
+                let pair = (r.id.clone(), state_word);
+                if !seen.is_some_and(|s| s.contains(&pair)) {
                     newly_finished.push((r, state_word));
+                    pending.push(pair);
                 }
             }
         }
     }
     drop(announced);
     if active_or_unapplied.is_empty() && newly_finished.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
     let mut sections = Vec::new();
     if !active_or_unapplied.is_empty() {
@@ -529,7 +906,7 @@ fn persisted_helpers_summary(thread: &ThreadId, records: &[HelperRecord], entrie
         }
         sections.push(out);
     }
-    Some(sections.join("\n\n"))
+    (Some(sections.join("\n\n")), pending)
 }
 
 #[cfg(test)]
@@ -1052,5 +1429,673 @@ mod tests {
         let at = l.entries(&t).unwrap().iter().find(|e| matches!(e.body, Body::Spec { .. })).unwrap().seq;
         let branch = l.branch(&t, at).unwrap();
         assert_eq!(l.standing(&branch).unwrap().spec, Some(plan));
+    }
+
+    #[test]
+    fn mid_answer_limit_switches_cleanly_to_fallback_and_finishes_without_fake_user_turn() {
+        struct Scripted {
+            provider: Provider,
+            seen: Arc<Mutex<Vec<Request>>>,
+            reply: std::result::Result<Vec<Delta>, ProviderError>,
+            partial_before_err: Vec<Delta>,
+        }
+        impl Adapter for Scripted {
+            fn provider(&self) -> &Provider {
+                &self.provider
+            }
+            fn ask(&self, request: &Request) -> std::result::Result<Box<dyn Answer>, ProviderError> {
+                self.seen.lock().unwrap().push(request.clone());
+                let mut pieces = std::collections::VecDeque::from(self.partial_before_err.clone());
+                let end = match &self.reply {
+                    Ok(more) => {
+                        pieces.extend(more.clone());
+                        None
+                    }
+                    Err(e) => Some(e.clone()),
+                };
+                struct Seq {
+                    pieces: std::collections::VecDeque<Delta>,
+                    end: Option<ProviderError>,
+                }
+                impl Answer for Seq {
+                    fn next(&mut self) -> std::result::Result<Option<Delta>, ProviderError> {
+                        match self.pieces.pop_front() {
+                            Some(d) => Ok(Some(d)),
+                            None => match self.end.take() {
+                                Some(e) => Err(e),
+                                None => Ok(None),
+                            },
+                        }
+                    }
+                }
+                Ok(Box::new(Seq { pieces, end }))
+            }
+        }
+        let mk_provider = |id: &str, name: &str| {
+            Provider::parse(&format!(
+                "format = 1\nid = \"{id}\"\nname = \"{name}\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"{name}\"\ncontext_window = 16000\nmax_output = 2000\ntools = false\n"
+            ))
+            .unwrap()
+        };
+        let seen_b = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::new(Mutex::new(Vec::new()));
+        let limit_err = |reset: Option<&str>| ProviderError {
+            problem: Problem::LimitReached,
+            detail: "rate limited".into(),
+            reset_at: reset.map(str::to_owned),
+            scope: crate::provider::LimitScope::Provider,
+        };
+        let a = Arc::new(Scripted {
+            provider: mk_provider("pa", "Model A"),
+            seen: Arc::new(Mutex::new(Vec::new())),
+            partial_before_err: vec![Delta::Text("Part 1 from A. ".into())],
+            reply: Err(limit_err(None)),
+        });
+        let b = Arc::new(Scripted {
+            provider: mk_provider("pb", "Model B"),
+            seen: seen_b.clone(),
+            partial_before_err: vec![Delta::Text("Part 2 from B. ".into())],
+            reply: Err(limit_err(Some("in 60s"))),
+        });
+        let c = Arc::new(Scripted {
+            provider: mk_provider("pc", "Model C"),
+            seen: seen_c.clone(),
+            partial_before_err: Vec::new(),
+            reply: Ok(vec![Delta::Text("Finished by C.".into())]),
+        });
+        let mut ledger = Ledger::in_memory().unwrap();
+        let project = ledger.add_project("p", None).unwrap();
+        let thread = ledger.start_thread(&project, None).unwrap();
+        let providers = Providers::new(vec![a, b, c]);
+        let list = vec![
+            FallbackEntry::new(ModelRef::new("pb", "m"), None),
+            FallbackEntry::new(ModelRef::new("pc", "m"), None),
+        ];
+        let mut fb = FallbackState::new();
+        fb.begin_answer();
+
+        let (mut turn, Next::Ask(ad, req)) = Turn::start(&mut ledger, &providers, &thread, "Write answer", &ModelRef::new("pa", "m"), Mode::Quick).unwrap().unwrap() else {
+            panic!("expected ask");
+        };
+        let mut ans = ad.ask(&req).unwrap();
+        let err_a = loop {
+            match ans.next() {
+                Ok(Some(d)) => turn.add(&mut ledger, d).unwrap(),
+                Err(e) => break e,
+                Ok(None) => panic!("expected limit error from A"),
+            }
+        };
+        // Non-limit error would NOT switch.
+        let rejected = ProviderError { problem: Problem::Rejected, detail: "bad".into(), reset_at: None, scope: crate::provider::LimitScope::Provider };
+        let (dec_rej, next_rej) = turn.switch_with_fallback(&mut ledger, &mut fb, &list, &rejected, 1_000).unwrap();
+        assert_eq!(dec_rej, FallbackDecision::NotLimit);
+        assert!(next_rej.is_none());
+
+        // Limit #1 switches A -> B cleanly.
+        let (dec1, Some(Next::Ask(ad_b, req_b))) = turn.switch_with_fallback(&mut ledger, &mut fb, &list, &err_a, 1_000).unwrap() else {
+            panic!("expected switch to B");
+        };
+        assert_eq!(dec1, FallbackDecision::Switch { next: ModelRef::new("pb", "m"), index: 0, original: ModelRef::new("pa", "m") });
+        let mut ans_b = ad_b.ask(&req_b).unwrap();
+        let err_b = loop {
+            match ans_b.next() {
+                Ok(Some(d)) => turn.add(&mut ledger, d).unwrap(),
+                Err(e) => break e,
+                Ok(None) => panic!("expected limit error from B"),
+            }
+        };
+
+        // Limit #2 switches B -> C cleanly (no looping back to A or B!).
+        let (dec2, Some(Next::Ask(ad_c, req_c))) = turn.switch_with_fallback(&mut ledger, &mut fb, &list, &err_b, 1_001).unwrap() else {
+            panic!("expected switch to C");
+        };
+        assert_eq!(dec2, FallbackDecision::Switch { next: ModelRef::new("pc", "m"), index: 1, original: ModelRef::new("pa", "m") });
+        let mut ans_c = ad_c.ask(&req_c).unwrap();
+        while let Some(d) = ans_c.next().unwrap() {
+            turn.add(&mut ledger, d).unwrap();
+        }
+        assert!(matches!(turn.finish(&mut ledger).unwrap(), Next::Ended));
+
+        // C received both partial texts from A and B in its transient continuation request.
+        let c_reqs = seen_c.lock().unwrap();
+        let c_dump = format!("{:?}", c_reqs[0].messages);
+        assert!(c_dump.contains("Part 1 from A.") && c_dump.contains("Part 2 from B."), "{c_dump}");
+        assert!(!seen_b.lock().unwrap().is_empty());
+
+        // Ledger has EXACTLY ONE User message (no fake "Continue..." user message inserted!).
+        let entries = ledger.entries(&thread).unwrap();
+        let user_msgs: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Message { role: Role::User, text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_msgs, vec!["Write answer"]);
+        let assistant_msgs: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Message { role: Role::Assistant, text, model, .. } => Some((model.as_ref().unwrap().provider.as_str(), text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant_msgs,
+            vec![("pa", "Part 1 from A. "), ("pb", "Part 2 from B. "), ("pc", "Finished by C.")]
+        );
+        assert!(!entries.iter().any(|e| matches!(e.body, Body::TurnEnded { .. })), "done turn has no failure entry: {entries:?}");
+        let switches: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::ModelSwitched { to } => Some(to.provider.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(switches, vec!["pa", "pb", "pc"]);
+        assert_eq!(ledger.thread(&thread).unwrap().unwrap().model, Some(ModelRef::new("pc", "m")));
+    }
+
+    #[test]
+    fn fallback_after_tool_call_sends_first_text_exactly_once() {
+        struct Once {
+            provider: Provider,
+            seen: Arc<Mutex<Vec<Request>>>,
+            pieces: Vec<Delta>,
+            err: Option<ProviderError>,
+        }
+        impl Adapter for Once {
+            fn provider(&self) -> &Provider {
+                &self.provider
+            }
+            fn ask(&self, request: &Request) -> std::result::Result<Box<dyn Answer>, ProviderError> {
+                self.seen.lock().unwrap().push(request.clone());
+                struct S {
+                    pieces: std::collections::VecDeque<Delta>,
+                    err: Option<ProviderError>,
+                }
+                impl Answer for S {
+                    fn next(&mut self) -> std::result::Result<Option<Delta>, ProviderError> {
+                        match self.pieces.pop_front() {
+                            Some(d) => Ok(Some(d)),
+                            None => match self.err.take() {
+                                Some(e) => Err(e),
+                                None => Ok(None),
+                            },
+                        }
+                    }
+                }
+                Ok(Box::new(S { pieces: std::collections::VecDeque::from(self.pieces.clone()), err: self.err.clone() }))
+            }
+        }
+        let mk = |id: &str| {
+            Provider::parse(&format!(
+                "format = 1\nid = \"{id}\"\nname = \"{id}\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"{id}\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n"
+            ))
+            .unwrap()
+        };
+        let seen_b = Arc::new(Mutex::new(Vec::new()));
+        let limit_err = ProviderError {
+            problem: Problem::LimitReached,
+            detail: "limit".into(),
+            reset_at: None,
+            scope: crate::provider::LimitScope::Provider,
+        };
+        let a = Arc::new(Once {
+            provider: mk("pa"),
+            seen: Arc::new(Mutex::new(Vec::new())),
+            pieces: vec![
+                Delta::Text("UNIQUE_TEXT_ONE".into()),
+                Delta::ToolStarted { id: "c1".into(), name: "Read".into(), input: "{}".into() },
+                Delta::ToolEnded { id: "c1".into(), good: true, output: "ok".into() },
+                Delta::Text("UNIQUE_TEXT_TWO".into()),
+            ],
+            err: Some(limit_err),
+        });
+        let b = Arc::new(Once {
+            provider: mk("pb"),
+            seen: seen_b.clone(),
+            pieces: vec![Delta::Text("Finished".into())],
+            err: None,
+        });
+        let mut ledger = Ledger::in_memory().unwrap();
+        let project = ledger.add_project("p", None).unwrap();
+        let thread = ledger.start_thread(&project, None).unwrap();
+        let providers = Providers::new(vec![a, b]);
+        let list = [FallbackEntry::new(ModelRef::new("pb", "m"), None)];
+        let mut fb = FallbackState::new();
+        fb.begin_answer();
+
+        let (mut turn, Next::Ask(ad, req)) = Turn::start(&mut ledger, &providers, &thread, "go", &ModelRef::new("pa", "m"), Mode::Quick).unwrap().unwrap() else {
+            panic!("expected ask");
+        };
+        let mut ans = ad.ask(&req).unwrap();
+        let err = loop {
+            match ans.next() {
+                Ok(Some(d)) => turn.add(&mut ledger, d).unwrap(),
+                Err(e) => break e,
+                Ok(None) => panic!("expected limit error"),
+            }
+        };
+        let (dec, Some(Next::Ask(_, req_b))) = turn.switch_with_fallback(&mut ledger, &mut fb, &list, &err, 1_000).unwrap() else {
+            panic!("expected switch");
+        };
+        assert_eq!(dec, FallbackDecision::Switch { next: ModelRef::new("pb", "m"), index: 0, original: ModelRef::new("pa", "m") });
+        let dump = format!("{:?}", req_b.messages);
+        assert_eq!(dump.matches("UNIQUE_TEXT_ONE").count(), 1, "text1 must appear exactly once: {dump}");
+        assert_eq!(dump.matches("UNIQUE_TEXT_TWO").count(), 1, "text2 must appear exactly once: {dump}");
+    }
+
+    fn temp_data_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ks-code-turn-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dump_messages(req: &Request) -> String {
+        format!("{:?}", req.messages)
+    }
+
+    fn save_clear(ledger: &Ledger, data: &std::path::Path, thread: &ThreadId) -> crate::ledger::Seq {
+        let up_to = ledger.entries(thread).unwrap().last().map(|e| e.seq).unwrap_or(0);
+        let prior = crate::compact::read(ledger, data, thread);
+        let rec = crate::compact::CompactRecord::new_clear(up_to, prior.as_ref());
+        crate::compact::save(ledger, data, thread, &rec).unwrap();
+        up_to
+    }
+
+    #[test]
+    fn a1_1_clear_cutoff_excludes_pre_clear_entries_after_clear_and_restart() {
+        let data = temp_data_dir("a1-1-clear-restart");
+        let key = crate::ledger::Key::generate().unwrap();
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+        let wide = fake("wide");
+
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let project = ledger.add_project("p", None).unwrap();
+        let thread = ledger.start_thread(&project, None).unwrap();
+        run(&mut ledger, &providers, &thread, "PRE_CLEAR_SECRET_42", &wide, usize::MAX);
+        save_clear(&ledger, &data, &thread);
+
+        // (1) Immediately after /clear in same process.
+        let asked_after = run(&mut ledger, &providers, &thread, "POST_CLEAR_HELLO", &wide, usize::MAX);
+        let dump_after = dump_messages(&asked_after[0]);
+        assert!(!dump_after.contains("PRE_CLEAR_SECRET_42"), "pre-clear entry leaked after /clear: {dump_after}");
+        assert!(dump_after.contains("POST_CLEAR_HELLO"), "post-clear question missing: {dump_after}");
+        drop(ledger);
+
+        // (2) After restart (fresh Ledger::open on the same data dir).
+        let mut reopened = Ledger::reopen_owned(&data, &key);
+        let asked_restart = run(&mut reopened, &providers, &thread, "AFTER_RESTART_HELLO", &wide, usize::MAX);
+        let dump_restart = dump_messages(&asked_restart[0]);
+        assert!(!dump_restart.contains("PRE_CLEAR_SECRET_42"), "pre-clear entry leaked after restart: {dump_restart}");
+        assert!(dump_restart.contains("POST_CLEAR_HELLO"), "post-clear history missing after restart: {dump_restart}");
+        assert!(dump_restart.contains("AFTER_RESTART_HELLO"), "new question missing after restart: {dump_restart}");
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a1_1_clear_cutoff_in_branches_before_vs_after_and_ignores_non_clear_compact() {
+        let data = temp_data_dir("a1-1-branch");
+        let key = crate::ledger::Key::generate().unwrap();
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+        let wide = fake("wide");
+
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let project = ledger.add_project("p", None).unwrap();
+        let parent = ledger.start_thread(&project, None).unwrap();
+        run(&mut ledger, &providers, &parent, "BEFORE_CLEAR_FACT", &wide, usize::MAX);
+        let seq_before_clear = ledger.entries(&parent).unwrap().last().unwrap().seq;
+        // Branch forked BEFORE /clear (at an earlier seq than the /clear cutoff) MUST still see pre-clear entries.
+        let branch_before = ledger.branch(&parent, seq_before_clear).unwrap();
+
+        // Advance parent by one more turn so `/clear` cuts off strictly after `seq_before_clear`.
+        run(&mut ledger, &providers, &parent, "LATER_PRE_CLEAR_FACT", &wide, usize::MAX);
+        save_clear(&ledger, &data, &parent);
+        run(&mut ledger, &providers, &parent, "AFTER_CLEAR_FACT", &wide, usize::MAX);
+        let seq_after_clear = ledger.entries(&parent).unwrap().last().unwrap().seq;
+        // Branch forked AFTER /clear MUST inherit parent's /clear cutoff.
+        let branch_after = ledger.branch(&parent, seq_after_clear).unwrap();
+
+        let asked_before = run(&mut ledger, &providers, &branch_before, "CHECK_BEFORE", &wide, usize::MAX);
+        let dump_before = dump_messages(&asked_before[0]);
+        assert!(dump_before.contains("BEFORE_CLEAR_FACT"), "branch before /clear must keep pre-clear history: {dump_before}");
+
+        let asked_after = run(&mut ledger, &providers, &branch_after, "CHECK_AFTER", &wide, usize::MAX);
+        let dump_after = dump_messages(&asked_after[0]);
+        assert!(!dump_after.contains("BEFORE_CLEAR_FACT"), "branch after /clear must drop pre-clear history: {dump_after}");
+        assert!(!dump_after.contains("LATER_PRE_CLEAR_FACT"), "branch after /clear must drop later pre-clear history: {dump_after}");
+        assert!(dump_after.contains("AFTER_CLEAR_FACT"), "branch after /clear must keep post-clear history: {dump_after}");
+        assert!(dump_after.contains("CHECK_AFTER"), "branch after /clear must include new question: {dump_after}");
+
+        // Grandchild forked from branch_before must NOT inherit parent's later /clear.
+        let grandchild_seq = ledger.entries(&branch_before).unwrap().last().unwrap().seq;
+        let grandchild = ledger.branch(&branch_before, grandchild_seq).unwrap();
+        let asked_grandchild = run(&mut ledger, &providers, &grandchild, "CHECK_GRANDCHILD", &wide, usize::MAX);
+        assert!(dump_messages(&asked_grandchild[0]).contains("BEFORE_CLEAR_FACT"), "grandchild must keep pre-clear history");
+
+        // Non-clear /compact summary record must be ignored in 1.5.0.
+        let t_compact = ledger.start_thread(&project, None).unwrap();
+        run(&mut ledger, &providers, &t_compact, "KEEP_ME_IN_150", &wide, usize::MAX);
+        let up_to = ledger.entries(&t_compact).unwrap().last().unwrap().seq;
+        let non_clear = crate::compact::CompactRecord {
+            up_to_seq: up_to,
+            summary: "OLD_SUMMARY".into(),
+            is_clear: false,
+            original_tokens: 10,
+            summary_tokens: 5,
+            focus_note: None,
+            threshold_override: None,
+            suppressed_after_undo: false,
+            retried_too_long: false,
+            previous: None,
+        };
+        crate::compact::save(&ledger, &data, &t_compact, &non_clear).unwrap();
+        let asked_compact = run(&mut ledger, &providers, &t_compact, "STILL_HERE", &wide, usize::MAX);
+        assert!(dump_messages(&asked_compact[0]).contains("KEEP_ME_IN_150"), "non-clear /compact must not hide entries in 1.5.0");
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a1_1_clear_cutoff_holds_across_auto_fallback() {
+        struct LimitThenOk {
+            provider: Provider,
+            seen: Arc<Mutex<Vec<Request>>>,
+            limit: bool,
+        }
+        impl Adapter for LimitThenOk {
+            fn provider(&self) -> &Provider {
+                &self.provider
+            }
+            fn ask(&self, request: &Request) -> std::result::Result<Box<dyn Answer>, ProviderError> {
+                self.seen.lock().unwrap().push(request.clone());
+                struct S {
+                    pieces: VecDeque<Delta>,
+                    err: Option<ProviderError>,
+                }
+                impl Answer for S {
+                    fn next(&mut self) -> std::result::Result<Option<Delta>, ProviderError> {
+                        match self.pieces.pop_front() {
+                            Some(d) => Ok(Some(d)),
+                            None => match self.err.take() {
+                                Some(e) => Err(e),
+                                None => Ok(None),
+                            },
+                        }
+                    }
+                }
+                if self.limit {
+                    Ok(Box::new(S {
+                        pieces: VecDeque::from(vec![Delta::Text("Partial before limit. ".into())]),
+                        err: Some(ProviderError {
+                            problem: Problem::LimitReached,
+                            detail: "rate limited".into(),
+                            reset_at: None,
+                            scope: crate::provider::LimitScope::Provider,
+                        }),
+                    }))
+                } else {
+                    Ok(Box::new(S {
+                        pieces: VecDeque::from(vec![Delta::Text("Fallback finished.".into())]),
+                        err: None,
+                    }))
+                }
+            }
+        }
+        let mk = |id: &str| {
+            Provider::parse(&format!(
+                "format = 1\nid = \"{id}\"\nname = \"{id}\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"{id}\"\ncontext_window = 16000\nmax_output = 2000\ntools = false\n"
+            ))
+            .unwrap()
+        };
+        let data = temp_data_dir("a1-1-fallback");
+        let key = crate::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let project = ledger.add_project("p", None).unwrap();
+        let thread = ledger.start_thread(&project, None).unwrap();
+        let seen_a = Arc::new(Mutex::new(Vec::new()));
+        let seen_b = Arc::new(Mutex::new(Vec::new()));
+        let providers = Providers::new(vec![
+            Arc::new(LimitThenOk { provider: mk("pa"), seen: seen_a.clone(), limit: true }),
+            Arc::new(LimitThenOk { provider: mk("pb"), seen: seen_b.clone(), limit: false }),
+        ]);
+
+        // Write pre-clear turn, then /clear.
+        let (mut pre_turn, Next::Ask(ad_pre, req_pre)) = Turn::start(&mut ledger, &providers, &thread, "PRE_CLEAR_FALLBACK_SECRET", &ModelRef::new("pb", "m"), Mode::Quick).unwrap().unwrap() else { panic!() };
+        let mut ans_pre = ad_pre.ask(&req_pre).unwrap();
+        while let Some(d) = ans_pre.next().unwrap() {
+            pre_turn.add(&mut ledger, d).unwrap();
+        }
+        assert!(matches!(pre_turn.finish(&mut ledger).unwrap(), Next::Ended));
+        save_clear(&ledger, &data, &thread);
+        seen_b.lock().unwrap().clear();
+
+        // Post-clear turn hits limit on pa and auto-falls back to pb.
+        let list = [FallbackEntry::new(ModelRef::new("pb", "m"), None)];
+        let mut fb = FallbackState::new();
+        fb.begin_answer();
+        let (mut turn, Next::Ask(ad_a, req_a)) = Turn::start(&mut ledger, &providers, &thread, "POST_CLEAR_TASK", &ModelRef::new("pa", "m"), Mode::Quick).unwrap().unwrap() else { panic!() };
+        let mut ans_a = ad_a.ask(&req_a).unwrap();
+        let err_a = loop {
+            match ans_a.next() {
+                Ok(Some(d)) => turn.add(&mut ledger, d).unwrap(),
+                Err(e) => break e,
+                Ok(None) => panic!("expected limit error"),
+            }
+        };
+        let (dec, Some(Next::Ask(ad_b, req_b))) = turn.switch_with_fallback(&mut ledger, &mut fb, &list, &err_a, 1_000).unwrap() else {
+            panic!("expected switch to pb");
+        };
+        assert_eq!(dec, FallbackDecision::Switch { next: ModelRef::new("pb", "m"), index: 0, original: ModelRef::new("pa", "m") });
+        let dump_a = dump_messages(&req_a);
+        let dump_b = dump_messages(&req_b);
+        assert!(!dump_a.contains("PRE_CLEAR_FALLBACK_SECRET"), "pre-clear entry leaked to first model: {dump_a}");
+        assert!(!dump_b.contains("PRE_CLEAR_FALLBACK_SECRET"), "pre-clear entry leaked to fallback model: {dump_b}");
+        assert!(dump_b.contains("POST_CLEAR_TASK"), "post-clear question missing on fallback: {dump_b}");
+        assert!(dump_b.contains("Partial before limit."), "partial text missing on fallback: {dump_b}");
+
+        let mut ans_b = ad_b.ask(&req_b).unwrap();
+        while let Some(d) = ans_b.next().unwrap() {
+            turn.add(&mut ledger, d).unwrap();
+        }
+        assert!(matches!(turn.finish(&mut ledger).unwrap(), Next::Ended));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a1_2_subfolder_rules_load_once_and_respect_consent_without_changing_system() {
+        let project_dir = temp_data_dir("a1-2-proj");
+        std::fs::create_dir_all(project_dir.join("sub")).unwrap();
+        std::fs::write(project_dir.join("sub/AGENTS.md"), "SUB_RULE_UNIQUE: keep functions small.").unwrap();
+        std::fs::write(project_dir.join("sub/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(project_dir.join("sub/b.rs"), "fn b() {}\n").unwrap();
+
+        let mut ledger = Ledger::in_memory().unwrap();
+        let project = ledger.add_project("p", project_dir.to_str()).unwrap();
+        let thread = ledger.start_thread(&project, None).unwrap();
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+        let wide = fake("wide");
+
+        // Without consent (default when approved_rules is empty), nothing loads.
+        let (mut denied_turn, Next::Ask(_, denied_req0)) =
+            Turn::start(&mut ledger, &providers, &thread, "check files", &wide, Mode::Build).unwrap().unwrap()
+        else { panic!() };
+        denied_turn.note_file_read(Path::new("sub/a.rs"));
+        denied_turn.add(&mut ledger, Delta::ToolStarted {
+            id: "r0".into(),
+            name: "Read".into(),
+            input: serde_json::json!({ "file_path": "sub/a.rs" }).to_string(),
+        }).unwrap();
+        let Next::Ask(_, denied_req1) = denied_turn.ask(&mut ledger).unwrap() else { panic!() };
+        assert_eq!(denied_req1.system, denied_req0.system);
+        assert!(!denied_req1.system.contains("SUB_RULE_UNIQUE"));
+        assert!(!dump_messages(&denied_req1).contains("SUB_RULE_UNIQUE"));
+        denied_turn.finish(&mut ledger).unwrap();
+
+        // With consent enabled (even without a root AGENTS.md), sub/AGENTS.md loads ONCE per turn
+        // and goes into the newest user message (never `system`).
+        let (mut turn, Next::Ask(_, req0)) =
+            Turn::start(&mut ledger, &providers, &thread, "read sub files", &wide, Mode::Build).unwrap().unwrap()
+        else { panic!() };
+        turn.set_rules_allowed(true);
+        turn.add(&mut ledger, Delta::ToolStarted {
+            id: "r1".into(),
+            name: "Read".into(),
+            input: serde_json::json!({ "file_path": "sub/a.rs" }).to_string(),
+        }).unwrap();
+        turn.add(&mut ledger, Delta::ToolStarted {
+            id: "r2".into(),
+            name: "Read".into(),
+            input: serde_json::json!({ "file_path": "sub/b.rs" }).to_string(),
+        }).unwrap();
+        let Next::Ask(_, req1) = turn.ask(&mut ledger).unwrap() else { panic!() };
+        assert_eq!(req1.system, req0.system, "system prompt must stay byte-identical when subfolder rules load");
+        assert!(!req1.system.contains("SUB_RULE_UNIQUE"));
+        let msg1 = dump_messages(&req1);
+        assert_eq!(msg1.matches("SUB_RULE_UNIQUE").count(), 1, "sub/AGENTS.md must load once: {msg1}");
+
+        // Reading sub/b.rs again must NOT reload or resend sub/AGENTS.md.
+        turn.note_file_read(Path::new("sub/b.rs"));
+        let Next::Ask(_, req2) = turn.ask(&mut ledger).unwrap() else { panic!() };
+        assert_eq!(req2.system, req0.system);
+        assert!(!dump_messages(&req2).contains("SUB_RULE_UNIQUE"), "sub/AGENTS.md must not be resent: {:?}", req2.messages);
+        turn.finish(&mut ledger).unwrap();
+
+        // MCP `Delta::Uses` (`read_lines`) appends sub/AGENTS.md once directly to the tool result.
+        let (tx, rx) = std::sync::mpsc::channel::<(String, bool, String)>();
+        let (mut mcp_turn, _) =
+            Turn::start(&mut ledger, &providers, &thread, "mcp read", &wide, Mode::Build).unwrap().unwrap();
+        mcp_turn.set_rules_allowed(true);
+        mcp_turn.listen(Some(Replier::new(move |sent| {
+            if let crate::provider::Said::Result { id, good, text } = sent {
+                let _ = tx.send((id.to_owned(), good, text.to_owned()));
+            }
+        })));
+        mcp_turn.add(&mut ledger, Delta::Uses(Use {
+            id: "u1".into(),
+            name: "read_lines".into(),
+            input: serde_json::json!({ "path": "sub/a.rs" }),
+        })).unwrap();
+        let (c1, g1, t1) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!((c1.as_str(), g1), ("u1", true));
+        assert_eq!(t1.matches("SUB_RULE_UNIQUE").count(), 1, "first MCP read must attach sub/AGENTS.md once: {t1}");
+
+        mcp_turn.add(&mut ledger, Delta::Uses(Use {
+            id: "u2".into(),
+            name: "read_lines".into(),
+            input: serde_json::json!({ "path": "sub/b.rs" }),
+        })).unwrap();
+        let (c2, g2, t2) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!((c2.as_str(), g2), ("u2", true));
+        assert!(!t2.contains("SUB_RULE_UNIQUE"), "second MCP read in same folder must not repeat sub/AGENTS.md: {t2}");
+        mcp_turn.finish(&mut ledger).unwrap();
+
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[test]
+    fn a1_8_helper_notice_moves_to_newest_user_message_keeping_system_byte_identical() {
+        let data = temp_data_dir("a1-8-data");
+        let project_dir = temp_data_dir("a1-8-proj");
+        let key = crate::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let project = ledger.add_project("p", project_dir.to_str()).unwrap();
+        let thread = ledger.start_thread(&project, None).unwrap();
+        let helpers_cfg = crate::workers::Helpers {
+            folder: data.join("helpers-work"),
+            ask_first: true,
+            at_once: crate::workers::AT_ONCE[0],
+            helper_model: None,
+        };
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(helpers_cfg));
+        let model = fake("wide");
+
+        // Turn 1: no finished helpers yet.
+        let (mut t1, Next::Ask(_, req1)) =
+            Turn::start(&mut ledger, &providers, &thread, "first question", &model, Mode::Plan).unwrap().unwrap()
+        else { panic!() };
+        assert!(!req1.system.contains("w_a18_1"));
+        assert!(!dump_messages(&req1).contains("w_a18_1"));
+        t1.finish(&mut ledger).unwrap();
+
+        // Persist a finished helper record into `<data>/helpers/<thread>`.
+        crate::helpers_store::save(
+            &ledger,
+            &data,
+            thread.as_str(),
+            &crate::helpers_store::HelperFile {
+                next_id: 2,
+                records: vec![HelperRecord {
+                    id: "w_a18_1".into(),
+                    title: "cache audit".into(),
+                    task: "check prompt cache".into(),
+                    model: model.clone(),
+                    steps: Vec::new(),
+                    last_report: "INTERNAL_FULL_REPORT_TEXT".into(),
+                    base: None,
+                    branch: None,
+                    state: HelperRecordState::Done,
+                    may_change: false,
+                    applied: false,
+                    head_sha: None,
+                }],
+                ..Default::default()
+            },
+        ).unwrap();
+        clear_announced_for_thread(thread.as_str());
+
+        // Turn 2: `request.system` MUST be byte-identical to Turn 1; newest user message carries the notice.
+        let (mut t2, Next::Ask(_, req2)) =
+            Turn::start(&mut ledger, &providers, &thread, "second question", &model, Mode::Plan).unwrap().unwrap()
+        else { panic!() };
+        assert_eq!(req2.system, req1.system, "system prompt must be byte-identical before and after helper finishes");
+        assert!(!req2.system.contains("w_a18_1"), "helper notice must not sit in system prompt");
+        let last_user = req2.messages.iter().rev().find(|m| m.role == Role::User).expect("expected user message");
+        let last_user_dump = format!("{last_user:?}");
+        assert!(last_user_dump.contains("second question"), "newest question missing: {last_user_dump}");
+        assert!(last_user_dump.contains("w_a18_1") && last_user_dump.contains("cache audit") && last_user_dump.contains("done"), "helper notice missing from newest user message: {last_user_dump}");
+        assert!(!last_user_dump.contains("INTERNAL_FULL_REPORT_TEXT"), "must not inline full report");
+        t2.finish(&mut ledger).unwrap();
+
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[test]
+    fn corrupt_clear_record_fails_closed_without_sending_pre_clear_messages() {
+        let data = std::env::temp_dir().join(format!("ks-code-corrupt-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let key = crate::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("p", None).unwrap();
+        let thread = ledger.start_thread(&proj, None).unwrap();
+        let model = fake("wide");
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+
+        let (mut t1, _) = Turn::start(&mut ledger, &providers, &thread, "SENSITIVE_PRE_CLEAR_TEXT", &model, Mode::Quick).unwrap().unwrap();
+        t1.add(&mut ledger, Delta::Text("secret reply".into())).unwrap();
+        t1.finish(&mut ledger).unwrap();
+
+        // Corrupt <data>/compact/<thread> with unreadable garbage bytes.
+        let compact_dir = data.join(crate::compact::FOLDER);
+        std::fs::create_dir_all(&compact_dir).unwrap();
+        std::fs::write(compact_dir.join(thread.as_str()), b"NOT_VALID_SEALED_CLEAR_RECORD").unwrap();
+
+        let err = match Turn::start(&mut ledger, &providers, &thread, "after corrupt clear", &model, Mode::Quick) {
+            Ok(_) => panic!("corrupt /clear record must fail closed, never send pre-clear messages"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("/clear"), "expected clear user-facing /clear error, got: {msg}");
+
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

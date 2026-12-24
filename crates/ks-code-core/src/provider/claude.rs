@@ -62,7 +62,7 @@ fn has_servers(file: &Path) -> bool {
 }
 
 fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into(), reset_at: None }
+    ProviderError { problem, detail: detail.into(), reset_at: None, scope: super::LimitScope::Provider }
 }
 
 impl Adapter for Claude {
@@ -76,6 +76,10 @@ impl Adapter for Claude {
 
     fn takes_tools(&self) -> bool {
         true
+    }
+
+    fn is_ready(&self) -> bool {
+        self.program.is_some() || program::find("claude", &[".local/bin", ".claude/local"]).is_some()
     }
 
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
@@ -99,7 +103,10 @@ impl Adapter for Claude {
             command.arg("--strict-mcp-config");
         }
         command.args(if asks || servers { &["--permission-prompts", "host", "--permission-prompt-tool", "stdio"][..] } else { &["--permission-prompts", "none"] });
-        command.args(["--model", &request.model.model, "--system-prompt", &request.system]);
+        // Pass system text through a private temp file instead of argv so other local users
+        // cannot read it and long prompts avoid Windows' 32 KB command-line limit.
+        let system_file = SystemPromptFile::create(&request.system).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
+        command.args(["--model", &request.model.model, "--system-prompt-file"]).arg(&system_file.0);
         let own = if asks { CHANGING } else if request.folder.is_some() { READING } else { "" };
         command.arg("--tools").arg([own, if servers { SEARCH } else { "" }].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(","));
         let ours = request.tools.clone();
@@ -130,7 +137,45 @@ impl Adapter for Claude {
         command.env_remove("CLAUDECODE");
         let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content_blocks(request) } }));
         let running = Running::start(&mut command, input, asks || servers || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
-        Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asks, may_ask, asked: Arc::default(), tools: ours }))
+        Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asks, may_ask, asked: Arc::default(), tools: ours, system_file: Some(system_file) }))
+    }
+}
+
+/// Private temp file holding Claude's system prompt, deleted automatically on drop.
+struct SystemPromptFile(PathBuf);
+
+impl SystemPromptFile {
+    fn create(content: &str) -> std::io::Result<SystemPromptFile> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("ks-code-sys-{pid}-{n}"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(content.as_bytes()).and_then(|()| file.flush()) {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(e);
+                    }
+                    return Ok(SystemPromptFile(path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::other("could not create system prompt file"))
+    }
+}
+
+impl Drop for SystemPromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -146,6 +191,8 @@ struct Reading {
     /// The questions that wait for a reply, as the program put them.
     asked: Asked,
     tools: Vec<&'static Tool>,
+    /// Kept alive while the child process runs; deleted on completion or drop.
+    system_file: Option<SystemPromptFile>,
 }
 
 type Asked = Arc<Mutex<HashMap<String, Value>>>;
@@ -192,6 +239,7 @@ impl Answer for Reading {
             }
             if self.over {
                 self.running.close_input();
+                self.system_file = None;
             }
         }
     }
@@ -206,12 +254,14 @@ impl Answer for Reading {
             let id = match said {
                 Said::Reply(ask, _) => ask.id.as_str(),
                 Said::Result { id, .. } => id,
+                Said::Tell(_) => return,
             };
             let request = asked.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
             if let Some(request) = request {
                 let line = match said {
                     Said::Reply(_, reply) => said_to(&request, reply),
                     Said::Result { good, text, .. } => mcp(&request, tools::result(&request["request"]["message"], good, text)),
+                    Said::Tell(_) => return,
                 };
                 // When the program has ended, the answer says so.
                 let _ = input.send(format!("{line}\n"));
@@ -238,6 +288,8 @@ struct Script {
     usage: Option<super::Usage>,
     /// Exhausted window reset time from the most recent `rate_limit_event`.
     reset_at: Option<String>,
+    /// True when the latest `rate_limit_event` reported an exhausted account/plan window.
+    rate_limit_window_exhausted: bool,
 }
 
 impl Script {
@@ -256,10 +308,16 @@ impl Script {
                 if let Some(word) = said["error"].as_str() {
                     let detail = blocks().find_map(|b| b["text"].as_str()).unwrap_or(word);
                     let err = problem(word, detail);
-                    let reset = (err.problem == Problem::LimitReached)
+                    let is_limit = err.problem == Problem::LimitReached;
+                    let reset = is_limit
                         .then(|| reset_from_claude(&said).or_else(|| self.reset_at.clone()))
                         .flatten();
-                    return Err(err.with_reset(reset));
+                    let scope = if is_limit && !self.rate_limit_window_exhausted {
+                        super::limit_scope_from_text(detail)
+                    } else {
+                        super::LimitScope::Provider
+                    };
+                    return Err(err.with_reset(reset).with_scope(scope));
                 }
                 for block in blocks() {
                     match block["type"].as_str() {
@@ -293,6 +351,7 @@ impl Script {
             Some("control_cancel_request") => out.push_back(Delta::AskGone(said["request_id"].as_str().unwrap_or_default().into())),
             Some("rate_limit_event") => {
                 self.reset_at = reset_from_rate_limit_event(&said);
+                self.rate_limit_window_exhausted = self.reset_at.is_some();
             }
             Some("result") => {
                 let u = &said["usage"];
@@ -310,10 +369,16 @@ impl Script {
                 if said["is_error"].as_bool() == Some(true) {
                     let detail = said["result"].as_str().or_else(|| said["subtype"].as_str()).unwrap_or_default();
                     let err = problem("", detail);
-                    let reset = (err.problem == Problem::LimitReached)
+                    let is_limit = err.problem == Problem::LimitReached;
+                    let reset = is_limit
                         .then(|| reset_from_claude(&said).or_else(|| self.reset_at.clone()))
                         .flatten();
-                    return Err(err.with_reset(reset));
+                    let scope = if is_limit && !self.rate_limit_window_exhausted {
+                        super::limit_scope_from_text(detail)
+                    } else {
+                        super::LimitScope::Provider
+                    };
+                    return Err(err.with_reset(reset).with_scope(scope));
                 }
                 return Ok(true);
             }
@@ -556,6 +621,25 @@ mod tests {
             assert_eq!(script.read(&line, &mut out), Ok(false));
         }
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn reads_usage_from_result() {
+        let (mut script, mut out) = (Script::default(), VecDeque::new());
+        let line = json!({
+            "type": "result",
+            "is_error": false,
+            "usage": {
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 200,
+                "cache_read_input_tokens": 300,
+                "output_tokens": 40
+            }
+        });
+        assert_eq!(script.read(&line.to_string(), &mut out), Ok(true));
+        // Billable tokens exclude cache_read_input_tokens: 10 + 200 + 40 = 250.
+        assert_eq!(script.usage.map(|u| u.billable_tokens()), Some(250));
+        assert_eq!(script.usage.and_then(|u| u.cache_read_input_tokens), Some(300));
     }
 
     /// As version 2.1.332 says it when the sign-in has ended (2026-12-19).
@@ -1034,6 +1118,98 @@ mod tests {
                 assert!(began.elapsed() < Duration::from_secs(5), "the program it started still runs");
                 std::thread::sleep(Duration::from_millis(10));
             }
+        }
+
+        #[test]
+        fn system_prompt_file_has_0600_mode_and_deletes_on_drop() {
+            let file = SystemPromptFile::create("secret system text").unwrap();
+            let path = file.0.clone();
+            assert!(path.exists());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret system text");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            drop(file);
+            assert!(!path.exists(), "system prompt file must be deleted on drop");
+        }
+
+        #[test]
+        fn system_prompt_passed_via_private_file_not_argv_and_deleted_on_exit() {
+            let secret = "TOP_SECRET_SYSTEM_PROMPT_42";
+            let log = std::env::temp_dir().join(format!("ks-code-claude-sys-test-{}.log", std::process::id()));
+            let script = format!(
+                r#"
+prev=""
+sysfile=""
+for a in "$@"; do
+  if [ "$prev" = "--system-prompt-file" ]; then sysfile="$a"; fi
+  prev="$a"
+done
+printf 'ARGS=%s\nFILE=%s\n' "$*" "$sysfile" > '{}'
+cat "$sysfile" > '{}.body'
+printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}}]}}}}\n{{"type":"result"}}\n'
+"#,
+                log.display(),
+                log.display()
+            );
+            let c = claude("sysfile", &script);
+            let req = Request { system: secret.into(), ..request(vec![message(Role::User, "hi")]) };
+            let mut answer = c.ask(&req).unwrap();
+            let mut got = String::new();
+            while let Some(delta) = answer.next().unwrap() {
+                if let Delta::Text(t) = delta {
+                    got.push_str(&t);
+                }
+            }
+            assert_eq!(got, "ok");
+            let logged = std::fs::read_to_string(&log).unwrap();
+            let args_line = logged.lines().find(|l| l.starts_with("ARGS=")).unwrap();
+            let file_line = logged.lines().find(|l| l.starts_with("FILE=")).unwrap();
+            let sysfile = file_line.strip_prefix("FILE=").unwrap();
+            assert!(args_line.contains("--system-prompt-file"), "{args_line}");
+            assert!(!args_line.contains("--system-prompt "), "{args_line}");
+            assert!(!args_line.contains(secret), "{args_line}");
+            let body_path = format!("{}.body", log.display());
+            assert_eq!(std::fs::read_to_string(&body_path).unwrap(), secret);
+            assert!(!sysfile.is_empty() && !Path::new(sysfile).exists(), "temp file must be deleted after exit: {sysfile}");
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_file(&body_path);
+        }
+
+        #[test]
+        fn system_prompt_file_deleted_on_error_and_handles_over_35kb() {
+            let log = std::env::temp_dir().join(format!("ks-code-claude-sys-err-{}.log", std::process::id()));
+            let fail_script = format!(
+                r#"prev=""; for a in "$@"; do if [ "$prev" = "--system-prompt-file" ]; then printf '%s' "$a" > '{}'; fi; prev="$a"; done; echo "boom" >&2; exit 1"#,
+                log.display()
+            );
+            let c = claude("sysfile-err", &fail_script);
+            let mut answer = c.ask(&Request { system: "err prompt".into(), ..request(vec![message(Role::User, "hi")]) }).unwrap();
+            assert_eq!(answer.next().unwrap_err().problem, Problem::Broken);
+            drop(answer);
+            let err_file = std::fs::read_to_string(&log).unwrap();
+            assert!(!err_file.is_empty() && !Path::new(&err_file).exists(), "temp file must be deleted on error: {err_file}");
+            let _ = std::fs::remove_file(&log);
+
+            // >35 KB system prompt (exceeds Windows' 32 KB argv limit).
+            let large_prompt = "S".repeat(40 * 1024);
+            let body_log = std::env::temp_dir().join(format!("ks-code-claude-sys-big-{}.body", std::process::id()));
+            let path_log = std::env::temp_dir().join(format!("ks-code-claude-sys-big-{}.path", std::process::id()));
+            let big_script = format!(
+                r#"prev=""; sysfile=""; for a in "$@"; do if [ "$prev" = "--system-prompt-file" ]; then sysfile="$a"; fi; prev="$a"; done; printf '%s' "$sysfile" > '{}'; cat "$sysfile" > '{}'; printf '{{"type":"result"}}\n'"#,
+                path_log.display(),
+                body_log.display()
+            );
+            let c_big = claude("sysfile-big", &big_script);
+            let mut answer = c_big.ask(&Request { system: large_prompt.clone(), ..request(vec![message(Role::User, "hi")]) }).unwrap();
+            assert_eq!(answer.next(), Ok(None));
+            let big_path = std::fs::read_to_string(&path_log).unwrap();
+            assert_eq!(std::fs::read_to_string(&body_log).unwrap().len(), large_prompt.len());
+            assert!(!Path::new(&big_path).exists(), "temp file must be deleted after large prompt exit");
+            let _ = std::fs::remove_file(&body_log);
+            let _ = std::fs::remove_file(&path_log);
         }
     }
 }

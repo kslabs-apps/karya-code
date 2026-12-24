@@ -177,7 +177,7 @@ impl Answer for FakeAnswer {
             }
         }
         match self.pieces.pop_front() {
-            None if self.fails => Err(ProviderError { problem: Problem::Unreachable, detail: "test failure".into(), reset_at: None }),
+            None if self.fails => Err(ProviderError { problem: Problem::Unreachable, detail: "test failure".into(), reset_at: None, scope: super::LimitScope::Provider }),
             piece => {
                 self.waits = match &piece {
                     Some(Delta::Asks(ask)) => Some((ask.call.clone(), true)),
@@ -192,10 +192,12 @@ impl Answer for FakeAnswer {
     fn replier(&self) -> Option<Replier> {
         let send = self.send.clone()?;
         Some(Replier::new(move |said| {
-            let _ = send.send(match said {
+            let msg = match said {
                 Said::Reply(_, reply) => (reply != Reply::Deny, String::new()),
                 Said::Result { good, text, .. } => (good, text.into()),
-            });
+                Said::Tell(_) => return,
+            };
+            let _ = send.send(msg);
         }))
     }
 }

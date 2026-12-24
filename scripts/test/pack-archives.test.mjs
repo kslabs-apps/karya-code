@@ -84,7 +84,7 @@ test("a green run of ci.yml means that everything was tested", () => {
   const ci = read(".github/workflows/ci.yml");
   assert.doesNotMatch(ci, /inputs/);
   const jobIfs = ci.match(/^    if:.*$/gm) ?? [];
-  assert.deepEqual(jobIfs, ["    if: always()"]);
+  assert.deepEqual(jobIfs, ["    if: github.event_name == 'workflow_dispatch'", "    if: always()"]);
 });
 
 test("a browser program is packed only as the variant it is, and not at all when it names neither", () => {

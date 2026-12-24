@@ -4,7 +4,72 @@ use super::*;
 
 impl Shell {
     pub(in crate::shell) fn models_and_agents(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
-        div().child(section_heading(Section::Models, l)).child(self.own_section(l, c, cx)).child(self.helpers_section(l, c, cx)).children(self.profile_section(l, c))
+        div()
+            .child(section_heading(Section::Models, l))
+            .child(self.own_section(l, c, cx))
+            .child(self.fallback_section(l, c, cx))
+            .child(self.helpers_section(l, c, cx))
+            .children(self.profile_section(l, c))
+    }
+
+    /// Opt-in ordered fallback list (off by default). Paid-by-use API models require a token limit.
+    fn fallback_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let len = self.settings.fallback.len();
+        if len == 0 {
+            rows.push(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("fallback.empty"))).into_any_element());
+        }
+        for (i, entry) in self.settings.fallback.iter().enumerate() {
+            let name = self.model_name(&entry.model);
+            let paid = self.settings.is_paid_api(&entry.model);
+            let limit_text = entry.token_limit.map(|n| l.with("fallback.token_limit_value", "limit", &n.to_string()));
+            let row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(c.hairline)
+                .child(div().flex_none().text_color(c.subtle).child(format!("{}.", i + 1)))
+                .child(div().flex_1().min_w_0().truncate().child(text!(name)))
+                .when(paid, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(c.warning)
+                            .text_size(px(12.))
+                            .text_color(c.warning)
+                            .child(l.t("fallback.paid")),
+                    )
+                })
+                .children(limit_text.map(|t| div().flex_none().text_size(px(12.)).text_color(c.subtle).child(text!(t))))
+                .when(i > 0, |d| {
+                    d.child(button(("fallback-up", i), l.t("fallback.up"), c).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| this.move_fallback(i, -1, cx))))
+                })
+                .when(i + 1 < len, |d| {
+                    d.child(button(("fallback-down", i), l.t("fallback.down"), c).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| this.move_fallback(i, 1, cx))))
+                })
+                .child(button(("fallback-remove", i), l.t("fallback.remove"), c).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| this.remove_fallback(i, cx))));
+            rows.push(row.into_any_element());
+        }
+        let add = self.drop_down(Popup::FallbackModel, l.t("fallback.add"), cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_6()
+            .child(heading("fallback-title", l.t("fallback.title")))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("fallback.about"))))
+            .children(rows)
+            .child(div().flex().flex_wrap().items_center().gap_2().pt_1().child(div().w(px(240.)).child(self.fallback_token_field.clone())).child(add))
+            .children(self.fallback_error.clone().map(|err| div().text_size(px(13.)).text_color(c.warning).child(text!(err))))
     }
 
     /// Whether a model may give tasks to others, and when the person is asked.

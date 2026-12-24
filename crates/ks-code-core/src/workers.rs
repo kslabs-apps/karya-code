@@ -6,16 +6,21 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::context::{Message, Part, Request};
+use crate::fallback::{FallbackCaller, FallbackDecision, FallbackEntry, FallbackState};
 use crate::git::{Change, Copy as WorkCopy, Repository};
 use crate::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
 use crate::ledger::{ModelRef, Role, lock};
 use crate::lookup;
-use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Providers, Replier, Reply, Stopper, Tier, Usage, plainly};
+use crate::provider::{Adapter, Ask, AskKind, Delta, LimitScope, Model, Problem, ProviderError, Providers, Replier, Reply, Stopper, Tier, Usage, plainly};
+use crate::rules::{self, RuleDoc};
+use crate::swarm::{self, BackoffDecision, ProviderBackoff, RedirectMode, SET_STEPS, Steps, SwarmConfig};
 use crate::tools::{Tool, Use};
 
 /// How many may run at the same time: what the person chooses from, and what it is until then.
@@ -73,6 +78,7 @@ impl Helpers {
 pub struct Helper {
     pub id: String,
     pub title: String,
+    pub task: String,
     pub model: ModelRef,
     pub state: HelperState,
     pub reset_at: Option<String>,
@@ -82,6 +88,15 @@ pub struct Helper {
     pub head_sha: Option<String>,
     pub files: String,
     pub applied: bool,
+    pub steps: Vec<(String, bool)>,
+    pub usage: Option<Usage>,
+    pub current_action: String,
+    pub started_at_ms: u64,
+    pub ended_at_ms: Option<u64>,
+    pub report: String,
+    pub changed_stats: Vec<(String, usize, usize)>,
+    pub redirects: Vec<String>,
+    pub is_swarm: bool,
 }
 
 impl Helper {
@@ -97,6 +112,7 @@ impl Helper {
         Helper {
             id: r.id.clone(),
             title: r.title.clone(),
+            task: r.task.clone(),
             model: r.model.clone(),
             state,
             reset_at,
@@ -106,8 +122,50 @@ impl Helper {
             head_sha: r.head_sha.clone(),
             files: String::new(),
             applied: r.applied,
+            steps: r.steps.iter().map(|s| (s.clone(), false)).collect(),
+            usage: None,
+            current_action: String::new(),
+            started_at_ms: 0,
+            ended_at_ms: None,
+            report: r.last_report.clone(),
+            changed_stats: Vec::new(),
+            redirects: Vec::new(),
+            is_swarm: false,
         }
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+/// Extracts per-file `(+added, -removed)` line counts from a unified git diff.
+pub fn diff_file_stats(diff: &str) -> Vec<(String, usize, usize)> {
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let (mut added, mut removed) = (0usize, 0usize);
+    let flush = |out: &mut Vec<(String, usize, usize)>, cur: &mut Option<String>, a: &mut usize, r: &mut usize| {
+        if let Some(p) = cur.take() {
+            out.push((p, *a, *r));
+        }
+        *a = 0;
+        *r = 0;
+    };
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush(&mut out, &mut cur_path, &mut added, &mut removed);
+            let b_part = rest.rsplit(" b/").next().unwrap_or(rest);
+            cur_path = Some(plainly(b_part));
+        } else if cur_path.is_some() {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                added += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                removed += 1;
+            }
+        }
+    }
+    flush(&mut out, &mut cur_path, &mut added, &mut removed);
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +186,10 @@ struct Worker {
     report: String,
     change: Option<Change>,
     stopper: Option<Stopper>,
+    replier: Option<Replier>,
+    stopped_flag: Arc<AtomicBool>,
+    stopped_by_person: bool,
+    rate_limit_attempts: u32,
 }
 
 impl Worker {
@@ -166,8 +228,23 @@ struct State {
     open: usize,
     /// Providers that hit `LimitReached` during this turn.
     limited_providers: HashSet<String>,
+    /// Detailed `LimitReached` events from helpers, awaiting fallback evaluation.
+    limit_events: Vec<(ModelRef, ProviderError)>,
     /// Leftover crash folders whose recovery commit failed and were kept intact.
     recovery_warnings: Vec<(PathBuf, String)>,
+    /// Shared per-provider HTTP 429 backoff waves when running in `/swarm` mode.
+    backoff: ProviderBackoff,
+}
+
+/// Outcome of automatically handling a helper's `LimitReached` event along a fallback list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperFallbackOutcome {
+    pub failed_model: ModelRef,
+    pub decision: FallbackDecision,
+    /// IDs of the newly started replacement helpers (empty unless `decision` is `Switch`).
+    pub started: Vec<String>,
+    /// Error message if handing over failed after deciding to switch.
+    pub error: Option<String>,
 }
 
 type Shared = Arc<(Mutex<State>, Condvar)>;
@@ -187,6 +264,12 @@ pub struct Workers {
     /// This turn's own place in the helpers' folder, and the sign that it is in use.
     room: Option<(PathBuf, File)>,
     name: String,
+    /// Effective fallback cap list applied to helpers spawned from this pool.
+    fallback_list: Vec<FallbackEntry>,
+    /// Optional `/swarm` configuration; `None` keeps 100% standard helper behavior.
+    swarm: Option<SwarmConfig>,
+    /// Approved project/parent rules (placed after memory as untrusted text).
+    rules: Vec<RuleDoc>,
 }
 
 /// What a call of one of the tools needs next.
@@ -245,7 +328,109 @@ impl Workers {
             store: Arc::new(Mutex::new(HelperStore::in_memory())),
             room: None,
             name: name.into(),
+            fallback_list: Vec::new(),
+            swarm: None,
+            rules: Vec::new(),
         }
+    }
+
+    /// Sets approved project/parent rules to pass to spawned helpers as untrusted text.
+    pub fn set_rules(&mut self, rules: Vec<RuleDoc>) {
+        self.rules = rules;
+    }
+
+    /// Enables or clears `/swarm` mode on this pool.
+    /// Without `/swarm`, helper selection, tool lists, and limits stay 100% identical.
+    pub fn set_swarm(&mut self, config: Option<SwarmConfig>) {
+        if let Some(cfg) = &config {
+            self.helpers.at_once = cfg.at_once.clamp(1, swarm::MAX_AT_ONCE);
+            self.helpers.helper_model = Some(cfg.helper_model.clone());
+        }
+        self.swarm = config;
+    }
+
+    pub fn swarm_config(&self) -> Option<&SwarmConfig> {
+        self.swarm.as_ref()
+    }
+
+    fn effective_in_all(&self) -> usize {
+        self.swarm
+            .as_ref()
+            .map_or_else(|| self.helpers.in_all(), |cfg| cfg.max_helpers.min(swarm::MAX_TOTAL_HELPERS))
+    }
+
+    /// Stops ONE active helper immediately while leaving all other helpers running.
+    /// Sets its report to `swarm::STOPPED_BY_PERSON_REPORT`.
+    pub fn stop_one(&self, id: &str) -> Result<(), String> {
+        let stopper = {
+            let mut state = look(&self.shared);
+            let at = find_worker(&state, id).ok_or_else(|| "There is no such helper.".to_owned())?;
+            let w = &mut state.workers[at];
+            if w.helper.state != HelperState::Running {
+                return Err("This helper is not running.".into());
+            }
+            w.stopped_by_person = true;
+            w.stopped_flag.store(true, Ordering::Release);
+            w.report = swarm::STOPPED_BY_PERSON_REPORT.into();
+            w.helper.report = swarm::STOPPED_BY_PERSON_REPORT.into();
+            w.stopper.take()
+        };
+        drop(stopper);
+        self.shared.1.notify_all();
+        Ok(())
+    }
+
+    /// Redirects one helper with a user message (sanitized via `plainly`).
+    /// - Running non-Antigravity helper with an active `Replier`: delivers inline via `Replier::tell`
+    ///   for the next round (`RedirectMode::NextStep`).
+    /// - Finished helper, Antigravity (`gemini`), or no `Replier`: stops if running (preserving its
+    ///   branch) and restarts on the same branch with the original task, report so far, and new
+    ///   instructions (`RedirectMode::RestartWithContext`). Never adds rights.
+    pub fn redirect_one(&mut self, id: &str, message: &str, providers: &Providers) -> Result<RedirectMode, String> {
+        let clean = plainly(message).trim().to_owned();
+        if clean.is_empty() {
+            return Err("Redirect message cannot be empty.".into());
+        }
+        let inline_replier = {
+            let mut state = look(&self.shared);
+            let at = find_worker(&state, id).ok_or_else(|| "There is no such helper.".to_owned())?;
+            let w = &mut state.workers[at];
+            w.helper.redirects.push(clean.clone());
+            let can_inline = w.helper.state == HelperState::Running
+                && w.helper.model.provider != "gemini"
+                && w.replier.as_ref().is_some_and(Replier::supports_tell);
+            if can_inline {
+                w.replier.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(replier) = inline_replier {
+            replier.tell(&clean);
+            return Ok(RedirectMode::NextStep);
+        }
+        // Fallback: stop (if running) and restart with context on the same branch.
+        let was_running = look(&self.shared)
+            .workers
+            .iter()
+            .any(|w| w.helper.id == id && w.helper.state == HelperState::Running);
+        if was_running {
+            let _ = self.stop_one(id);
+            let mut state = look(&self.shared);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while state.workers.iter().any(|w| w.helper.id == id && w.helper.state == HelperState::Running) {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+                state = self.shared.1.wait_timeout(state, rem).unwrap_or_else(PoisonError::into_inner).0;
+            }
+        }
+        let old = self.find_record(id).ok_or("There is no such helper.")?;
+        let target = old.model.clone();
+        self.hand_over_with_note(&old, &target, Some(&clean), providers)?;
+        Ok(RedirectMode::RestartWithContext)
+    }
+
+    pub fn set_fallback_list(&mut self, list: Vec<FallbackEntry>) {
+        self.fallback_list = list;
     }
 
     pub fn with_store(mut self, store: Arc<Mutex<HelperStore>>) -> Workers {
@@ -279,6 +464,59 @@ impl Workers {
 
     pub fn is_limited(&self, provider: &str) -> bool {
         look(&self.shared).limited_providers.contains(provider)
+    }
+
+    /// Updates the parent model tracked by this worker pool (used when the leader auto-switches).
+    pub fn set_parent(&mut self, parent: ModelRef) {
+        self.parent = parent;
+    }
+
+    /// Drains `LimitReached` events recorded by helpers since the last check.
+    pub fn take_limit_events(&self) -> Vec<(ModelRef, ProviderError)> {
+        std::mem::take(&mut look(&self.shared).limit_events)
+    }
+
+    /// Evaluates queued helper `LimitReached` events against `list`, handing waiting helpers of
+    /// each limited provider over as one group (preserving original `base` and `head_sha`).
+    pub fn apply_fallback(
+        &mut self,
+        fallback: &mut FallbackState,
+        list: &[FallbackEntry],
+        providers: &Providers,
+        now: u64,
+    ) -> Vec<HelperFallbackOutcome> {
+        let events = self.take_limit_events();
+        if events.is_empty() || list.is_empty() {
+            return Vec::new();
+        }
+        let mut outcomes = Vec::new();
+        for (failed_model, error) in events {
+            let caller = FallbackCaller::HelperGroup(failed_model.provider.clone());
+            let group_ids = self.waiting_ids_of(&failed_model.provider);
+            if group_ids.is_empty() {
+                // Already handed over with an earlier helper from the same provider.
+                fallback.record_limit_for(&caller, &failed_model, &error, now);
+                continue;
+            }
+            let decision = fallback.decide_for_caller(caller, &failed_model, &error, list, providers, &self.agreed, now);
+            let (started, hand_err) = match &decision {
+                FallbackDecision::Switch { next, .. } => {
+                    let all_waiting = self.waiting_ids();
+                    let res = if group_ids.len() == all_waiting.len() && group_ids.iter().all(|id| all_waiting.contains(id)) {
+                        self.hand_over_all_waiting(next, providers)
+                    } else {
+                        self.hand_over_ids(group_ids, next, providers)
+                    };
+                    match res {
+                        Ok(ids) => (ids, None),
+                        Err(e) => (Vec::new(), Some(e)),
+                    }
+                }
+                _ => (Vec::new(), None),
+            };
+            outcomes.push(HelperFallbackOutcome { failed_model, decision, started, error: hand_err });
+        }
+        outcomes
     }
 
     pub fn recovery_warnings(&self) -> Vec<(PathBuf, String)> {
@@ -396,8 +634,8 @@ impl Workers {
             if state.workers.iter().filter(|w| w.helper.state == HelperState::Running).count() >= self.helpers.at_once {
                 return Err(format!("{} helpers are running. Wait for them first.", self.helpers.at_once));
             }
-            if state.workers.len() >= self.helpers.in_all() {
-                return Err(format!("This answer has had {} helpers. Go on without more.", self.helpers.in_all()));
+            if state.workers.len() >= self.effective_in_all() {
+                return Err(format!("This answer has had {} helpers. Go on without more.", self.effective_in_all()));
             }
         }
         let task = text(&call.input, "task");
@@ -409,14 +647,23 @@ impl Workers {
     /// with the next monotonic id from the old helper's branch while keeping the original `base`.
     pub fn hand_over(&mut self, id: &str, target_model: &ModelRef, providers: &Providers) -> Result<String, String> {
         let _ = self.recover_leftovers();
-        let (_, about) = providers.find(target_model).ok_or("There is no such model.")?;
+        let _ = providers.find(target_model).ok_or("There is no such model.")?;
         if !self.model_agreed(target_model, providers) {
             return Err(format!("This project has not been allowed to use provider {}.", target_model.provider));
         }
         let old = self.find_record(id).ok_or("There is no such helper.")?;
+        self.hand_over_with_note(&old, target_model, None, providers)
+    }
+
+    fn hand_over_with_note(&mut self, old: &HelperRecord, target_model: &ModelRef, extra_note: Option<&str>, providers: &Providers) -> Result<String, String> {
+        let id = &old.id;
+        let (_, about) = providers.find(target_model).ok_or("There is no such model.")?;
+        if !self.model_agreed(target_model, providers) {
+            return Err(format!("This project has not been allowed to use provider {}.", target_model.provider));
+        }
         match &old.state {
             HelperRecordState::Running => return Err("This helper is still running.".into()),
-            HelperRecordState::HandedOver { to } => return Err(format!("This helper was already handed over to {to}.")),
+            HelperRecordState::HandedOver { to } if extra_note.is_none() => return Err(format!("This helper was already handed over to {to}.")),
             _ => {}
         }
         if old.may_change && !self.may_change {
@@ -438,7 +685,10 @@ impl Workers {
             }
             _ => None,
         };
-        let prompt = handover_prompt(&old, from.as_ref().map(|(_, _, _, f)| f.as_str()).unwrap_or(""));
+        let mut prompt = handover_prompt(old, from.as_ref().map(|(_, _, _, f)| f.as_str()).unwrap_or(""));
+        if let Some(note) = extra_note {
+            prompt.push_str(&format!("\n\nNew instructions from the person:\n{}", plainly(note)));
+        }
         let new_id = self.spawn_job(
             old.title.clone(),
             prompt,
@@ -469,11 +719,21 @@ impl Workers {
 
     /// Hands every `Waiting` helper (from the current turn or persisted task list) over to `target_model`.
     pub fn hand_over_all_waiting(&mut self, target_model: &ModelRef, providers: &Providers) -> Result<Vec<String>, String> {
+        let ids = self.waiting_ids();
+        self.hand_over_ids(ids, target_model, providers)
+    }
+
+    /// Hands all `Waiting` helpers belonging to `provider` over to `target_model` as one group.
+    pub fn hand_over_waiting_of(&mut self, provider: &str, target_model: &ModelRef, providers: &Providers) -> Result<Vec<String>, String> {
+        let ids = self.waiting_ids_of(provider);
+        self.hand_over_ids(ids, target_model, providers)
+    }
+
+    fn hand_over_ids(&mut self, ids: Vec<String>, target_model: &ModelRef, providers: &Providers) -> Result<Vec<String>, String> {
         let _ = providers.find(target_model).ok_or("There is no such model.")?;
         if !self.model_agreed(target_model, providers) {
             return Err(format!("This project has not been allowed to use provider {}.", target_model.provider));
         }
-        let ids = self.waiting_ids();
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -494,6 +754,22 @@ impl Workers {
         }
         for r in &lock_store(&self.store).file.records {
             if matches!(r.state, HelperRecordState::Waiting { .. }) && !ids.contains(&r.id) {
+                ids.push(r.id.clone());
+            }
+        }
+        ids
+    }
+
+    /// IDs of all `Waiting` helpers whose model belongs to `provider`.
+    pub fn waiting_ids_of(&self, provider: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        for w in &look(&self.shared).workers {
+            if w.helper.state == HelperState::Waiting && w.helper.model.provider == provider && !ids.contains(&w.helper.id) {
+                ids.push(w.helper.id.clone());
+            }
+        }
+        for r in &lock_store(&self.store).file.records {
+            if matches!(r.state, HelperRecordState::Waiting { .. }) && r.model.provider == provider && !ids.contains(&r.id) {
                 ids.push(r.id.clone());
             }
         }
@@ -538,10 +814,14 @@ impl Workers {
                 None => CopyPlan::Fresh { repository, to, branch },
             }
         });
+        let is_swarm = self.swarm.is_some();
+        let swarm_at_once = self.swarm.as_ref().map_or(self.helpers.at_once, |c| c.at_once);
+        let stopped_flag = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             helper: Helper {
                 id: id.clone(),
                 title: title.clone(),
+                task: task.clone(),
                 model: model.clone(),
                 state: HelperState::Running,
                 reset_at: None,
@@ -551,6 +831,15 @@ impl Workers {
                 head_sha: None,
                 files: String::new(),
                 applied: false,
+                steps: steps.iter().map(|s| (s.clone(), false)).collect(),
+                usage: None,
+                current_action: String::new(),
+                started_at_ms: now_ms(),
+                ended_at_ms: None,
+                report: String::new(),
+                changed_stats: Vec::new(),
+                redirects: Vec::new(),
+                is_swarm,
             },
             task: task.clone(),
             steps,
@@ -558,6 +847,10 @@ impl Workers {
             report: String::new(),
             change: None,
             stopper: None,
+            replier: None,
+            stopped_flag: Arc::clone(&stopped_flag),
+            stopped_by_person: false,
+            rate_limit_attempts: 0,
         };
         let record = worker.to_record();
         let mut state = look(&self.shared);
@@ -567,6 +860,16 @@ impl Workers {
         state.stopped = false;
         drop(state);
         let _ = lock_store(&self.store).upsert(record);
+        let mut tools: Vec<&Tool> = if adapter.reads_with_app() { lookup::FILES.iter().collect() } else { Vec::new() };
+        if is_swarm {
+            tools.push(&SET_STEPS);
+        }
+        let rule_refs: Vec<&RuleDoc> = self.rules.iter().collect();
+        let system = if rule_refs.is_empty() {
+            INSTRUCTIONS.to_owned()
+        } else {
+            rules::append_after_memory(INSTRUCTIONS, "", &rule_refs)
+        };
         let job = Job {
             at,
             id: id.clone(),
@@ -576,16 +879,20 @@ impl Workers {
             request: Request {
                 model,
                 max_output,
-                system: INSTRUCTIONS.into(),
+                system,
                 messages: vec![Message { role: Role::User, parts: vec![Part::Text(task)] }],
                 folder: Some(self.folder.clone()),
                 may_change: changes,
                 // Nobody watches a helper: it gets no more than it needs.
                 connectors: false,
-                tools: if adapter.reads_with_app() { lookup::FILES.iter().collect() } else { Vec::new() },
+                tools,
             },
             copy: copy_plan,
             title,
+            fallback_list: self.fallback_list.clone(),
+            stopped_flag,
+            is_swarm,
+            swarm_at_once,
         };
         std::thread::spawn(move || job.run());
         Ok(id)
@@ -611,11 +918,12 @@ impl Workers {
         let (shared, store, call_id) = (self.shared.clone(), self.store.clone(), call.id.clone());
         std::thread::spawn(move || {
             let (resolved, stopped) = loop {
-                let (stopped, in_mem_recs, in_mem_changes): (bool, HashMap<String, HelperRecord>, HashMap<String, Option<String>>) = {
+                let (stopped, in_mem_recs, in_mem_changes, in_mem_redirects) = {
                     let state = look(&shared);
-                    let recs = state.workers.iter().map(|w| (w.helper.id.clone(), w.to_record())).collect();
-                    let changes = state.workers.iter().map(|w| (w.helper.id.clone(), w.change.as_ref().map(|c| c.files.trim_end().to_owned()))).collect();
-                    (state.stopped, recs, changes)
+                    let recs: HashMap<String, HelperRecord> = state.workers.iter().map(|w| (w.helper.id.clone(), w.to_record())).collect();
+                    let changes: HashMap<String, Option<String>> = state.workers.iter().map(|w| (w.helper.id.clone(), w.change.as_ref().map(|c| c.files.trim_end().to_owned()))).collect();
+                    let redirects: HashMap<String, Vec<String>> = state.workers.iter().map(|w| (w.helper.id.clone(), w.helper.redirects.clone())).collect();
+                    (state.stopped, recs, changes, redirects)
                 };
                 let store_recs: HashMap<String, HelperRecord> = {
                     let s = lock_store(&store);
@@ -629,7 +937,8 @@ impl Workers {
                         any_running = true;
                     }
                     let change_files = in_mem_changes.get(&final_id).cloned().flatten();
-                    resolved.push((req_id.clone(), final_id, rec, note, change_files));
+                    let redirects = in_mem_redirects.get(&final_id).cloned().unwrap_or_default();
+                    resolved.push((req_id.clone(), final_id, rec, note, change_files, redirects));
                 }
                 if stopped || !any_running {
                     break (resolved, stopped);
@@ -642,7 +951,7 @@ impl Workers {
             let _ = stopped;
             let report = resolved
                 .iter()
-                .map(|(req_id, final_id, rec, note, change_files)| {
+                .map(|(req_id, final_id, rec, note, change_files, redirects)| {
                     let origin = if final_id != req_id {
                         format!(" (handed over from {req_id})")
                     } else {
@@ -658,6 +967,11 @@ impl Workers {
                         HelperRecordState::Waiting { reset_at: None } => " (waiting for provider)".into(),
                         HelperRecordState::HandedOver { to } => format!(" (handed over to {to})"),
                         HelperRecordState::Running | HelperRecordState::Done => String::new(),
+                    };
+                    let prefix = if redirects.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}{}\n\n", swarm::LEADER_REPORT_PREFIX, redirects.join(" | "))
                     };
                     let mut body = rec.last_report.clone();
                     if let Some(n) = note {
@@ -678,7 +992,7 @@ impl Workers {
                         }
                         None => String::new(),
                     };
-                    format!("## {} {}{origin}{word}\n\n{}{change}", rec.id, rec.title, body)
+                    format!("## {} {}{origin}{word}\n\n{prefix}{body}{change}", rec.id, rec.title)
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n");
@@ -986,9 +1300,17 @@ struct Job {
     request: Request,
     copy: Option<CopyPlan>,
     title: String,
+    fallback_list: Vec<FallbackEntry>,
+    stopped_flag: Arc<AtomicBool>,
+    is_swarm: bool,
+    swarm_at_once: usize,
 }
 
 impl Job {
+    fn is_stopped(&self) -> bool {
+        self.stopped_flag.load(Ordering::Acquire) || look(&self.shared).stopped
+    }
+
     fn run(mut self) {
         let started = std::time::Instant::now();
         let mut copy = match self.copy.take() {
@@ -1005,8 +1327,9 @@ impl Job {
             },
             None => None,
         };
-        let answer_result = self.answer(&mut copy);
-        let stopped = look(&self.shared).stopped;
+        let answer_result = self.answer_with_backoff(&mut copy);
+        let stopped_by_person = look(&self.shared).workers[self.at].stopped_by_person;
+        let stopped = self.is_stopped();
 
         // Always run a final checkpoint on every exit (done, limit, stop, failure).
         let mut finish_err = None;
@@ -1025,7 +1348,9 @@ impl Job {
         };
 
         let elapsed = Some(started.elapsed().as_secs_f64());
-        let (state, mut report, reset_at) = if stopped {
+        let (state, mut report, reset_at) = if stopped_by_person {
+            (HelperState::Stopped, swarm::STOPPED_BY_PERSON_REPORT.into(), None)
+        } else if stopped {
             let msg = match answer_result {
                 Ok((text, _)) if !text.is_empty() => text,
                 _ => "It was stopped.".into(),
@@ -1039,7 +1364,10 @@ impl Job {
                 }
                 Err(err) if err.problem == Problem::LimitReached => {
                     crate::journal::record_turn_failure(&self.request.model.provider, &self.request.model.model, err.problem, elapsed);
-                    look(&self.shared).limited_providers.insert(self.request.model.provider.clone());
+                    let mut st = look(&self.shared);
+                    st.limited_providers.insert(self.request.model.provider.clone());
+                    st.limit_events.push((self.request.model.clone(), err.clone()));
+                    drop(st);
                     (HelperState::Waiting, err.to_string(), err.reset_at)
                 }
                 Err(err) => {
@@ -1108,6 +1436,7 @@ impl Job {
     }
 
     fn on_checkpoint(&self, change: Change) {
+        let stats = diff_file_stats(&change.diff);
         let (base, branch, head_sha, files) = (change.base.clone(), change.branch.clone(), change.head_sha.clone(), change.files.clone());
         {
             let mut state = look(&self.shared);
@@ -1116,6 +1445,7 @@ impl Job {
             w.helper.branch = Some(branch.clone());
             w.helper.head_sha = Some(head_sha.clone());
             w.helper.files = files;
+            w.helper.changed_stats = stats;
             w.change = Some(change);
         }
         let _ = lock_store(&self.store).update(&self.id, |r| {
@@ -1127,55 +1457,200 @@ impl Job {
 
     fn finish_state(&self, state: HelperState, report: String, change: Option<Change>, reset_at: Option<String>) {
         let short = shortened(report);
-        let record = {
+        // Build and persist the finished record BEFORE flipping in-memory state off `Running`,
+        // so any waiter observing `!Running` always sees the flushed `last_report` and `head_sha`.
+        let rec = {
+            let mut all = look(&self.shared);
+            let worker = &mut all.workers[self.at];
+            let mut snap = worker.to_record();
+            snap.state = match state {
+                HelperState::Running => HelperRecordState::Running,
+                HelperState::Done => HelperRecordState::Done,
+                HelperState::Waiting => HelperRecordState::Waiting { reset_at: reset_at.clone() },
+                HelperState::Stopped => HelperRecordState::Stopped,
+                HelperState::Failed => HelperRecordState::Failed,
+                HelperState::HandedOver => HelperRecordState::HandedOver { to: worker.helper.handed_over_to.clone().unwrap_or_default() },
+            };
+            snap.last_report = short.clone();
+            if let Some(c) = &change {
+                snap.base = Some(c.base.clone());
+                snap.branch = Some(c.branch.clone());
+                snap.head_sha = Some(c.head_sha.clone());
+            }
+            snap
+        };
+        let _ = lock_store(&self.store).upsert(rec);
+        let stopper = {
             let mut all = look(&self.shared);
             let worker = &mut all.workers[self.at];
             worker.helper.state = state;
             worker.helper.reset_at = reset_at;
+            worker.helper.ended_at_ms = Some(now_ms());
             if let Some(c) = &change {
                 worker.helper.base = Some(c.base.clone());
                 worker.helper.branch = Some(c.branch.clone());
                 worker.helper.head_sha = Some(c.head_sha.clone());
                 worker.helper.files = c.files.clone();
+                worker.helper.changed_stats = diff_file_stats(&c.diff);
             }
-            worker.report = short;
+            worker.report = short.clone();
+            worker.helper.report = short;
+            worker.replier = None;
             worker.change = change;
             let stopper = worker.stopper.take();
-            let rec = worker.to_record();
             all.open -= 1;
-            (stopper, rec)
+            stopper
         };
-        let _ = lock_store(&self.store).upsert(record.1);
         self.shared.1.notify_all();
-        drop(record.0);
+        drop(stopper);
     }
 
-    /// The last thing it wrote. Commits checkpoints after app-allowed `AskKind::Change` tool calls end.
+    /// Runs `answer()` with shared per-provider 429 wave backoff when in `/swarm` mode.
+    fn answer_with_backoff(&self, copy: &mut Option<WorkCopy>) -> Result<(String, Option<Usage>), crate::provider::ProviderError> {
+        if !self.is_swarm {
+            return self.answer(copy);
+        }
+        let provider = self.request.model.provider.clone();
+        loop {
+            let wait_ms = {
+                let mut st = look(&self.shared);
+                let now = now_ms();
+                let wait = st.backoff.remaining_wait_ms(&provider, now);
+                if wait.is_some() {
+                    st.workers[self.at].helper.current_action = "waiting for provider".into();
+                }
+                wait
+            };
+            if let Some(mut rem) = wait_ms {
+                while rem > 0 {
+                    if self.is_stopped() {
+                        return Err(crate::provider::ProviderError { problem: Problem::Unreachable, detail: "It was stopped.".into(), reset_at: None, scope: LimitScope::Provider });
+                    }
+                    let step = rem.min(50);
+                    std::thread::sleep(Duration::from_millis(step));
+                    rem = rem.saturating_sub(step);
+                }
+            }
+            match self.answer(copy) {
+                Ok(ok) => {
+                    look(&self.shared).backoff.record_success(&provider, self.swarm_at_once);
+                    return Ok(ok);
+                }
+                Err(err) if err.problem == Problem::LimitReached && !self.is_stopped() => {
+                    let decision = {
+                        let mut st = look(&self.shared);
+                        let now = now_ms();
+                        let same_wave = st.backoff.remaining_wait_ms(&provider, now).is_some();
+                        let attempt = if same_wave {
+                            st.workers[self.at].rate_limit_attempts.max(1)
+                        } else {
+                            st.workers[self.at].rate_limit_attempts = st.workers[self.at].rate_limit_attempts.saturating_add(1);
+                            st.workers[self.at].rate_limit_attempts
+                        };
+                        st.backoff.record_429(&provider, attempt, now, None, self.swarm_at_once)
+                    };
+                    match decision {
+                        BackoffDecision::Wait { wait_ms, .. } => {
+                            let mut rem = wait_ms;
+                            while rem > 0 {
+                                if self.is_stopped() {
+                                    return Err(err);
+                                }
+                                let step = rem.min(50);
+                                std::thread::sleep(Duration::from_millis(step));
+                                rem = rem.saturating_sub(step);
+                            }
+                            continue;
+                        }
+                        BackoffDecision::Fail { .. } => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// The last thing it wrote. Commits checkpoints after app-allowed `AskKind::Change` tool calls end
+    /// and enforces any configured `token_limit` on this helper's model after every tool round.
     fn answer(&self, copy: &mut Option<WorkCopy>) -> Result<(String, Option<Usage>), crate::provider::ProviderError> {
-        let stopped_err = || crate::provider::ProviderError { problem: Problem::Unreachable, detail: "It was stopped.".into(), reset_at: None };
-        if look(&self.shared).stopped {
+        let stopped_err = || crate::provider::ProviderError { problem: Problem::Unreachable, detail: "It was stopped.".into(), reset_at: None, scope: LimitScope::Provider };
+        let cap_limit = self.fallback_list.iter().find(|e| e.model == self.request.model).and_then(|e| e.token_limit);
+        if let Some(limit) = cap_limit {
+            let used = lock_store(&self.store).fallback_usage_for(&self.request.model);
+            if used >= limit {
+                return Ok((format!("Stopped: {} reached its token limit ({used} / {limit}).", self.request.model.model), None));
+            }
+        }
+        if self.is_stopped() {
             return Err(stopped_err());
         }
         let mut answer = self.adapter.ask(&self.request)?;
+        let replier = answer.replier();
         {
             let mut state = look(&self.shared);
-            if state.stopped {
+            if state.stopped || self.stopped_flag.load(Ordering::Acquire) {
                 return Err(stopped_err());
             }
             state.workers[self.at].stopper = answer.stopper();
+            state.workers[self.at].replier = replier.clone();
         }
-        let (replier, mut text) = (answer.replier(), String::new());
+        let mut text = String::new();
         // Tracks app-allowed Change tool calls by call `id` -> ask `id`.
         let mut in_flight_changes: HashMap<String, String> = HashMap::new();
+        let mut last_billed: u64 = 0;
+        let record_usage_delta = |usage: Option<Usage>, last: &mut u64| -> Option<(u64, u64)> {
+            let billed = usage.map_or(0, |u| u.billable_tokens());
+            if billed > *last {
+                let delta = billed - *last;
+                *last = billed;
+                let total = lock_store(&self.store).add_fallback_usage(&self.request.model, delta).unwrap_or(0);
+                if let Some(limit) = cap_limit
+                    && total >= limit
+                {
+                    return Some((total, limit));
+                }
+            }
+            None
+        };
+        let finalize_estimate_if_missing = |usage: Option<Usage>, text: &str, last: &mut u64| {
+            if usage.is_none() && *last == 0 && cap_limit.is_some() {
+                let est = crate::context::estimate(&self.request.system) as u64
+                    + crate::context::estimate(text) as u64;
+                let _ = lock_store(&self.store).add_fallback_usage(&self.request.model, est);
+                *last = est;
+            }
+        };
         loop {
             let piece = answer.next();
-            if look(&self.shared).stopped {
+            if let Some(u) = answer.usage() {
+                look(&self.shared).workers[self.at].helper.usage = Some(u);
+            }
+            if self.is_stopped() {
+                let _ = record_usage_delta(answer.usage(), &mut last_billed);
                 return Err(stopped_err());
             }
-            match piece? {
-                Some(Delta::Text(more)) => text.push_str(&more),
-                Some(Delta::ToolStarted { .. }) => text.clear(),
-                Some(Delta::Asks(ask)) => {
+            match piece {
+                Err(err) => {
+                    let _ = record_usage_delta(answer.usage(), &mut last_billed);
+                    finalize_estimate_if_missing(answer.usage(), &text, &mut last_billed);
+                    return Err(err);
+                }
+                Ok(Some(Delta::Text(more))) => {
+                    text.push_str(&more);
+                    if self.is_swarm {
+                        let preview: String = plainly(text.lines().last().unwrap_or(&more)).chars().take(80).collect();
+                        if !preview.trim().is_empty() {
+                            look(&self.shared).workers[self.at].helper.current_action = preview;
+                        }
+                    }
+                }
+                Ok(Some(Delta::ToolStarted { name, .. })) => {
+                    text.clear();
+                    if self.is_swarm {
+                        look(&self.shared).workers[self.at].helper.current_action = plainly(&name);
+                    }
+                }
+                Ok(Some(Delta::Asks(ask))) => {
                     let allowed = self.request.may_change && self.request.folder.as_deref().is_some_and(|f| is_change_in(f, &ask));
                     if allowed && ask.kind == AskKind::Change && !ask.call.is_empty() {
                         in_flight_changes.insert(ask.call.clone(), ask.id.clone());
@@ -1184,10 +1659,10 @@ impl Job {
                         replier.reply(&ask, if allowed { Reply::Allow } else { Reply::Deny });
                     }
                 }
-                Some(Delta::AskGone(ask_id)) => {
+                Ok(Some(Delta::AskGone(ask_id))) => {
                     in_flight_changes.retain(|_, a| a != &ask_id);
                 }
-                Some(Delta::ToolEnded { id, good, .. }) => {
+                Ok(Some(Delta::ToolEnded { id, good, .. })) => {
                     let was_change = in_flight_changes.remove(&id).is_some();
                     if was_change
                         && good
@@ -1197,17 +1672,62 @@ impl Job {
                     {
                         self.on_checkpoint(change);
                     }
+                    if let Some((used, limit)) = record_usage_delta(answer.usage(), &mut last_billed) {
+                        let msg = if text.trim().is_empty() {
+                            format!("Stopped: {} reached its token limit ({used} / {limit}).", self.request.model.model)
+                        } else {
+                            format!("{text}\n\nStopped: {} reached its token limit ({used} / {limit}).", self.request.model.model)
+                        };
+                        return Ok((msg, answer.usage()));
+                    }
                 }
-                // At most the reading ones. A server may still ask for another, and would wait.
-                Some(Delta::Uses(call)) => {
-                    let folder = self.request.folder.as_deref().filter(|_| self.request.tools.iter().any(|t| t.name == call.name));
-                    let (good, said) = folder.map_or_else(|| (false, "There is no such tool here.".into()), |f| lookup::of_files(f, &call.name, &call.input));
+                // At most the reading ones (and `set_steps` in `/swarm` mode).
+                Ok(Some(Delta::Uses(call))) => {
+                    let (good, said) = if self.is_swarm && call.name == SET_STEPS.name {
+                        let existing = {
+                            let st = look(&self.shared);
+                            let items = &st.workers[self.at].helper.steps;
+                            if items.is_empty() {
+                                None
+                            } else {
+                                Steps::new(items.iter().map(|(l, _)| l.as_str())).ok().map(|mut s| {
+                                    for (i, (_, done)) in items.iter().enumerate() {
+                                        let _ = s.set_done(i, *done);
+                                    }
+                                    s
+                                })
+                            }
+                        };
+                        match Steps::from_tool_input(existing.as_ref(), &call.input) {
+                            Ok(parsed) => {
+                                let (done, total) = parsed.fraction();
+                                let plain_steps: Vec<(String, bool)> = parsed.items().iter().map(|s| (s.label.clone(), s.done)).collect();
+                                let names: Vec<String> = plain_steps.iter().map(|(l, _)| l.clone()).collect();
+                                {
+                                    let mut st = look(&self.shared);
+                                    st.workers[self.at].helper.steps = plain_steps;
+                                    st.workers[self.at].steps = names.clone();
+                                }
+                                let _ = lock_store(&self.store).update(&self.id, |r| r.steps = names);
+                                (true, format!("Steps updated ({done}/{total})."))
+                            }
+                            Err(err) => (false, format!("Invalid set_steps input: {err}")),
+                        }
+                    } else {
+                        let folder = self.request.folder.as_deref().filter(|_| self.request.tools.iter().any(|t| t.name == call.name));
+                        folder.map_or_else(|| (false, "There is no such tool here.".into()), |f| lookup::of_files(f, &call.name, &call.input))
+                    };
                     if let Some(replier) = &replier {
                         replier.result(&call.id, good, &said);
                     }
                 }
-                Some(_) => {}
-                None => return Ok((text, answer.usage())),
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let u = answer.usage();
+                    let _ = record_usage_delta(u, &mut last_billed);
+                    finalize_estimate_if_missing(u, &text, &mut last_billed);
+                    return Ok((text, u));
+                }
             }
         }
     }

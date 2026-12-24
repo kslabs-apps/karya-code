@@ -381,6 +381,31 @@ impl Ledger {
         Locked::open(folder)?.unlock(key)
     }
 
+    /// Test-only helper for closing and immediately reopening a ledger: waits up to 2 seconds for
+    /// ownership if a parallel test briefly holds the lock file while spawning a subprocess.
+    #[cfg(test)]
+    pub(crate) fn reopen_owned(folder: &Path, key: &Key) -> Ledger {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match Ledger::open(folder, key) {
+                Ok(mut ledger) => {
+                    if ledger.is_owner() {
+                        return ledger;
+                    }
+                    match ledger.take_over_if_idle() {
+                        Ok(true) => return ledger,
+                        Ok(false) | Err(LedgerError::InUse | LedgerError::NotOwner) if std::time::Instant::now() < deadline => {}
+                        Ok(false) => panic!("reopened ledger at {} is not owner", folder.display()),
+                        Err(e) => panic!("reopened ledger takeover at {} failed: {e}", folder.display()),
+                    }
+                }
+                Err(LedgerError::InUse | LedgerError::NotOwner) if std::time::Instant::now() < deadline => {}
+                Err(e) => panic!("reopening ledger at {} failed: {e}", folder.display()),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// A ledger that is gone when it is closed, for tests.
     pub fn in_memory() -> Result<Ledger> {
         let conn = attach(Path::new(MEMORY))?;
@@ -446,6 +471,36 @@ impl Ledger {
     /// The app's data folder for this ledger; `None` for in-memory ledgers.
     pub fn data_folder(&self) -> Option<&Path> {
         self.folder.as_deref()
+    }
+
+    /// Encrypts a thread's compacted summary with this ledger's key, bound to that thread.
+    pub fn close_compact(&self, thread: &ThreadId, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_compact(thread.as_str(), text)
+    }
+
+    /// None when it was changed, belongs to another thread, or belongs to another ledger.
+    pub fn open_compact(&self, thread: &ThreadId, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_compact(thread.as_str(), record)
+    }
+
+    /// Encrypts the 5-day soft-delete list with this ledger's key.
+    pub fn close_deleted(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_deleted(text)
+    }
+
+    /// None when it was changed, or belongs to another ledger.
+    pub fn open_deleted(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_deleted(record)
+    }
+
+    /// Encrypts project-rules first-use consent with this ledger's key.
+    pub fn close_rules(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_rules(text)
+    }
+
+    /// None when it was changed, or belongs to another ledger.
+    pub fn open_rules(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_rules(record)
     }
 
     /// Whether a plain ledger is still beside this one, because it has something in it that this one has
@@ -802,6 +857,17 @@ impl Ledger {
         }
         events.push(Event::TurnEnded { thread: thread.clone(), turn: turn.clone(), outcome, detail: detail.into() });
         self.append(&events)?;
+        Ok(())
+    }
+
+    /// Writes partial assistant text attributed to `model` without ending the turn (used when
+    /// switching models mid-answer on `LimitReached`). Uses the existing `MessageAdded` event.
+    pub fn save_model_text(&mut self, thread: &ThreadId, model: &ModelRef, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let event = self.model_message(thread, model, text)?;
+        self.append(&[event])?;
         Ok(())
     }
 

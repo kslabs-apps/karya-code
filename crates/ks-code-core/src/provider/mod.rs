@@ -114,7 +114,10 @@ pub enum Reply {
 
 /// Takes the person's replies to the waiting program. When it is dropped, nobody will reply any more.
 #[derive(Clone)]
-pub struct Replier(Arc<SayTo>);
+pub struct Replier {
+    say: Arc<SayTo>,
+    inline_tell: bool,
+}
 
 type SayTo = dyn Fn(Said<'_>) + Send + Sync;
 
@@ -122,20 +125,35 @@ pub(crate) enum Said<'a> {
     Reply(&'a Ask, Reply),
     /// Of the [`Use`] with this id.
     Result { id: &'a str, good: bool, text: &'a str },
+    /// A redirect message from the person for the next tool round. Never adds rights.
+    Tell(&'a str),
 }
 
 impl Replier {
     pub(crate) fn new(send: impl Fn(Said<'_>) + Send + Sync + 'static) -> Replier {
-        Replier(Arc::new(send))
+        Replier { say: Arc::new(send), inline_tell: false }
+    }
+
+    pub(crate) fn new_with_tell(send: impl Fn(Said<'_>) + Send + Sync + 'static) -> Replier {
+        Replier { say: Arc::new(send), inline_tell: true }
+    }
+
+    pub fn supports_tell(&self) -> bool {
+        self.inline_tell
     }
 
     pub fn reply(&self, ask: &Ask, reply: Reply) {
-        (self.0)(Said::Reply(ask, reply));
+        (self.say)(Said::Reply(ask, reply));
     }
 
     /// What one of the app's own tools says.
     pub fn result(&self, id: &str, good: bool, text: &str) {
-        (self.0)(Said::Result { id, good, text });
+        (self.say)(Said::Result { id, good, text });
+    }
+
+    /// Delivers a user redirect message for the next round. Never grants extra rights.
+    pub fn tell(&self, text: &str) {
+        (self.say)(Said::Tell(text));
     }
 }
 
@@ -219,6 +237,16 @@ pub enum Problem {
     NoFolder,
 }
 
+/// Whether a `LimitReached` error applies to the whole provider or only to one model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LimitScope {
+    /// The whole provider (account/plan/key) hit its limit; skip all models of that provider.
+    #[default]
+    Provider,
+    /// Only this specific model hit a limit; other models of the same provider may still be tried.
+    Model,
+}
+
 /// `detail` is for a person who looks for the cause. It must never hold a key or a header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderError {
@@ -226,11 +254,18 @@ pub struct ProviderError {
     pub detail: String,
     /// When the provider said the limit resets (e.g. from `Retry-After`). Never holds keys or raw headers.
     pub reset_at: Option<String>,
+    /// Whether this limit applies to the whole provider or only to one model.
+    pub scope: LimitScope,
 }
 
 impl ProviderError {
     pub fn with_reset(mut self, reset_at: Option<String>) -> Self {
         self.reset_at = reset_at;
+        self
+    }
+
+    pub fn with_scope(mut self, scope: LimitScope) -> Self {
+        self.scope = scope;
         self
     }
 }
@@ -266,8 +301,42 @@ impl std::error::Error for ProviderError {}
 /// does not start at all, and that would look as if the program were missing.
 pub(crate) fn folder_is_there(request: &Request) -> Result<(), ProviderError> {
     match &request.folder {
-        Some(folder) if !folder.is_dir() => Err(ProviderError { problem: Problem::NoFolder, detail: folder.display().to_string(), reset_at: None }),
+        Some(folder) if !folder.is_dir() => Err(ProviderError { problem: Problem::NoFolder, detail: folder.display().to_string(), reset_at: None, scope: LimitScope::Provider }),
         _ => Ok(()),
+    }
+}
+
+/// Determines `LimitScope` from a provider's `LimitReached` detail text.
+/// Returns `LimitScope::Model` ONLY when the message explicitly indicates a model- or
+/// deployment-specific limit (and not an account/plan/org/billing-wide limit). Safe default: `Provider`.
+pub(crate) fn limit_scope_from_text(detail: &str) -> LimitScope {
+    let lower = detail.to_ascii_lowercase();
+    const PROVIDER_WIDE: [&str; 9] = [
+        "account",
+        "organization",
+        "org ",
+        "plan",
+        "billing",
+        "credit",
+        "subscription",
+        "five_hour",
+        "seven_day",
+    ];
+    if PROVIDER_WIDE.iter().any(|w| lower.contains(w)) || lower.contains("session limit") || lower.contains("usage limit") {
+        return LimitScope::Provider;
+    }
+    const MODEL_SPECIFIC: [&str; 6] = [
+        "model_rate_limit",
+        "model rate limit",
+        "model quota",
+        "for this model",
+        "per-model",
+        "deployment",
+    ];
+    if MODEL_SPECIFIC.iter().any(|w| lower.contains(w)) {
+        LimitScope::Model
+    } else {
+        LimitScope::Provider
     }
 }
 
@@ -286,6 +355,15 @@ impl Usage {
             && self.cache_creation_input_tokens.is_none()
             && self.cache_read_input_tokens.is_none()
             && self.output_tokens.is_none()
+    }
+
+    /// Billable / new tokens counted toward paid fallback caps:
+    /// `input_tokens + cache_creation_input_tokens + output_tokens` (excluding `cache_read_input_tokens`).
+    pub fn billable_tokens(&self) -> u64 {
+        self.input_tokens
+            .unwrap_or(0)
+            .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
+            .saturating_add(self.output_tokens.unwrap_or(0))
     }
 
     pub fn add_assign(&mut self, other: Usage) {
@@ -384,6 +462,11 @@ pub trait Answer: Send {
     fn usage(&self) -> Option<Usage> {
         None
     }
+    /// Tells the answer not to start any tool or send any further round after the current paid
+    /// round finishes delivering its remaining text. Returns `true` when the adapter honors it.
+    fn stop_next_round(&self) -> bool {
+        false
+    }
 }
 
 /// How the app speaks to one provider. It gets the neutral request and nothing else of the ledger.
@@ -400,6 +483,11 @@ pub trait Adapter: Send + Sync {
     /// Whether it has no tools of its own to look at files: a helper is then given the app's reading tools.
     fn reads_with_app(&self) -> bool {
         false
+    }
+    /// Whether this provider appears ready to use right now (installed and, when known, signed in).
+    /// Must never block on network or spawn slow subprocesses.
+    fn is_ready(&self) -> bool {
+        true
     }
     /// Sends the request. May wait, so it is called away from the window's thread.
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError>;
@@ -520,6 +608,18 @@ impl Providers {
     /// Every model of every provider, in the order of the descriptions.
     pub fn models(&self) -> impl Iterator<Item = (ModelRef, &Model)> {
         self.adapters.iter().flat_map(|a| a.provider().models.iter().map(|m| (ModelRef::new(&a.provider().id, &m.id), m)))
+    }
+
+    /// Whether the provider of `model` appears ready to use right now.
+    pub fn is_ready(&self, model: &ModelRef) -> bool {
+        self.adapters.iter().find(|a| a.provider().id == model.provider).is_some_and(|a| a.is_ready())
+    }
+
+    /// Every model sorted stably so usable (ready) providers come first and unconnected providers last.
+    pub fn models_usable_first(&self) -> Vec<(ModelRef, &Model)> {
+        let mut list: Vec<(ModelRef, &Model)> = self.models().collect();
+        list.sort_by_key(|(m, _)| !self.is_ready(m));
+        list
     }
 
     /// Who reviews the last answer: a model of another provider, the last one of the conversation when there was

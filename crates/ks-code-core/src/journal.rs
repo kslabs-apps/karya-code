@@ -562,7 +562,13 @@ pub fn write_entry(data_dir: &Path, entry: &Entry, now: u64) -> io::Result<()> {
     let path = dir.join(FILE);
     let mut line = serde_json::to_string(entry).map_err(io::Error::other)?;
     line.push('\n');
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path)?;
+    #[cfg(unix)]
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     file.write_all(line.as_bytes())?;
     drop(file);
     if needs_prune(&dir, &path, now) {
@@ -651,7 +657,10 @@ fn prune_dir_locked(dir: &Path, now: u64) -> io::Result<()> {
         out.push_str(line);
         out.push('\n');
     }
-    write_atomic(&path, out.as_bytes())
+    write_atomic(&path, out.as_bytes())?;
+    #[cfg(unix)]
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(())
 }
 
 fn needs_prune(dir: &Path, path: &Path, now: u64) -> bool {
@@ -1037,6 +1046,22 @@ mod tests {
         let dump = read_all_journal_text(&dir);
         assert!(dump.contains("\"place\":\"freeze\""));
         assert!(dump.contains("\"problem\":\"freeze-2s\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_file_created_and_pruned_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("mode-0600");
+        let path = file_of(&dir);
+        write_entry(&dir, &Entry::base("turn", Kind::Broken, 1_700_000_000), 1_700_000_000).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "journal.jsonl must be owner-only 0600 after write");
+
+        prune_dir(&folder_of(&dir), 1_700_000_001).unwrap();
+        let mode_after_prune = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after_prune, 0o600, "journal.jsonl must stay 0600 after prune");
         let _ = fs::remove_dir_all(&dir);
     }
 }

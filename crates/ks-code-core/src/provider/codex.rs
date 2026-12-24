@@ -66,7 +66,7 @@ impl Codex {
 }
 
 fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into(), reset_at: None }
+    ProviderError { problem, detail: detail.into(), reset_at: None, scope: super::LimitScope::Provider }
 }
 
 /// The servers in the person's own settings, and nothing else of them. What they allowed there for good does not
@@ -142,6 +142,10 @@ impl Adapter for Codex {
 
     fn takes_tools(&self) -> bool {
         true
+    }
+
+    fn is_ready(&self) -> bool {
+        (self.program.is_some() || find().is_some()) && self.profile.join("auth.json").exists()
     }
 
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
@@ -272,6 +276,7 @@ impl Answer for Talk {
             let id = match &said {
                 Said::Reply(ask, _) => ask.id.as_str(),
                 Said::Result { id, .. } => id,
+                Said::Tell(_) => return,
             };
             let waits = waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
             if let Some((number, of_server)) = waits {
@@ -280,6 +285,7 @@ impl Answer for Talk {
                     Said::Reply(_, reply) if of_server => action(reply != Reply::Deny),
                     Said::Reply(_, reply) => decision(reply != Reply::Deny),
                     Said::Result { good, text, .. } => json!({ "contentItems": [{ "type": "inputText", "text": text }], "success": good }),
+                    Said::Tell(_) => return,
                 };
                 // When the program has ended, the answer says so.
                 let _ = input.send(answer(&number, result));
@@ -524,7 +530,8 @@ impl Talk {
             (None, _) if why.is_object() => Problem::Unreachable,
             _ => Problem::Rejected,
         };
-        error(problem, detail)
+        let scope = if problem == Problem::LimitReached { super::limit_scope_from_text(detail) } else { super::LimitScope::Provider };
+        error(problem, detail).with_scope(scope)
     }
 }
 

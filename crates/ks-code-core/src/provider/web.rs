@@ -8,6 +8,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -236,6 +237,11 @@ impl Source {
         is_loopback(&self.host()) && !self.models().iter().any(|(_, m)| m.model.to_ascii_lowercase().contains("cloud"))
     }
 
+    /// True when this user-added connection calls a remote (non-loopback) pay-as-you-go API.
+    pub fn is_paid_api(&self) -> bool {
+        !self.is_here()
+    }
+
     fn url(&self) -> String {
         match self.kind {
             Kind::OpenAi => format!("{}/chat/completions", self.address),
@@ -335,7 +341,7 @@ impl Web {
 }
 
 pub(super) fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into(), reset_at: None }
+    ProviderError { problem, detail: detail.into(), reset_at: None, scope: super::LimitScope::Provider }
 }
 
 impl Adapter for Web {
@@ -386,14 +392,17 @@ impl Adapter for Web {
             replies,
             waits: None,
             next: None,
+            redirects: Vec::new(),
             rounds: 0,
             bytes: 0,
             include_usage: true,
+            no_next_round: Arc::new(AtomicBool::new(false)),
+            round_done: false,
             over: false,
         };
-        if let (Kind::Anthropic, Some(last)) = (self.source.kind, talk.messages.last_mut()) {
+        if self.source.kind == Kind::Anthropic {
             // What was sent so far costs a tenth when the next round of this answer sends it again.
-            last["content"][0]["cache_control"] = json!({ "type": "ephemeral" });
+            mark_anthropic_cache(&mut talk.messages);
         }
         // Servers take a while to start: that is done with the first piece, when Stop already counts.
         if talk.to_start.is_empty() {
@@ -408,6 +417,40 @@ fn message(kind: Kind, person: bool, text: &str) -> Value {
         Kind::OpenAi => json!({ "role": if person { "user" } else { "assistant" }, "content": text }),
         Kind::Anthropic => json!({ "role": if person { "user" } else { "assistant" }, "content": [{ "type": "text", "text": text }] }),
         Kind::Google => json!({ "role": if person { "user" } else { "model" }, "parts": [{ "text": text }] }),
+    }
+}
+
+/// Anthropic allows at most 4 `cache_control` breakpoints per request.
+const ANTHROPIC_CACHE_LIMIT: usize = 4;
+
+/// Marks the newest content block of the last Anthropic message with `cache_control`
+/// while keeping earlier marks up to [`ANTHROPIC_CACHE_LIMIT`] (evicting the oldest).
+fn mark_anthropic_cache(messages: &mut [Value]) {
+    if let Some(last_block) = messages
+        .last_mut()
+        .and_then(|m| m["content"].as_array_mut())
+        .and_then(|blocks| blocks.last_mut())
+        .and_then(Value::as_object_mut)
+    {
+        last_block.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+    }
+    let mut positions = Vec::new();
+    for (mi, msg) in messages.iter().enumerate() {
+        if let Some(blocks) = msg["content"].as_array() {
+            for (bi, block) in blocks.iter().enumerate() {
+                if block.get("cache_control").is_some() {
+                    positions.push((mi, bi));
+                }
+            }
+        }
+    }
+    if positions.len() > ANTHROPIC_CACHE_LIMIT {
+        let drop_count = positions.len() - ANTHROPIC_CACHE_LIMIT;
+        for (mi, bi) in positions.into_iter().take(drop_count) {
+            if let Some(obj) = messages[mi]["content"][bi].as_object_mut() {
+                obj.remove("cache_control");
+            }
+        }
     }
 }
 
@@ -452,6 +495,7 @@ enum Act {
 enum Back {
     Result { id: String, good: bool, text: String },
     Reply { id: String, reply: Reply },
+    Tell(String),
 }
 
 /// One answer, with the rounds it takes while the model uses tools.
@@ -484,11 +528,18 @@ struct Talk {
     waits: Option<(Call, Waits)>,
     /// What is done next, once everything before it was said.
     next: Option<(Call, Act)>,
+    /// Redirect messages from the person waiting to be appended before the next HTTP round.
+    redirects: Vec<String>,
     rounds: usize,
     /// What has arrived in all rounds.
     bytes: usize,
     /// Request OpenAI-compatible servers to include final-chunk token usage (`stream_options`).
     include_usage: bool,
+    /// Shared flag set by the caller when a paid token cap is reached mid-stream:
+    /// remaining text of the active round is delivered, but no tool runs and no next round is sent.
+    no_next_round: Arc<AtomicBool>,
+    /// True once the active HTTP round has emitted its terminal status line.
+    round_done: bool,
     over: bool,
 }
 
@@ -539,6 +590,7 @@ impl Talk {
             self.total_usage.get_or_insert_default().add_assign(u);
         }
         self.heard = Heard::default();
+        self.round_done = false;
         let mut input = settings(&self.source.url(), self.source.kind, self.key.as_ref());
         header(&mut input, "Content-Type: application/json");
         // Without it a large question waits a second for a word of the server.
@@ -569,6 +621,11 @@ impl Talk {
 
     /// The model's own words of this round, so that it finds them again in the next one.
     fn next_round(&mut self) -> Result<(), ProviderError> {
+        if self.no_next_round.load(Ordering::Acquire) {
+            self.results.clear();
+            self.over = true;
+            return Ok(());
+        }
         let results = std::mem::take(&mut self.results);
         let said = std::mem::take(&mut self.heard);
         if let Some(u) = said.usage {
@@ -605,6 +662,21 @@ impl Talk {
                 self.messages.push(json!({ "role": "user", "parts": results.iter().map(one).collect::<Vec<_>>() }));
             }
         }
+        // Drain any user redirect messages sent while this round ran. Redirects never add rights.
+        while let Ok(back) = self.replies.try_recv() {
+            if let Back::Tell(t) = back {
+                self.redirects.push(t);
+            }
+        }
+        for note in self.redirects.drain(..) {
+            let clean = super::plainly(&note);
+            if !clean.trim().is_empty() {
+                self.messages.push(message(self.source.kind, true, &format!("Message from the person: {clean}")));
+            }
+        }
+        if self.source.kind == Kind::Anthropic {
+            mark_anthropic_cache(&mut self.messages);
+        }
         self.send_round()
     }
 
@@ -621,6 +693,11 @@ impl Talk {
 
     /// Says that a call has begun, and what it needs: the app, the person, or nothing.
     fn begin(&mut self, call: Call) {
+        if self.no_next_round.load(Ordering::Acquire) {
+            self.calls.clear();
+            self.over = true;
+            return;
+        }
         // What is no JSON is told to the tool as nothing: it says what it needs.
         let input = serde_json::from_str(&call.input).unwrap_or_else(|_| json!({}));
         self.ready.push_back(Delta::ToolStarted { id: call.id.clone(), name: call.name.clone(), input: call.input.clone() });
@@ -686,6 +763,8 @@ impl Talk {
                     }
                     return Ok(());
                 }
+                // Redirect sent while waiting on a tool or permission prompt: keep for next_round().
+                (_, Back::Tell(t)) => self.redirects.push(t),
                 // Of something that is over.
                 _ => {}
             }
@@ -728,13 +807,14 @@ impl Talk {
                     return Err(self.refusal(0, why.trim_start_matches("curl: ")));
                 }
                 let err = self.refusal(status, &said);
-                let reset_at = if err.problem == Problem::LimitReached {
-                    self.headers.take().and_then(|h| h.read_reset())
+                let (reset_at, scope) = if err.problem == Problem::LimitReached {
+                    let (r, hdr_scope) = self.headers.take().map(HeaderFile::read_limit_info).unwrap_or((None, None));
+                    (r, hdr_scope.unwrap_or_else(|| super::limit_scope_from_text(&said)))
                 } else {
                     self.headers = None;
-                    None
+                    (None, super::LimitScope::Provider)
                 };
-                return Err(err.with_reset(reset_at));
+                return Err(err.with_reset(reset_at).with_scope(scope));
             }
             if let Some(why) = self.heard.stopped.take() {
                 return Err(error(Problem::Rejected, why));
@@ -764,12 +844,14 @@ impl Talk {
                 _ => 400,
             };
             let p = self.refusal(problem, "").problem;
-            let reset_at = if p == Problem::LimitReached {
-                self.headers.take().and_then(|h| h.read_reset())
+            let detail = complaint_in(&said);
+            let (reset_at, scope) = if p == Problem::LimitReached {
+                let (r, hdr_scope) = self.headers.take().map(HeaderFile::read_limit_info).unwrap_or((None, None));
+                (r, hdr_scope.unwrap_or_else(|| super::limit_scope_from_text(&detail)))
             } else {
-                None
+                (None, super::LimitScope::Provider)
             };
-            return Err(ProviderError { problem: p, reset_at, ..self.refusal(400, &complaint_in(&said)) });
+            return Err(ProviderError { problem: p, reset_at, scope, ..self.refusal(400, &detail) });
         }
         if let Some(text) = self.heard.take(self.source.kind, &said).filter(|t| !t.is_empty()) {
             self.ready.push_back(Delta::Text(text));
@@ -781,38 +863,55 @@ impl Talk {
 impl Answer for Talk {
     fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
         loop {
-            if let Some(piece) = self.ready.pop_front() {
-                return Ok(Some(piece));
+            let no_more = self.no_next_round.load(Ordering::Acquire);
+            while let Some(piece) = self.ready.pop_front() {
+                if !no_more || matches!(piece, Delta::Text(_)) {
+                    return Ok(Some(piece));
+                }
             }
-            if !self.to_start.is_empty() {
-                self.start_servers()?;
-                continue;
-            }
-            if let Some((call, waits)) = self.waits.take() {
-                self.wait(call, waits)?;
-                continue;
-            }
-            if let Some((call, act)) = self.next.take() {
-                // The round's own program has to be gone: they share a place.
-                self.running = None;
-                let done = match act {
-                    Act::Work(step) => self.work.as_mut().and_then(|w| w.carry_out(step, &self.place)),
-                    Act::Server(planned) => self.servers.call(planned, &self.place),
-                };
-                let (good, text) = done.ok_or_else(|| error(Problem::Unreachable, "stopped"))?;
-                self.ended(call, good, text);
-                continue;
-            }
-            if let Some(call) = self.calls.pop_front() {
-                self.begin(call);
-                continue;
-            }
-            if !self.results.is_empty() {
-                self.next_round()?;
-                continue;
-            }
-            if self.over {
-                return Ok(None);
+            if no_more {
+                // Stop before starting any server, waiting on/running any tool, or sending another round.
+                // If the current paid round is still streaming, fall through so its remaining text arrives.
+                self.to_start.clear();
+                self.waits = None;
+                self.next = None;
+                self.calls.clear();
+                self.results.clear();
+                if self.over || self.round_done || self.running.is_none() {
+                    self.over = true;
+                    return Ok(None);
+                }
+            } else {
+                if !self.to_start.is_empty() {
+                    self.start_servers()?;
+                    continue;
+                }
+                if let Some((call, waits)) = self.waits.take() {
+                    self.wait(call, waits)?;
+                    continue;
+                }
+                if let Some((call, act)) = self.next.take() {
+                    // The round's own program has to be gone: they share a place.
+                    self.running = None;
+                    let done = match act {
+                        Act::Work(step) => self.work.as_mut().and_then(|w| w.carry_out(step, &self.place)),
+                        Act::Server(planned) => self.servers.call(planned, &self.place),
+                    };
+                    let (good, text) = done.ok_or_else(|| error(Problem::Unreachable, "stopped"))?;
+                    self.ended(call, good, text);
+                    continue;
+                }
+                if let Some(call) = self.calls.pop_front() {
+                    self.begin(call);
+                    continue;
+                }
+                if !self.results.is_empty() {
+                    self.next_round()?;
+                    continue;
+                }
+                if self.over {
+                    return Ok(None);
+                }
             }
             let Some(running) = &mut self.running else { return Ok(None) };
             let Some(line) = running.line().map_err(|e| error(Problem::Broken, e.to_string()))? else {
@@ -823,11 +922,17 @@ impl Answer for Talk {
                 return Err(error(Problem::Broken, "the answer is too long"));
             }
             if self.read(&line)? {
-                self.calls = self.heard.calls(self.rounds).into();
-                if self.calls.len() > MOST_CALLS {
-                    return Err(error(Problem::Broken, "the model asked for too many tools at once"));
+                self.round_done = true;
+                if self.no_next_round.load(Ordering::Acquire) {
+                    self.calls.clear();
+                    self.over = true;
+                } else {
+                    self.calls = self.heard.calls(self.rounds).into();
+                    if self.calls.len() > MOST_CALLS {
+                        return Err(error(Problem::Broken, "the model asked for too many tools at once"));
+                    }
+                    self.over = self.calls.is_empty();
                 }
-                self.over = self.calls.is_empty();
             }
         }
     }
@@ -838,10 +943,11 @@ impl Answer for Talk {
 
     fn replier(&self) -> Option<Replier> {
         let send = self.send.lock().unwrap_or_else(PoisonError::into_inner).take()?;
-        Some(Replier::new(move |said| {
+        Some(Replier::new_with_tell(move |said| {
             let _ = send.send(match said {
                 Said::Result { id, good, text } => Back::Result { id: id.into(), good, text: text.into() },
                 Said::Reply(ask, reply) => Back::Reply { id: ask.id.clone(), reply },
+                Said::Tell(text) => Back::Tell(text.into()),
             });
         }))
     }
@@ -852,6 +958,11 @@ impl Answer for Talk {
             total.get_or_insert_default().add_assign(u);
         }
         total
+    }
+
+    fn stop_next_round(&self) -> bool {
+        self.no_next_round.store(true, Ordering::Release);
+        true
     }
 }
 
@@ -1175,11 +1286,11 @@ impl HeaderFile {
         Err(std::io::Error::other("could not create header file"))
     }
 
-    fn read_reset(self) -> Option<String> {
-        let bytes = std::fs::read(&self.0).ok()?;
+    fn read_limit_info(self) -> (Option<String>, Option<super::LimitScope>) {
+        let Ok(bytes) = std::fs::read(&self.0) else { return (None, None) };
         let _ = std::fs::remove_file(&self.0);
         let text = String::from_utf8_lossy(&bytes);
-        parse_reset_headers(&text)
+        (parse_reset_headers(&text), parse_scope_header(&text))
     }
 }
 
@@ -1187,6 +1298,28 @@ impl Drop for HeaderFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Reads an explicit `x-ratelimit-scope: model` header from the final response header block.
+fn parse_scope_header(raw: &str) -> Option<super::LimitScope> {
+    let mut found = None;
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("HTTP/") {
+            found = None;
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else { continue };
+        if name.trim().eq_ignore_ascii_case("x-ratelimit-scope") {
+            let v = val.trim().to_ascii_lowercase();
+            found = match v.as_str() {
+                "model" => Some(super::LimitScope::Model),
+                "account" | "org" | "organization" | "provider" => Some(super::LimitScope::Provider),
+                _ => None,
+            };
+        }
+    }
+    found
 }
 
 /// Parses ONLY allowlisted rate-limit reset headers from the final HTTP response header block.

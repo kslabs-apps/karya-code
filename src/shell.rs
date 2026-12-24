@@ -1,19 +1,22 @@
 //! The window: projects and threads on the left, the conversation and the composer on the right.
 //! Everything it shows is read from the ledger, and everything a person does is written there first.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FollowMode, Global, KeyBinding, ListAlignment, ListState, MouseButton, PathPromptOptions, Pixels,
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
+use ks_code_core::fallback::{self, FallbackDecision, FallbackEntry, FallbackState};
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, SpecChange, Standing, Thread, ThreadId, TurnOutcome};
 use ks_code_core::provider::{Approver, Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
+use ks_code_core::swarm::{self, AT_ONCE_CHOICES, BudgetPreset};
+use ks_code_core::tool_summary::{self, ToolSummary};
 use ks_code_core::turn::{Next, Turn};
 use ks_code_core::helpers_store::HelperStore;
 use ks_code_core::workers::{AT_ONCE, Helper, HelperState, Workers};
@@ -94,6 +97,7 @@ enum Popup {
     Trust,
     Model,
     HandOver,
+    FallbackModel,
     Language,
     Theme,
     Helpers,
@@ -101,6 +105,10 @@ enum Popup {
     Preset,
     VoiceLanguage,
     VoiceModel,
+    SwarmLeader,
+    SwarmHelper,
+    SwarmAtOnce,
+    SwarmLimit,
 }
 
 /// What the programs of a thread may do without a question. It is for one thread and never written down, so
@@ -162,6 +170,14 @@ enum HandOverTarget {
     AllWaiting,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FallbackNotice {
+    Switched { from: ModelRef, to: ModelRef, first: ModelRef },
+    Exhausted,
+    TokenLimitReached { model: ModelRef, used: u64, limit: u64 },
+    HelpersSwitched { to: ModelRef },
+}
+
 struct Telling {
     thread: ThreadId,
     project: ProjectId,
@@ -199,6 +215,9 @@ pub struct Shell {
     elsewhere: bool,
     /// A question that waits until the person knows where it goes.
     telling: Option<Telling>,
+    /// Per-thread pending consent requests queued by background fallback failures (keyed by thread id
+    /// so a limit on project A never shows on or writes consent for an open project B).
+    background_consents: HashMap<String, Telling>,
     list: ListState,
     /// What is written but not sent, for each thread but the open one. Not stored.
     drafts: HashMap<String, String>,
@@ -244,6 +263,30 @@ pub struct Shell {
     helper_stores: HashMap<String, Arc<Mutex<HelperStore>>>,
     /// Helpers handed over after a turn ended, kept alive per thread until done.
     standalone_workers: HashMap<String, Workers>,
+    /// Per-thread automatic fallback runtime state (in memory only; never in `conversations.db`).
+    fallback_states: HashMap<String, FallbackState>,
+    /// Per-thread fallback list override loaded from sealed `<data>/helpers/<thread>`.
+    fallback_overrides: HashMap<String, Vec<FallbackEntry>>,
+    /// Active fallback notice shown above the composer per thread.
+    fallback_notices: HashMap<String, FallbackNotice>,
+    /// Accumulated billable fallback token deltas flushed off the window thread once an answer ends.
+    pending_fallback_usage: HashMap<String, HashMap<ModelRef, u64>>,
+    /// Signals from background fallback-usage flushes so `end()` waits up to 1 s before exit.
+    pending_fallback_flushes: Vec<std::sync::mpsc::Receiver<()>>,
+    /// Providers that failed with `NoProgram` or `NotAllowed` in this session (sorted last).
+    unusable_providers: HashSet<String>,
+    /// Optional token-limit input in Settings -> Models & Agents -> Automatic switching.
+    fallback_token_field: Entity<Field>,
+    fallback_error: Option<SharedString>,
+    swarm_ui: swarm_view::SwarmUi,
+    swarm_tell: Entity<Field>,
+    expanded_tools: HashSet<Seq>,
+    window_focused: bool,
+    compact_ui: crate::compact_view::CompactViewState,
+    compact_record: Option<ks_code_core::compact::CompactRecord>,
+    compact_override: HashMap<String, ks_code_core::compact::CompactThreshold>,
+    rules_pending: HashMap<String, (ProjectId, ks_code_core::rules::ProjectRules, Telling)>,
+    rules_skipped: HashSet<String>,
     focus: FocusHandle,
     error: Option<SharedString>,
     ended: bool,
@@ -262,13 +305,19 @@ impl Shell {
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
         let voice_words = cx.new(|cx| Field::new("voice-words", 4, cx));
+        let fallback_token_field = cx.new(|cx| Field::new("fallback-token-limit", 1, cx));
+        let swarm_tell = cx.new(|cx| Field::new("swarm-tell", 2, cx));
         let journal_note = cx.new(|cx| Field::new("journal-note", 1, cx));
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
-            cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
+            cx.subscribe_in(&composer, window, |this, field, event, window, cx| match event {
                 FieldEvent::Submit => this.send(window, cx),
                 FieldEvent::Cancel => this.dismiss(window, cx),
-                FieldEvent::Changed => cx.notify(),
+                FieldEvent::Changed => {
+                    let current = field.read(cx).text().to_owned();
+                    this.compact_ui.slash_popup.update_from_input(&current);
+                    cx.notify();
+                }
             }),
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => this.find(cx),
@@ -301,6 +350,11 @@ impl Shell {
             cx.subscribe_in(&journal_note, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.save_journal_note(cx),
+                FieldEvent::Cancel => this.dismiss(window, cx),
+            }),
+            cx.subscribe_in(&swarm_tell, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => {}
+                FieldEvent::Submit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
@@ -339,6 +393,7 @@ impl Shell {
             trusts: HashMap::new(),
             elsewhere: false,
             telling: None,
+            background_consents: HashMap::new(),
             composer,
             search,
             hits: None,
@@ -370,6 +425,23 @@ impl Shell {
             thread_helpers: Vec::new(),
             helper_stores: HashMap::new(),
             standalone_workers: HashMap::new(),
+            fallback_states: HashMap::new(),
+            fallback_overrides: HashMap::new(),
+            fallback_notices: HashMap::new(),
+            pending_fallback_usage: HashMap::new(),
+            pending_fallback_flushes: Vec::new(),
+            unusable_providers: HashSet::new(),
+            fallback_token_field,
+            fallback_error: None,
+            swarm_ui: swarm_view::SwarmUi::default(),
+            swarm_tell,
+            expanded_tools: HashSet::new(),
+            window_focused: true,
+            compact_ui: crate::compact_view::CompactViewState::default(),
+            compact_record: None,
+            compact_override: HashMap::new(),
+            rules_pending: HashMap::new(),
+            rules_skipped: HashSet::new(),
             focus: cx.focus_handle(),
             error: None,
             ended: false,
@@ -423,6 +495,7 @@ impl Shell {
         self.logs_filter.update(cx, |f, cx| f.set_words(l.t("logs.filter"), l.t("logs.filter"), cx));
         self.logs_place.update(cx, |f, cx| f.set_words(l.t("logs.add"), l.t("logs.add.example"), cx));
         self.voice_words.update(cx, |f, cx| f.set_words(l.t("extensions.voice.words"), l.t("extensions.voice.words_example"), cx));
+        self.fallback_token_field.update(cx, |f, cx| f.set_words(l.t("fallback.token_limit"), l.t("fallback.token_limit"), cx));
         self.journal_note.update(cx, |f, cx| f.set_words(l.t("journal.note.label"), l.t("journal.note.placeholder"), cx));
         set_menus(l, cx);
         self.set_title(window);
@@ -516,10 +589,83 @@ impl Shell {
         }
         self.connected_look(cx);
         // Helpers come to an end without a word to the window.
-        let has_active_helpers = self.open_turn().is_some_and(|t| !t.helpers().is_empty())
-            || self.open.as_ref().is_some_and(|t| self.standalone_workers.contains_key(t.id.as_str()));
-        if has_active_helpers {
+        let running_threads: Vec<ThreadId> = self.running.keys().map(|id| ThreadId(id.clone())).collect();
+        for thread in running_threads {
+            let list = self.effective_fallback(&thread).to_vec();
+            if list.is_empty() {
+                continue;
+            }
+            let Some(running) = self.running.get_mut(thread.as_str()) else { continue };
+            let turn_project = running.turn.project().clone();
+            let turn_mode = running.turn.mode;
+            let fb = self.fallback_states.entry(thread.0.clone()).or_default();
+            let outcomes = running.turn.apply_helper_fallback(fb, &list, fallback::now_unix());
+            for outcome in outcomes {
+                match outcome.decision {
+                    FallbackDecision::Switch { next, .. } if outcome.error.is_none() => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::HelpersSwitched { to: next });
+                        cx.notify();
+                    }
+                    FallbackDecision::Exhausted { .. } => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::Exhausted);
+                        cx.notify();
+                    }
+                    FallbackDecision::TokenLimitReached { next, used, limit } => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model: next, used, limit });
+                        cx.notify();
+                    }
+                    FallbackDecision::NeedsConsent { next, provider_name, provider_known_as, .. } => {
+                        self.queue_fallback_consent(
+                            thread.clone(),
+                            turn_project.clone(),
+                            (provider_known_as, provider_name),
+                            next,
+                            turn_mode,
+                            HandOverTarget::AllWaiting,
+                        );
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.prune_finished_standalone_workers();
+        if self.has_running_helpers() {
             cx.notify();
+        }
+    }
+
+    /// True while the open thread has at least one helper still `Running`.
+    fn has_running_helpers(&self) -> bool {
+        self.open_turn().is_some_and(|t| t.helpers().iter().any(|h| h.state == HelperState::Running))
+            || self.open.as_ref().is_some_and(|t| {
+                self.standalone_workers
+                    .get(t.id.as_str())
+                    .is_some_and(|w| w.all().iter().any(|h| h.state == HelperState::Running))
+            })
+    }
+
+    /// Removes finished `standalone_workers` entries once all their helpers have stopped running
+    /// and persisted their final state so the periodic ledger tick stops redrawing forever.
+    fn prune_finished_standalone_workers(&mut self) {
+        let finished: Vec<String> = self
+            .standalone_workers
+            .iter()
+            .filter(|(_, w)| {
+                let all = w.all();
+                let persisted = w.persisted();
+                all.iter().all(|h| h.state != HelperState::Running)
+                    && all.iter().all(|h| persisted.iter().any(|r| r.id == h.id && r.state != ks_code_core::helpers_store::HelperRecordState::Running))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !finished.is_empty() {
+            for k in finished {
+                self.standalone_workers.remove(&k);
+            }
+            if self.open.is_some() {
+                self.reload_thread();
+            }
         }
     }
 
@@ -546,6 +692,9 @@ impl Shell {
         let read = self.ledger.projects().and_then(|projects| projects.into_iter().map(|p| self.ledger.threads(&p.id, false).map(|t| (p, t))).collect());
         if let Some(projects) = self.ok(read) {
             self.projects = projects;
+            self.rules_pending.retain(|tid, _| {
+                self.projects.iter().any(|(_, threads)| threads.iter().any(|t| t.id.0 == *tid))
+            });
         }
         self.read_elsewhere();
     }
@@ -632,6 +781,12 @@ impl Shell {
                 let live = self.live_helper_ids(id.as_str());
                 let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let _ = guard.stop_orphaned_except(&live);
+                if let Some(ov) = guard.fallback_override() {
+                    self.fallback_overrides.insert(id.0.clone(), ov.to_vec());
+                } else {
+                    self.fallback_overrides.remove(id.as_str());
+                }
+                self.fallback_states.entry(id.0.clone()).or_default().load_usage(guard.fallback_usage());
                 guard.file.records.iter().map(Helper::from_record).collect()
             }
             None => Vec::new(),
@@ -687,6 +842,7 @@ impl Shell {
         self.files.preview = None;
         // Of another project, if it is one.
         self.refresh_files(cx);
+        self.load_compact_for(id);
         self.popup = None;
         true
     }
@@ -825,7 +981,44 @@ impl Shell {
         }
         let Some(model) = self.model() else { return };
         let question = self.composer.read(cx).text().to_owned();
-        if self.begin(&question, &model, self.mode(), window, cx) {
+        if self.try_intercept_slash(&question, window, cx) {
+            self.composer.update(cx, |f, cx| f.set("", cx));
+            return;
+        }
+        let trimmed = question.trim();
+        if trimmed == "/swarm" {
+            self.swarm_ui.bar_open = true;
+            if self.swarm_ui.leader.is_none() {
+                self.swarm_ui.leader = Some(model.clone());
+            }
+            if self.swarm_ui.helper.is_none() {
+                self.swarm_ui.helper = Some(model);
+            }
+            self.composer.update(cx, |f, cx| f.set("", cx));
+            cx.notify();
+            return;
+        }
+        if let Ok(Some(cmd)) = swarm::parse_swarm_command(&question) {
+            self.swarm_ui.bar_open = true;
+            if self.swarm_ui.leader.is_none() {
+                self.swarm_ui.leader = Some(model.clone());
+            }
+            if self.swarm_ui.helper.is_none() {
+                self.swarm_ui.helper = Some(model.clone());
+            }
+            let leader = self.swarm_ui.leader.clone().unwrap_or(model);
+            if self.begin(&cmd.task, &leader, self.mode(), window, cx) {
+                self.swarm_ui.open = true;
+                self.composer.update(cx, |f, cx| f.set("", cx));
+            }
+            return;
+        }
+        let active_model = if self.swarm_ui.bar_open {
+            self.swarm_ui.leader.clone().unwrap_or(model)
+        } else {
+            model
+        };
+        if self.begin(&question, &active_model, self.mode(), window, cx) {
             self.composer.update(cx, |f, cx| f.set("", cx));
         }
     }
@@ -854,11 +1047,61 @@ impl Shell {
             None => providers,
         };
         let shared_store = self.helper_store(&thread);
-        let started = Turn::start_with_store(&mut self.ledger, &providers, &thread, question, model, mode, shared_store);
-        let Some(Some((turn, next))) = self.ok(started) else {
+        if let Some(store) = &shared_store {
+            let guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.fallback_states.entry(thread.0.clone()).or_default().load_usage(guard.fallback_usage());
+        }
+        let fb_list = self.effective_fallback(&thread).to_vec();
+        if !fb_list.is_empty()
+            && let Some((used, limit)) = self.fallback_states.get(thread.as_str()).and_then(|fb| fb.token_limit_reached(model, &fb_list))
+        {
+            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model: model.clone(), used, limit });
+            cx.notify();
+            return false;
+        }
+        let swarm_cfg = if self.swarm_ui.bar_open {
+            let cfg = self.swarm_ui.current_config(Some(model));
+            if let Some(c) = &cfg {
+                if let Err(err) = swarm::validate_swarm_start(c, &self.providers) {
+                    let msg = match err {
+                        swarm::SwarmError::LeaderCannotStartHelpers { reason, .. } => self.language().t(reason.key()),
+                        other => self.language().t(other.key()),
+                    };
+                    self.swarm_ui.error = Some(msg);
+                    cx.notify();
+                    return false;
+                }
+                self.swarm_ui.error = None;
+            }
+            cfg
+        } else {
+            None
+        };
+        let approved_rules = match self.check_project_rules(&thread) {
+            Ok(docs) => docs,
+            Err(pending) if !self.rules_skipped.contains(pending.0.as_str()) => {
+                let (proj_id, found) = *pending;
+                self.rules_pending.insert(
+                    thread.0.clone(),
+                    (
+                        proj_id.clone(),
+                        found,
+                        Telling { thread, project: proj_id, provider: (String::new(), String::new()), question: question.into(), model: model.clone(), mode, handover: None },
+                    ),
+                );
+                cx.notify();
+                return false;
+            }
+            Err(_) => Vec::new(),
+        };
+        let started = Turn::start_full(&mut self.ledger, &providers, &thread, question, model, mode, shared_store, swarm_cfg, approved_rules);
+        let Some(Some((mut turn, next))) = self.ok(started) else {
             cx.notify();
             return false;
         };
+        turn.set_fallback_list(fb_list);
+        self.fallback_states.entry(thread.0.clone()).or_default().begin_answer();
+        self.fallback_notices.remove(thread.as_str());
         self.learn_words(question, cx);
         if let Next::Ask(..) = next {
             let task = self.ask(thread.clone(), next, cx);
@@ -878,7 +1121,9 @@ impl Shell {
         if !self.may_write() {
             return cx.notify();
         }
-        let Some(t) = self.telling.take() else { return };
+        let open_id = self.open.as_ref().map(|t| t.id.0.clone());
+        let taken = self.telling.take().or_else(|| open_id.and_then(|id| self.background_consents.remove(&id)));
+        let Some(t) = taken else { return };
         let agreed = self.ledger.agree(&t.project, &t.provider.0);
         if self.ok(agreed).is_some() {
             self.refresh_agreed_for(&t.thread, &t.project);
@@ -1029,9 +1274,19 @@ impl Shell {
                 let asked = background.spawn(async move { adapter.ask(&request) }).await;
                 let mut answer = match asked {
                     Ok(answer) => answer,
-                    Err(e) => return drop(this.update(cx, |this, cx| this.failed(&thread, &e, cx))),
+                    Err(e) => {
+                        match this.update(cx, |this, cx| this.failed(&thread, &e, None, 0, None, cx)) {
+                            Ok(Some(retry)) => {
+                                next = retry;
+                                continue;
+                            }
+                            _ => return,
+                        }
+                    }
                 };
                 let (stopper, replier) = (answer.stopper(), answer.replier());
+                let mut last_billed: u64 = 0;
+                let mut cap_reached: Option<(u64, u64)> = None;
                 let going_on = this.update(cx, |this, _| {
                     let running = this.running.get_mut(thread.as_str())?;
                     running.stopper = stopper;
@@ -1059,13 +1314,37 @@ impl Shell {
                         })
                         .await;
                     answer = same;
+                    let cur_usage = answer.usage();
+                    let cur_billed = cur_usage.map_or(0, |u| u.billable_tokens());
+                    let billed_delta = cur_billed.saturating_sub(last_billed);
+                    if cur_billed > last_billed {
+                        last_billed = cur_billed;
+                    }
                     let after = this.update(cx, |this, cx| match piece {
-                        Ok(Some(piece)) => this.arrived(&thread, piece, cx).then_some(None),
-                        Ok(None) => this.complete(&thread, answer.usage(), cx).map(Some),
-                        Err(e) => {
-                            this.failed(&thread, &e, cx);
-                            None
+                        Ok(Some(piece)) => {
+                            let is_text = matches!(&piece, Delta::Text(_));
+                            let is_tool = matches!(&piece, Delta::ToolCall { .. } | Delta::ToolStarted { .. } | Delta::Asks(_) | Delta::Uses(_));
+                            if billed_delta > 0
+                                && let Some(hit) = this.record_billable_delta(&thread, billed_delta)
+                            {
+                                // Keep remaining text of this already-paid round; prevent any tool or next round.
+                                cap_reached = Some(hit);
+                            }
+                            if cap_reached.is_some() {
+                                let stops_round = answer.stop_next_round();
+                                if is_tool && !stops_round {
+                                    // Adapter cannot block the next round itself: stop cleanly at the first tool piece.
+                                    return this.complete(&thread, cur_usage, 0, cap_reached, cx).map(Some);
+                                }
+                                if !is_text {
+                                    // Skip tool-starting pieces emitted in the same round after crossing the cap.
+                                    return Some(None);
+                                }
+                            }
+                            this.arrived(&thread, piece, cx).then_some(None)
                         }
+                        Ok(None) => this.complete(&thread, cur_usage, billed_delta, cap_reached, cx).map(Some),
+                        Err(e) => this.failed(&thread, &e, cur_usage, billed_delta, cap_reached, cx).map(Some),
                     });
                     match after {
                         Ok(Some(None)) => {}
@@ -1082,10 +1361,14 @@ impl Shell {
     fn arrived(&mut self, thread: &ThreadId, piece: Delta, cx: &mut Context<Self>) -> bool {
         let Some(running) = self.running.get_mut(thread.as_str()) else { return false };
         let is_text = matches!(piece, Delta::Text(_));
+        let is_ask = matches!(piece, Delta::Asks(_));
         let added = running.turn.add(&mut self.ledger, piece);
         let good = self.ok(added).is_some();
         if good {
             self.allow_trusted(thread);
+            if is_ask && self.running.get(thread.as_str()).is_some_and(|r| r.turn.asked().is_some()) {
+                crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
+            }
         } else {
             self.running.remove(thread.as_str());
         }
@@ -1095,6 +1378,9 @@ impl Shell {
         if self.is_open(thread) {
             if good && is_text {
                 self.list.remeasure_items(self.entries.len()..self.rows());
+                if self.swarm_ui.open && !self.swarm_ui.should_redraw(Instant::now()) {
+                    return good;
+                }
             } else {
                 self.reload_thread();
             }
@@ -1103,30 +1389,218 @@ impl Shell {
         good
     }
 
+    /// Records a billable token delta in memory during an answer (no disk write per round) and
+    /// queues it for a single off-thread write at answer end via [`Shell::flush_fallback_usage`].
+    /// Returns `Some((used, limit))` if the active model reached its cap.
+    fn record_billable_delta(&mut self, thread: &ThreadId, delta: u64) -> Option<(u64, u64)> {
+        let model = self.running.get(thread.as_str())?.turn.model.clone();
+        self.unusable_providers.remove(&model.provider);
+        let list = self.effective_fallback(thread).to_vec();
+        if list.is_empty() {
+            return None;
+        }
+        if delta > 0 {
+            let fb = self.fallback_states.entry(thread.0.clone()).or_default();
+            fb.record_usage(&model, delta);
+            let pending = self.pending_fallback_usage.entry(thread.0.clone()).or_default();
+            let entry = pending.entry(model.clone()).or_insert(0);
+            *entry = entry.saturating_add(delta);
+        }
+        self.fallback_states.get(thread.as_str()).and_then(|fb| fb.token_limit_reached(&model, &list))
+    }
+
+    /// Flushes accumulated fallback token usage once off the window's thread.
+    /// Does nothing when no fallback list exists or no billable tokens were recorded.
+    fn flush_fallback_usage(&mut self, thread: &ThreadId) {
+        self.pending_fallback_flushes.retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        let Some(deltas) = self.pending_fallback_usage.remove(thread.as_str()) else {
+            return;
+        };
+        if deltas.is_empty() || self.effective_fallback(thread).is_empty() {
+            return;
+        }
+        let Some(store) = self.helper_store(thread) else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_fallback_flushes.push(rx);
+        std::thread::spawn(move || {
+            let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (model, delta) in deltas {
+                if delta > 0 {
+                    let _ = guard.add_fallback_usage(&model, delta);
+                }
+            }
+            let _ = tx.send(());
+        });
+    }
+
+    /// Synchronously writes pending fallback token usage for `thread` before the app exits.
+    fn flush_fallback_usage_sync(&mut self, thread: &ThreadId) {
+        let Some(deltas) = self.pending_fallback_usage.remove(thread.as_str()) else {
+            return;
+        };
+        if deltas.is_empty() || self.effective_fallback(thread).is_empty() {
+            return;
+        }
+        let Some(store) = self.helper_store(thread) else {
+            return;
+        };
+        let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (model, delta) in deltas {
+            if delta > 0 {
+                let _ = guard.add_fallback_usage(&model, delta);
+            }
+        }
+    }
+
     /// The model has said everything: what to ask next, or none when the turn is over.
-    fn complete(&mut self, thread: &ThreadId, usage: Option<ks_code_core::provider::Usage>, cx: &mut Context<Self>) -> Option<Next> {
-        let turn = &mut self.running.get_mut(thread.as_str())?.turn;
-        turn.record_usage(usage);
-        let finished = turn.finish(&mut self.ledger);
+    fn complete(
+        &mut self,
+        thread: &ThreadId,
+        usage: Option<ks_code_core::provider::Usage>,
+        billed_delta: u64,
+        prior_cap: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) -> Option<Next> {
+        let list = self.effective_fallback(thread).to_vec();
+        let est_delta = if billed_delta > 0 {
+            billed_delta
+        } else if usage.is_none()
+            && let Some(running) = self.running.get(thread.as_str())
+        {
+            running.turn.last_request_tokens().saturating_add(fallback::estimate_text_tokens(&running.turn.text))
+        } else {
+            0
+        };
+        let cap_hit = self.record_billable_delta(thread, est_delta).or(prior_cap);
+        let model = self.running.get(thread.as_str())?.turn.model.clone();
+        self.unusable_providers.remove(&model.provider);
+        if let Some(running) = self.running.get_mut(thread.as_str()) {
+            running.turn.record_usage(usage);
+        }
+        let finished = self.running.get_mut(thread.as_str())?.turn.finish(&mut self.ledger);
         let next = self.ok(finished).filter(|n| matches!(n, Next::Ask(..)));
+        if let Some((used, limit)) = cap_hit
+            && !list.is_empty()
+        {
+            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
+            if let Some(Next::Ask(..)) = &next {
+                // Paid response finished; refuse sending any follow-up request / tool round.
+                if let Some(mut running) = self.running.remove(thread.as_str()) {
+                    let _ = running.turn.cancel(&mut self.ledger);
+                }
+                self.after_turn(thread, cx);
+                return None;
+            }
+        }
         if next.is_none() {
+            self.flush_fallback_usage(thread);
+            if let Some(fb) = self.fallback_states.get_mut(thread.as_str()) {
+                fb.finish_answer();
+            }
             self.running.remove(thread.as_str());
+            crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
         }
         self.after_turn(thread, cx);
         next
     }
 
-    fn failed(&mut self, thread: &ThreadId, error: &ProviderError, cx: &mut Context<Self>) {
-        if error.problem == ks_code_core::provider::Problem::LimitReached {
+    fn failed(
+        &mut self,
+        thread: &ThreadId,
+        error: &ProviderError,
+        usage: Option<ks_code_core::provider::Usage>,
+        billed_delta: u64,
+        prior_cap: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) -> Option<Next> {
+        let is_limit = error.problem == ks_code_core::provider::Problem::LimitReached;
+        if matches!(error.problem, ks_code_core::provider::Problem::NoProgram | ks_code_core::provider::Problem::NotAllowed)
+            && let Some(running) = self.running.get(thread.as_str())
+        {
+            self.unusable_providers.insert(running.turn.model.provider.clone());
+        }
+        if is_limit {
             self.limit_resets.insert(thread.0.clone(), error.reset_at.clone());
         } else {
             self.limit_resets.remove(thread.as_str());
         }
+        let list = self.effective_fallback(thread).to_vec();
+        let mut recorded_cap: Option<(u64, u64)> = None;
+        if is_limit && !list.is_empty() {
+            let est_delta = if billed_delta > 0 {
+                billed_delta
+            } else if usage.is_none()
+                && let Some(running) = self.running.get(thread.as_str())
+            {
+                running.turn.last_request_tokens().saturating_add(fallback::estimate_text_tokens(&running.turn.text))
+            } else {
+                0
+            };
+            recorded_cap = self.record_billable_delta(thread, est_delta);
+            let fb = self.fallback_states.entry(thread.0.clone()).or_default();
+            let result = {
+                let running = self.running.get_mut(thread.as_str())?;
+                let failed_model = running.turn.model.clone();
+                let turn_project = running.turn.project().clone();
+                let turn_mode = running.turn.mode;
+                running
+                    .turn
+                    .switch_with_fallback(&mut self.ledger, fb, &list, error, fallback::now_unix())
+                    .map(|(d, n)| (failed_model, turn_project, turn_mode, d, n))
+            };
+            if let Some((failed_model, turn_project, turn_mode, decision, next)) = self.ok(result) {
+                match decision {
+                    FallbackDecision::Switch { next: to, original, .. } => {
+                        if let Some(next_step) = next {
+                            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::Switched { from: failed_model, to, first: original });
+                            self.reload_thread();
+                            cx.notify();
+                            return Some(next_step);
+                        }
+                    }
+                    FallbackDecision::NeedsConsent { next: target, provider_name, provider_known_as, .. } => {
+                        if let Some(mut running) = self.running.remove(thread.as_str()) {
+                            let written = running.turn.fail(&mut self.ledger, error);
+                            self.ok(written);
+                        }
+                        self.queue_fallback_consent(
+                            thread.clone(),
+                            turn_project,
+                            (provider_known_as, provider_name),
+                            target,
+                            turn_mode,
+                            HandOverTarget::Leader,
+                        );
+                        self.after_turn(thread, cx);
+                        return None;
+                    }
+                    FallbackDecision::TokenLimitReached { next: model, used, limit } => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
+                    }
+                    FallbackDecision::Exhausted { .. } => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::Exhausted);
+                    }
+                    FallbackDecision::NotLimit | FallbackDecision::Disabled => {}
+                }
+            }
+        } else if billed_delta > 0 {
+            recorded_cap = self.record_billable_delta(thread, billed_delta);
+        }
+        if let Some((used, limit)) = recorded_cap.or(prior_cap)
+            && !list.is_empty()
+            && let Some(model) = self.running.get(thread.as_str()).map(|r| r.turn.model.clone())
+        {
+            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
+        }
+        self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.fail(&mut self.ledger, error);
             self.ok(written);
             self.after_turn(thread, cx);
         }
+        None
     }
 
     fn stop(&mut self, _: &Stop, _: &mut Window, cx: &mut Context<Self>) {
@@ -1136,6 +1610,7 @@ impl Shell {
 
     /// Stops the answer of a thread: Stop here, or the computer that reads it asked for it.
     fn stop_thread(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.cancel(&mut self.ledger);
             self.ok(written);
@@ -1165,6 +1640,19 @@ impl Shell {
         self.end_dictation();
         self.end_connected();
         self.standalone_workers.clear();
+        let pending_threads: Vec<ThreadId> = self.pending_fallback_usage.keys().map(|k| ThreadId(k.clone())).collect();
+        for tid in pending_threads {
+            self.flush_fallback_usage_sync(&tid);
+        }
+        // Wait at most 1 second total for any already-spawned off-thread usage flush.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for rx in self.pending_fallback_flushes.drain(..) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let _ = rx.recv_timeout(left);
+        }
         for (_, mut running) in self.running.drain() {
             // If this cannot be written, the next start marks the turn as interrupted.
             let _ = running.turn.cancel(&mut self.ledger);
@@ -1205,6 +1693,8 @@ impl Shell {
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.updating.popup {
             self.not_now(window, cx);
+        } else if self.compact_ui.handle_escape() {
+            cx.notify();
         } else if self.popup.is_some() {
             self.close_popup(window, cx);
         } else if self.error.take().is_some() {
@@ -1213,6 +1703,16 @@ impl Shell {
             self.settings_shown = false;
             self.logs_page = LogsPage { plain: self.logs_page.plain, ..Default::default() };
             self.focus_main(window, cx);
+            cx.notify();
+        } else if self.swarm_ui.selected.is_some() {
+            self.swarm_ui.selected = None;
+            cx.notify();
+        } else if self.swarm_ui.open {
+            self.swarm_ui.open = false;
+            cx.notify();
+        } else if self.swarm_ui.bar_open {
+            self.swarm_ui.bar_open = false;
+            self.swarm_ui.error = None;
             cx.notify();
         } else if self.files.preview.is_some() {
             self.close_preview(window, cx);
@@ -1260,6 +1760,13 @@ impl Shell {
         }
     }
 
+    /// Models sorted stably with usable (ready and not failed as missing/disallowed) providers first.
+    pub(in crate::shell) fn ordered_models(&self) -> Vec<(ModelRef, &ks_code_core::provider::Model)> {
+        let mut list: Vec<(ModelRef, &ks_code_core::provider::Model)> = self.providers.models().collect();
+        list.sort_by_key(|(m, _)| !(self.providers.is_ready(m) && !self.unusable_providers.contains(&m.provider)));
+        list
+    }
+
     /// What a popup offers, and which of it is chosen now.
     fn choices(&self, popup: Popup) -> Vec<(SharedString, bool)> {
         let l = self.language();
@@ -1268,22 +1775,58 @@ impl Shell {
             Popup::Trust => Trust::ALL.map(|t| (l.t(&format!("trust.{}", t.word())), t == self.trust())).to_vec(),
             Popup::Model => {
                 let now = self.model();
-                self.providers.models().map(|(m, d)| (SharedString::from(d.name.clone()), Some(&m) == now.as_ref())).collect()
+                self.ordered_models().into_iter().map(|(m, d)| (SharedString::from(d.name.clone()), Some(&m) == now.as_ref())).collect()
             }
             Popup::HandOver => {
-                self.providers.models().map(|(_, d)| (SharedString::from(d.name.clone()), false)).collect()
+                self.ordered_models().into_iter().map(|(_, d)| (SharedString::from(d.name.clone()), false)).collect()
+            }
+            Popup::FallbackModel => {
+                self.providers
+                    .models()
+                    .map(|(m, d)| {
+                        let label = if self.settings.is_paid_api(&m) {
+                            format!("{} ({})", d.name, l.t("fallback.paid"))
+                        } else {
+                            d.name.clone()
+                        };
+                        (SharedString::from(label), false)
+                    })
+                    .collect()
             }
             Popup::Language => LanguageChoice::ALL.map(|c| (l.t(&format!("settings.language.{}", c.word())), c == self.settings.language)).to_vec(),
             Popup::Theme => THEMES.map(|t| (theme_name(l, t), t == self.settings.theme)).to_vec(),
             Popup::Helpers => AT_ONCE.map(|n| (n.to_string().into(), n == self.settings.at_once())).to_vec(),
             Popup::HelperModel => {
                 let mut list = vec![(l.t("helpers.model.default"), self.settings.helper_model.is_none())];
-                list.extend(self.providers.models().map(|(m, d)| (SharedString::from(d.name.clone()), self.settings.helper_model.as_ref() == Some(&m))));
+                list.extend(self.ordered_models().into_iter().map(|(m, d)| (SharedString::from(d.name.clone()), self.settings.helper_model.as_ref() == Some(&m))));
                 list
             }
             Popup::Preset => PRESETS.iter().enumerate().map(|(n, p)| (p.name.into(), n == self.own.preset)).collect(),
             Popup::VoiceLanguage => VOICE_LANGUAGES.map(|v| (voice_language(l, v), v == self.settings.voice.language)).to_vec(),
             Popup::VoiceModel => Model::ALL.map(|m| (voice_model(l, m), m == self.settings.voice.model)).to_vec(),
+            Popup::SwarmLeader | Popup::SwarmHelper => {
+                let chosen = if popup == Popup::SwarmLeader {
+                    self.swarm_ui.leader.clone().or_else(|| self.model())
+                } else {
+                    self.swarm_ui.helper.clone().or_else(|| self.model())
+                };
+                self.swarm_popup_items(popup, l)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(label, m, _)| (label, m == chosen))
+                    .collect()
+            }
+            Popup::SwarmAtOnce => AT_ONCE_CHOICES.map(|n| (n.to_string().into(), n == self.swarm_ui.at_once)).to_vec(),
+            Popup::SwarmLimit => BudgetPreset::ALL
+                .into_iter()
+                .map(|p| {
+                    let label: SharedString = match p.symbol() {
+                        Some(sym) => sym.into(),
+                        None => l.t("swarm.budget.off"),
+                    };
+                    (label, p == self.swarm_ui.budget)
+                })
+                .collect(),
         }
     }
 
@@ -1305,12 +1848,14 @@ impl Shell {
                 }
             }
             Popup::Model => {
-                let model = self.providers.models().nth(at).map(|(m, _)| m);
+                let model = self.ordered_models().into_iter().nth(at).map(|(m, _)| m);
                 if let Some(model) = model {
                     // The thread's own model changes now; a running answer ends with the old one.
                     if let Some(thread) = self.open.as_ref().map(|t| t.id.clone())
                         && self.may_write()
                     {
+                        self.fallback_states.entry(thread.0.clone()).or_default().clear_manual(&model);
+                        self.fallback_notices.remove(thread.as_str());
                         let switched = self.ledger.switch_model(&thread, &model);
                         self.ok(switched);
                         self.reload_thread();
@@ -1319,20 +1864,44 @@ impl Shell {
                 }
             }
             Popup::HandOver => {
-                let model = self.providers.models().nth(at).map(|(m, _)| m);
+                let model = self.ordered_models().into_iter().nth(at).map(|(m, _)| m);
                 if let (Some(model), Some(target)) = (model, self.handover_target.take()) {
                     self.request_handover(target, model, window, cx);
+                }
+            }
+            Popup::FallbackModel => {
+                let model = self.providers.models().nth(at).map(|(m, _)| m);
+                if let Some(model) = model {
+                    self.add_fallback_model(model, cx);
                 }
             }
             Popup::Language => self.settings.language = LanguageChoice::ALL[at],
             Popup::Theme => self.settings.theme = THEMES[at],
             Popup::Helpers => self.settings.max_helpers = AT_ONCE[at],
             Popup::HelperModel => {
-                self.settings.helper_model = if at == 0 { None } else { self.providers.models().nth(at - 1).map(|(m, _)| m) };
+                self.settings.helper_model = if at == 0 { None } else { self.ordered_models().into_iter().nth(at - 1).map(|(m, _)| m) };
             }
             Popup::Preset => self.own.choose(at, cx),
             Popup::VoiceLanguage => self.settings.voice.language = VOICE_LANGUAGES[at],
             Popup::VoiceModel => self.settings.voice.model = Model::ALL[at],
+            Popup::SwarmLeader => {
+                self.swarm_ui.leader = self.providers.models().nth(at).map(|(m, _)| m);
+                self.swarm_ui.error = None;
+            }
+            Popup::SwarmHelper => {
+                self.swarm_ui.helper = self.providers.models().nth(at).map(|(m, _)| m);
+                self.swarm_ui.error = None;
+            }
+            Popup::SwarmAtOnce => {
+                if let Some(&n) = AT_ONCE_CHOICES.get(at) {
+                    self.swarm_ui.at_once = n;
+                }
+            }
+            Popup::SwarmLimit => {
+                if let Some(&p) = BudgetPreset::ALL.get(at) {
+                    self.swarm_ui.budget = p;
+                }
+            }
         }
         self.save_settings();
         self.close_popup(window, cx);
@@ -1437,6 +2006,7 @@ impl Shell {
             Popup::Trust => ("trust", l.t("composer.trust"), true),
             Popup::Model => ("model", l.t("composer.model"), true),
             Popup::HandOver => ("handover", l.t("handover.go_on"), true),
+            Popup::FallbackModel => ("fallback-add", l.t("fallback.add"), false),
             Popup::Language => ("language", l.t("settings.language"), false),
             Popup::Theme => ("theme", l.t("settings.theme"), false),
             Popup::Helpers => ("helpers-most", l.t("helpers.most"), false),
@@ -1444,6 +2014,10 @@ impl Shell {
             Popup::Preset => ("preset", l.t("models.from"), false),
             Popup::VoiceLanguage => ("voice-language", l.t("extensions.voice.language"), false),
             Popup::VoiceModel => ("voice-model", l.t("extensions.voice.model"), false),
+            Popup::SwarmLeader => ("swarm-leader", l.t("swarm.bar.leader"), true),
+            Popup::SwarmHelper => ("swarm-helper", l.t("swarm.bar.helper"), true),
+            Popup::SwarmAtOnce => ("swarm-at-once", l.t("swarm.bar.at_once"), true),
+            Popup::SwarmLimit => ("swarm-limit", l.t("swarm.bar.limit"), true),
         };
         let open = self.popup.filter(|(p, _)| *p == popup).map(|(_, at)| at);
         let trigger = button(id, shown.clone(), c)
@@ -1812,15 +2386,77 @@ impl Shell {
                         )
                 }
                 Body::Tool { name, input, result, .. } => {
+                    let seq = entry.seq;
                     let state = match result {
                         None => l.t("tool.running"),
                         Some((status, _)) => l.t(&format!("tool.{}", status.word().replace('-', "_"))),
                     };
-                    let shown = match result {
-                        Some((_, output)) if !output.is_empty() => format!("{input}\n\n{output}"),
-                        _ => input.clone(),
+                    let summary = tool_summary::summarize_tool_call(name, input);
+                    let expanded = self.expanded_tools.contains(&seq);
+                    let headline: SharedString = match &summary {
+                        ToolSummary::Readable { .. } => format!("{} · {state}", summary.format_with(|k| l.t(k).to_string())).into(),
+                        ToolSummary::Raw { .. } => format!("{} - {state}", l.with("tool.call", "name", name)).into(),
                     };
-                    div().child(note(format!("{} - {state}", l.with("tool.call", "name", name)).into())).child(code(("tool", n), shown, c))
+                    let has_detail = match &summary {
+                        ToolSummary::Readable { detail, .. } => detail.is_some() || result.as_ref().is_some_and(|(_, o)| !o.is_empty()),
+                        ToolSummary::Raw { .. } => true,
+                    };
+                    let target_btn = summary.target().map(|t| {
+                        let path_str = t.path.clone();
+                        let label_text = match t.line {
+                            Some(ln) => format!("{}:{}", t.path, ln),
+                            None => t.path.clone(),
+                        };
+                        let open_label = l.with("tool.open_file", "file", &label_text);
+                        button(("tool-file", n), label_text.into(), c)
+                            .aria_label(open_label)
+                            .text_size(px(12.))
+                            .border_color(c.hairline)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.look_at_file(&path_str, cx);
+                            }))
+                    });
+                    let toggle_btn = has_detail.then(|| {
+                        let label = l.t(if expanded { "tool.hide_detail" } else { "tool.show_detail" });
+                        button(("tool-toggle", n), label, c)
+                            .text_size(px(12.))
+                            .border_color(c.hairline)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_tools.remove(&seq) {
+                                    this.expanded_tools.insert(seq);
+                                }
+                                cx.notify();
+                            }))
+                    });
+                    let detail_text = expanded.then(|| {
+                        let mut parts = Vec::new();
+                        if let Some(d) = summary.detail() {
+                            parts.push(d.to_owned());
+                        } else {
+                            parts.push(input.clone());
+                        }
+                        if let Some((_, output)) = result
+                            && !output.is_empty()
+                        {
+                            parts.push(output.clone());
+                        }
+                        parts.join("\n\n")
+                    });
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(note(headline)))
+                                .children(target_btn)
+                                .children(toggle_btn),
+                        )
+                        .children(detail_text.map(|d| code(("tool", n), d, c)))
                 }
                 Body::Spec { path: Some(path), .. } => note(l.with(if is_update(&self.entries, n) { "spec.updated" } else { "spec.locked" }, "file", path)),
                 Body::Spec { path: None, .. } => note(l.t("plan.approved")),
@@ -1867,7 +2503,190 @@ impl Shell {
                 }
             },
         };
-        div().w_full().flex().justify_center().px_4().py_2().child(content.w_full().min_w_0().max_w(px(760.))).into_any_element()
+        let divider_after = self
+            .compact_record
+            .as_ref()
+            .filter(|r| r.is_clear())
+            .and_then(|r| clear_divider_after_index(&self.entries, r.up_to_seq))
+            .filter(|&idx| idx == n)
+            .and_then(|_| self.compact_divider_element(l, c, cx));
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px_4()
+            .py_2()
+            .child(content.w_full().min_w_0().max_w(px(760.)))
+            .children(divider_after.map(|d| div().w_full().min_w_0().max_w(px(760.)).pt_2().child(d)))
+            .into_any_element()
+    }
+
+    fn queue_fallback_consent(
+        &mut self,
+        thread: ThreadId,
+        project: ProjectId,
+        provider: (String, String),
+        model: ModelRef,
+        mode: Mode,
+        handover: HandOverTarget,
+    ) {
+        self.background_consents.insert(
+            thread.0.clone(),
+            Telling {
+                thread,
+                project,
+                provider,
+                question: String::new(),
+                model,
+                mode,
+                handover: Some(handover),
+            },
+        );
+    }
+
+    fn effective_fallback(&self, thread: &ThreadId) -> &[FallbackEntry] {
+        fallback::effective_list(&self.settings.fallback, self.fallback_overrides.get(thread.as_str()).map(Vec::as_slice))
+    }
+
+    fn add_fallback_model(&mut self, model: ModelRef, cx: &mut Context<Self>) {
+        let raw = self.fallback_token_field.read(cx).text().trim().replace([',', '_', ' '], "");
+        let token_limit = if raw.is_empty() { None } else { raw.parse::<u64>().ok() };
+        let entry = FallbackEntry::new(model.clone(), token_limit);
+        if let Err(err) = fallback::validate_entry_paid(&entry, self.settings.is_paid_api(&model)) {
+            self.fallback_error = Some(match err {
+                fallback::FallbackConfigError::MissingTokenLimit(_) | fallback::FallbackConfigError::ZeroTokenLimit(_) => {
+                    self.language().t("fallback.token_required")
+                }
+            });
+            cx.notify();
+            return;
+        }
+        self.fallback_error = None;
+        self.settings.fallback.push(entry);
+        self.fallback_token_field.update(cx, |f, cx| f.set("", cx));
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn move_fallback(&mut self, idx: usize, delta: isize, cx: &mut Context<Self>) {
+        let next = idx as isize + delta;
+        if next >= 0 && (next as usize) < self.settings.fallback.len() {
+            self.settings.fallback.swap(idx, next as usize);
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    fn remove_fallback(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.settings.fallback.len() {
+            self.settings.fallback.remove(idx);
+            self.fallback_error = None;
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    fn fallback_notice_line(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let thread = self.open.as_ref()?;
+        let notice = self.fallback_notices.get(thread.id.as_str())?;
+        let tid = thread.id.clone();
+        match notice {
+            FallbackNotice::Switched { from, to, first } => {
+                let text = l
+                    .t("fallback.switched")
+                    .replace("{from}", &self.model_name(from))
+                    .replace("{to}", &self.model_name(to));
+                let back_label = l.with("fallback.back_to", "model", &self.model_name(first));
+                let first_model = first.clone();
+                let tid_stop = tid.clone();
+                Some(
+                    div()
+                        .id("fallback-notice")
+                        .role(Role::Status)
+                        .aria_label(text.clone())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(c.border)
+                        .bg(c.raised)
+                        .text_size(px(13.))
+                        .child(div().flex_1().min_w_0().child(text!(text)))
+                        .child(button("fallback-stop", l.t("composer.stop"), c).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| {
+                            this.stop_thread(&tid_stop, cx);
+                            this.fallback_notices.remove(tid_stop.as_str());
+                            cx.notify();
+                        })))
+                        .child(button("fallback-back", back_label, c).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| {
+                            this.stop_thread(&tid, cx);
+                            this.fallback_states.entry(tid.0.clone()).or_default().clear_manual(&first_model);
+                            this.fallback_notices.remove(tid.as_str());
+                            if this.may_write() {
+                                let switched = this.ledger.switch_model(&tid, &first_model);
+                                this.ok(switched);
+                                this.reload_thread();
+                            }
+                            this.settings.model = Some(first_model.clone());
+                            this.save_settings();
+                            cx.notify();
+                        }))),
+                )
+            }
+            FallbackNotice::Exhausted => Some(
+                div()
+                    .id("fallback-notice")
+                    .role(Role::Status)
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c.warning)
+                    .bg(c.raised)
+                    .text_size(px(13.))
+                    .child(text!(l.t("fallback.exhausted"))),
+            ),
+            FallbackNotice::TokenLimitReached { model, used, limit } => {
+                let msg = l
+                    .t("fallback.token_reached")
+                    .replace("{model}", &self.model_name(model))
+                    .replace("{used}", &used.to_string())
+                    .replace("{limit}", &limit.to_string());
+                Some(
+                    div()
+                        .id("fallback-notice")
+                        .role(Role::Status)
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(c.warning)
+                        .bg(c.raised)
+                        .text_size(px(13.))
+                        .child(text!(msg)),
+                )
+            }
+            FallbackNotice::HelpersSwitched { to } => {
+                let msg = l.with("fallback.helpers_switched", "model", &self.model_name(to));
+                Some(
+                    div()
+                        .id("fallback-notice")
+                        .role(Role::Status)
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(c.border)
+                        .bg(c.raised)
+                        .text_size(px(13.))
+                        .child(text!(msg)),
+                )
+            }
+        }
     }
 
     fn model_name(&self, model: &ModelRef) -> SharedString {
@@ -1893,6 +2712,7 @@ impl Shell {
                     .child(div().id("thread-title").role(Role::Heading).aria_label(title.clone()).flex_1().min_w_0().truncate().text_size(px(16.)).child(title))
                     .child(div().flex_none().text_size(px(13.)).text_color(c.subtle).child(l.t("thread.private")))
                     .child(switch("private", l.t("thread.private.label"), thread.private, c).on_click(cx.listener(|this, _, _, cx| this.switch_private(cx))))
+                    .child(self.agents_button(l, c, cx))
                     .child(self.settings_button(l, c, cx)),
             )
             .children(self.parent.as_ref().map(|p| div().truncate().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("thread.branch", "title", p)))))
@@ -1930,8 +2750,9 @@ impl Shell {
                 .border_color(c.border)
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
+        let (ctx_pill, ctx_panel) = self.context_pill_and_panel(l, c, cx);
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -1940,6 +2761,7 @@ impl Shell {
                     .child(self.drop_down(Popup::Model, name, cx))
                     .child(self.drop_down(Popup::Mode, l.t(&format!("mode.{}", mode.word())), cx))
                     .children(trust)
+                    .child(ctx_pill)
                     // The hint is whole or not there: where it does not fit beside the first, empty part it goes
                     // to a second line, which is not seen.
                     .child(
@@ -1989,10 +2811,20 @@ impl Shell {
                     ),
             );
         }
-        if let Some(t) = self.telling.as_ref().filter(|t| self.open.as_ref().is_some_and(|o| o.id == t.thread)) {
+        let pending = self
+            .telling
+            .as_ref()
+            .filter(|t| self.open.as_ref().is_some_and(|o| o.id == t.thread))
+            .or_else(|| self.open.as_ref().and_then(|o| self.background_consents.get(o.id.as_str())));
+        if let Some(t) = pending {
             let text = l.with("leaves.text", "provider", &t.provider.1);
-            let no = button("leaves-no", l.t("leaves.no"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| {
-                this.telling = None;
+            let tid = t.thread.0.clone();
+            let no = button("leaves-no", l.t("leaves.no"), c).border_color(c.border).on_click(cx.listener(move |this, _, window, cx| {
+                if this.telling.as_ref().is_some_and(|x| x.thread.0 == tid) {
+                    this.telling = None;
+                } else {
+                    this.background_consents.remove(&tid);
+                }
                 this.focus_main(window, cx);
                 cx.notify();
             }));
@@ -2240,6 +3072,8 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_focused = window.is_window_active();
+        let viewport_w = f32::from(window.viewport_size().width);
         let Look { language: l, colors: c } = *cx.global::<Look>();
         let main = if self.settings_shown {
             self.settings_page(settings_view::nav::is_narrow(f32::from(window.viewport_size().width)), l, c, cx)
@@ -2323,6 +3157,8 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .child(self.sidebar(l, c, cx))
             .child(div().flex().flex_col().flex_1().min_w_0().h_full().children(error).child(div().flex_1().min_h_0().child(main)))
+            .children(self.agents_pane(viewport_w, l, c, cx))
+            .children(self.summary_modal_element(l, c, cx).map(|m| deferred(div().absolute().inset_0().flex().items_center().justify_center().occlude().child(m)).with_priority(3)))
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
             // Under an open list: a click beside it only closes it.
             .when(self.popup.is_some(), |d| {
@@ -2332,6 +3168,13 @@ impl Render for Shell {
     }
 }
 
+/// Returns the entry index after which the `/clear` `"New start"` divider belongs (`entry.seq <= up_to_seq`).
+pub(in crate::shell) fn clear_divider_after_index(entries: &[Entry], up_to_seq: Seq) -> Option<usize> {
+    entries.iter().rposition(|e| e.seq <= up_to_seq)
+}
+
+#[path = "compact_glue.rs"]
+mod compact_glue;
 #[path = "connected_view.rs"]
 mod connected_view;
 #[path = "connected.rs"]
@@ -2350,6 +3193,8 @@ mod models_view;
 mod servers_view;
 #[path = "settings_view/mod.rs"]
 pub mod settings_view;
+#[path = "swarm_view.rs"]
+mod swarm_view;
 #[path = "updates_view.rs"]
 pub mod updates_view;
 #[path = "voice_settings.rs"]

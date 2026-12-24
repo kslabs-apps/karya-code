@@ -522,6 +522,7 @@ impl Drive {
             s.thread_helpers = vec![ks_code_core::workers::Helper {
                 id: "w-selftest".into(),
                 title: "waiting".into(),
+                task: String::new(),
                 model: ModelRef::new("fake", "wide"),
                 state: ks_code_core::workers::HelperState::Waiting,
                 reset_at: None,
@@ -531,6 +532,15 @@ impl Drive {
                 head_sha: None,
                 files: String::new(),
                 applied: false,
+                steps: Vec::new(),
+                usage: None,
+                current_action: String::new(),
+                started_at_ms: 0,
+                ended_at_ms: None,
+                report: String::new(),
+                changed_stats: Vec::new(),
+                redirects: Vec::new(),
+                is_swarm: false,
             }];
             s.open_handover_picker(HandOverTarget::Helper("w-selftest".into()), window, cx);
         })?;
