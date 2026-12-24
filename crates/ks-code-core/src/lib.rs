@@ -16,6 +16,7 @@ pub mod memory;
 pub mod provider;
 mod spec_file;
 pub mod text;
+pub mod tool_summary;
 pub mod tools;
 pub mod turn;
 pub mod workers;
