@@ -168,6 +168,7 @@ enum HandOverTarget {
     Leader,
     Helper(String),
     AllWaiting,
+    Compact { focus: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,6 +297,9 @@ pub struct Shell {
     compact_record: Option<ks_code_core::compact::CompactRecord>,
     compact_override: HashMap<String, ks_code_core::compact::CompactThreshold>,
     compact_running: HashMap<String, CompactJob>,
+    /// Monotonic per-thread generation bumped on any compact/clear/undo/threshold change so stale
+    /// background summaries never overwrite newer state.
+    compact_gen: HashMap<String, u64>,
     rules_pending: HashMap<String, (ProjectId, ks_code_core::rules::ProjectRules, Telling)>,
     rules_skipped: HashSet<String>,
     focus: FocusHandle,
@@ -457,6 +461,7 @@ impl Shell {
             compact_record: None,
             compact_override: HashMap::new(),
             compact_running: HashMap::new(),
+            compact_gen: HashMap::new(),
             rules_pending: HashMap::new(),
             rules_skipped: HashSet::new(),
             focus: cx.focus_handle(),
@@ -2186,6 +2191,7 @@ impl Shell {
             HandOverTarget::Leader => "limit-go-on".to_owned(),
             HandOverTarget::AllWaiting => "helpers-hand-all".to_owned(),
             HandOverTarget::Helper(hid) => format!("helper-go-on-{hid}"),
+            HandOverTarget::Compact { .. } => "compact-consent".to_owned(),
         };
         let trigger = button(id, label.clone(), c)
             .debug_selector(move || debug_name.clone())
@@ -2440,6 +2446,9 @@ impl Shell {
                     let q = self.language().t("handover.continue_question").to_string();
                     self.begin(&q, &model, self.mode(), window, cx);
                 }
+            }
+            HandOverTarget::Compact { focus } => {
+                let _ = self.start_compact_for(&thread.id, focus.as_deref(), false, None, true, cx);
             }
             HandOverTarget::Helper(id) => {
                 let res = if let Some(running) = self.running.get_mut(thread.id.as_str()) {

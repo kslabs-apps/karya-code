@@ -3929,3 +3929,285 @@ fn told_provider_consent_stays_isolated_to_open_conversation(cx: &mut gpui::Test
         assert!(s.background_consents.contains_key(thread_a.as_str()), "A's consent must remain pending");
     });
 }
+
+#[gpui::test]
+fn compact_checks_provider_consent_manual_asks_auto_skips(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-cmp-consent-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&proj, Some(model.clone())).unwrap();
+    let big = "consent compact check body. ".repeat(500);
+    for i in 0..3 {
+        let ti = ledger.begin_turn(&thread, &format!("Q{i} {big}"), &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &ti, &model, &format!("A{i} {big}"), TurnOutcome::Done, "").unwrap();
+    }
+    let last = ledger.begin_turn(&thread, "FINAL", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &last, &model, "REPLY", TurnOutcome::Done, "").unwrap();
+
+    // Unagreed external provider spy.
+    let mut provider = ks_code_core::provider::Fake::elsewhere();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prov_meta = {
+        use ks_code_core::provider::Adapter as _;
+        let mut p = provider.provider().clone();
+        p.on_this_computer = false;
+        p
+    };
+    let _ = &mut provider;
+    let providers = Providers::new(vec![std::sync::Arc::new(SpyCompactAdapter {
+        provider: prov_meta,
+        seen: std::sync::Arc::clone(&seen),
+        reply: std::sync::Arc::new(|_| {
+            Ok(Box::new(OneShotAnswer {
+                text: Some("Approved summary.".into()),
+                gate: None,
+                stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }))
+        }),
+    })]);
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+
+    // 1. Auto-compact skips silently: zero requests, no consent prompt.
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        let started = s.try_auto_compact(&thread, Some(("FINAL".into(), model.clone(), Mode::Quick)), cx);
+        assert!(!started, "auto-compact must NOT run on an unagreed provider");
+        assert!(s.telling.is_none(), "auto-compact must NOT show a consent prompt");
+        assert!(s.compact_running.is_empty());
+    });
+    cx.run_until_parked();
+    assert!(seen.lock().unwrap().is_empty(), "auto-compact must send zero requests to unagreed provider");
+
+    // 2. Manual `/compact` shows consent prompt tied to thread and sends zero requests.
+    shell.update_in(cx, |s, _, cx| {
+        s.apply_compact_now(Some("focus note"), cx);
+        let pending = s.telling.as_ref().expect("manual /compact must ask consent first");
+        assert_eq!(pending.thread, thread);
+        assert!(matches!(pending.handover, Some(HandOverTarget::Compact { .. })));
+        assert!(s.compact_running.is_empty());
+    });
+    cx.run_until_parked();
+    assert!(seen.lock().unwrap().is_empty(), "manual /compact must send zero requests before consent");
+
+    // 3. Approving consent runs `/compact`.
+    shell.update_in(cx, |s, window, cx| s.told(window, cx));
+    until(&shell, cx, "compact after consent finished", |s| s.compact_running.is_empty());
+    assert_eq!(seen.lock().unwrap().len(), 1, "expected 1 summary request after consent");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn compact_in_flight_cancelled_and_discarded_on_clear_undo_and_threshold(cx: &mut gpui::TestAppContext) {
+    for action_kind in ["clear", "undo", "threshold"] {
+        let dir = std::env::temp_dir().join(format!("ks-code-cmp-race-{action_kind}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let key = ks_code_core::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("p", None).unwrap();
+        let model = ModelRef::new("fake", "wide");
+        let thread = ledger.start_thread(&proj, Some(model.clone())).unwrap();
+        let big = "race guard content block. ".repeat(500);
+        let t0 = ledger.begin_turn(&thread, "Q0", &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &t0, &model, "A0", TurnOutcome::Done, "").unwrap();
+        let seed_seq = ledger.entries(&thread).unwrap().last().unwrap().seq;
+        for i in 0..3 {
+            let ti = ledger.begin_turn(&thread, &format!("Q{i} {big}"), &model, Mode::Quick).unwrap();
+            ledger.end_turn(&thread, &ti, &model, &format!("A{i} {big}"), TurnOutcome::Done, "").unwrap();
+        }
+        let last = ledger.begin_turn(&thread, "FINAL", &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &last, &model, "REPLY", TurnOutcome::Done, "").unwrap();
+        if action_kind == "undo" {
+            let seed_rec = ks_code_core::compact::CompactRecord {
+                up_to_seq: seed_seq,
+                summary: "SEED_SUMMARY".into(),
+                is_clear: false,
+                original_tokens: 400,
+                summary_tokens: 10,
+                focus_note: None,
+                threshold_override: None,
+                suppressed_after_undo: false,
+                retried_too_long: false,
+                previous: None,
+            };
+            ks_code_core::compact::save(&ledger, &data, &thread, &seed_rec).unwrap();
+        }
+
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let gate_srv = std::sync::Arc::clone(&gate);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let providers = spy_providers(seen, move |_| {
+            Ok(Box::new(OneShotAnswer {
+                text: Some("STALE_SUMMARY_MUST_NOT_WIN".into()),
+                gate: Some(std::sync::Arc::clone(&gate_srv)),
+                stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }))
+        });
+        let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+        shell.update_in(cx, |s, window, cx| {
+            s.reload_sidebar();
+            s.show(&thread, window, cx);
+            s.apply_compact_now(None, cx);
+            assert!(s.compact_running.contains_key(thread.as_str()));
+            match action_kind {
+                "clear" => s.apply_clear_now(cx),
+                "undo" => s.handle_compact_action(crate::compact_view::CompactViewAction::UndoCompact, window, cx),
+                _ => s.handle_compact_action(
+                    crate::compact_view::CompactViewAction::SetCompactThreshold(ks_code_core::compact::CompactThreshold::Never),
+                    window,
+                    cx,
+                ),
+            }
+            assert!(s.compact_running.is_empty(), "{action_kind} must cancel in-flight compact");
+        });
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            let disk = ks_code_core::compact::read(&s.ledger, &data, &thread);
+            if let Some(rec) = &disk {
+                assert_ne!(rec.summary, "STALE_SUMMARY_MUST_NOT_WIN", "{action_kind}: stale summary overwrote disk");
+            }
+            if action_kind == "clear" {
+                assert!(disk.as_ref().is_some_and(|r| r.is_clear()), "clear line must remain intact");
+            } else if action_kind == "undo" {
+                assert!(disk.as_ref().is_some_and(|r| r.suppressed_after_undo), "undo suppression must remain intact");
+            } else {
+                assert_eq!(s.compact_override.get(thread.as_str()).copied(), Some(ks_code_core::compact::CompactThreshold::Never));
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[gpui::test]
+fn undo_suppression_and_threshold_survive_reload_and_block_parent_fallback(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-cmp-undo-rel-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let parent = ledger.start_thread(&proj, Some(model.clone())).unwrap();
+    let big = "undo parent summary body. ".repeat(500);
+    let t1 = ledger.begin_turn(&parent, &format!("PQ {big}"), &model, Mode::Quick).unwrap();
+    ledger.end_turn(&parent, &t1, &model, &format!("PA {big}"), TurnOutcome::Done, "").unwrap();
+    let at_seq = ledger.entries(&parent).unwrap().last().unwrap().seq;
+    let child = ledger.branch(&parent, at_seq).unwrap();
+    let ct = ledger.begin_turn(&child, &format!("CQ {big}"), &model, Mode::Quick).unwrap();
+    ledger.end_turn(&child, &ct, &model, &format!("CA {big}"), TurnOutcome::Done, "").unwrap();
+
+    let parent_rec = ks_code_core::compact::CompactRecord {
+        up_to_seq: at_seq,
+        summary: "PARENT_SUMMARY_SHOULD_NOT_RETURN".into(),
+        is_clear: false,
+        original_tokens: 10_000,
+        summary_tokens: 100,
+        focus_note: None,
+        threshold_override: Some(ks_code_core::compact::CompactThreshold::At50k),
+        suppressed_after_undo: false,
+        retried_too_long: false,
+        previous: None,
+    };
+    ks_code_core::compact::save(&ledger, &data, &parent, &parent_rec).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&child, window, cx);
+        // First set child threshold override to At100k, then Undo inherited summary.
+        s.handle_compact_action(
+            crate::compact_view::CompactViewAction::SetCompactThreshold(ks_code_core::compact::CompactThreshold::At100k),
+            window,
+            cx,
+        );
+        s.handle_compact_action(crate::compact_view::CompactViewAction::UndoCompact, window, cx);
+        // Reload from disk — child's own undone record MUST survive and block parent fallback.
+        s.load_compact_for(&child);
+        let rec = s.compact_record.as_ref().expect("child undone record must survive reload");
+        assert!(rec.suppressed_after_undo);
+        assert_eq!(rec.threshold_override, Some(ks_code_core::compact::CompactThreshold::At100k));
+        assert!(rec.summary.is_empty(), "parent summary must NOT come back after child undo");
+        assert!(!s.try_auto_compact(&child, None, cx), "auto-compact must stay suppressed after undo");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn compact_oversized_history_chunks_within_model_input_budget(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-cmp-budget-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&proj, Some(model.clone())).unwrap();
+
+    // Small 4,000-token context window (input_budget = 3,000 tokens).
+    let mut provider = {
+        use ks_code_core::provider::Adapter as _;
+        ks_code_core::provider::Fake::instant().provider().clone()
+    };
+    for m in &mut provider.models {
+        m.context_window = 4_000;
+        m.max_output = 1_000;
+    }
+    let expected_budget = provider.models[0].input_budget();
+
+    let huge = "oversized history segment data. ".repeat(1_000); // ~30,000 chars (~10,000 tokens per turn!)
+    for i in 0..3 {
+        let ti = ledger.begin_turn(&thread, &format!("PART_{i} {huge}"), &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &ti, &model, &format!("REPLY_{i} {huge}"), TurnOutcome::Done, "").unwrap();
+    }
+    let last = ledger.begin_turn(&thread, "LAST_Q", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &last, &model, "LAST_A", TurnOutcome::Done, "").unwrap();
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter_srv = std::sync::Arc::clone(&counter);
+    let providers = Providers::new(vec![std::sync::Arc::new(SpyCompactAdapter {
+        provider,
+        seen: std::sync::Arc::clone(&seen),
+        reply: std::sync::Arc::new(move |_| {
+            let n = counter_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Ok(Box::new(OneShotAnswer {
+                text: Some(format!("Rolling summary step {n}.")),
+                gate: None,
+                stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }))
+        }),
+    })]);
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        s.apply_compact_now(Some("preserve decisions"), cx);
+    });
+    until(&shell, cx, "chunked compact finished", |s| s.compact_running.is_empty());
+
+    let reqs = seen.lock().unwrap().clone();
+    assert!(reqs.len() >= 2, "expected oversized history to be split into >= 2 chunks, got {}", reqs.len());
+    for (i, req) in reqs.iter().enumerate() {
+        let est = req.estimate();
+        assert!(est <= expected_budget, "chunk request {i} exceeded model input budget: {est} > {expected_budget}");
+    }
+    shell.read_with(cx, |s, _| {
+        let rec = ks_code_core::compact::read(&s.ledger, &data, &thread).expect("rolling summary must be saved");
+        assert!(rec.summary.contains(&format!("Rolling summary step {}.", reqs.len())));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
