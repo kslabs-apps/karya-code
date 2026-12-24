@@ -1651,10 +1651,13 @@ fn handed_over_helper_is_announced_once_and_wait_workers_returns_report() {
     )
     .unwrap();
 
-    // 1. Next question tells the model ONCE which helper finished (id, title, state; NO full report pasted!).
+    // 1. Next question tells the model ONCE which helper finished (id, title, state; NO full report pasted!)
+    //    in the newest user message — NOT in `system` so prompt caching holds.
     let (mut t1, Next::Ask(_, req1)) = Turn::start(&mut ledger, &providers, &thread, "status?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
-    assert!(req1.system.contains("w2") && req1.system.contains("audit auth") && req1.system.contains("done"), "missing once-only notice: {}", req1.system);
-    assert!(!req1.system.contains("SECRET_REPORT_BODY_12345"), "full report must NOT be pasted into system prompt: {}", req1.system);
+    let req1_last_user = format!("{:?}", req1.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap());
+    assert!(!req1.system.contains("w2") && !req1.system.contains("audit auth"), "helper notice must not sit in system prompt: {}", req1.system);
+    assert!(req1_last_user.contains("w2") && req1_last_user.contains("audit auth") && req1_last_user.contains("done"), "missing once-only notice in user message: {req1_last_user}");
+    assert!(!req1_last_user.contains("SECRET_REPORT_BODY_12345"), "full report must NOT be pasted into user message: {req1_last_user}");
     t1.listen(None);
     t1.finish(&mut ledger).unwrap();
 
@@ -1666,7 +1669,8 @@ fn handed_over_helper_is_announced_once_and_wait_workers_returns_report() {
 
     // 3. Second follow-up question in the same session does NOT repeat the notice.
     let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger, &providers, &thread, "anything else?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
-    assert!(!req2.system.contains("w2 (") && !req2.system.contains("audit auth"), "notice must NOT repeat on second question: {}", req2.system);
+    let req2_last_user = format!("{:?}", req2.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap());
+    assert!(!req2.system.contains("w2 (") && !req2_last_user.contains("w2 (") && !req2_last_user.contains("audit auth"), "notice must NOT repeat on second question: sys={} user={req2_last_user}", req2.system);
     t2.finish(&mut ledger).unwrap();
 }
 
@@ -1700,8 +1704,10 @@ fn handed_over_helper_notice_and_report_survive_restart_without_repeating_after_
     // Reopen fresh Ledger + HelperStore (simulates restart).
     let mut ledger = Ledger::open(&data, &key).unwrap();
     let (mut t1, Next::Ask(_, req1)) = Turn::start(&mut ledger, &providers, &thread, "what finished?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
-    assert!(req1.system.contains("w_rst_1") && req1.system.contains("restart audit") && req1.system.contains("done"), "missing post-restart notice: {}", req1.system);
-    assert!(!req1.system.contains("PERSISTED_AFTER_RESTART"), "must not inline full report");
+    let req1_dump = format!("{:?}", req1.messages);
+    assert!(!req1.system.contains("w_rst_1"), "changing helper notice must not sit in system prompt: {}", req1.system);
+    assert!(req1_dump.contains("w_rst_1") && req1_dump.contains("restart audit") && req1_dump.contains("done"), "missing post-restart notice in user message: {req1_dump}");
+    assert!(!req1_dump.contains("PERSISTED_AFTER_RESTART"), "must not inline full report");
 
     // Simulate wait_workers call + result written to ledger (as an adapter does).
     t1.add(&mut ledger, Delta::ToolStarted { id: "call_wait_1".into(), name: "wait_workers".into(), input: json!({ "ids": ["w_rst_1"] }).to_string() }).unwrap();
@@ -1718,7 +1724,17 @@ fn handed_over_helper_notice_and_report_survive_restart_without_repeating_after_
     crate::turn::clear_announced_for_thread(thread.as_str());
     let mut ledger2 = Ledger::open(&data, &key).unwrap();
     let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger2, &providers, &thread, "next?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
-    assert!(!req2.system.contains("w_rst_1"), "must NOT re-announce helper already waited in ledger history: {}", req2.system);
+    let req2_last_user_text = match req2.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap().parts.last() {
+        Some(crate::context::Part::Text(t)) => t.as_str(),
+        other => panic!("expected trailing user text part, got {other:?}"),
+    };
+    assert!(
+        !req2.system.contains("w_rst_1")
+            && !req2_last_user_text.contains("w_rst_1")
+            && !req2_last_user_text.contains("Finished helpers from earlier turns"),
+        "must NOT re-announce helper already waited in ledger history: sys={} user={req2_last_user_text:?}",
+        req2.system
+    );
     t2.finish(&mut ledger2).unwrap();
 }
 
@@ -1885,20 +1901,24 @@ fn handed_over_helper_not_marked_announced_if_send_fails() {
     )
     .unwrap();
 
-    // 1. Start t1 (compiles request mentioning w2), then fail BEFORE request is sent (no listen() call).
+    // 1. Start t1 (compiles request mentioning w2 in the newest user message, NOT `system`),
+    //    then fail BEFORE request is sent (no listen() call).
     let (mut t1, Next::Ask(_, req1)) = Turn::start(&mut ledger, &providers, &thread, "first?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
-    assert!(req1.system.contains("w2") && req1.system.contains("audit fail-send"), "t1 must include w2: {}", req1.system);
+    let req1_last_user = format!("{:?}", req1.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap());
+    assert!(!req1.system.contains("w2") && req1_last_user.contains("w2") && req1_last_user.contains("audit fail-send"), "t1 must include w2 in user message only: sys={} user={req1_last_user}", req1.system);
     t1.fail(&mut ledger, &ProviderError { problem: Problem::Unreachable, detail: "offline".into(), reset_at: None, scope: crate::provider::LimitScope::Provider }).unwrap();
 
     // 2. Because t1 was never sent, t2 must STILL announce w2 once.
     let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger, &providers, &thread, "second?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
-    assert!(req2.system.contains("w2") && req2.system.contains("audit fail-send"), "t2 must still announce w2 after unsent t1: {}", req2.system);
+    let req2_last_user = format!("{:?}", req2.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap());
+    assert!(!req2.system.contains("w2") && req2_last_user.contains("w2") && req2_last_user.contains("audit fail-send"), "t2 must still announce w2 after unsent t1: sys={} user={req2_last_user}", req2.system);
     // Simulate request actually being sent (adapter.ask succeeded -> listen called).
     t2.listen(None);
     t2.finish(&mut ledger).unwrap();
 
     // 3. Now t3 must NOT repeat w2.
     let (mut t3, Next::Ask(_, req3)) = Turn::start(&mut ledger, &providers, &thread, "third?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
-    assert!(!req3.system.contains("audit fail-send"), "t3 must NOT repeat w2 after sent t2: {}", req3.system);
+    let req3_last_user = format!("{:?}", req3.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap());
+    assert!(!req3.system.contains("audit fail-send") && !req3_last_user.contains("audit fail-send"), "t3 must NOT repeat w2 after sent t2: sys={} user={req3_last_user}", req3.system);
     t3.finish(&mut ledger).unwrap();
 }
