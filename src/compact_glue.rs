@@ -356,31 +356,21 @@ impl Shell {
         )
     }
 
-    fn answer_rules_consent(&mut self, include: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn answer_rules_consent(&mut self, include: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some((proj_id, found, t)) = self.rules_pending.take() else { return };
         if include
             && let Some(data) = self.data_folder()
         {
             let mut store = ConsentStore::open(&self.ledger, &data);
             let _ = store.approve(&self.ledger, &data, proj_id.as_str(), &found, found.parent.is_some());
-        }
-        if include {
-            if self.begin(&t.question, &t.model, t.mode, window, cx) {
-                self.composer.update(cx, |f, cx| {
-                    if f.text() == t.question {
-                        f.set("", cx);
-                    }
-                });
-            }
-        } else {
+        } else if !include {
             self.rules_skipped.insert(proj_id.0.clone());
-            if self.begin(&t.question, &t.model, t.mode, window, cx) {
-                self.composer.update(cx, |f, cx| {
-                    if f.text() == t.question {
-                        f.set("", cx);
-                    }
-                });
-            }
+        }
+        // Always send the current text in the input field (if the user edited it while the prompt was open).
+        let current = self.composer.read(cx).text().to_owned();
+        let question = if current.trim().is_empty() { t.question.clone() } else { current };
+        if self.begin(&question, &t.model, t.mode, window, cx) {
+            self.composer.update(cx, |f, cx| f.set("", cx));
         }
         cx.notify();
     }

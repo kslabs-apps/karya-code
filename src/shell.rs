@@ -271,6 +271,8 @@ pub struct Shell {
     fallback_notices: HashMap<String, FallbackNotice>,
     /// Accumulated billable fallback token deltas flushed off the window thread once an answer ends.
     pending_fallback_usage: HashMap<String, HashMap<ModelRef, u64>>,
+    /// Signals from background fallback-usage flushes so `end()` waits up to 1 s before exit.
+    pending_fallback_flushes: Vec<std::sync::mpsc::Receiver<()>>,
     /// Providers that failed with `NoProgram` or `NotAllowed` in this session (sorted last).
     unusable_providers: HashSet<String>,
     /// Optional token-limit input in Settings -> Models & Agents -> Automatic switching.
@@ -435,6 +437,7 @@ impl Shell {
             fallback_overrides: HashMap::new(),
             fallback_notices: HashMap::new(),
             pending_fallback_usage: HashMap::new(),
+            pending_fallback_flushes: Vec::new(),
             unusable_providers: HashSet::new(),
             fallback_token_field,
             fallback_error: None,
@@ -1447,6 +1450,7 @@ impl Shell {
     /// Flushes accumulated fallback token usage once off the window's thread.
     /// Does nothing when no fallback list exists or no billable tokens were recorded.
     fn flush_fallback_usage(&mut self, thread: &ThreadId) {
+        self.pending_fallback_flushes.retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
         let Some(deltas) = self.pending_fallback_usage.remove(thread.as_str()) else {
             return;
         };
@@ -1456,6 +1460,8 @@ impl Shell {
         let Some(store) = self.helper_store(thread) else {
             return;
         };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_fallback_flushes.push(rx);
         std::thread::spawn(move || {
             let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for (model, delta) in deltas {
@@ -1463,7 +1469,27 @@ impl Shell {
                     let _ = guard.add_fallback_usage(&model, delta);
                 }
             }
+            let _ = tx.send(());
         });
+    }
+
+    /// Synchronously writes pending fallback token usage for `thread` before the app exits.
+    fn flush_fallback_usage_sync(&mut self, thread: &ThreadId) {
+        let Some(deltas) = self.pending_fallback_usage.remove(thread.as_str()) else {
+            return;
+        };
+        if deltas.is_empty() || self.effective_fallback(thread).is_empty() {
+            return;
+        }
+        let Some(store) = self.helper_store(thread) else {
+            return;
+        };
+        let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (model, delta) in deltas {
+            if delta > 0 {
+                let _ = guard.add_fallback_usage(&model, delta);
+            }
+        }
     }
 
     /// The model has said everything: what to ask next, or none when the turn is over.
@@ -1643,6 +1669,7 @@ impl Shell {
 
     /// Stops the answer of a thread: Stop here, or the computer that reads it asked for it.
     fn stop_thread(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.cancel(&mut self.ledger);
             self.ok(written);
@@ -1767,9 +1794,18 @@ impl Shell {
         self.end_dictation();
         self.end_connected();
         self.standalone_workers.clear();
-        let open_threads: Vec<ThreadId> = self.running.keys().map(|k| ThreadId(k.clone())).collect();
-        for tid in open_threads {
-            self.flush_fallback_usage(&tid);
+        let pending_threads: Vec<ThreadId> = self.pending_fallback_usage.keys().map(|k| ThreadId(k.clone())).collect();
+        for tid in pending_threads {
+            self.flush_fallback_usage_sync(&tid);
+        }
+        // Wait at most 1 second total for any already-spawned off-thread usage flush.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for rx in self.pending_fallback_flushes.drain(..) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let _ = rx.recv_timeout(left);
         }
         for (_, mut running) in self.running.drain() {
             // If this cannot be written, the next start marks the turn as interrupted.
@@ -2621,7 +2657,23 @@ impl Shell {
                 }
             },
         };
-        div().w_full().flex().justify_center().px_4().py_2().child(content.w_full().min_w_0().max_w(px(760.))).into_any_element()
+        let divider_after = self
+            .compact_record
+            .as_ref()
+            .filter(|r| r.is_clear() || !r.summary.is_empty())
+            .and_then(|r| clear_divider_after_index(&self.entries, r.up_to_seq))
+            .filter(|&idx| idx == n)
+            .and_then(|_| self.compact_divider_element(l, c, cx));
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px_4()
+            .py_2()
+            .child(content.w_full().min_w_0().max_w(px(760.)))
+            .children(divider_after.map(|d| div().w_full().min_w_0().max_w(px(760.)).pt_2().child(d)))
+            .into_any_element()
     }
 
     fn queue_fallback_consent(
@@ -2854,7 +2906,7 @@ impl Shell {
         });
         let (ctx_pill, ctx_panel) = self.context_pill_and_panel(l, c, cx);
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_divider_element(l, c, cx)).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -3325,6 +3377,11 @@ impl StreamCoalescer {
         self.scheduled = false;
         self.last_notify = None;
     }
+}
+
+/// Returns the entry index after which the `/clear` `"New start"` or `/compact` divider belongs (`entry.seq <= up_to_seq`).
+pub(in crate::shell) fn clear_divider_after_index(entries: &[Entry], up_to_seq: Seq) -> Option<usize> {
+    entries.iter().rposition(|e| e.seq <= up_to_seq)
 }
 
 #[path = "compact_glue.rs"]

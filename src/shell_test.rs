@@ -3124,3 +3124,142 @@ fn a2_4_stream_coalescer_cuts_100_chunks_in_120ms_to_five_or_fewer_redraws() {
     assert!(redraws <= 6, "expected <= 6 redraws across 120ms with 30ms coalesce, got {redraws}");
     assert!(redraws >= 4, "expected periodic redraws across 120ms, got {redraws}");
 }
+
+#[gpui::test]
+fn end_flushes_pending_fallback_usage_synchronously_before_quit(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-end-flush-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        s.settings.fallback = vec![ks_code_core::fallback::FallbackEntry { model: model.clone(), token_limit: Some(5_000) }];
+        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "mid-answer", &model, Mode::Quick).unwrap().unwrap();
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        assert_eq!(s.record_billable_delta(&thread, 350), None);
+        assert_eq!(s.record_billable_delta(&thread, 450), None);
+        // Simulate quit during an answer.
+        s.end();
+    });
+    drop(shell);
+
+    // Reopen fresh Ledger + HelperStore immediately after end() returns: exact 800 tokens MUST be on disk!
+    let ledger2 = Ledger::open(&data, &key).unwrap();
+    let store2 = ks_code_core::helpers_store::HelperStore::open(data.clone(), thread.as_str().into(), ledger2.helpers_seal(thread.as_str()));
+    assert_eq!(store2.fallback_usage_for(&model), 800, "end() must persist all pending fallback tokens before quit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rules_consent_allow_and_skip_send_edited_composer_text_and_clear_field(cx: &mut gpui::TestAppContext) {
+    for allow in [true, false] {
+        let dir = std::env::temp_dir().join(format!("ks-code-rules-edit-{allow}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let proj_dir = dir.join("proj");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(proj_dir.join("AGENTS.md"), "# Project rules\nKeep it small.\n").unwrap();
+        let key = ks_code_core::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let project = ledger.add_project("p", proj_dir.to_str()).unwrap();
+        let model = ModelRef::new("fake", "wide");
+        let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+        let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+        shell.update_in(cx, |s, window, cx| {
+            s.reload_sidebar();
+            s.show(&thread, window, cx);
+            s.composer.update(cx, |f, cx| f.set("ORIGINAL_TEXT", cx));
+            s.send(window, cx);
+            assert!(s.rules_pending.is_some(), "expected rules prompt for AGENTS.md");
+            // Edit the composer text while the rules prompt is open.
+            s.composer.update(cx, |f, cx| f.set("EDITED_NEW_TEXT", cx));
+            s.answer_rules_consent(allow, window, cx);
+            assert!(s.composer.read(cx).text().is_empty(), "composer must be cleared after sending edited text");
+        });
+        until(&shell, cx, "turn finished", |s| s.running.is_empty());
+        shell.read_with(cx, |s, _| {
+            let entries = s.ledger.entries(&thread).unwrap();
+            let user_texts: Vec<&str> = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::User, text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(user_texts, vec!["EDITED_NEW_TEXT"], "allow={allow} must send edited text, not original");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[gpui::test]
+fn clear_divider_renders_at_up_to_seq_above_newer_messages(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-clear-pos-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let t1 = ledger.begin_turn(&thread, "BEFORE_CLEAR", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t1, &model, "BEFORE_REPLY", TurnOutcome::Done, "").unwrap();
+    let cutoff_seq = ledger.entries(&thread).unwrap().last().unwrap().seq;
+    let t2 = ledger.begin_turn(&thread, "AFTER_CLEAR", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t2, &model, "AFTER_REPLY", TurnOutcome::Done, "").unwrap();
+    let rec = ks_code_core::compact::CompactRecord::new_clear(cutoff_seq, None);
+    ks_code_core::compact::save(&ledger, &data, &thread, &rec).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        let idx = clear_divider_after_index(&s.entries, cutoff_seq);
+        assert_eq!(idx, Some(1), "New start divider must follow pre-clear reply (index 1), before post-clear messages (2, 3)");
+        assert!(idx.unwrap() < s.entries.len() - 1, "divider must NOT sit at the bottom below newer messages");
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let div_bounds = cx.debug_bounds("compact-clear-undo");
+    let _ = div_bounds;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn settings_window_alerts_row_stays_visible_with_agents_pane_open(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-notices-1080-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, _, _| {
+        s.settings_shown = true;
+        s.settings_at = crate::shell::settings_view::Section::General;
+        s.swarm_ui.open = true;
+        s.swarm_ui.wide = true;
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let a11y = spoken(cx);
+    assert!(a11y.contains("Notify when window is in background"), "notices switch must remain rendered and reachable with Agents pane open: {a11y}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

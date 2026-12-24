@@ -21,15 +21,21 @@ impl Shell {
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_w_0()
                     .gap_1()
-                    .child(l.t("notice.title"))
-                    .child(div().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("notice.text")))),
+                    .child(div().min_w_0().child(l.t("notice.title")))
+                    .child(div().min_w_0().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("notice.text")))),
             )
-            .child(switch("notices", l.t("notice.toggle"), !self.settings.notices_off, c).on_click(cx.listener(|this, _, _, cx| {
-                this.settings.notices_off = !this.settings.notices_off;
-                this.save_settings();
-                cx.notify();
-            })));
+            .child(
+                switch("notices", l.t("notice.toggle"), !self.settings.notices_off, c)
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.notices_off = !this.settings.notices_off;
+                        this.save_settings();
+                        cx.notify();
+                    })),
+            );
         div()
             .child(section_heading(Section::General, l))
             .child(setting("settings.language", language))

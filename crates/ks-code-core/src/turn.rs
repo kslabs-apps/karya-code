@@ -186,7 +186,11 @@ impl Turn {
         }
         let thread_meta = ledger.thread(thread)?;
         let project = thread_meta.as_ref().map(|t| t.project.clone());
-        let clear_cutoff = thread_meta.as_ref().and_then(|t| resolve_clear_cutoff(ledger, t));
+        let clear_cutoff = match thread_meta.as_ref() {
+            Some(t) => resolve_clear_cutoff(ledger, t)
+                .map_err(|msg| LedgerError::File(std::io::Error::other(msg)))?,
+            None => None,
+        };
         let folder = ledger.projects()?.into_iter().find(|p| Some(&p.id) == project.as_ref()).and_then(|p| p.folder);
         let agreed = project.as_ref().map_or(Ok(Vec::new()), |p| ledger.agreed(p))?;
         let memory = providers.memory().snapshot(ledger, thread)?;
@@ -763,12 +767,22 @@ impl Turn {
     }
 }
 
-fn resolve_clear_cutoff(ledger: &Ledger, thread: &Thread) -> Option<CompactRecord> {
-    let data = ledger.data_folder()?;
-    if let Some(rec) = compact::read_for_branch(ledger, data, &thread.id, None)
+fn resolve_clear_cutoff(ledger: &Ledger, thread: &Thread) -> std::result::Result<Option<CompactRecord>, String> {
+    resolve_clear_cutoff_with(ledger, thread, |id| ledger.thread(id))
+}
+
+fn resolve_clear_cutoff_with(
+    ledger: &Ledger,
+    thread: &Thread,
+    mut read_thread: impl FnMut(&ThreadId) -> Result<Option<Thread>>,
+) -> std::result::Result<Option<CompactRecord>, String> {
+    let Some(data) = ledger.data_folder() else {
+        return Ok(None);
+    };
+    if let Some(rec) = compact::read_for_branch_checked(ledger, data, &thread.id, None)?
         && (rec.is_clear() || !rec.summary.is_empty())
     {
-        return Some(rec);
+        return Ok(Some(rec));
     }
     let mut next = thread.branch.clone();
     let mut effective_at: Option<crate::ledger::Seq> = None;
@@ -779,14 +793,16 @@ fn resolve_clear_cutoff(ledger: &Ledger, thread: &Thread) -> Option<CompactRecor
         }
         let bound = effective_at.map_or(at_seq, |prev| prev.min(at_seq));
         effective_at = Some(bound);
-        if let Some(rec) = compact::read_for_branch(ledger, data, &parent_id, Some(bound))
+        if let Some(rec) = compact::read_for_branch_checked(ledger, data, &parent_id, Some(bound))?
             && (rec.is_clear() || !rec.summary.is_empty())
         {
-            return Some(rec);
+            return Ok(Some(rec));
         }
-        next = ledger.thread(&parent_id).ok().flatten().and_then(|t| t.branch);
+        next = read_thread(&parent_id)
+            .map_err(|e| format!("could not read parent thread {}: {e}", parent_id.as_str()))?
+            .and_then(|t| t.branch);
     }
-    None
+    Ok(None)
 }
 
 fn append_to_last_user_message(messages: &mut Vec<Message>, text: &str) {
@@ -2121,6 +2137,60 @@ mod tests {
         assert!(dump.contains("Decided option B cleanly."), "compact summary must be present in Request: {dump}");
         assert!(dump.contains("POST_COMPACT_QUESTION"), "post-compact question must be present in Request: {dump}");
         t2.finish(&mut ledger).unwrap();
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn corrupt_clear_record_fails_closed_without_sending_pre_clear_messages() {
+        let data = std::env::temp_dir().join(format!("ks-code-corrupt-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let key = crate::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("p", None).unwrap();
+        let thread = ledger.start_thread(&proj, None).unwrap();
+        let model = fake("wide");
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+
+        let (mut t1, _) = Turn::start(&mut ledger, &providers, &thread, "SENSITIVE_PRE_CLEAR_TEXT", &model, Mode::Quick).unwrap().unwrap();
+        t1.add(&mut ledger, Delta::Text("secret reply".into())).unwrap();
+        t1.finish(&mut ledger).unwrap();
+
+        // Corrupt <data>/compact/<thread> with unreadable garbage bytes.
+        let compact_dir = data.join(crate::compact::FOLDER);
+        std::fs::create_dir_all(&compact_dir).unwrap();
+        std::fs::write(compact_dir.join(thread.as_str()), b"NOT_VALID_SEALED_CLEAR_RECORD").unwrap();
+
+        let err = match Turn::start(&mut ledger, &providers, &thread, "after corrupt clear", &model, Mode::Quick) {
+            Ok(_) => panic!("corrupt /clear record must fail closed, never send pre-clear messages"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("/clear"), "expected clear user-facing /clear error, got: {msg}");
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn resolve_clear_cutoff_propagates_parent_thread_read_error() {
+        let data = std::env::temp_dir().join(format!("ks-code-parent-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let key = crate::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("p", None).unwrap();
+        let parent = ledger.start_thread(&proj, None).unwrap();
+        let t1 = ledger.begin_turn(&parent, "hello", &fake("wide"), Mode::Quick).unwrap();
+        ledger.end_turn(&parent, &t1, &fake("wide"), "world", TurnOutcome::Done, "").unwrap();
+        let at_seq = ledger.entries(&parent).unwrap().last().unwrap().seq;
+        let child_id = ledger.branch(&parent, at_seq).unwrap();
+        let child = ledger.thread(&child_id).unwrap().unwrap();
+
+        let err = resolve_clear_cutoff_with(&ledger, &child, |_| Err(LedgerError::Refused("parent lookup failed")))
+            .expect_err("parent thread read error must propagate, not be swallowed");
+        assert!(err.contains("could not read parent thread"), "unexpected error: {err}");
+        assert!(err.contains("parent lookup failed"), "original error must be preserved: {err}");
 
         let _ = std::fs::remove_dir_all(&data);
     }
