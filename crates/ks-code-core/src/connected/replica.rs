@@ -19,6 +19,33 @@ const NEXT: &str = "next";
 const KEY: &str = "key";
 /// About how much text goes into one transaction while a copy is written anew.
 const BATCH: usize = 4 << 20;
+/// Maximum time spent retrying `open_replica` when another handle briefly holds the file (`InUse`).
+const OPEN_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn open_replica_retrying(folder: &Path, key: &Key, limit: std::time::Duration) -> Result<Ledger> {
+    open_replica_with(|| Ledger::open_replica(folder, key), limit)
+}
+
+fn open_replica_with(
+    mut open: impl FnMut() -> Result<Ledger>,
+    limit: std::time::Duration,
+) -> Result<Ledger> {
+    let deadline = std::time::Instant::now() + limit;
+    let mut step = std::time::Duration::from_millis(10);
+    loop {
+        match open() {
+            Err(LedgerError::InUse) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(LedgerError::InUse);
+                }
+                std::thread::sleep(step.min(remaining));
+                step = (step * 2).min(std::time::Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
+}
 
 /// What became of events that came.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,7 +367,49 @@ impl Replica {
         fs::rename(next.join(FILE), self.folder.join(FILE)).map_err(LedgerError::File)?;
         crash::point()?;
         remove_keys(&self.folder, Some(key.id()))?;
-        self.ledger = Ledger::open_replica(&self.folder, &key)?;
+        self.ledger = open_replica_retrying(&self.folder, &key, OPEN_RETRY)?;
         self.book.follow(&self.ledger)
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn open_replica_retries_only_in_use_and_preserves_error() {
+        let mut attempts = 0usize;
+        let ledger = open_replica_with(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(LedgerError::InUse)
+                } else {
+                    Ledger::in_memory()
+                }
+            },
+            Duration::from_secs(1),
+        );
+        assert!(ledger.is_ok());
+        assert_eq!(attempts, 3);
+
+        let mut wrong_attempts = 0usize;
+        let err = open_replica_with(
+            || {
+                wrong_attempts += 1;
+                Err(LedgerError::WrongKey)
+            },
+            Duration::from_secs(1),
+        );
+        assert!(matches!(err, Err(LedgerError::WrongKey)));
+        assert_eq!(wrong_attempts, 1, "must not retry non-InUse errors");
+
+        let err = open_replica_with(|| Err(LedgerError::InUse), Duration::from_millis(30));
+        match err {
+            Err(e @ LedgerError::InUse) => assert_eq!(e.to_string(), LedgerError::InUse.to_string()),
+            Err(other) => panic!("expected InUse, got {other}"),
+            Ok(_) => panic!("expected InUse, got Ok"),
+        }
     }
 }

@@ -166,7 +166,7 @@ pub fn build_command(platform: Platform, title: &str, body: &str) -> Option<Noti
                 escape_applescript(&title),
             );
             Some(NoticeCommand {
-                program: "osascript".to_owned(),
+                program: "/usr/bin/osascript".to_owned(),
                 args: vec!["-e".to_owned(), script],
                 no_window: false,
             })
@@ -282,7 +282,7 @@ mod tests {
             "Say \"hi\" & $(rm -rf /)\r\n\u{0000}now",
         )
         .expect("macos command");
-        assert_eq!(cmd.program, "osascript");
+        assert_eq!(cmd.program, "/usr/bin/osascript");
         assert!(!cmd.no_window);
         assert_eq!(cmd.args.len(), 2);
         assert_eq!(cmd.args[0], "-e");
