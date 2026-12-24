@@ -225,7 +225,7 @@ fn models_keys_and_settings_survive_an_in_app_update() {
     use ks_code_cli::place::{Place, Shape};
     use ks_code_cli::settings::{APP_ID, APP_NAME, ConnectedSwitch, Settings};
     use ks_code_cli::strings::{Language, LanguageChoice};
-    use ks_code_core::ledger::{Locked, ModelRef};
+    use ks_code_core::ledger::{Body, Locked, Mode, ModelRef, Role, TurnOutcome};
     use ks_code_core::provider::{Connectors, Kind, Secret, Source};
     use ks_utility::theme::ThemeMode;
     use zeroize::Zeroizing;
@@ -273,17 +273,23 @@ fn models_keys_and_settings_survive_an_in_app_update() {
         ..Settings::default()
     };
 
-    let key_id = {
+    let user_text = "Remember this chat across the update.";
+    let assistant_text = "I will still be here after the update.";
+    let (key_id, project_id, thread_id) = {
         let locked = Locked::open(&dir).unwrap();
         let key = key_for(&locked, &store).unwrap();
         let key_name = crate::keys::name(key.id());
         assert_eq!(key_name, format!("{APP_ID}/ledger-key/{}", key.id()), "key name must not contain a version");
         assert_eq!(target(&key_name), format!("zed:url={APP_ID}/ledger-key/{}", key.id()), "Windows target must stay stable");
         let mut ledger = locked.unlock(&key).unwrap();
-        ledger.add_project("kept-project", None).unwrap();
+        let project_id = ledger.add_project("kept-project", None).unwrap();
+        let model_ref = ModelRef::new("own-131", "test-model");
+        let thread_id = ledger.start_thread(&project_id, Some(model_ref.clone())).unwrap();
+        let turn_id = ledger.begin_turn(&thread_id, user_text, &model_ref, Mode::Quick).unwrap();
+        ledger.end_turn(&thread_id, &turn_id, &model_ref, assistant_text, TurnOutcome::Done, "").unwrap();
         before.save(&settings_path).unwrap();
         crate::keys::keep_model_key(&ledger, &dir, &source, &Secret::new(fake_key).unwrap()).unwrap();
-        key.id().to_owned()
+        (key.id().to_owned(), project_id, thread_id)
     };
 
     let model_keys_path = dir.join("model-keys.json");
@@ -307,6 +313,22 @@ fn models_keys_and_settings_survive_an_in_app_update() {
     assert_eq!(reopened.key_id(), Some(key_id.as_str()));
     let same_key = key_for(&reopened, &store).unwrap();
     let reopened_ledger = reopened.unlock(&same_key).unwrap();
+
+    // Project, thread, and both chat messages survive unchanged.
+    let projects = reopened_ledger.projects().unwrap();
+    assert!(projects.iter().any(|p| p.id == project_id && p.name == "kept-project"), "project missing after update");
+    let threads = reopened_ledger.threads(&project_id, false).unwrap();
+    assert!(threads.iter().any(|t| t.id == thread_id), "thread missing after update");
+    let messages: Vec<(Role, String)> = reopened_ledger
+        .entries(&thread_id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.body {
+            Body::Message { role, text, .. } => Some((role, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages, vec![(Role::User, user_text.to_owned()), (Role::Assistant, assistant_text.to_owned())]);
 
     let mut after = Settings::load(&settings_path);
     assert_eq!(after.language, before.language);
