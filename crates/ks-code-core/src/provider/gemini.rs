@@ -333,7 +333,7 @@ impl Gemini {
 }
 
 fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into(), reset_at: None }
+    ProviderError { problem, detail: detail.into(), reset_at: None, scope: super::LimitScope::Provider }
 }
 
 impl Adapter for Gemini {

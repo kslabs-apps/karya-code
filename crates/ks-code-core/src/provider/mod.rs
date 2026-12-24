@@ -219,6 +219,16 @@ pub enum Problem {
     NoFolder,
 }
 
+/// Whether a `LimitReached` error applies to the whole provider or only to one model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LimitScope {
+    /// The whole provider (account/plan/key) hit its limit; skip all models of that provider.
+    #[default]
+    Provider,
+    /// Only this specific model hit a limit; other models of the same provider may still be tried.
+    Model,
+}
+
 /// `detail` is for a person who looks for the cause. It must never hold a key or a header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderError {
@@ -226,11 +236,18 @@ pub struct ProviderError {
     pub detail: String,
     /// When the provider said the limit resets (e.g. from `Retry-After`). Never holds keys or raw headers.
     pub reset_at: Option<String>,
+    /// Whether this limit applies to the whole provider or only to one model.
+    pub scope: LimitScope,
 }
 
 impl ProviderError {
     pub fn with_reset(mut self, reset_at: Option<String>) -> Self {
         self.reset_at = reset_at;
+        self
+    }
+
+    pub fn with_scope(mut self, scope: LimitScope) -> Self {
+        self.scope = scope;
         self
     }
 }
@@ -266,7 +283,7 @@ impl std::error::Error for ProviderError {}
 /// does not start at all, and that would look as if the program were missing.
 pub(crate) fn folder_is_there(request: &Request) -> Result<(), ProviderError> {
     match &request.folder {
-        Some(folder) if !folder.is_dir() => Err(ProviderError { problem: Problem::NoFolder, detail: folder.display().to_string(), reset_at: None }),
+        Some(folder) if !folder.is_dir() => Err(ProviderError { problem: Problem::NoFolder, detail: folder.display().to_string(), reset_at: None, scope: LimitScope::Provider }),
         _ => Ok(()),
     }
 }
@@ -348,6 +365,10 @@ pub trait Answer: Send {
     }
     /// What takes replies to [`Delta::Asks`] while `next` waits.
     fn replier(&self) -> Option<Replier> {
+        None
+    }
+    /// Cumulative tokens used by this answer so far, when the provider reports usage.
+    fn usage_tokens(&self) -> Option<u64> {
         None
     }
 }

@@ -69,6 +69,12 @@ impl Provider {
         self.address.as_ref().map_or_else(|| self.id.clone(), |address| format!("{} {address}", self.id))
     }
 
+    /// True for user-added remote (non-loopback) pay-as-you-go API models (`own-*`).
+    /// Built-in plan-backed providers (`claude`, `codex`, `gemini`) and local loopback models return `false`.
+    pub fn is_paid_api(&self) -> bool {
+        self.id.starts_with("own-") && !self.on_this_computer
+    }
+
     fn check(&self) -> Result<(), String> {
         if self.format != FORMAT {
             return Err(format!("format {} is not known", self.format));

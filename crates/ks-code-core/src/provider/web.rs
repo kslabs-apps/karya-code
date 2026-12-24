@@ -236,6 +236,11 @@ impl Source {
         is_loopback(&self.host()) && !self.models().iter().any(|(_, m)| m.model.to_ascii_lowercase().contains("cloud"))
     }
 
+    /// True when this user-added connection calls a remote (non-loopback) pay-as-you-go API.
+    pub fn is_paid_api(&self) -> bool {
+        !self.is_here()
+    }
+
     fn url(&self) -> String {
         match self.kind {
             Kind::OpenAi => format!("{}/chat/completions", self.address),
@@ -335,7 +340,7 @@ impl Web {
 }
 
 pub(super) fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into(), reset_at: None }
+    ProviderError { problem, detail: detail.into(), reset_at: None, scope: super::LimitScope::Provider }
 }
 
 impl Adapter for Web {
