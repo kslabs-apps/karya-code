@@ -99,58 +99,52 @@ const jobBlock = (yaml, name) => {
   return match[1];
 };
 
-// ARC-010 / W3: test and package run in parallel after approve, with zero secrets in test jobs and a strict publish gate.
-test("release workflow splits mac and windows into parallel test and package jobs", () => {
+// D82: release.yml checks already-passed ci-pass and device-round proofs instead of re-running
+// the test suite, keeping post-build installer, signature, and size checks in the package jobs.
+test("release workflow checks proofs instead of running test-mac and test-windows", () => {
   const wf = read(".github/workflows/release.yml");
   assert.ok(!/self-hosted/i.test(wf), "no self-hosted runners");
   assert.ok(!wf.includes("KS_RELEASE_RUNNERS"), "no KS_RELEASE_RUNNERS toggle");
   assert.ok(!wf.includes("sccache"), "no sccache");
 
-  for (const oldJob of ["mac", "windows"]) {
-    assert.ok(!new RegExp(`^  ${oldJob}:`, "m").test(wf), `old combined job ${oldJob} should be removed`);
+  for (const oldJob of ["mac", "windows", "test-mac", "test-windows"]) {
+    assert.ok(!new RegExp(`^  ${oldJob}:`, "m").test(wf), `job ${oldJob} should not exist`);
   }
 
-  const expected = {
-    "test-mac": "macos-15",
-    "package-mac": "macos-15",
-    "test-windows": "windows-2025",
-    "package-windows": "windows-2025",
-  };
-  for (const [name, runner] of Object.entries(expected)) {
-    const body = jobBlock(wf, name);
-    const wantedNeeds = name === "package-mac" ? /^    needs: version$/m : /^    needs: \[version, approve\]$/m;
-    assert.match(body, wantedNeeds, `${name} must have expected needs (${name === "package-mac" ? "waits alongside approve on production for one click" : "starts after version and approve"})`);
-    assert.match(body, new RegExp(`^    runs-on: ${runner}$`, "m"), `${name} must run on ${runner}`);
-    assert.ok(body.includes("github.event_name == 'push' || github.event_name == 'workflow_dispatch'"), `${name} must keep allowlist event guard`);
+  const proofs = jobBlock(wf, "proofs");
+  assert.match(proofs, /^    needs: version$/m, "proofs must run right after version");
+  assert.match(proofs, /^    runs-on: ubuntu-24\.04$/m, "proofs must run on ubuntu-24.04");
+  assert.ok(!/secrets\./.test(proofs), "proofs must not reference any secrets");
+  assert.ok(proofs.includes("node scripts/check-release-proofs.mjs"), "proofs must run check-release-proofs.mjs");
+  assert.ok(proofs.includes("actions: read") && proofs.includes("statuses: read"), "proofs needs actions:read and statuses:read");
+
+  const approve = jobBlock(wf, "approve");
+  assert.match(approve, /^    needs: \[version, proofs\]$/m, "approve must wait for proofs");
+
+  const mac = jobBlock(wf, "package-mac");
+  assert.match(mac, /^    needs: \[version, proofs\]$/m, "package-mac must wait for version and proofs");
+  assert.match(mac, /^    runs-on: macos-15$/m, "package-mac must run on macos-15");
+  assert.ok(mac.includes("needs.proofs.result == 'success'"), "package-mac must require green proofs");
+  for (const kept of ["scripts/mac/import-cert.sh", "scripts/mac/sign-app.sh", "scripts/mac/verify-signed.sh", "codesign --verify --deep --strict", "verify-installer@release", "size-check.mjs specs/size-budgets.json"]) {
+    assert.ok(mac.includes(kept), `package-mac must keep ${kept}`);
   }
 
-  for (const testJob of ["test-mac", "test-windows"]) {
-    const body = jobBlock(wf, testJob);
-    assert.ok(!/^\s+environment:/m.test(body), `${testJob} must not enter an environment`);
-    assert.ok(!/secrets\./.test(body), `${testJob} must not reference any secrets`);
-    for (const secretName of ["KS_MAC_CERT_", "APPLE_", "SIGNING_", "KS_UPDATE_KEY"]) {
-      assert.ok(!body.includes(secretName), `${testJob} must not mention ${secretName}`);
-    }
-    assert.ok(!/continue-on-error/.test(body), `${testJob} must not use continue-on-error`);
-    assert.match(body, /^\s+strategy:\r?\n\s+fail-fast: false\r?\n\s+matrix:\r?\n\s+variant: \[prod, dev\]$/m, `${testJob} must split prod and dev into parallel matrix legs`);
-    const stepIfs = [...body.matchAll(/^\s{6,}if: (.+)$/gm)].map((m) => m[1].trim());
-    assert.ok(stepIfs.length > 0, `${testJob} must gate steps on matrix.variant`);
-    for (const cond of stepIfs) {
-      assert.ok(cond === "matrix.variant == 'prod'" || cond === "matrix.variant == 'dev'", `${testJob} unexpected step condition: ${cond}`);
-    }
-    for (const cmd of ["npm test", "npm run test:lang", "cargo test --locked --workspace --quiet", "cargo test --locked --workspace --quiet --features ks-selftest"]) {
-      assert.ok(body.includes(cmd), `${testJob} must run ${cmd}`);
-    }
+  const win = jobBlock(wf, "package-windows");
+  assert.match(win, /^    needs: \[version, proofs, approve\]$/m, "package-windows must wait for version, proofs, and approve");
+  assert.match(win, /^    runs-on: windows-2025$/m, "package-windows must run on windows-2025");
+  assert.ok(win.includes("needs.proofs.result == 'success'"), "package-windows must require green proofs");
+  for (const kept of ["desktop/windows/test-installer.sh", "verify-installer@release", "size-check.mjs specs/size-budgets.json"]) {
+    assert.ok(win.includes(kept), `package-windows must keep ${kept}`);
   }
-  assert.ok(jobBlock(wf, "test-mac").includes("node scripts/licences.mjs check"), "test-mac must run licence check");
 
   const publish = jobBlock(wf, "publish");
-  assert.match(publish, /^    needs: \[version, approve, test-mac, package-mac, test-windows, package-windows\]$/m, "publish must depend on all test and package jobs");
+  assert.match(publish, /^    needs: \[version, proofs, approve, package-mac, package-windows\]$/m, "publish must depend on proofs, approve, and both package jobs");
   for (const check of [
     "needs.version.result == 'success'",
+    "needs.proofs.result == 'success'",
     "needs.approve.result == 'success'",
-    "needs.version.outputs.platform == 'windows' || (needs.test-mac.result == 'success' && needs.package-mac.result == 'success')",
-    "needs.version.outputs.platform == 'mac' || (needs.test-windows.result == 'success' && needs.package-windows.result == 'success')",
+    "needs.version.outputs.platform == 'windows' || needs.package-mac.result == 'success'",
+    "needs.version.outputs.platform == 'mac' || needs.package-windows.result == 'success'",
   ]) {
     assert.ok(publish.includes(check), `publish gate must check: ${check}`);
   }
@@ -158,5 +152,5 @@ test("release workflow splits mac and windows into parallel test and package job
   assert.ok(publish.includes("needs.package-windows.outputs.verified"), "publish must use package-windows verified output");
   assert.ok(publish.includes("needs.package-mac.outputs.archives"), "publish must use package-mac archives output");
   assert.ok(publish.includes("needs.package-windows.outputs.archives"), "publish must use package-windows archives output");
-  assert.ok(!/needs\.(mac|windows)\./.test(publish), "publish must not reference old mac/windows jobs");
+  assert.ok(!/needs\.(mac|windows|test-mac|test-windows)\./.test(publish), "publish must not reference removed jobs");
 });

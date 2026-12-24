@@ -1,0 +1,6 @@
+{
+  "budgets": {
+    "macosArm64Dmg": 9000000,
+    "windowsMsi": 10800000
+  }
+}

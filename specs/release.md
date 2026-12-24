@@ -14,7 +14,20 @@ tags: [release, ci, macos, windows, installer]
 | `ci.yml` | pull requests, `main` | Windows only: suite rules, language files, licences, tests and clippy with and without the DEV parts. It makes no app. By hand: macOS too. It has no smaller run: `release.yml` takes a green one for a full test |
 | `voice.yml` | by hand | [karya-voice](karya-voice.md) with its engine for Windows, kept for a week |
 | `ks-utility-bump.yml` | a new ks-utility, daily | moves the pin on the branch `feat/ks-utility`. Runs only what needs no window system, on Linux; the pull request's CI tests the app |
-| `release.yml` | a tag, or by hand as a rehearsal | ks-utility's shared checks, approval and publishing around our two build jobs. A tag builds each production file once; the self-test ran on the real devices before |
+| `release.yml` | a tag, or by hand as a rehearsal | ks-utility's shared checks, a fast `proofs` gate (`ci-pass` + `device-round`), approval and publishing around our two package jobs. A tag builds each production file once; no test suite runs inside `release.yml`. Post-build signing, installer, and size (`specs/size-budgets.json`) checks still run |
+
+## Release proofs (D82)
+
+`release.yml` never re-runs the full test suite. Before `approve`, `package-mac`, `package-windows`, or `publish` run, the `proofs` job (`scripts/check-release-proofs.mjs`) checks:
+
+1. **`ci-pass`:** a successful `ci.yml` run (`pull_request`, `push`, or `workflow_dispatch`) whose tree matches the target commit (or the latest code commit when only `specs/**`, `docs/**`, or `*.md` changed since) with a passing `ci-pass` job.
+2. **`device-round`:** a passing commit status with `context=device-round` on the target or code commit, matching the tree prefix when `tree=<hex>` is present and covering each requested platform (`mac`, `windows`).
+
+DEV rehearsals (`variant=dev`) skip these production proofs with a notice. Record a device round with:
+
+```sh
+node scripts/record-device-round.mjs --sha <commit> --mac pass --windows pass
+```
 
 No pull request waits for a hosted Mac: `scripts/prepush.sh` runs the same checks on the developer's Mac.
 

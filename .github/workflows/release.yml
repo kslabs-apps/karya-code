@@ -10,8 +10,9 @@
 # The tag check and the attest-and-publish step are ks-utility's shared Tauri workflows
 # (ks-utility specs/release-workflow.md, "Tauri apps"); the check also runs ks-suite-check, the
 # suite rules code can check. The macOS and Windows builds are ours.
-# Self-test (specs/self-test.md): run on real devices before the tag, not here; make-app.sh and
-# make-msi.sh refuse a production program that holds one.
+# D82: release.yml does NOT re-run the test suite. The fast `proofs` job checks that `ci-pass`
+# and `device-round` already succeeded for the commit's tree before anything builds or publishes.
+# Post-build installer, signature, and size checks stay in the package jobs.
 # Runner images are named versions; actions are GitHub's own, pinned to a full commit SHA.
 name: Release
 
@@ -58,10 +59,38 @@ jobs:
       ci-workflow: "ci.yml"
       set-version: node scripts/set-version.mjs "$KS_TAG"
 
+  # Fast proof gate (D82): confirms ci-pass and device-round already succeeded for this tree.
+  # Uses zero secrets and never runs tests itself; passes with a notice for DEV rehearsals.
+  proofs:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.production-commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+      - name: Check ci-pass and device-round proofs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          KS_VARIANT: ${{ needs.version.outputs.variant }}
+          KS_PLATFORM: ${{ needs.version.outputs.platform }}
+          KS_TARGET_SHA: ${{ needs.version.outputs.production-commit || github.sha }}
+        run: node scripts/check-release-proofs.mjs
+
   # The owner's first approval of a production run (release or production rehearsal);
   # passes at once in a DEV build.
   approve:
-    needs: version
+    needs: [version, proofs]
     permissions:
       contents: read
     uses: kslabs-apps/ks-core/.github/workflows/tauri-app-release-approve.yml@release
@@ -70,43 +99,9 @@ jobs:
       platform: ${{ needs.version.outputs.platform }}
     secrets: inherit
 
-  test-mac:
-    needs: [version, approve]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'windows' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [prod, dev]
-    runs-on: macos-15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ needs.version.outputs.production-commit }}
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: matrix.variant == 'prod'
-        with:
-          node-version: "26"
-          cache: npm
-      - if: matrix.variant == 'prod'
-        run: npm ci
-      # Before the version is written: the release-script tests copy the unversioned files.
-      - name: Tests (prod)
-        if: matrix.variant == 'prod'
-        run: |
-          npm test
-          npm run test:lang
-          node scripts/licences.mjs check
-          cargo test --locked --workspace --quiet
-      - name: Tests (dev)
-        if: matrix.variant == 'dev'
-        run: cargo test --locked --workspace --quiet --features ks-selftest
-
   package-mac:
-    needs: version
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.version.outputs.platform != 'windows'
+    needs: [version, proofs]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.proofs.result == 'success' && needs.version.outputs.platform != 'windows' }}
     runs-on: macos-15
     environment: ${{ needs.version.outputs.rehearsal != 'true' && 'production' || '' }}
     permissions:
@@ -188,6 +183,8 @@ jobs:
         run: |
           mkdir -p release
           sh desktop/mac/make-dmg.sh "$KSC_APP" "release/$KSC_DMG"
+      - name: Check installer size
+        run: node node_modules/ks-utility/typescript/tools/size-check.mjs specs/size-budgets.json release >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mac
@@ -205,45 +202,9 @@ jobs:
           version: ${{ needs.version.outputs.version }}
           variant: ${{ needs.version.outputs.variant }}
 
-  test-windows:
-    needs: [version, approve]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'mac' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [prod, dev]
-    runs-on: windows-2025
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ needs.version.outputs.production-commit }}
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: matrix.variant == 'prod'
-        with:
-          node-version: "26"
-          cache: npm
-      - if: matrix.variant == 'prod'
-        run: npm ci
-      # Before the version is written: the release-script tests copy the unversioned files.
-      - name: Tests (prod)
-        if: matrix.variant == 'prod'
-        run: |
-          npm test
-          npm run test:lang
-          cargo test --locked --workspace --quiet
-      - name: Tests (dev)
-        if: matrix.variant == 'dev'
-        run: cargo test --locked --workspace --quiet --features ks-selftest
-
   package-windows:
-    needs: [version, approve]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.version.outputs.platform != 'mac' }}
+    needs: [version, proofs, approve]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.proofs.result == 'success' && needs.approve.result == 'success' && needs.version.outputs.platform != 'mac' }}
     runs-on: windows-2025
     permissions:
       contents: read
@@ -296,6 +257,8 @@ jobs:
         run: |
           archives=$(node scripts/pack-archives.mjs "${{ needs.version.outputs.variant }}" windows release)
           echo "archives=$archives" >> "$GITHUB_OUTPUT"
+      - name: Check installer size
+        run: node node_modules/ks-utility/typescript/tools/size-check.mjs specs/size-budgets.json release >> "$GITHUB_STEP_SUMMARY"
       # What verify-installer does not look at: the Start menu entry, and that nothing is left behind.
       - name: Install, look, uninstall
         run: sh desktop/windows/test-installer.sh "release/$KSC_MSI" "$KSC_NAME"
@@ -317,13 +280,14 @@ jobs:
   # Attests every file (not in a rehearsal), checks they arrived unchanged and publishes:
   # a plain tag's release is marked latest, a platform tag's is not.
   publish:
-    needs: [version, approve, test-mac, package-mac, test-windows, package-windows]
+    needs: [version, proofs, approve, package-mac, package-windows]
     if: >-
       ${{ !cancelled()
       && needs.version.result == 'success'
+      && needs.proofs.result == 'success'
       && needs.approve.result == 'success'
-      && (needs.version.outputs.platform == 'windows' || (needs.test-mac.result == 'success' && needs.package-mac.result == 'success'))
-      && (needs.version.outputs.platform == 'mac' || (needs.test-windows.result == 'success' && needs.package-windows.result == 'success')) }}
+      && (needs.version.outputs.platform == 'windows' || needs.package-mac.result == 'success')
+      && (needs.version.outputs.platform == 'mac' || needs.package-windows.result == 'success') }}
     permissions:
       contents: write
       id-token: write
