@@ -42,6 +42,15 @@ pub(crate) struct Change {
     pub diff: String,
 }
 
+/// What `Repository::recover_worktree` found (and committed if dirty) in a leftover worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Recovered {
+    pub branch: String,
+    pub head_sha: String,
+    #[allow(dead_code)]
+    pub committed: bool,
+}
+
 /// Git reads the list of all copies when it makes or removes one, or deletes a branch, and fails when another git
 /// changes that list meanwhile. Helpers start and end together, so they take turns.
 pub(crate) fn copies() -> MutexGuard<'static, ()> {
@@ -159,19 +168,29 @@ impl Repository {
         Ok(Change { branch: branch.into(), base: base.into(), head_sha, files: diff("--stat")?, diff: diff("--binary")? })
     }
 
-    /// Commits uncommitted changes in a leftover worktree after a crash. Returns `Ok(true)` if a
-    /// recovery commit was made, `Ok(false)` if clean or not a worktree, and `Err` if the commit
-    /// failed (caller must leave the folder in place).
-    pub fn recover_worktree(&self, folder: &Path) -> io::Result<bool> {
+    /// Commits uncommitted changes in a leftover worktree after a crash and reports its branch and
+    /// resulting HEAD commit SHA. Returns `Ok(None)` if `folder` is not a git worktree, and `Err`
+    /// if the commit failed (caller must leave the folder in place).
+    pub fn recover_worktree(&self, folder: &Path) -> io::Result<Option<Recovered>> {
         if !folder.join(".git").exists() {
-            return Ok(false);
+            return Ok(None);
         }
-        if git(folder, &["status", "--porcelain"])?.is_empty() {
-            return Ok(false);
-        }
-        git(folder, &["add", "--all"])?;
-        git(folder, &["commit", "--quiet", "--no-verify", "-m", "recovered after stop"])?;
-        Ok(true)
+        let committed = if git(folder, &["status", "--porcelain"])?.is_empty() {
+            false
+        } else {
+            git(folder, &["add", "--all"])?;
+            git(folder, &["commit", "--quiet", "--no-verify", "-m", "recovered after stop"])?;
+            true
+        };
+        let branch = git(folder, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_owned();
+        let head_sha = git(folder, &["rev-parse", "--verify", "HEAD"])?.trim().to_owned();
+        Ok(Some(Recovered { branch, head_sha, committed }))
+    }
+
+    /// Forgets administrative entries of worktrees whose folders were removed.
+    pub fn prune_worktrees(&self) {
+        let _turn = copies();
+        let _ = git(&self.root, &["worktree", "prune"]);
     }
 
     /// Puts a change into the person's files, whole or not at all. It is not committed: that is the person's.

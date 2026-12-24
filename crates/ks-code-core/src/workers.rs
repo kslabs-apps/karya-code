@@ -229,6 +229,22 @@ impl Workers {
         Arc::clone(&self.store)
     }
 
+    /// Replaces the cached project-consented provider list so newly allowed providers apply immediately.
+    pub fn set_agreed(&mut self, agreed: Vec<String>) {
+        self.agreed = agreed;
+    }
+
+    /// Marks any persisted `Running` records that are not actively running in this `Workers` as `Stopped`.
+    pub fn stop_orphans(&self) {
+        let live: HashSet<String> = look(&self.shared)
+            .workers
+            .iter()
+            .filter(|w| w.helper.state == HelperState::Running)
+            .map(|w| w.helper.id.clone())
+            .collect();
+        let _ = lock_store(&self.store).stop_orphaned_except(&live);
+    }
+
     pub fn is_corrupt(&self) -> bool {
         lock_store(&self.store).is_corrupt()
     }
@@ -664,12 +680,31 @@ impl Workers {
                 for dir in candidates {
                     if dir.join(".git").exists() {
                         match repo.as_ref() {
-                            Some(repo) => {
-                                if let Err(e) = repo.recover_worktree(&dir) {
+                            Some(repo) => match repo.recover_worktree(&dir) {
+                                Ok(Some(rec)) => {
+                                    let mut store = lock_store(&self.store);
+                                    let matched = store
+                                        .file
+                                        .records
+                                        .iter()
+                                        .find(|r| r.branch.as_deref() == Some(rec.branch.as_str()))
+                                        .map(|r| r.id.clone());
+                                    if let Some(id) = matched {
+                                        let _ = store.update(&id, |r| {
+                                            r.branch = Some(rec.branch.clone());
+                                            r.head_sha = Some(rec.head_sha.clone());
+                                            if matches!(r.state, HelperRecordState::Running) {
+                                                r.state = HelperRecordState::Stopped;
+                                            }
+                                        });
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
                                     keep = true;
                                     look(&self.shared).recovery_warnings.push((dir.clone(), e.to_string()));
                                 }
-                            }
+                            },
                             None => {
                                 keep = true;
                                 look(&self.shared).recovery_warnings.push((dir.clone(), "repository could not be opened to recover leftover changes".into()));
@@ -680,6 +715,9 @@ impl Workers {
                 drop(free);
                 if !keep {
                     remove_dir_with_retry(&path);
+                    if let Some(repo) = &repo {
+                        repo.prune_worktrees();
+                    }
                 }
             }
         }
