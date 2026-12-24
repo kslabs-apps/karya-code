@@ -381,6 +381,31 @@ impl Ledger {
         Locked::open(folder)?.unlock(key)
     }
 
+    /// Test-only helper for closing and immediately reopening a ledger: waits up to 2 seconds for
+    /// ownership if a parallel test briefly holds the lock file while spawning a subprocess.
+    #[cfg(test)]
+    pub(crate) fn reopen_owned(folder: &Path, key: &Key) -> Ledger {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match Ledger::open(folder, key) {
+                Ok(mut ledger) => {
+                    if ledger.is_owner() {
+                        return ledger;
+                    }
+                    match ledger.take_over_if_idle() {
+                        Ok(true) => return ledger,
+                        Ok(false) | Err(LedgerError::InUse | LedgerError::NotOwner) if std::time::Instant::now() < deadline => {}
+                        Ok(false) => panic!("reopened ledger at {} is not owner", folder.display()),
+                        Err(e) => panic!("reopened ledger takeover at {} failed: {e}", folder.display()),
+                    }
+                }
+                Err(LedgerError::InUse | LedgerError::NotOwner) if std::time::Instant::now() < deadline => {}
+                Err(e) => panic!("reopening ledger at {} failed: {e}", folder.display()),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// A ledger that is gone when it is closed, for tests.
     pub fn in_memory() -> Result<Ledger> {
         let conn = attach(Path::new(MEMORY))?;
