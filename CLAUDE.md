@@ -3,8 +3,4 @@
 <!-- Wrap builds with ../scripts/quiet-build.sh (16 GB RAM build lock) and keep tests XML/ARIA-first. -->
 <!-- ks-suite:managed:end -->
 
-# ks-code
-
-Karya Code. Package/Bundle ID: `com.ks.code`. Class A.
-- Stack: `rust-native` (macos, windows)
-- Specs: `specs/index.md`, issue prefix `CD`
+@AGENTS.md
