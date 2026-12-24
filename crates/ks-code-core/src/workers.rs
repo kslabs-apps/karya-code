@@ -234,6 +234,10 @@ struct State {
     recovery_warnings: Vec<(PathBuf, String)>,
     /// Shared per-provider HTTP 429 backoff waves when running in `/swarm` mode.
     backoff: ProviderBackoff,
+    /// Monotonic counter bumped on helper state changes and `stopped` so `wait` never misses a wakeup.
+    revision: u64,
+    #[cfg(test)]
+    wait_checks: usize,
 }
 
 /// Outcome of automatically handling a helper's `LimitReached` event along a fallback list.
@@ -288,6 +292,30 @@ fn look(shared: &Shared) -> MutexGuard<'_, State> {
 
 fn lock_store(store: &Arc<Mutex<HelperStore>>) -> MutexGuard<'_, HelperStore> {
     store.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn any_in_mem_running(state: &State, ids: &[String]) -> bool {
+    for req_id in ids {
+        let mut cur = req_id.as_str();
+        let mut hops = 0usize;
+        while hops < MAX_HANDOVER_HOPS {
+            let Some(w) = state.workers.iter().find(|w| w.helper.id == cur) else {
+                break;
+            };
+            match w.helper.state {
+                HelperState::Running => return true,
+                HelperState::HandedOver => match w.helper.handed_over_to.as_deref() {
+                    Some(to) if !to.is_empty() && to != cur => {
+                        cur = to;
+                        hops += 1;
+                    }
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+    }
+    false
 }
 
 const MAX_HANDOVER_HOPS: usize = 32;
@@ -373,7 +401,9 @@ impl Workers {
             w.stopped_flag.store(true, Ordering::Release);
             w.report = swarm::STOPPED_BY_PERSON_REPORT.into();
             w.helper.report = swarm::STOPPED_BY_PERSON_REPORT.into();
-            w.stopper.take()
+            let stopper = w.stopper.take();
+            state.revision = state.revision.wrapping_add(1);
+            stopper
         };
         drop(stopper);
         self.shared.1.notify_all();
@@ -705,6 +735,7 @@ impl Workers {
             if let Some(at) = find_worker(&state, id) {
                 state.workers[at].helper.state = HelperState::HandedOver;
                 state.workers[at].helper.handed_over_to = Some(new_id.clone());
+                state.revision = state.revision.wrapping_add(1);
             }
         }
         {
@@ -713,6 +744,7 @@ impl Workers {
                 r.state = HelperRecordState::HandedOver { to: new_id.clone() };
             });
         }
+        self.shared.1.notify_all();
         crate::journal::record_handover(&target_model.provider, &target_model.model);
         Ok(new_id)
     }
@@ -858,6 +890,7 @@ impl Workers {
         state.workers.push(worker);
         state.open += 1;
         state.stopped = false;
+        state.revision = state.revision.wrapping_add(1);
         drop(state);
         let _ = lock_store(&self.store).upsert(record);
         let mut tools: Vec<&Tool> = if adapter.reads_with_app() { lookup::FILES.iter().collect() } else { Vec::new() };
@@ -917,38 +950,91 @@ impl Workers {
         };
         let (shared, store, call_id) = (self.shared.clone(), self.store.clone(), call.id.clone());
         std::thread::spawn(move || {
-            let (resolved, stopped) = loop {
-                let (stopped, in_mem_recs, in_mem_changes, in_mem_redirects) = {
-                    let state = look(&shared);
-                    let recs: HashMap<String, HelperRecord> = state.workers.iter().map(|w| (w.helper.id.clone(), w.to_record())).collect();
-                    let changes: HashMap<String, Option<String>> = state.workers.iter().map(|w| (w.helper.id.clone(), w.change.as_ref().map(|c| c.files.trim_end().to_owned()))).collect();
-                    let redirects: HashMap<String, Vec<String>> = state.workers.iter().map(|w| (w.helper.id.clone(), w.helper.redirects.clone())).collect();
-                    (state.stopped, recs, changes, redirects)
+            let resolved = loop {
+                // Fast path under lock: check if any requested id (following in-memory handover links)
+                // is still Running in this `Workers` pool. If so, block directly on `shared.1` with
+                // zero polling wakeups, zero `HelperRecord` clones, and without touching `store`.
+                let (stopped, seen_rev, in_mem_recs, mut in_mem_changes, mut in_mem_redirects, mut external_ids) = {
+                    #[cfg_attr(not(test), allow(unused_mut))]
+                    let mut state = look(&shared);
+                    #[cfg(test)]
+                    {
+                        state.wait_checks += 1;
+                    }
+                    if !state.stopped && any_in_mem_running(&state, &ids) {
+                        drop(shared.1.wait(state).unwrap_or_else(PoisonError::into_inner));
+                        continue;
+                    }
+                    let mut recs = HashMap::new();
+                    let mut changes = HashMap::new();
+                    let mut redirects = HashMap::new();
+                    let mut external = Vec::new();
+                    let by_id: HashMap<&str, &Worker> = state.workers.iter().map(|w| (w.helper.id.as_str(), w)).collect();
+                    let mut queue: Vec<String> = ids.clone();
+                    let mut seen = HashSet::new();
+                    while let Some(cur) = queue.pop() {
+                        if !seen.insert(cur.clone()) {
+                            continue;
+                        }
+                        if let Some(w) = by_id.get(cur.as_str()) {
+                            if let Some(to) = w.helper.handed_over_to.as_ref().filter(|t| !t.is_empty()) {
+                                queue.push(to.clone());
+                            }
+                            recs.insert(cur.clone(), w.to_record());
+                            changes.insert(cur.clone(), w.change.as_ref().map(|c| c.files.trim_end().to_owned()));
+                            redirects.insert(cur, w.helper.redirects.clone());
+                        } else {
+                            external.push(cur);
+                        }
+                    }
+                    (state.stopped, state.revision, recs, changes, redirects, external)
                 };
-                let store_recs: HashMap<String, HelperRecord> = {
+                let mut store_recs: HashMap<String, HelperRecord> = HashMap::new();
+                if !external_ids.is_empty() {
                     let s = lock_store(&store);
-                    s.file.records.iter().map(|r| (r.id.clone(), r.clone())).collect()
-                };
+                    let mut seen = HashSet::new();
+                    while let Some(cur) = external_ids.pop() {
+                        if !seen.insert(cur.clone()) || in_mem_recs.contains_key(&cur) {
+                            continue;
+                        }
+                        if let Some(rec) = s.record(&cur).cloned() {
+                            if let HelperRecordState::HandedOver { to } = &rec.state
+                                && !to.is_empty()
+                            {
+                                external_ids.push(to.clone());
+                            }
+                            store_recs.insert(cur, rec);
+                        }
+                    }
+                }
                 let mut resolved = Vec::with_capacity(ids.len());
                 let mut any_running = false;
+                let mut external_running = false;
                 for req_id in &ids {
                     let (final_id, rec, note) = resolve_handover_chain(req_id, &in_mem_recs, &store_recs);
                     if note.is_none() && rec.as_ref().is_some_and(|r| r.state == HelperRecordState::Running) {
                         any_running = true;
+                        if !in_mem_recs.contains_key(&final_id) {
+                            external_running = true;
+                        }
                     }
-                    let change_files = in_mem_changes.get(&final_id).cloned().flatten();
-                    let redirects = in_mem_redirects.get(&final_id).cloned().unwrap_or_default();
+                    let change_files = in_mem_changes.remove(&final_id).flatten();
+                    let redirects = in_mem_redirects.remove(&final_id).unwrap_or_default();
                     resolved.push((req_id.clone(), final_id, rec, note, change_files, redirects));
                 }
                 if stopped || !any_running {
-                    break (resolved, stopped);
+                    break resolved;
                 }
                 let state = look(&shared);
-                if !state.stopped {
-                    let _ = shared.1.wait_timeout(state, std::time::Duration::from_millis(50));
+                if !state.stopped && state.revision == seen_rev {
+                    if external_running {
+                        // Owned by a different `Workers` sharing `store` (different Condvar).
+                        let _ = shared.1.wait_timeout(state, Duration::from_millis(50));
+                    } else {
+                        drop(shared.1.wait(state).unwrap_or_else(PoisonError::into_inner));
+                    }
                 }
             };
-            let _ = stopped;
             let report = resolved
                 .iter()
                 .map(|(req_id, final_id, rec, note, change_files, redirects)| {
@@ -1199,6 +1285,7 @@ impl Drop for Workers {
     fn drop(&mut self) {
         let mut state = look(&self.shared);
         state.stopped = true;
+        state.revision = state.revision.wrapping_add(1);
         let stoppers: Vec<Stopper> = state.workers.iter_mut().filter_map(|w| w.stopper.take()).collect();
         drop(state);
         self.shared.1.notify_all();
@@ -1499,6 +1586,7 @@ impl Job {
             worker.change = change;
             let stopper = worker.stopper.take();
             all.open -= 1;
+            all.revision = all.revision.wrapping_add(1);
             stopper
         };
         self.shared.1.notify_all();

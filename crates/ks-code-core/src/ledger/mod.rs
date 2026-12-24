@@ -223,6 +223,7 @@ fn attach(path: &Path) -> Result<Connection> {
         let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
     }
     let conn = Connection::open_in_memory()?;
+    conn.set_prepared_statement_cache_capacity(64);
     conn.busy_timeout(PATIENCE)?;
     // Sorting and the like never go to a temporary file.
     conn.pragma_update(None, "temp_store", "MEMORY")?;

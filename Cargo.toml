@@ -68,7 +68,10 @@ gpui_platform_apple = { version = "0.3.0", features = ["font-kit", "runtime_shad
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 4
+lto = true
+codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[profile.release.package.ks-code-logs]
+opt-level = "s"

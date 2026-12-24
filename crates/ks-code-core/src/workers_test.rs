@@ -1902,3 +1902,112 @@ fn handed_over_helper_not_marked_announced_if_send_fails() {
     assert!(!req3.system.contains("audit fail-send"), "t3 must NOT repeat w2 after sent t2: {}", req3.system);
     t3.finish(&mut ledger).unwrap();
 }
+
+#[test]
+fn wait_blocks_on_condvar_without_idle_polling_and_wakes_on_finish() {
+    let place = Place::new("wait-condvar-idle");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_srv = Arc::clone(&gate);
+    let addr = scripted_server(move |_, _| {
+        let (lock, cv) = &*gate_srv;
+        let mut ready = lock.lock().unwrap();
+        while !*ready {
+            ready = cv.wait(ready).unwrap();
+        }
+        (200, String::new(), sse_text("finished after signal"))
+    });
+    let model = ModelRef::new("own-1", "model");
+    let providers = Providers::default().with_own([by_api("own-1", &addr)]).with_helpers(Some(Helpers { ask_first: false, ..place.helpers() }));
+    let mut w = Workers::new(Helpers { ask_first: false, ..place.helpers() }, place.project(), model, false, "cv-idle", Vec::new());
+    let spawn = w.call(&call("spawn_worker", json!({ "title": "blocker", "task": "wait for signal" })), &providers, None);
+    assert!(matches!(spawn, Wants::Said(true, _)));
+    let id = w.all()[0].id.clone();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let replier = Replier::new(move |said| {
+        if let crate::provider::Said::Result { good, text, .. } = said {
+            let _ = tx.send((good, text.to_owned()));
+        }
+    });
+    assert!(matches!(w.call(&call("wait_workers", json!({ "ids": [id] })), &providers, Some(&replier)), Wants::Nothing));
+
+    // Sit completely idle for 300 ms: the old 20 Hz polling loop would wake ~6+ times.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rx.try_recv().is_err(), "wait_workers must still be blocked while helper runs");
+    let idle_checks = look(&w.shared).wait_checks;
+    assert!(idle_checks <= 1, "expected zero busy wakeups while idle (<=1 initial check), got {idle_checks}");
+
+    // Release the helper and prove immediate wakeup with its report.
+    let release_at = std::time::Instant::now();
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let (ok, report) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let wake_ms = release_at.elapsed().as_millis();
+    assert!(ok && report.contains("finished after signal"), "unexpected report: ok={ok} {report:?}");
+    let total_checks = look(&w.shared).wait_checks;
+    assert!(total_checks <= 3, "expected minimal checks across idle+finish, got {total_checks}");
+    eprintln!("A2.3 CONDVAR idle_checks={idle_checks} total_checks={total_checks} wake_ms={wake_ms}");
+}
+
+#[test]
+fn wait_wakes_cleanly_on_stop_and_drop() {
+    let place = Place::new("wait-condvar-stop");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_srv = Arc::clone(&gate);
+    let addr = scripted_server(move |_, _| {
+        let (lock, cv) = &*gate_srv;
+        let ready = lock.lock().unwrap();
+        let _ = cv.wait_timeout(ready, Duration::from_secs(10));
+        (200, String::new(), sse_text("stopped"))
+    });
+    let model = ModelRef::new("own-1", "model");
+    let providers = Providers::default().with_own([by_api("own-1", &addr)]).with_helpers(Some(Helpers { ask_first: false, ..place.helpers() }));
+
+    // 1. Wake on `stop_one`
+    let mut w = Workers::new(Helpers { ask_first: false, ..place.helpers() }, place.project(), model.clone(), false, "cv-stop", Vec::new());
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "s1", "task": "block" })), &providers, None), Wants::Said(true, _)));
+    let id = w.all()[0].id.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let replier = Replier::new(move |said| {
+        if let crate::provider::Said::Result { good, text, .. } = said {
+            let _ = tx.send((good, text.to_owned()));
+        }
+    });
+    assert!(matches!(w.call(&call("wait_workers", json!({ "ids": [id] })), &providers, Some(&replier)), Wants::Nothing));
+    std::thread::sleep(Duration::from_millis(120));
+    let stop_at = std::time::Instant::now();
+    w.stop_one(&id).unwrap();
+    let (ok, report) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let stop_wake_ms = stop_at.elapsed().as_millis();
+    assert!(ok && report.to_lowercase().contains("stopped"), "stop_one should wake wait_workers cleanly: {ok} {report:?}");
+
+    // 2. Wake on `Drop`
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let replier2 = Replier::new(move |said| {
+        if let crate::provider::Said::Result { good, text, .. } = said {
+            let _ = tx2.send((good, text.to_owned()));
+        }
+    });
+    let drop_at;
+    {
+        let mut w2 = Workers::new(Helpers { ask_first: false, ..place.helpers() }, place.project(), model, false, "cv-drop", Vec::new());
+        assert!(matches!(w2.call(&call("spawn_worker", json!({ "title": "s2", "task": "block" })), &providers, None), Wants::Said(true, _)));
+        let id2 = w2.all()[0].id.clone();
+        assert!(matches!(w2.call(&call("wait_workers", json!({ "ids": [id2] })), &providers, Some(&replier2)), Wants::Nothing));
+        std::thread::sleep(Duration::from_millis(120));
+        drop_at = std::time::Instant::now();
+        // Drop w2 here while helper is still blocked.
+    }
+    let (ok2, _report2) = rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    let drop_wake_ms = drop_at.elapsed().as_millis();
+    assert!(ok2, "Drop should wake wait_workers cleanly");
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    eprintln!("A2.3 STOP/DROP stop_wake_ms={stop_wake_ms} drop_wake_ms={drop_wake_ms}");
+}
