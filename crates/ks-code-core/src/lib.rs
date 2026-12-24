@@ -3,8 +3,11 @@
 //! can be replaced without it. Nothing here opens a network connection or reads a key.
 #![forbid(unsafe_code)]
 
+pub mod compact;
 pub mod connected;
 pub mod context;
+pub mod context_view;
+pub mod deleted_store;
 pub mod diff;
 pub mod edit;
 pub mod files;
@@ -14,6 +17,7 @@ pub mod lookup;
 pub mod mcp;
 pub mod memory;
 pub mod provider;
+pub mod slash;
 mod spec_file;
 pub mod text;
 pub mod tools;

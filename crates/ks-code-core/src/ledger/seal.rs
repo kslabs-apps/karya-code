@@ -195,6 +195,32 @@ impl Seal {
         self.open(record, &self.computers_bound())
     }
 
+    /// A compacted thread summary, bound to this ledger and its thread.
+    fn compact_bound(&self, thread: &str) -> Vec<u8> {
+        [b"ks-code compact 1\0", &self.ledger[..], thread.as_bytes()].concat()
+    }
+
+    pub fn close_compact(&self, thread: &str, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.compact_bound(thread))
+    }
+
+    pub fn open_compact(&self, thread: &str, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.compact_bound(thread))
+    }
+
+    /// Soft-deleted threads (5-day "Recently deleted"), bound to this ledger.
+    fn deleted_bound(&self) -> Vec<u8> {
+        [b"ks-code deleted 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_deleted(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.deleted_bound())
+    }
+
+    pub fn open_deleted(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.deleted_bound())
+    }
+
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
         self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
     }
