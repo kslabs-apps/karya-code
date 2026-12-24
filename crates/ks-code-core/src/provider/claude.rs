@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 
 use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
-use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, ServerCall, as_text, plainly};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, ServerCall, plainly};
 use crate::context::Request;
+use crate::ledger::Role;
 use crate::mcp::{self, Server};
 use crate::tools::{self, Heard, Tool, Use};
 
@@ -127,7 +128,7 @@ impl Adapter for Claude {
         command.current_dir(request.folder.clone().unwrap_or_else(std::env::temp_dir));
         // Set when the app itself was started from Claude Code, which then refuses to start another one.
         command.env_remove("CLAUDECODE");
-        let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": as_text(request) }] } }));
+        let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content_blocks(request) } }));
         let running = Running::start(&mut command, input, asks || servers || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asks, may_ask, asked: Arc::default(), tools: ours }))
     }
@@ -308,6 +309,26 @@ impl Script {
     }
 }
 
+/// Sends one text block per non-empty message so prior blocks stay byte-for-byte
+/// identical across turns and Anthropic's prompt cache hits on the unchanged prefix.
+fn content_blocks(request: &Request) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    for message in &request.messages {
+        let body = super::text(&message.parts);
+        if body.is_empty() {
+            continue;
+        }
+        let text = if blocks.is_empty() {
+            body
+        } else {
+            let who = if message.role == Role::User { "Person" } else { "You" };
+            format!("{who}:\n{body}")
+        };
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    blocks
+}
+
 /// The program's question in the app's words.
 fn ask(said: &Value) -> Ask {
     let (request, word) = (&said["request"], |v: &Value| v.as_str().unwrap_or_default().to_owned());
@@ -380,6 +401,7 @@ fn problem(word: &str, detail: &str) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::as_text;
     use crate::context::{Message, Part};
     use crate::ledger::{ModelRef, Role};
 
@@ -473,6 +495,53 @@ mod tests {
         assert_eq!(as_text(&request(vec![message(Role::User, "नमस्ते")])), "नमस्ते");
         let all = as_text(&request(vec![message(Role::User, "a"), message(Role::Assistant, "b"), message(Role::User, "c")]));
         assert!(all.contains("Person:\na\n\nYou:\nb\n\n") && all.ends_with("to answer now:\n\nc"), "{all}");
+    }
+
+    #[test]
+    fn content_blocks_preserve_exact_prefix_across_turns() {
+        let t1 = content_blocks(&request(vec![message(Role::User, "first question")]));
+        let t2 = content_blocks(&request(vec![
+            message(Role::User, "first question"),
+            message(Role::Assistant, "first answer"),
+            message(Role::User, "second question"),
+        ]));
+        let t3 = content_blocks(&request(vec![
+            message(Role::User, "first question"),
+            message(Role::Assistant, "first answer"),
+            message(Role::User, "second question"),
+            message(Role::Assistant, "second answer"),
+            message(Role::User, "third question"),
+        ]));
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0], json!({ "type": "text", "text": "first question" }));
+        assert_eq!(t2.len(), 3);
+        assert_eq!(t2[0], t1[0], "block 0 must stay byte-for-byte identical from turn 1 to turn 2");
+        assert_eq!(t2[1], json!({ "type": "text", "text": "You:\nfirst answer" }));
+        assert_eq!(t2[2], json!({ "type": "text", "text": "Person:\nsecond question" }));
+        assert_eq!(t3.len(), 5);
+        assert_eq!(&t3[..3], &t2[..3], "all prior blocks must stay identical from turn 2 to turn 3");
+        assert_eq!(t3[3], json!({ "type": "text", "text": "You:\nsecond answer" }));
+        assert_eq!(t3[4], json!({ "type": "text", "text": "Person:\nthird question" }));
+    }
+
+    #[test]
+    fn content_blocks_skip_empty_messages_and_produce_valid_stream_json() {
+        let req = request(vec![
+            message(Role::User, ""),
+            message(Role::User, "hello"),
+            message(Role::Assistant, ""),
+            message(Role::Assistant, "hi"),
+            message(Role::User, "follow up"),
+        ]);
+        let blocks = content_blocks(&req);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0], json!({ "type": "text", "text": "hello" }));
+        assert_eq!(blocks[1], json!({ "type": "text", "text": "You:\nhi" }));
+        assert_eq!(blocks[2], json!({ "type": "text", "text": "Person:\nfollow up" }));
+        let line = json!({ "type": "user", "message": { "role": "user", "content": blocks } }).to_string();
+        let parsed: Value = serde_json::from_str(&line).expect("valid stream-json");
+        assert_eq!(parsed["type"], "user");
+        assert_eq!(parsed["message"]["content"].as_array().unwrap().len(), 3);
     }
 
     /// Programs of our own that stand for the real one.
