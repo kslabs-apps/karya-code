@@ -1730,14 +1730,29 @@ impl Swarm {
     }
 
     /// Returns restart context for a helper that ended with unread redirect messages.
+    ///
+    /// Refuses if the swarm has been stopped or the token limit has been reached.
+    /// If all `at_once` execution slots are currently full, queues the helper in
+    /// [`AgentState::Waiting`] instead of exceeding the concurrency limit.
     pub fn take_restart_context(&mut self, id: &str) -> Result<Option<String>, SwarmError> {
+        if self.stopped {
+            return Err(SwarmError::SwarmStopped);
+        }
+        if self.budget.is_limit_reached() {
+            return Err(SwarmError::BudgetReached);
+        }
+        let slot_full = self.count_executing() >= self.effective_at_once();
         let agent = self.agent_mut(id)?;
         let ctx = agent
             .redirects
             .restart_context(&agent.task, agent.report.as_deref().unwrap_or(""));
         if ctx.is_some() {
             agent.needs_restart = false;
-            agent.state = AgentState::Working;
+            agent.state = if slot_full && !agent.state.is_executing() {
+                AgentState::Waiting
+            } else {
+                AgentState::Working
+            };
             agent.ended_at_ms = None;
         }
         Ok(ctx)
@@ -2404,5 +2419,60 @@ mod tests {
         assert!(swarm.agent(&w1).unwrap().runtime.is_none());
         assert_eq!(swarm.agent(&w1).unwrap().branch.as_deref(), Some("karya/w1"));
         assert_eq!(swarm.agent(&w2).unwrap().state, AgentState::Working);
+    }
+
+    #[test]
+    fn take_restart_context_queues_when_all_at_once_slots_are_taken() {
+        let mut swarm = Swarm::new_unchecked(fake_config().with_at_once(1), "restart slot", 0);
+        let w1 = swarm.spawn_helper("W1", "first task", None, None, 0).unwrap().id.clone();
+        let w2 = swarm.spawn_helper("W2", "second task", None, None, 1).unwrap().id.clone();
+        assert_eq!(swarm.agent(&w1).unwrap().state, AgentState::Working);
+        assert_eq!(swarm.agent(&w2).unwrap().state, AgentState::Waiting);
+
+        // Completing w1 promotes queued w2 into the sole execution slot.
+        swarm.complete_helper(&w1, "done first", false, 10).unwrap();
+        assert_eq!(swarm.agent(&w2).unwrap().state, AgentState::Working);
+        assert_eq!(swarm.count_executing(), 1);
+
+        // Redirecting finished w1 while w2 holds the slot must queue w1 in Waiting.
+        let (_, mode) = swarm.redirect_helper(&w1, "try one more thing", true, 15).unwrap();
+        assert_eq!(mode, RedirectMode::RestartWithContext);
+        let ctx = swarm.take_restart_context(&w1).unwrap().unwrap();
+        assert!(ctx.contains("try one more thing"));
+        assert_eq!(swarm.agent(&w1).unwrap().state, AgentState::Waiting);
+        assert_eq!(swarm.count_executing(), 1);
+    }
+
+    #[test]
+    fn take_restart_context_refused_after_stop_all() {
+        let mut swarm = Swarm::new_unchecked(fake_config(), "restart stopped", 0);
+        let w1 = swarm.spawn_helper("W1", "task", None, None, 0).unwrap().id.clone();
+        swarm.complete_helper(&w1, "ok", false, 10).unwrap();
+        swarm.redirect_helper(&w1, "follow up", true, 15).unwrap();
+        swarm.stop_all(20);
+
+        assert!(matches!(
+            swarm.take_restart_context(&w1),
+            Err(SwarmError::SwarmStopped)
+        ));
+        assert_eq!(swarm.agent(&w1).unwrap().state, AgentState::Done);
+    }
+
+    #[test]
+    fn take_restart_context_refused_at_token_limit() {
+        let config = fake_config().with_budget(BudgetPreset::K200);
+        let mut swarm = Swarm::new_unchecked(config, "restart budget", 0);
+        let w1 = swarm.spawn_helper("W1", "task", None, None, 0).unwrap().id.clone();
+        swarm.complete_helper(&w1, "ok", false, 10).unwrap();
+        swarm.redirect_helper(&w1, "follow up", true, 15).unwrap();
+        assert!(swarm
+            .record_helper_usage_delta(&w1, TokenUsage::from_split(150_000, 50_000, 0, Some(0)))
+            .unwrap());
+
+        assert!(matches!(
+            swarm.take_restart_context(&w1),
+            Err(SwarmError::BudgetReached)
+        ));
+        assert_eq!(swarm.agent(&w1).unwrap().state, AgentState::Done);
     }
 }
