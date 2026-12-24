@@ -290,6 +290,32 @@ fn lock_store(store: &Arc<Mutex<HelperStore>>) -> MutexGuard<'_, HelperStore> {
     store.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+const MAX_HANDOVER_HOPS: usize = 32;
+
+fn resolve_handover_chain(
+    start: &str,
+    in_mem: &HashMap<String, HelperRecord>,
+    store: &HashMap<String, HelperRecord>,
+) -> (String, Option<HelperRecord>, Option<String>) {
+    let mut cur = start.to_owned();
+    let mut visited = HashSet::new();
+    loop {
+        let Some(rec) = in_mem.get(&cur).or_else(|| store.get(&cur)).cloned() else {
+            return (cur, None, None);
+        };
+        let HelperRecordState::HandedOver { to } = &rec.state else {
+            return (cur, Some(rec), None);
+        };
+        if to.is_empty() || !visited.insert(cur.clone()) || visited.contains(to) {
+            return (cur.clone(), Some(rec), Some(format!("(handover chain stopped at cycle involving {cur})")));
+        }
+        if visited.len() >= MAX_HANDOVER_HOPS {
+            return (cur.clone(), Some(rec), Some(format!("(handover chain stopped after {MAX_HANDOVER_HOPS} hops at {cur})")));
+        }
+        cur = to.clone();
+    }
+}
+
 impl Workers {
     pub fn new(helpers: Helpers, folder: PathBuf, parent: ModelRef, may_change: bool, name: &str, agreed: Vec<String>) -> Workers {
         Workers {
@@ -878,42 +904,99 @@ impl Workers {
             Some(ids) => ids.iter().map(|i| i.as_str().unwrap_or_default().to_owned()).collect(),
             None => state_ids,
         };
-        let places: Option<Vec<usize>> = {
-            let state = look(&self.shared);
-            ids.iter().map(|i| find_worker(&state, i)).collect()
+        if ids.is_empty() {
+            return Wants::Said(false, "There is no such helper.".into());
+        }
+        let exists_all = {
+            let in_mem: HashSet<String> = look(&self.shared).workers.iter().map(|w| w.helper.id.clone()).collect();
+            let store = lock_store(&self.store);
+            ids.iter().all(|id| !id.is_empty() && (in_mem.contains(id) || store.record(id).is_some()))
         };
-        let (Some(places), Some(replier)) = (places.filter(|p| !p.is_empty()), replier.cloned()) else {
+        let (true, Some(replier)) = (exists_all, replier.cloned()) else {
             return Wants::Said(false, "There is no such helper.".into());
         };
-        let (shared, id) = (self.shared.clone(), call.id.clone());
+        let (shared, store, call_id) = (self.shared.clone(), self.store.clone(), call.id.clone());
         std::thread::spawn(move || {
-            let mut state = look(&shared);
-            while !state.stopped && places.iter().any(|p| state.workers[*p].helper.state == HelperState::Running) {
-                state = shared.1.wait(state).unwrap_or_else(PoisonError::into_inner);
-            }
-            let report = |p: &usize| {
-                let w = &state.workers[*p];
-                let change = w.change.as_ref().map_or(String::new(), |c| format!("\n\nChanged, not yet in the project (apply_worker asks for it):\n{}", c.files.trim_end()));
-                let word = match w.helper.state {
-                    HelperState::Failed => " (failed)".into(),
-                    HelperState::Stopped => " (stopped)".into(),
-                    HelperState::Waiting => match &w.helper.reset_at {
-                        Some(t) => format!(" (waiting until {t})"),
-                        None => " (waiting for provider)".into(),
-                    },
-                    HelperState::HandedOver => format!(" (handed over to {})", w.helper.handed_over_to.as_deref().unwrap_or("?")),
-                    HelperState::Running | HelperState::Done => String::new(),
+            let (resolved, stopped) = loop {
+                let (stopped, in_mem_recs, in_mem_changes, in_mem_redirects) = {
+                    let state = look(&shared);
+                    let recs: HashMap<String, HelperRecord> = state.workers.iter().map(|w| (w.helper.id.clone(), w.to_record())).collect();
+                    let changes: HashMap<String, Option<String>> = state.workers.iter().map(|w| (w.helper.id.clone(), w.change.as_ref().map(|c| c.files.trim_end().to_owned()))).collect();
+                    let redirects: HashMap<String, Vec<String>> = state.workers.iter().map(|w| (w.helper.id.clone(), w.helper.redirects.clone())).collect();
+                    (state.stopped, recs, changes, redirects)
                 };
-                let prefix = if w.helper.redirects.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}{}\n\n", swarm::LEADER_REPORT_PREFIX, w.helper.redirects.join(" | "))
+                let store_recs: HashMap<String, HelperRecord> = {
+                    let s = lock_store(&store);
+                    s.file.records.iter().map(|r| (r.id.clone(), r.clone())).collect()
                 };
-                format!("## {} {}{word}\n\n{prefix}{}{change}", w.helper.id, w.helper.title, w.report)
+                let mut resolved = Vec::with_capacity(ids.len());
+                let mut any_running = false;
+                for req_id in &ids {
+                    let (final_id, rec, note) = resolve_handover_chain(req_id, &in_mem_recs, &store_recs);
+                    if note.is_none() && rec.as_ref().is_some_and(|r| r.state == HelperRecordState::Running) {
+                        any_running = true;
+                    }
+                    let change_files = in_mem_changes.get(&final_id).cloned().flatten();
+                    let redirects = in_mem_redirects.get(&final_id).cloned().unwrap_or_default();
+                    resolved.push((req_id.clone(), final_id, rec, note, change_files, redirects));
+                }
+                if stopped || !any_running {
+                    break (resolved, stopped);
+                }
+                let state = look(&shared);
+                if !state.stopped {
+                    let _ = shared.1.wait_timeout(state, std::time::Duration::from_millis(50));
+                }
             };
-            let all = places.iter().map(report).collect::<Vec<_>>().join("\n\n");
-            drop(state);
-            replier.result(&id, true, &all);
+            let _ = stopped;
+            let report = resolved
+                .iter()
+                .map(|(req_id, final_id, rec, note, change_files, redirects)| {
+                    let origin = if final_id != req_id {
+                        format!(" (handed over from {req_id})")
+                    } else {
+                        String::new()
+                    };
+                    let Some(rec) = rec else {
+                        return format!("## {final_id}{origin}\n\nThere is no such helper.");
+                    };
+                    let word = match &rec.state {
+                        HelperRecordState::Failed => " (failed)".into(),
+                        HelperRecordState::Stopped => " (stopped)".into(),
+                        HelperRecordState::Waiting { reset_at: Some(t) } => format!(" (waiting until {t})"),
+                        HelperRecordState::Waiting { reset_at: None } => " (waiting for provider)".into(),
+                        HelperRecordState::HandedOver { to } => format!(" (handed over to {to})"),
+                        HelperRecordState::Running | HelperRecordState::Done => String::new(),
+                    };
+                    let prefix = if redirects.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}{}\n\n", swarm::LEADER_REPORT_PREFIX, redirects.join(" | "))
+                    };
+                    let mut body = rec.last_report.clone();
+                    if let Some(n) = note {
+                        if body.is_empty() {
+                            body = n.clone();
+                        } else {
+                            body.push_str("\n\n");
+                            body.push_str(n);
+                        }
+                    }
+                    let change = match change_files {
+                        Some(files) => format!("\n\nChanged, not yet in the project (apply_worker asks for it):\n{files}"),
+                        None if rec.branch.is_some()
+                            && !rec.applied
+                            && matches!(rec.state, HelperRecordState::Done | HelperRecordState::Stopped | HelperRecordState::Failed) =>
+                        {
+                            format!("\n\nChanged, not yet in the project (apply_worker asks for it): branch {}", rec.branch.as_deref().unwrap_or_default())
+                        }
+                        None => String::new(),
+                    };
+                    format!("## {} {}{origin}{word}\n\n{prefix}{body}{change}", rec.id, rec.title)
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            replier.result(&call_id, true, &report);
         });
         Wants::Nothing
     }

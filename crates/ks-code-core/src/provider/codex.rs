@@ -144,6 +144,10 @@ impl Adapter for Codex {
         true
     }
 
+    fn is_ready(&self) -> bool {
+        (self.program.is_some() || find().is_some()) && self.profile.join("auth.json").exists()
+    }
+
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
         super::folder_is_there(request)?;
         let program = self.program.clone().or_else(find).ok_or_else(|| error(Problem::NoProgram, "codex"))?;

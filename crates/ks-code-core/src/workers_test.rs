@@ -1590,3 +1590,272 @@ fn without_swarm_request_tools_and_system_are_unchanged() {
     assert_eq!(captured[0].0, INSTRUCTIONS);
     assert!(!captured[0].1.iter().any(|t| t == SET_STEPS.name), "without /swarm, set_steps MUST NOT be offered");
 }
+
+fn call_wait(w: &mut Workers, ids: &[&str], providers: &Providers) -> (bool, String) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let replier = Replier::new(move |said| {
+        if let crate::provider::Said::Result { good, text, .. } = said {
+            let _ = tx.send((good, text.to_owned()));
+        }
+    });
+    let input = json!({ "ids": ids });
+    match w.call(&call("wait_workers", input), providers, Some(&replier)) {
+        Wants::Said(good, text) => (good, text),
+        Wants::Nothing => rx.recv_timeout(Duration::from_secs(10)).expect("wait_workers timed out"),
+        Wants::Person(_) => panic!("wait_workers should never ask the person"),
+    }
+}
+
+fn make_record(id: &str, title: &str, model: ModelRef, state: HelperRecordState, report: &str) -> HelperRecord {
+    HelperRecord {
+        id: id.into(),
+        title: title.into(),
+        task: format!("task for {id}"),
+        model,
+        steps: Vec::new(),
+        last_report: report.into(),
+        base: None,
+        branch: None,
+        head_sha: None,
+        state,
+        may_change: false,
+        applied: false,
+    }
+}
+
+#[test]
+fn handed_over_helper_is_announced_once_and_wait_workers_returns_report() {
+    let place = Place::new("ho-once");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("p", place.project().to_str()).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(place.helpers()));
+
+    // Seed a read-only handed-over helper w1 -> w2 (Done, branch: None) in this thread's store.
+    crate::helpers_store::save(
+        &ledger,
+        &data,
+        thread.as_str(),
+        &crate::helpers_store::HelperFile {
+            next_id: 3,
+            records: vec![
+                make_record("w1", "audit auth", model.clone(), HelperRecordState::HandedOver { to: "w2".into() }, ""),
+                make_record("w2", "audit auth", model.clone(), HelperRecordState::Done, "SECRET_REPORT_BODY_12345"),
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Next question tells the model ONCE which helper finished (id, title, state; NO full report pasted!).
+    let (mut t1, Next::Ask(_, req1)) = Turn::start(&mut ledger, &providers, &thread, "status?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
+    assert!(req1.system.contains("w2") && req1.system.contains("audit auth") && req1.system.contains("done"), "missing once-only notice: {}", req1.system);
+    assert!(!req1.system.contains("SECRET_REPORT_BODY_12345"), "full report must NOT be pasted into system prompt: {}", req1.system);
+    t1.finish(&mut ledger).unwrap();
+
+    // 2. wait_workers returns w2's report cleanly (even though w2 ran outside this turn!).
+    let store = Arc::new(Mutex::new(HelperStore::open(data.clone(), thread.as_str().into(), ledger.helpers_seal(thread.as_str()))));
+    let mut w = Workers::new(place.helpers(), place.project(), model.clone(), false, "check", Vec::new()).with_store(store);
+    let (ok, report) = call_wait(&mut w, &["w2"], &providers);
+    assert!(ok && report.contains("SECRET_REPORT_BODY_12345"), "ok={ok} report={report:?}");
+
+    // 3. Second follow-up question in the same session does NOT repeat the notice.
+    let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger, &providers, &thread, "anything else?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
+    assert!(!req2.system.contains("w2 (") && !req2.system.contains("audit auth"), "notice must NOT repeat on second question: {}", req2.system);
+    t2.finish(&mut ledger).unwrap();
+}
+
+#[test]
+fn handed_over_helper_notice_and_report_survive_restart_without_repeating_after_wait() {
+    let place = Place::new("ho-restart");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(place.helpers()));
+
+    let thread = {
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("p", place.project().to_str()).unwrap();
+        let thread = ledger.start_thread(&proj, None).unwrap();
+        crate::helpers_store::save(
+            &ledger,
+            &data,
+            thread.as_str(),
+            &crate::helpers_store::HelperFile {
+                next_id: 2,
+                records: vec![make_record("w_rst_1", "restart audit", model.clone(), HelperRecordState::Done, "PERSISTED_AFTER_RESTART")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        thread
+    };
+
+    // Reopen fresh Ledger + HelperStore (simulates restart).
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let (mut t1, Next::Ask(_, req1)) = Turn::start(&mut ledger, &providers, &thread, "what finished?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
+    assert!(req1.system.contains("w_rst_1") && req1.system.contains("restart audit") && req1.system.contains("done"), "missing post-restart notice: {}", req1.system);
+    assert!(!req1.system.contains("PERSISTED_AFTER_RESTART"), "must not inline full report");
+
+    // Simulate wait_workers call + result written to ledger (as an adapter does).
+    t1.add(&mut ledger, Delta::ToolStarted { id: "call_wait_1".into(), name: "wait_workers".into(), input: json!({ "ids": ["w_rst_1"] }).to_string() }).unwrap();
+    let store = Arc::new(Mutex::new(HelperStore::open(data.clone(), thread.as_str().into(), ledger.helpers_seal(thread.as_str()))));
+    let mut w = Workers::new(place.helpers(), place.project(), model.clone(), false, "check", Vec::new()).with_store(store);
+    let (ok, report) = call_wait(&mut w, &["w_rst_1"], &providers);
+    assert!(ok && report.contains("PERSISTED_AFTER_RESTART"), "ok={ok} report={report:?}");
+    t1.add(&mut ledger, Delta::ToolEnded { id: "call_wait_1".into(), good: ok, output: report }).unwrap();
+    t1.finish(&mut ledger).unwrap();
+    drop(ledger);
+
+    // Reopen again (and clear in-process announced cache to simulate a real process restart):
+    // because wait_workers for w_rst_1 is recorded in ledger history, do NOT re-announce!
+    crate::turn::clear_announced_for_thread(thread.as_str());
+    let mut ledger2 = Ledger::open(&data, &key).unwrap();
+    let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger2, &providers, &thread, "next?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
+    assert!(!req2.system.contains("w_rst_1"), "must NOT re-announce helper already waited in ledger history: {}", req2.system);
+    t2.finish(&mut ledger2).unwrap();
+}
+
+#[test]
+fn wait_workers_follows_handover_chain_and_stops_on_corrupt_cycle() {
+    let place = Place::new("ho-chain");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("p", place.project().to_str()).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(place.helpers()));
+
+    // Chain: w1 -> w3 -> w4; plus corrupt cycle: c1 -> c2 -> c1.
+    crate::helpers_store::save(
+        &ledger,
+        &data,
+        thread.as_str(),
+        &crate::helpers_store::HelperFile {
+            next_id: 10,
+            records: vec![
+                make_record("w1", "chain task", model.clone(), HelperRecordState::HandedOver { to: "w3".into() }, ""),
+                make_record("w3", "chain task", model.clone(), HelperRecordState::HandedOver { to: "w4".into() }, ""),
+                make_record("w4", "chain task", model.clone(), HelperRecordState::Done, "FINAL_W4_REPORT"),
+                make_record("c1", "cycle a", model.clone(), HelperRecordState::HandedOver { to: "c2".into() }, ""),
+                make_record("c2", "cycle b", model.clone(), HelperRecordState::HandedOver { to: "c1".into() }, ""),
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let store = Arc::new(Mutex::new(HelperStore::open(data.clone(), thread.as_str().into(), ledger.helpers_seal(thread.as_str()))));
+    let mut w = Workers::new(place.helpers(), place.project(), model, false, "chain", Vec::new()).with_store(store);
+
+    let (ok, report) = call_wait(&mut w, &["w1"], &providers);
+    assert!(ok && report.contains("FINAL_W4_REPORT") && report.contains("w4"), "ok={ok} report={report:?}");
+    assert!(report.contains("handed over from w1"), "expected origin note: {report:?}");
+
+    // Corrupt cycle must return cleanly without hanging.
+    let (ok_cycle, cycle_report) = call_wait(&mut w, &["c1"], &providers);
+    assert!(!cycle_report.is_empty(), "ok={ok_cycle} cycle_report={cycle_report:?}");
+}
+
+#[test]
+fn wait_workers_refuses_helper_from_another_conversation() {
+    let place = Place::new("ho-cross-thread");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("p", place.project().to_str()).unwrap();
+    let thread_a = ledger.start_thread(&proj, None).unwrap();
+    let thread_b = ledger.start_thread(&proj, None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(place.helpers()));
+
+    // Helper exists ONLY in thread B's store.
+    crate::helpers_store::save(
+        &ledger,
+        &data,
+        thread_b.as_str(),
+        &crate::helpers_store::HelperFile {
+            next_id: 2,
+            records: vec![make_record("wb1", "private to B", model.clone(), HelperRecordState::Done, "THREAD_B_SECRET")],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Thread A's Workers must refuse wb1.
+    let store_a = Arc::new(Mutex::new(HelperStore::open(data.clone(), thread_a.as_str().into(), ledger.helpers_seal(thread_a.as_str()))));
+    let mut w_a = Workers::new(place.helpers(), place.project(), model, false, "ta", Vec::new()).with_store(store_a);
+    let (ok, msg) = call_wait(&mut w_a, &["wb1"], &providers);
+    assert!(!ok && msg == "There is no such helper.", "ok={ok} msg={msg:?}");
+}
+
+#[test]
+fn handed_over_helper_with_file_changes_can_be_applied_via_apply_worker() {
+    let place = Place::new("ho-apply");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("p", place.project().to_str()).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+    let addr = scripted_server(|_, body| {
+        let msgs = body["messages"].as_array().unwrap();
+        let done = msgs.iter().filter(|m| m["role"] == "tool").count();
+        let first_user = msgs.get(1).and_then(|m| m["content"].as_str()).unwrap_or_default();
+        if first_user.starts_with("Continue this task") {
+            (200, String::new(), sse_text("finished after handover"))
+        } else if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": "helper.txt", "content": "from w1\n" })))
+        } else {
+            (200, String::new(), sse_text("wrote helper.txt"))
+        }
+    });
+    let model = ModelRef::new("own-1", "model");
+    let providers = Providers::default().with_own([by_api("own-1", &addr)]).with_helpers(Some(Helpers { ask_first: false, ..place.helpers() }));
+    let store = Arc::new(Mutex::new(HelperStore::open(data.clone(), thread.as_str().into(), ledger.helpers_seal(thread.as_str()))));
+
+    // Spawn w1 that writes helper.txt, wait for it, then hand over w1 -> w2 on the same branch.
+    let mut w = Workers::new(Helpers { ask_first: false, ..place.helpers() }, place.project(), model.clone(), true, "hoa", Vec::new()).with_store(Arc::clone(&store));
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "writer", "task": "write helper.txt", "may_change": true })), &providers, None), Wants::Said(true, _)));
+    wait_until_idle(&w, Duration::from_secs(15));
+    let w1_id = w.all()[0].id.clone();
+    let w2_id = w.hand_over(&w1_id, &model, &providers).unwrap();
+    wait_until_idle(&w, Duration::from_secs(15));
+    drop(w);
+
+    // Next turn uses fresh Workers sharing the same store and calls wait_workers([w1_id]) + apply_worker(w2_id).
+    let mut w2 = Workers::new(Helpers { ask_first: false, ..place.helpers() }, place.project(), model, true, "hoa2", Vec::new()).with_store(store);
+    let (ok, report) = call_wait(&mut w2, &[&w1_id], &providers);
+    assert!(ok && report.contains(&w2_id) && report.contains("finished after handover"), "wait_workers on {w1_id} must follow chain to {w2_id}: {report:?}");
+    assert!(report.contains("apply_worker asks for it"), "expected unapplied branch note in report: {report:?}");
+
+    let wants = w2.call(&call("apply_worker", json!({ "id": w2_id })), &providers, None);
+    let _ask = match wants {
+        Wants::Person(ask) => ask,
+        Wants::Said(ok, msg) => panic!("apply_worker on handed-over helper {w2_id} returned Said({ok}, {msg:?})"),
+        Wants::Nothing => panic!("apply_worker on handed-over helper {w2_id} returned Nothing"),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let replier = Replier::new(move |said| {
+        if let crate::provider::Said::Result { good, text, .. } = said {
+            let _ = tx.send((good, text.to_owned()));
+        }
+    });
+    match w2.go(&call("apply_worker", json!({ "id": w2_id })), &providers, Some(&replier)) {
+        Wants::Nothing => {
+            let (good, msg) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(good, "apply failed: {msg}");
+        }
+        Wants::Said(good, msg) => assert!(good, "apply failed: {msg}"),
+        Wants::Person(_) => panic!("unexpected ask"),
+    }
+    assert!(place.project().join("helper.txt").exists(), "helper.txt must be applied to project");
+}

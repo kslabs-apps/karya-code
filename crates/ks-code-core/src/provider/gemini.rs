@@ -345,6 +345,10 @@ impl Adapter for Gemini {
         Some(Arc::new(self.with_servers(servers)))
     }
 
+    fn is_ready(&self) -> bool {
+        self.program.is_some() || program::find("agy", &[".local/bin"]).is_some()
+    }
+
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
         super::folder_is_there(request)?;
         let program = self.program.clone().or_else(|| program::find("agy", &[".local/bin"]));

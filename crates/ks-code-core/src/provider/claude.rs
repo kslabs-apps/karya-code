@@ -78,6 +78,10 @@ impl Adapter for Claude {
         true
     }
 
+    fn is_ready(&self) -> bool {
+        self.program.is_some() || program::find("claude", &[".local/bin", ".claude/local"]).is_some()
+    }
+
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
         super::folder_is_there(request)?;
         let program = self.program.clone().or_else(|| program::find("claude", &[".local/bin", ".claude/local"]));

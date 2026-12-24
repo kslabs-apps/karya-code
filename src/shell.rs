@@ -269,6 +269,8 @@ pub struct Shell {
     fallback_overrides: HashMap<String, Vec<FallbackEntry>>,
     /// Active fallback notice shown above the composer per thread.
     fallback_notices: HashMap<String, FallbackNotice>,
+    /// Providers that failed with `NoProgram` or `NotAllowed` in this session (sorted last).
+    unusable_providers: HashSet<String>,
     /// Optional token-limit input in Settings -> Models & Agents -> Automatic switching.
     fallback_token_field: Entity<Field>,
     fallback_error: Option<SharedString>,
@@ -422,6 +424,7 @@ impl Shell {
             fallback_states: HashMap::new(),
             fallback_overrides: HashMap::new(),
             fallback_notices: HashMap::new(),
+            unusable_providers: HashSet::new(),
             fallback_token_field,
             fallback_error: None,
             swarm_ui: swarm_view::SwarmUi::default(),
@@ -1346,6 +1349,7 @@ impl Shell {
     /// `HelperStore`, returning `Some((used, limit))` if the active model reached its cap.
     fn record_billable_delta(&mut self, thread: &ThreadId, delta: u64) -> Option<(u64, u64)> {
         let model = self.running.get(thread.as_str())?.turn.model.clone();
+        self.unusable_providers.remove(&model.provider);
         let list = self.effective_fallback(thread).to_vec();
         if delta > 0 {
             let store_total = self.helper_store(thread).and_then(|s| {
@@ -1385,6 +1389,7 @@ impl Shell {
         };
         let cap_hit = self.record_billable_delta(thread, est_delta).or(prior_cap);
         let model = self.running.get(thread.as_str())?.turn.model.clone();
+        self.unusable_providers.remove(&model.provider);
         if let Some(running) = self.running.get_mut(thread.as_str()) {
             running.turn.record_usage(usage);
         }
@@ -1424,6 +1429,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<Next> {
         let is_limit = error.problem == ks_code_core::provider::Problem::LimitReached;
+        if matches!(error.problem, ks_code_core::provider::Problem::NoProgram | ks_code_core::provider::Problem::NotAllowed)
+            && let Some(running) = self.running.get(thread.as_str())
+        {
+            self.unusable_providers.insert(running.turn.model.provider.clone());
+        }
         if is_limit {
             self.limit_resets.insert(thread.0.clone(), error.reset_at.clone());
         } else {
@@ -1662,6 +1672,13 @@ impl Shell {
         }
     }
 
+    /// Models sorted stably with usable (ready and not failed as missing/disallowed) providers first.
+    pub(in crate::shell) fn ordered_models(&self) -> Vec<(ModelRef, &ks_code_core::provider::Model)> {
+        let mut list: Vec<(ModelRef, &ks_code_core::provider::Model)> = self.providers.models().collect();
+        list.sort_by_key(|(m, _)| !(self.providers.is_ready(m) && !self.unusable_providers.contains(&m.provider)));
+        list
+    }
+
     /// What a popup offers, and which of it is chosen now.
     fn choices(&self, popup: Popup) -> Vec<(SharedString, bool)> {
         let l = self.language();
@@ -1670,10 +1687,10 @@ impl Shell {
             Popup::Trust => Trust::ALL.map(|t| (l.t(&format!("trust.{}", t.word())), t == self.trust())).to_vec(),
             Popup::Model => {
                 let now = self.model();
-                self.providers.models().map(|(m, d)| (SharedString::from(d.name.clone()), Some(&m) == now.as_ref())).collect()
+                self.ordered_models().into_iter().map(|(m, d)| (SharedString::from(d.name.clone()), Some(&m) == now.as_ref())).collect()
             }
             Popup::HandOver => {
-                self.providers.models().map(|(_, d)| (SharedString::from(d.name.clone()), false)).collect()
+                self.ordered_models().into_iter().map(|(_, d)| (SharedString::from(d.name.clone()), false)).collect()
             }
             Popup::FallbackModel => {
                 self.providers
@@ -1693,7 +1710,7 @@ impl Shell {
             Popup::Helpers => AT_ONCE.map(|n| (n.to_string().into(), n == self.settings.at_once())).to_vec(),
             Popup::HelperModel => {
                 let mut list = vec![(l.t("helpers.model.default"), self.settings.helper_model.is_none())];
-                list.extend(self.providers.models().map(|(m, d)| (SharedString::from(d.name.clone()), self.settings.helper_model.as_ref() == Some(&m))));
+                list.extend(self.ordered_models().into_iter().map(|(m, d)| (SharedString::from(d.name.clone()), self.settings.helper_model.as_ref() == Some(&m))));
                 list
             }
             Popup::Preset => PRESETS.iter().enumerate().map(|(n, p)| (p.name.into(), n == self.own.preset)).collect(),
@@ -1743,7 +1760,7 @@ impl Shell {
                 }
             }
             Popup::Model => {
-                let model = self.providers.models().nth(at).map(|(m, _)| m);
+                let model = self.ordered_models().into_iter().nth(at).map(|(m, _)| m);
                 if let Some(model) = model {
                     // The thread's own model changes now; a running answer ends with the old one.
                     if let Some(thread) = self.open.as_ref().map(|t| t.id.clone())
@@ -1759,7 +1776,7 @@ impl Shell {
                 }
             }
             Popup::HandOver => {
-                let model = self.providers.models().nth(at).map(|(m, _)| m);
+                let model = self.ordered_models().into_iter().nth(at).map(|(m, _)| m);
                 if let (Some(model), Some(target)) = (model, self.handover_target.take()) {
                     self.request_handover(target, model, window, cx);
                 }
@@ -1774,7 +1791,7 @@ impl Shell {
             Popup::Theme => self.settings.theme = THEMES[at],
             Popup::Helpers => self.settings.max_helpers = AT_ONCE[at],
             Popup::HelperModel => {
-                self.settings.helper_model = if at == 0 { None } else { self.providers.models().nth(at - 1).map(|(m, _)| m) };
+                self.settings.helper_model = if at == 0 { None } else { self.ordered_models().into_iter().nth(at - 1).map(|(m, _)| m) };
             }
             Popup::Preset => self.own.choose(at, cx),
             Popup::VoiceLanguage => self.settings.voice.language = VOICE_LANGUAGES[at],

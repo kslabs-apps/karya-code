@@ -2759,3 +2759,163 @@ fn popup_with_35_models_is_bounded_scrollable_and_reachable(cx: &mut TestAppCont
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn usable_models_sort_first_in_model_helper_and_handover_popups(cx: &mut gpui::TestAppContext) {
+    struct ReadyStub {
+        provider: ks_code_core::provider::Provider,
+        ready: bool,
+    }
+    impl ks_code_core::provider::Adapter for ReadyStub {
+        fn provider(&self) -> &ks_code_core::provider::Provider {
+            &self.provider
+        }
+        fn is_ready(&self) -> bool {
+            self.ready
+        }
+        fn ask(&self, _: &ks_code_core::context::Request) -> Result<Box<dyn ks_code_core::provider::Answer>, ks_code_core::provider::ProviderError> {
+            Err(ks_code_core::provider::ProviderError {
+                problem: ks_code_core::provider::Problem::NoProgram,
+                detail: "stub".into(),
+                reset_at: None,
+                scope: ks_code_core::provider::LimitScope::Provider,
+            })
+        }
+    }
+    let make = |id: &str, name: &str, ready: bool| -> Arc<dyn ks_code_core::provider::Adapter> {
+        let toml = format!(
+            "format = 1\nid = \"{id}\"\nname = \"{name}\"\n[[models]]\nid = \"m1\"\nname = \"{name} Model\"\ntier = \"standard\"\ntools = true\ncontext_window = 32000\nmax_output = 4096\n"
+        );
+        Arc::new(ReadyStub { provider: ks_code_core::provider::Provider::parse(&toml).unwrap(), ready })
+    };
+    let dir = std::env::temp_dir().join(format!("ks-code-usable-first-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    // Put the unconnected provider FIRST and the usable provider SECOND.
+    let providers = Providers::new(vec![
+        make("offline", "Offline", false),
+        make("ready", "Ready", true),
+        make("flaky", "Flaky", true),
+    ]);
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+    });
+    cx.run_until_parked();
+
+    shell.read_with(cx, |s, _| {
+        let ids: Vec<String> = s.ordered_models().into_iter().map(|(m, _)| m.provider).collect();
+        assert_eq!(ids, vec!["ready", "flaky", "offline"], "usable providers must sort before unconnected ones");
+        let model_names: Vec<String> = s.choices(Popup::Model).into_iter().map(|(n, _)| n.to_string()).collect();
+        assert_eq!(model_names, vec!["Ready Model", "Flaky Model", "Offline Model"]);
+        let handover_names: Vec<String> = s.choices(Popup::HandOver).into_iter().map(|(n, _)| n.to_string()).collect();
+        assert_eq!(handover_names, vec!["Ready Model", "Flaky Model", "Offline Model"]);
+        let helper_names: Vec<String> = s.choices(Popup::HelperModel).into_iter().map(|(n, _)| n.to_string()).collect();
+        assert_eq!(helper_names[1..], ["Ready Model", "Flaky Model", "Offline Model"]);
+    });
+
+    // Choosing index 0 in Popup::Model picks "ready" (not raw index 0 "offline").
+    shell.update_in(cx, |s, window, cx| {
+        s.popup = Some((Popup::Model, 0));
+        s.choose(window, cx);
+        assert_eq!(s.settings.model.as_ref().map(|m| m.provider.as_str()), Some("ready"));
+        // Choosing index 1 in Popup::HelperModel (0 is Default) picks "ready".
+        s.popup = Some((Popup::HelperModel, 1));
+        s.choose(window, cx);
+        assert_eq!(s.settings.helper_model.as_ref().map(|m| m.provider.as_str()), Some("ready"));
+        // Marking "ready" unusable (e.g. after Problem::NoProgram/NotAllowed) sorts it after "flaky".
+        s.unusable_providers.insert("ready".into());
+        let ids: Vec<String> = s.ordered_models().into_iter().map(|(m, _)| m.provider).collect();
+        assert_eq!(ids, vec!["flaky", "offline", "ready"]);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn handed_over_helper_report_works_with_agents_pane(cx: &mut gpui::TestAppContext) {
+    use ks_code_core::helpers_store::{self, HelperFile, HelperRecord, HelperRecordState};
+    let dir = std::env::temp_dir().join(format!("ks-code-ho-agents-pane-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(ks_code_core::workers::Helpers {
+        folder: dir.join("helpers"),
+        ask_first: false,
+        at_once: 3,
+        helper_model: None,
+    }));
+    helpers_store::save(
+        &ledger,
+        &data,
+        thread.as_str(),
+        &HelperFile {
+            next_id: 3,
+            fallback_override: None,
+            fallback_usage: std::collections::BTreeMap::new(),
+            records: vec![
+                HelperRecord {
+                    id: "w1".into(),
+                    title: "audit routes".into(),
+                    task: "check routes".into(),
+                    model: model.clone(),
+                    steps: Vec::new(),
+                    last_report: String::new(),
+                    base: None,
+                    branch: None,
+                    head_sha: None,
+                    state: HelperRecordState::HandedOver { to: "w2".into() },
+                    may_change: false,
+                    applied: false,
+                },
+                HelperRecord {
+                    id: "w2".into(),
+                    title: "audit routes".into(),
+                    task: "check routes".into(),
+                    model: model.clone(),
+                    steps: Vec::new(),
+                    last_report: "AGENTS_PANE_REPORT_OK".into(),
+                    base: None,
+                    branch: None,
+                    head_sha: None,
+                    state: HelperRecordState::Done,
+                    may_change: false,
+                    applied: false,
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        s.swarm_ui.open = true;
+        s.swarm_ui.wide = true;
+        s.swarm_ui.retired_expanded = true;
+        s.swarm_ui.selected = Some("w2".into());
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.thread_helpers.len(), 2);
+        assert!(s.thread_helpers.iter().any(|h| h.id == "w1" && h.state == HelperState::HandedOver));
+        assert!(s.thread_helpers.iter().any(|h| h.id == "w2" && h.state == HelperState::Done));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

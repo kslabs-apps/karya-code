@@ -484,6 +484,11 @@ pub trait Adapter: Send + Sync {
     fn reads_with_app(&self) -> bool {
         false
     }
+    /// Whether this provider appears ready to use right now (installed and, when known, signed in).
+    /// Must never block on network or spawn slow subprocesses.
+    fn is_ready(&self) -> bool {
+        true
+    }
     /// Sends the request. May wait, so it is called away from the window's thread.
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError>;
 }
@@ -603,6 +608,18 @@ impl Providers {
     /// Every model of every provider, in the order of the descriptions.
     pub fn models(&self) -> impl Iterator<Item = (ModelRef, &Model)> {
         self.adapters.iter().flat_map(|a| a.provider().models.iter().map(|m| (ModelRef::new(&a.provider().id, &m.id), m)))
+    }
+
+    /// Whether the provider of `model` appears ready to use right now.
+    pub fn is_ready(&self, model: &ModelRef) -> bool {
+        self.adapters.iter().find(|a| a.provider().id == model.provider).is_some_and(|a| a.is_ready())
+    }
+
+    /// Every model sorted stably so usable (ready) providers come first and unconnected providers last.
+    pub fn models_usable_first(&self) -> Vec<(ModelRef, &Model)> {
+        let mut list: Vec<(ModelRef, &Model)> = self.models().collect();
+        list.sort_by_key(|(m, _)| !self.is_ready(m));
+        list
     }
 
     /// Who reviews the last answer: a model of another provider, the last one of the conversation when there was
