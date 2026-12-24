@@ -2497,7 +2497,23 @@ impl Shell {
                 }
             },
         };
-        div().w_full().flex().justify_center().px_4().py_2().child(content.w_full().min_w_0().max_w(px(760.))).into_any_element()
+        let divider_after = self
+            .compact_record
+            .as_ref()
+            .filter(|r| r.is_clear())
+            .and_then(|r| clear_divider_after_index(&self.entries, r.up_to_seq))
+            .filter(|&idx| idx == n)
+            .and_then(|_| self.compact_divider_element(l, c, cx));
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px_4()
+            .py_2()
+            .child(content.w_full().min_w_0().max_w(px(760.)))
+            .children(divider_after.map(|d| div().w_full().min_w_0().max_w(px(760.)).pt_2().child(d)))
+            .into_any_element()
     }
 
     fn queue_fallback_consent(
@@ -2730,7 +2746,7 @@ impl Shell {
         });
         let (ctx_pill, ctx_panel) = self.context_pill_and_panel(l, c, cx);
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_divider_element(l, c, cx)).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -3144,6 +3160,11 @@ impl Render for Shell {
                 d.child(deferred(div().absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, close)).with_priority(1))
             })
     }
+}
+
+/// Returns the entry index after which the `/clear` `"New start"` divider belongs (`entry.seq <= up_to_seq`).
+pub(in crate::shell) fn clear_divider_after_index(entries: &[Entry], up_to_seq: Seq) -> Option<usize> {
+    entries.iter().rposition(|e| e.seq <= up_to_seq)
 }
 
 #[path = "compact_glue.rs"]
