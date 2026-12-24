@@ -3055,3 +3055,36 @@ fn a1_5_fallback_usage_accumulates_in_memory_and_flushes_once_off_thread(cx: &mu
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn end_flushes_pending_fallback_usage_synchronously_before_quit(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-end-flush-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        s.settings.fallback = vec![ks_code_core::fallback::FallbackEntry { model: model.clone(), token_limit: Some(5_000) }];
+        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "mid-answer", &model, Mode::Quick).unwrap().unwrap();
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        assert_eq!(s.record_billable_delta(&thread, 350), None);
+        assert_eq!(s.record_billable_delta(&thread, 450), None);
+        // Simulate quit during an answer.
+        s.end();
+    });
+    drop(shell);
+
+    // Reopen fresh Ledger + HelperStore immediately after end() returns: exact 800 tokens MUST be on disk!
+    let ledger2 = Ledger::open(&data, &key).unwrap();
+    let store2 = ks_code_core::helpers_store::HelperStore::open(data.clone(), thread.as_str().into(), ledger2.helpers_seal(thread.as_str()));
+    assert_eq!(store2.fallback_usage_for(&model), 800, "end() must persist all pending fallback tokens before quit");
+    let _ = std::fs::remove_dir_all(&dir);
+}

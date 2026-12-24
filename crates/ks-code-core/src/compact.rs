@@ -655,15 +655,40 @@ pub fn save(ledger: &Ledger, data: &Path, thread: &ThreadId, record: &CompactRec
     write_atomic_0600(&file, &sealed)
 }
 
+/// Reads and unseals `<data>/compact/<thread>`, distinguishing missing files (`Ok(None)`)
+/// from unreadable, tampered, wrong-key, or invalid-JSON files (`Err(reason)`).
+/// Never overwrites or deletes the file on disk.
+pub fn read_checked(ledger: &Ledger, data: &Path, thread: &ThreadId) -> Result<Option<CompactRecord>, String> {
+    let file = file_path(data, thread).map_err(|e| format!("invalid /clear record path: {e}"))?;
+    let sealed = match fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read /clear record for thread {}: {e}", thread.as_str())),
+    };
+    let text = ledger
+        .open_compact(thread, &sealed)
+        .ok_or_else(|| format!("could not unlock /clear record for thread {} (corrupt or wrong key)", thread.as_str()))?;
+    serde_json::from_slice(&text)
+        .map(Some)
+        .map_err(|e| format!("could not parse /clear record for thread {}: {e}", thread.as_str()))
+}
+
+/// Reads a summary and fails closed when an existing file cannot be read or parsed.
+pub fn read_for_branch_checked(
+    ledger: &Ledger,
+    data: &Path,
+    thread: &ThreadId,
+    branch_at_seq: Option<Seq>,
+) -> Result<Option<CompactRecord>, String> {
+    Ok(read_checked(ledger, data, thread)?.and_then(|r| r.if_applicable(branch_at_seq)))
+}
+
 /// Reads and unseals `<data>/compact/<thread>`.
 ///
 /// Missing, unreadable, tampered, or wrong-key/wrong-thread files return `None` without
 /// overwriting or deleting the file on disk.
 pub fn read(ledger: &Ledger, data: &Path, thread: &ThreadId) -> Option<CompactRecord> {
-    let file = file_path(data, thread).ok()?;
-    let sealed = fs::read(file).ok()?;
-    let text = ledger.open_compact(thread, &sealed)?;
-    serde_json::from_slice(&text).ok()
+    read_checked(ledger, data, thread).ok().flatten()
 }
 
 /// Reads a summary and drops it if a branch starts before `up_to_seq`.

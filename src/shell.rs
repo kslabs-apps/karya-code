@@ -271,6 +271,8 @@ pub struct Shell {
     fallback_notices: HashMap<String, FallbackNotice>,
     /// Accumulated billable fallback token deltas flushed off the window thread once an answer ends.
     pending_fallback_usage: HashMap<String, HashMap<ModelRef, u64>>,
+    /// Signals from background fallback-usage flushes so `end()` waits up to 1 s before exit.
+    pending_fallback_flushes: Vec<std::sync::mpsc::Receiver<()>>,
     /// Providers that failed with `NoProgram` or `NotAllowed` in this session (sorted last).
     unusable_providers: HashSet<String>,
     /// Optional token-limit input in Settings -> Models & Agents -> Automatic switching.
@@ -427,6 +429,7 @@ impl Shell {
             fallback_overrides: HashMap::new(),
             fallback_notices: HashMap::new(),
             pending_fallback_usage: HashMap::new(),
+            pending_fallback_flushes: Vec::new(),
             unusable_providers: HashSet::new(),
             fallback_token_field,
             fallback_error: None,
@@ -1403,6 +1406,7 @@ impl Shell {
     /// Flushes accumulated fallback token usage once off the window's thread.
     /// Does nothing when no fallback list exists or no billable tokens were recorded.
     fn flush_fallback_usage(&mut self, thread: &ThreadId) {
+        self.pending_fallback_flushes.retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
         let Some(deltas) = self.pending_fallback_usage.remove(thread.as_str()) else {
             return;
         };
@@ -1412,6 +1416,8 @@ impl Shell {
         let Some(store) = self.helper_store(thread) else {
             return;
         };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_fallback_flushes.push(rx);
         std::thread::spawn(move || {
             let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for (model, delta) in deltas {
@@ -1419,7 +1425,27 @@ impl Shell {
                     let _ = guard.add_fallback_usage(&model, delta);
                 }
             }
+            let _ = tx.send(());
         });
+    }
+
+    /// Synchronously writes pending fallback token usage for `thread` before the app exits.
+    fn flush_fallback_usage_sync(&mut self, thread: &ThreadId) {
+        let Some(deltas) = self.pending_fallback_usage.remove(thread.as_str()) else {
+            return;
+        };
+        if deltas.is_empty() || self.effective_fallback(thread).is_empty() {
+            return;
+        }
+        let Some(store) = self.helper_store(thread) else {
+            return;
+        };
+        let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (model, delta) in deltas {
+            if delta > 0 {
+                let _ = guard.add_fallback_usage(&model, delta);
+            }
+        }
     }
 
     /// The model has said everything: what to ask next, or none when the turn is over.
@@ -1578,6 +1604,7 @@ impl Shell {
 
     /// Stops the answer of a thread: Stop here, or the computer that reads it asked for it.
     fn stop_thread(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.cancel(&mut self.ledger);
             self.ok(written);
@@ -1607,9 +1634,18 @@ impl Shell {
         self.end_dictation();
         self.end_connected();
         self.standalone_workers.clear();
-        let open_threads: Vec<ThreadId> = self.running.keys().map(|k| ThreadId(k.clone())).collect();
-        for tid in open_threads {
-            self.flush_fallback_usage(&tid);
+        let pending_threads: Vec<ThreadId> = self.pending_fallback_usage.keys().map(|k| ThreadId(k.clone())).collect();
+        for tid in pending_threads {
+            self.flush_fallback_usage_sync(&tid);
+        }
+        // Wait at most 1 second total for any already-spawned off-thread usage flush.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for rx in self.pending_fallback_flushes.drain(..) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let _ = rx.recv_timeout(left);
         }
         for (_, mut running) in self.running.drain() {
             // If this cannot be written, the next start marks the turn as interrupted.
