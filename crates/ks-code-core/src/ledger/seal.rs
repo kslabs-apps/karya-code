@@ -195,6 +195,19 @@ impl Seal {
         self.open(record, &self.computers_bound())
     }
 
+    /// The per-thread helper task list, bound to this ledger and thread id.
+    fn helpers_bound(&self, thread: &str) -> Vec<u8> {
+        [b"ks-code helpers 1\0", &self.ledger[..], thread.as_bytes()].concat()
+    }
+
+    pub fn close_helpers(&self, thread: &str, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.helpers_bound(thread))
+    }
+
+    pub fn open_helpers(&self, thread: &str, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.helpers_bound(thread))
+    }
+
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
         self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
     }
@@ -303,6 +316,24 @@ mod tests {
             let mut changed = kept.clone();
             changed[at] ^= 1;
             assert!(seal.open_computers(&changed).is_none() && seal.open_computers(&kept[..at]).is_none(), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn helpers_open_only_for_their_thread_and_ledger() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let kept = seal.close_helpers("thread-a", b"helpers").unwrap();
+        assert_eq!(**seal.open_helpers("thread-a", &kept).unwrap(), *b"helpers");
+        assert!(seal.open_helpers("thread-b", &kept).is_none(), "in another thread");
+        assert!(seal.open_computers(&kept).is_none() && seal.open_words(&kept).is_none() && seal.open_leases(&kept).is_none() && seal.open_head(&kept).is_none());
+        assert!(seal.open_helpers("thread-a", &seal.close_computers(b"helpers").unwrap()).is_none());
+        assert!(Seal::new(&key, [2; 16]).open_helpers("thread-a", &kept).is_none(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_helpers("thread-a", &kept).is_none(), "with another key");
+        for at in 0..kept.len() {
+            let mut changed = kept.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_helpers("thread-a", &changed).is_none() && seal.open_helpers("thread-a", &kept[..at]).is_none(), "byte {at}");
         }
     }
 
