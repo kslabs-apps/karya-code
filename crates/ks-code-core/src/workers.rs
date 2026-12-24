@@ -16,7 +16,7 @@ use crate::git::{Change, Copy as WorkCopy, Repository};
 use crate::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
 use crate::ledger::{ModelRef, Role, lock};
 use crate::lookup;
-use crate::provider::{Adapter, Ask, AskKind, Delta, LimitScope, Model, Problem, ProviderError, Providers, Replier, Reply, Stopper, Tier, plainly};
+use crate::provider::{Adapter, Ask, AskKind, Delta, LimitScope, Model, Problem, ProviderError, Providers, Replier, Reply, Stopper, Tier, Usage, plainly};
 use crate::tools::{Tool, Use};
 
 /// How many may run at the same time: what the person chooses from, and what it is until then.
@@ -201,6 +201,8 @@ pub struct Workers {
     /// This turn's own place in the helpers' folder, and the sign that it is in use.
     room: Option<(PathBuf, File)>,
     name: String,
+    /// Effective fallback cap list applied to helpers spawned from this pool.
+    fallback_list: Vec<FallbackEntry>,
 }
 
 /// What a call of one of the tools needs next.
@@ -233,7 +235,12 @@ impl Workers {
             store: Arc::new(Mutex::new(HelperStore::in_memory())),
             room: None,
             name: name.into(),
+            fallback_list: Vec::new(),
         }
+    }
+
+    pub fn set_fallback_list(&mut self, list: Vec<FallbackEntry>) {
+        self.fallback_list = list;
     }
 
     pub fn with_store(mut self, store: Arc<Mutex<HelperStore>>) -> Workers {
@@ -504,6 +511,7 @@ impl Workers {
                 r.state = HelperRecordState::HandedOver { to: new_id.clone() };
             });
         }
+        crate::journal::record_handover(&target_model.provider, &target_model.model);
         Ok(new_id)
     }
 
@@ -652,6 +660,7 @@ impl Workers {
             },
             copy: copy_plan,
             title,
+            fallback_list: self.fallback_list.clone(),
         };
         std::thread::spawn(move || job.run());
         Ok(id)
@@ -997,10 +1006,12 @@ struct Job {
     request: Request,
     copy: Option<CopyPlan>,
     title: String,
+    fallback_list: Vec<FallbackEntry>,
 }
 
 impl Job {
     fn run(mut self) {
+        let started = std::time::Instant::now();
         let mut copy = match self.copy.take() {
             Some(plan) => match plan.open() {
                 Ok(copy) => {
@@ -1015,7 +1026,6 @@ impl Job {
             },
             None => None,
         };
-
         let answer_result = self.answer(&mut copy);
         let stopped = look(&self.shared).stopped;
 
@@ -1035,23 +1045,31 @@ impl Job {
             None => None,
         };
 
+        let elapsed = Some(started.elapsed().as_secs_f64());
         let (state, mut report, reset_at) = if stopped {
             let msg = match answer_result {
-                Ok(text) if !text.is_empty() => text,
+                Ok((text, _)) if !text.is_empty() => text,
                 _ => "It was stopped.".into(),
             };
             (HelperState::Stopped, msg, None)
         } else {
             match answer_result {
-                Ok(text) => (HelperState::Done, text, None),
+                Ok((text, usage)) => {
+                    crate::journal::record_usage(&self.request.model.provider, &self.request.model.model, usage.unwrap_or_default(), elapsed, true);
+                    (HelperState::Done, text, None)
+                }
                 Err(err) if err.problem == Problem::LimitReached => {
+                    crate::journal::record_turn_failure(&self.request.model.provider, &self.request.model.model, err.problem, elapsed);
                     let mut st = look(&self.shared);
                     st.limited_providers.insert(self.request.model.provider.clone());
                     st.limit_events.push((self.request.model.clone(), err.clone()));
                     drop(st);
                     (HelperState::Waiting, err.to_string(), err.reset_at)
                 }
-                Err(err) => (HelperState::Failed, err.to_string(), None),
+                Err(err) => {
+                    crate::journal::record_worker_failure(&self.request.model.provider, &self.request.model.model, elapsed);
+                    (HelperState::Failed, err.to_string(), None)
+                }
             }
         };
 
@@ -1133,7 +1151,30 @@ impl Job {
 
     fn finish_state(&self, state: HelperState, report: String, change: Option<Change>, reset_at: Option<String>) {
         let short = shortened(report);
-        let record = {
+        // Build and persist the finished record BEFORE flipping in-memory state off `Running`,
+        // so any waiter observing `!Running` always sees the flushed `last_report` and `head_sha`.
+        let rec = {
+            let mut all = look(&self.shared);
+            let worker = &mut all.workers[self.at];
+            let mut snap = worker.to_record();
+            snap.state = match state {
+                HelperState::Running => HelperRecordState::Running,
+                HelperState::Done => HelperRecordState::Done,
+                HelperState::Waiting => HelperRecordState::Waiting { reset_at: reset_at.clone() },
+                HelperState::Stopped => HelperRecordState::Stopped,
+                HelperState::Failed => HelperRecordState::Failed,
+                HelperState::HandedOver => HelperRecordState::HandedOver { to: worker.helper.handed_over_to.clone().unwrap_or_default() },
+            };
+            snap.last_report = short.clone();
+            if let Some(c) = &change {
+                snap.base = Some(c.base.clone());
+                snap.branch = Some(c.branch.clone());
+                snap.head_sha = Some(c.head_sha.clone());
+            }
+            snap
+        };
+        let _ = lock_store(&self.store).upsert(rec);
+        let stopper = {
             let mut all = look(&self.shared);
             let worker = &mut all.workers[self.at];
             worker.helper.state = state;
@@ -1147,18 +1188,24 @@ impl Job {
             worker.report = short;
             worker.change = change;
             let stopper = worker.stopper.take();
-            let rec = worker.to_record();
             all.open -= 1;
-            (stopper, rec)
+            stopper
         };
-        let _ = lock_store(&self.store).upsert(record.1);
         self.shared.1.notify_all();
-        drop(record.0);
+        drop(stopper);
     }
 
-    /// The last thing it wrote. Commits checkpoints after app-allowed `AskKind::Change` tool calls end.
-    fn answer(&self, copy: &mut Option<WorkCopy>) -> Result<String, crate::provider::ProviderError> {
+    /// The last thing it wrote. Commits checkpoints after app-allowed `AskKind::Change` tool calls end
+    /// and enforces any configured `token_limit` on this helper's model after every tool round.
+    fn answer(&self, copy: &mut Option<WorkCopy>) -> Result<(String, Option<Usage>), crate::provider::ProviderError> {
         let stopped_err = || crate::provider::ProviderError { problem: Problem::Unreachable, detail: "It was stopped.".into(), reset_at: None, scope: LimitScope::Provider };
+        let cap_limit = self.fallback_list.iter().find(|e| e.model == self.request.model).and_then(|e| e.token_limit);
+        if let Some(limit) = cap_limit {
+            let used = lock_store(&self.store).fallback_usage_for(&self.request.model);
+            if used >= limit {
+                return Ok((format!("Stopped: {} reached its token limit ({used} / {limit}).", self.request.model.model), None));
+            }
+        }
         if look(&self.shared).stopped {
             return Err(stopped_err());
         }
@@ -1173,15 +1220,44 @@ impl Job {
         let (replier, mut text) = (answer.replier(), String::new());
         // Tracks app-allowed Change tool calls by call `id` -> ask `id`.
         let mut in_flight_changes: HashMap<String, String> = HashMap::new();
+        let mut last_billed: u64 = 0;
+        let record_usage_delta = |usage: Option<Usage>, last: &mut u64| -> Option<(u64, u64)> {
+            let billed = usage.map_or(0, |u| u.billable_tokens());
+            if billed > *last {
+                let delta = billed - *last;
+                *last = billed;
+                let total = lock_store(&self.store).add_fallback_usage(&self.request.model, delta).unwrap_or(0);
+                if let Some(limit) = cap_limit
+                    && total >= limit
+                {
+                    return Some((total, limit));
+                }
+            }
+            None
+        };
+        let finalize_estimate_if_missing = |usage: Option<Usage>, text: &str, last: &mut u64| {
+            if usage.is_none() && *last == 0 && cap_limit.is_some() {
+                let est = crate::context::estimate(&self.request.system) as u64
+                    + crate::context::estimate(text) as u64;
+                let _ = lock_store(&self.store).add_fallback_usage(&self.request.model, est);
+                *last = est;
+            }
+        };
         loop {
             let piece = answer.next();
             if look(&self.shared).stopped {
+                let _ = record_usage_delta(answer.usage(), &mut last_billed);
                 return Err(stopped_err());
             }
-            match piece? {
-                Some(Delta::Text(more)) => text.push_str(&more),
-                Some(Delta::ToolStarted { .. }) => text.clear(),
-                Some(Delta::Asks(ask)) => {
+            match piece {
+                Err(err) => {
+                    let _ = record_usage_delta(answer.usage(), &mut last_billed);
+                    finalize_estimate_if_missing(answer.usage(), &text, &mut last_billed);
+                    return Err(err);
+                }
+                Ok(Some(Delta::Text(more))) => text.push_str(&more),
+                Ok(Some(Delta::ToolStarted { .. })) => text.clear(),
+                Ok(Some(Delta::Asks(ask))) => {
                     let allowed = self.request.may_change && self.request.folder.as_deref().is_some_and(|f| is_change_in(f, &ask));
                     if allowed && ask.kind == AskKind::Change && !ask.call.is_empty() {
                         in_flight_changes.insert(ask.call.clone(), ask.id.clone());
@@ -1190,10 +1266,10 @@ impl Job {
                         replier.reply(&ask, if allowed { Reply::Allow } else { Reply::Deny });
                     }
                 }
-                Some(Delta::AskGone(ask_id)) => {
+                Ok(Some(Delta::AskGone(ask_id))) => {
                     in_flight_changes.retain(|_, a| a != &ask_id);
                 }
-                Some(Delta::ToolEnded { id, good, .. }) => {
+                Ok(Some(Delta::ToolEnded { id, good, .. })) => {
                     let was_change = in_flight_changes.remove(&id).is_some();
                     if was_change
                         && good
@@ -1203,17 +1279,30 @@ impl Job {
                     {
                         self.on_checkpoint(change);
                     }
+                    if let Some((used, limit)) = record_usage_delta(answer.usage(), &mut last_billed) {
+                        let msg = if text.trim().is_empty() {
+                            format!("Stopped: {} reached its token limit ({used} / {limit}).", self.request.model.model)
+                        } else {
+                            format!("{text}\n\nStopped: {} reached its token limit ({used} / {limit}).", self.request.model.model)
+                        };
+                        return Ok((msg, answer.usage()));
+                    }
                 }
                 // At most the reading ones. A server may still ask for another, and would wait.
-                Some(Delta::Uses(call)) => {
+                Ok(Some(Delta::Uses(call))) => {
                     let folder = self.request.folder.as_deref().filter(|_| self.request.tools.iter().any(|t| t.name == call.name));
                     let (good, said) = folder.map_or_else(|| (false, "There is no such tool here.".into()), |f| lookup::of_files(f, &call.name, &call.input));
                     if let Some(replier) = &replier {
                         replier.result(&call.id, good, &said);
                     }
                 }
-                Some(_) => {}
-                None => return Ok(text),
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let u = answer.usage();
+                    let _ = record_usage_delta(u, &mut last_billed);
+                    finalize_estimate_if_missing(u, &text, &mut last_billed);
+                    return Ok((text, u));
+                }
             }
         }
     }

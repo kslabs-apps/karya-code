@@ -14,7 +14,7 @@ use crate::ledger::{Body, CallId, Ledger, LedgerError, Mode, ModelRef, ProjectId
 use crate::lookup;
 use crate::memory;
 use crate::spec_file;
-use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply};
+use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply, Usage};
 use crate::tools::{Tool, Use};
 use crate::workers::{self, Helper, HelperFallbackOutcome, Wants, Workers};
 use std::sync::Mutex;
@@ -91,6 +91,8 @@ pub struct Turn {
     needs_continuation: bool,
     /// Estimated token count of the last compiled request via [`context::Request::estimate`].
     last_request_tokens: u64,
+    started: std::time::Instant,
+    usage: Option<Usage>,
     over: Over,
 }
 
@@ -164,6 +166,8 @@ impl Turn {
             project: project.clone().unwrap_or_else(|| ProjectId(String::new())),
             needs_continuation: false,
             last_request_tokens: 0,
+            started: std::time::Instant::now(),
+            usage: None,
             over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
@@ -191,6 +195,7 @@ impl Turn {
         self.rounds += 1;
         self.called = false;
         if self.rounds > MOST_ROUNDS {
+            crate::journal::record_turn_failure_word(&self.model.provider, &self.model.model, TOO_MANY_ROUNDS, Some(self.started.elapsed().as_secs_f64()));
             self.end(ledger, TurnOutcome::Failed, TOO_MANY_ROUNDS)?;
             return Ok(Next::Ended);
         }
@@ -254,6 +259,7 @@ impl Turn {
                     CompileError::TooLong { .. } => TOO_LONG,
                     CompileError::NoQuestion => Problem::Rejected.word(),
                 };
+                crate::journal::record_turn_failure_word(&self.model.provider, &self.model.model, word, Some(self.started.elapsed().as_secs_f64()));
                 self.end(ledger, TurnOutcome::Failed, &format!("{word}: {e}"))?;
                 Ok(Next::Ended)
             }
@@ -341,6 +347,24 @@ impl Turn {
             Some(w) => w.apply_fallback(fallback, list, &self.providers, now),
             None => Vec::new(),
         }
+    }
+
+    /// Passes the effective fallback cap list to this turn's helper pool so helpers count and
+    /// enforce paid-model token caps across every tool round.
+    pub fn set_fallback_list(&mut self, list: Vec<FallbackEntry>) {
+        if let Some(w) = &mut self.workers {
+            w.set_fallback_list(list);
+        }
+    }
+
+    /// Cumulative provider-reported usage recorded on this turn so far.
+    pub fn usage(&self) -> Option<Usage> {
+        self.usage
+    }
+
+    /// Shared sealed helper store attached to this turn's workers, if any.
+    pub fn helper_store(&self) -> Option<Arc<Mutex<HelperStore>>> {
+        self.workers.as_ref().map(Workers::store)
     }
 
     /// Switches this running turn cleanly to `target` after `LimitReached`, keeping any partial
@@ -518,17 +542,26 @@ impl Turn {
         true
     }
 
+    /// Records provider-reported token usage for this turn.
+    pub fn record_usage(&mut self, usage: Option<Usage>) {
+        if let Some(u) = usage.filter(|u| !u.is_empty()) {
+            self.usage.get_or_insert_default().add_assign(u);
+        }
+    }
+
     /// The answer is at its end: the turn is too, unless the model waits for a tool's result.
     pub fn finish(&mut self, ledger: &mut Ledger) -> Result<Next> {
         // A model that wrote something after its call has gone on without the result.
         if self.called && self.text.is_empty() {
             return self.ask(ledger);
         }
+        crate::journal::record_usage(&self.model.provider, &self.model.model, self.usage.unwrap_or_default(), Some(self.started.elapsed().as_secs_f64()), false);
         self.end(ledger, TurnOutcome::Done, "")?;
         Ok(Next::Ended)
     }
 
     pub fn fail(&mut self, ledger: &mut Ledger, error: &ProviderError) -> Result<()> {
+        crate::journal::record_turn_failure(&self.model.provider, &self.model.model, error.problem, Some(self.started.elapsed().as_secs_f64()));
         self.end(ledger, TurnOutcome::Failed, &error.to_string())
     }
 

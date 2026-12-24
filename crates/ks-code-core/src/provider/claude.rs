@@ -219,8 +219,8 @@ impl Answer for Reading {
         }))
     }
 
-    fn usage_tokens(&self) -> Option<u64> {
-        self.script.usage_tokens
+    fn usage(&self) -> Option<super::Usage> {
+        self.script.usage
     }
 }
 
@@ -234,12 +234,12 @@ struct Script {
     calls: HashSet<String>,
     /// The last question of the program to the person, whole.
     asked: Option<Value>,
+    /// Token usage from the `result` event, when present.
+    usage: Option<super::Usage>,
     /// Exhausted window reset time from the most recent `rate_limit_event`.
     reset_at: Option<String>,
     /// True when the latest `rate_limit_event` reported an exhausted account/plan window.
     rate_limit_window_exhausted: bool,
-    /// Cumulative tokens reported by Claude's `result.usage`.
-    usage_tokens: Option<u64>,
 }
 
 impl Script {
@@ -304,8 +304,17 @@ impl Script {
                 self.rate_limit_window_exhausted = self.reset_at.is_some();
             }
             Some("result") => {
-                if let Some(total) = usage_from_claude(&said["usage"]) {
-                    self.usage_tokens = Some(self.usage_tokens.unwrap_or(0).saturating_add(total));
+                let u = &said["usage"];
+                if u.is_object() {
+                    let usage = super::Usage {
+                        input_tokens: u["input_tokens"].as_u64(),
+                        cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(),
+                        cache_read_input_tokens: u["cache_read_input_tokens"].as_u64(),
+                        output_tokens: u["output_tokens"].as_u64(),
+                    };
+                    if !usage.is_empty() {
+                        self.usage.get_or_insert_default().add_assign(usage);
+                    }
                 }
                 if said["is_error"].as_bool() == Some(true) {
                     let detail = said["result"].as_str().or_else(|| said["subtype"].as_str()).unwrap_or_default();
@@ -465,23 +474,6 @@ fn format_json_reset(value: &Value) -> Option<String> {
     None
 }
 
-/// Reads total token usage from Claude Code's `result.usage` object.
-fn usage_from_claude(usage: &Value) -> Option<u64> {
-    if !usage.is_object() {
-        return None;
-    }
-    let parts = [
-        usage["input_tokens"].as_u64(),
-        usage["cache_creation_input_tokens"].as_u64(),
-        usage["cache_read_input_tokens"].as_u64(),
-        usage["output_tokens"].as_u64(),
-    ];
-    if parts.iter().all(Option::is_none) {
-        return None;
-    }
-    Some(parts.into_iter().flatten().sum())
-}
-
 /// Reads reset time ONLY from known rate-limit fields in Claude's stream; never logs values.
 fn reset_from_claude(said: &Value) -> Option<String> {
     let candidates = [
@@ -582,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_usage_tokens_from_result() {
+    fn reads_usage_from_result() {
         let (mut script, mut out) = (Script::default(), VecDeque::new());
         let line = json!({
             "type": "result",
@@ -595,7 +587,9 @@ mod tests {
             }
         });
         assert_eq!(script.read(&line.to_string(), &mut out), Ok(true));
-        assert_eq!(script.usage_tokens, Some(550));
+        // Billable tokens exclude cache_read_input_tokens: 10 + 200 + 40 = 250.
+        assert_eq!(script.usage.map(|u| u.billable_tokens()), Some(250));
+        assert_eq!(script.usage.and_then(|u| u.cache_read_input_tokens), Some(300));
     }
 
     /// As version 2.1.332 says it when the sign-in has ended (2026-12-19).

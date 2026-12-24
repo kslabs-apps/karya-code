@@ -1997,6 +1997,7 @@ fn single_helper_store_and_fresh_consent_across_turn_and_handover(cx: &mut TestA
                 applied: false,
             }],
             fallback_override: None,
+            fallback_usage: std::collections::BTreeMap::new(),
         },
     )
     .unwrap();
@@ -2094,7 +2095,7 @@ fn background_fallback_consent_stays_on_project_a_when_project_b_is_open(cx: &mu
         scope: ks_code_core::provider::LimitScope::Provider,
     };
     shell.update(cx, |s, cx| {
-        s.failed(&thread_a, &limit_err, None, cx);
+        s.failed(&thread_a, &limit_err, None, 0, cx);
     });
 
     // Project B must NOT have consent written or pending; consent MUST be keyed to thread A / project A.
@@ -2106,6 +2107,55 @@ fn background_fallback_consent_stays_on_project_a_when_project_b_is_open(cx: &mu
         assert_eq!(pending.provider.0, ext_known);
         assert!(!s.ledger.agreed(&proj_b).unwrap().contains(&ext_known));
         assert!(!s.ledger.agreed(&proj_a).unwrap().contains(&ext_known));
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn begin_refuses_sending_when_persisted_paid_token_cap_is_reached(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-begin-cap-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("P", proj_dir.to_str()).unwrap();
+    let thread = ledger.start_thread(&proj, Some(ModelRef::new("own-paid", "model"))).unwrap();
+
+    let paid_src = ks_code_core::provider::Source::new("own-paid", ks_code_core::provider::Kind::OpenAi, "https://api.example.org/v1", "gpt-x", "32000", false).unwrap();
+    let paid = ks_code_core::provider::Web::new(paid_src.clone(), None);
+    let known_as = ks_code_core::provider::Adapter::provider(&paid).known_as();
+    ledger.agree(&proj, &known_as).unwrap();
+
+    // Persist usage at the cap in <data>/helpers/<thread> BEFORE opening the app (simulates restart).
+    {
+        let mut store = ks_code_core::helpers_store::HelperStore::open(data.clone(), thread.as_str().into(), ledger.helpers_seal(thread.as_str()));
+        store.add_fallback_usage(&ModelRef::new("own-paid", "model"), 500).unwrap();
+    }
+
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_own([paid]);
+    let settings = Settings {
+        own: vec![paid_src],
+        fallback: vec![FallbackEntry::new(ModelRef::new("own-paid", "model"), Some(500))],
+        ..Settings::default()
+    };
+
+    let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+    let started = shell.update_in(cx, |s, window, cx| {
+        s.show(&thread, window, cx);
+        s.begin("should not send", &ModelRef::new("own-paid", "model"), Mode::Quick, window, cx)
+    });
+    assert!(!started, "Shell::begin must refuse sending when persisted paid token cap is reached");
+    shell.read_with(cx, |s, _| {
+        assert!(s.running.is_empty());
+        assert!(matches!(
+            s.fallback_notices.get(thread.as_str()),
+            Some(FallbackNotice::TokenLimitReached { model, used: 500, limit: 500 }) if model == &ModelRef::new("own-paid", "model")
+        ));
     });
 
     let _ = std::fs::remove_dir_all(&dir);

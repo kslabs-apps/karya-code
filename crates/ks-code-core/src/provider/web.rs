@@ -383,6 +383,7 @@ impl Adapter for Web {
             running: None,
             headers: None,
             heard: Heard::default(),
+            total_usage: None,
             ready: VecDeque::new(),
             calls: VecDeque::new(),
             results: Vec::new(),
@@ -392,6 +393,7 @@ impl Adapter for Web {
             next: None,
             rounds: 0,
             bytes: 0,
+            include_usage: true,
             over: false,
         };
         if let (Kind::Anthropic, Some(last)) = (self.source.kind, talk.messages.last_mut()) {
@@ -476,6 +478,8 @@ struct Talk {
     running: Option<Running>,
     headers: Option<HeaderFile>,
     heard: Heard,
+    /// Usage accumulated across earlier rounds of this answer.
+    total_usage: Option<super::Usage>,
     ready: VecDeque<Delta>,
     calls: VecDeque<Call>,
     results: Vec<(Call, bool, String)>,
@@ -488,6 +492,8 @@ struct Talk {
     rounds: usize,
     /// What has arrived in all rounds.
     bytes: usize,
+    /// Request OpenAI-compatible servers to include final-chunk token usage (`stream_options`).
+    include_usage: bool,
     over: bool,
 }
 
@@ -500,7 +506,11 @@ impl Talk {
                 let messages: Vec<Value> = std::iter::once(json!({ "role": "system", "content": system })).chain(self.messages.iter().cloned()).collect();
                 // OpenAI's own newer models refuse the older name, which is the only one that others know.
                 let most = if self.source.host() == "api.openai.com" { "max_completion_tokens" } else { "max_tokens" };
-                json!({ "model": self.source.model, "stream": true, "messages": messages, most: self.max_output })
+                let mut req = json!({ "model": self.source.model, "stream": true, "messages": messages, most: self.max_output });
+                if self.include_usage {
+                    req["stream_options"] = json!({ "include_usage": true });
+                }
+                req
             }
             Kind::Anthropic => json!({
                 "model": self.source.model, "stream": true, "max_tokens": self.max_output,
@@ -530,6 +540,9 @@ impl Talk {
         // The one before has to be gone first: they share a place.
         self.running = None;
         self.headers = None;
+        if let Some(u) = self.heard.usage.take() {
+            self.total_usage.get_or_insert_default().add_assign(u);
+        }
         self.heard = Heard::default();
         let mut input = settings(&self.source.url(), self.source.kind, self.key.as_ref());
         header(&mut input, "Content-Type: application/json");
@@ -563,6 +576,9 @@ impl Talk {
     fn next_round(&mut self) -> Result<(), ProviderError> {
         let results = std::mem::take(&mut self.results);
         let said = std::mem::take(&mut self.heard);
+        if let Some(u) = said.usage {
+            self.total_usage.get_or_insert_default().add_assign(u);
+        }
         match self.source.kind {
             Kind::OpenAi => {
                 let calls: Vec<Value> =
@@ -687,6 +703,21 @@ impl Talk {
             let status = status.trim().parse().unwrap_or(0);
             if !(200..300).contains(&status) {
                 let said = complaint_of(&self.heard.rest);
+                // Some OpenAI-compatible servers reject `stream_options.include_usage` with 400 or 422. Retry once without it.
+                if matches!(status, 400 | 422)
+                    && self.source.kind == Kind::OpenAi
+                    && self.include_usage
+                    && self.rounds == 1
+                    && {
+                        let lower = said.to_lowercase();
+                        lower.contains("stream_options") || lower.contains("include_usage")
+                    }
+                {
+                    self.include_usage = false;
+                    self.rounds = 0;
+                    self.send_round()?;
+                    return Ok(false);
+                }
                 // Some models on this computer know no tools, and their program says so instead of answering.
                 if status == 400 && self.rounds == 1 && !self.tools.is_empty() && said.to_lowercase().contains("tool") {
                     self.tools.clear();
@@ -823,8 +854,12 @@ impl Answer for Talk {
         }))
     }
 
-    fn usage_tokens(&self) -> Option<u64> {
-        self.heard.usage_tokens
+    fn usage(&self) -> Option<super::Usage> {
+        let mut total = self.total_usage;
+        if let Some(u) = self.heard.usage {
+            total.get_or_insert_default().add_assign(u);
+        }
+        total
     }
 }
 
@@ -841,27 +876,15 @@ struct Heard {
     /// Why it stopped before it was done.
     stopped: Option<String>,
     rest: String,
-    /// Total tokens reported by the provider (OpenAI / Anthropic / Google).
-    usage_tokens: Option<u64>,
-    /// Input tokens cached from Anthropic's `message_start` until `message_delta` adds output tokens.
-    anthropic_input_tokens: Option<u64>,
+    usage: Option<super::Usage>,
 }
 
 impl Heard {
     /// Takes one event and gives the text that is new in it.
     fn take(&mut self, kind: Kind, said: &Value) -> Option<String> {
+        self.record_usage(kind, said);
         match kind {
             Kind::OpenAi => {
-                if let Some(u) = said.get("usage").filter(|u| u.is_object()) {
-                    let total = u["total_tokens"].as_u64().or_else(|| {
-                        let p = u["prompt_tokens"].as_u64();
-                        let c = u["completion_tokens"].as_u64();
-                        (p.is_some() || c.is_some()).then(|| p.unwrap_or(0).saturating_add(c.unwrap_or(0)))
-                    });
-                    if let Some(n) = total {
-                        self.usage_tokens = Some(n);
-                    }
-                }
                 let choice = &said["choices"][0];
                 let delta = &choice["delta"];
                 self.thoughts.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
@@ -893,20 +916,6 @@ impl Heard {
             }
             Kind::Anthropic => {
                 match said["type"].as_str()? {
-                    "message_start" => {
-                        let u = &said["message"]["usage"];
-                        let parts = [
-                            u["input_tokens"].as_u64(),
-                            u["cache_creation_input_tokens"].as_u64(),
-                            u["cache_read_input_tokens"].as_u64(),
-                        ];
-                        if parts.iter().any(Option::is_some) {
-                            let input = parts.into_iter().flatten().sum();
-                            self.anthropic_input_tokens = Some(input);
-                            self.usage_tokens = Some(input);
-                        }
-                        return None;
-                    }
                     "content_block_start" => {
                         let mut block = said["content_block"].clone();
                         if block["type"] == "tool_use" {
@@ -933,29 +942,13 @@ impl Heard {
                         }
                         return (to == "text").then(|| piece.into());
                     }
-                    "message_delta" => {
-                        if let Some(out) = said["usage"]["output_tokens"].as_u64() {
-                            let input = self.anthropic_input_tokens.unwrap_or(0);
-                            self.usage_tokens = Some(input.saturating_add(out));
-                        }
-                        self.stop(said["delta"]["stop_reason"].as_str(), &["end_turn", "tool_use", "stop_sequence"]);
-                    }
+                    "message_delta" => self.stop(said["delta"]["stop_reason"].as_str(), &["end_turn", "tool_use", "stop_sequence"]),
                     "message_stop" => self.ended = true,
                     _ => {}
                 }
                 None
             }
             Kind::Google => {
-                if let Some(u) = said.get("usageMetadata").filter(|u| u.is_object()) {
-                    let total = u["totalTokenCount"].as_u64().or_else(|| {
-                        let p = u["promptTokenCount"].as_u64();
-                        let c = u["candidatesTokenCount"].as_u64();
-                        (p.is_some() || c.is_some()).then(|| p.unwrap_or(0).saturating_add(c.unwrap_or(0)))
-                    });
-                    if let Some(n) = total {
-                        self.usage_tokens = Some(n);
-                    }
-                }
                 if let Some(why) = said["promptFeedback"]["blockReason"].as_str() {
                     self.stopped = Some(why.into());
                 }
@@ -969,6 +962,57 @@ impl Heard {
                 }
                 self.stop(candidate["finishReason"].as_str(), &["STOP"]);
                 Some(text)
+            }
+        }
+    }
+
+    fn record_usage(&mut self, kind: Kind, said: &Value) {
+        let parsed = match kind {
+            Kind::OpenAi => {
+                let u = &said["usage"];
+                u.is_object().then(|| super::Usage {
+                    input_tokens: u["prompt_tokens"].as_u64(),
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: u["prompt_tokens_details"]["cached_tokens"].as_u64(),
+                    output_tokens: u["completion_tokens"].as_u64(),
+                })
+            }
+            Kind::Anthropic => {
+                let u = match said["type"].as_str() {
+                    Some("message_start") => &said["message"]["usage"],
+                    Some("message_delta") => &said["usage"],
+                    _ => return,
+                };
+                u.is_object().then(|| super::Usage {
+                    input_tokens: u["input_tokens"].as_u64(),
+                    cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(),
+                    cache_read_input_tokens: u["cache_read_input_tokens"].as_u64(),
+                    output_tokens: u["output_tokens"].as_u64(),
+                })
+            }
+            Kind::Google => {
+                let u = &said["usageMetadata"];
+                u.is_object().then(|| super::Usage {
+                    input_tokens: u["promptTokenCount"].as_u64(),
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: u["cachedContentTokenCount"].as_u64(),
+                    output_tokens: u["candidatesTokenCount"].as_u64(),
+                })
+            }
+        };
+        if let Some(u) = parsed.filter(|u| !u.is_empty()) {
+            let cur = self.usage.get_or_insert_default();
+            if u.input_tokens.is_some() {
+                cur.input_tokens = u.input_tokens;
+            }
+            if u.cache_creation_input_tokens.is_some() {
+                cur.cache_creation_input_tokens = u.cache_creation_input_tokens;
+            }
+            if u.cache_read_input_tokens.is_some() {
+                cur.cache_read_input_tokens = u.cache_read_input_tokens;
+            }
+            if u.output_tokens.is_some() {
+                cur.output_tokens = u.output_tokens;
             }
         }
     }

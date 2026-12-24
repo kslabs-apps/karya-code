@@ -383,7 +383,7 @@ impl Adapter for Gemini {
             open: HashSet::new(),
             questions: Questions::default(),
             over: false,
-            usage_tokens: None,
+            usage: None,
             profile,
         }))
     }
@@ -413,8 +413,7 @@ struct Talk {
     open: HashSet<String>,
     questions: Questions,
     over: bool,
-    /// Cumulative tokens reported by Antigravity `usage_update` or `session/prompt` result.
-    usage_tokens: Option<u64>,
+    usage: Option<super::Usage>,
     /// After `running`, which ends the program that uses it.
     profile: Profile,
 }
@@ -432,8 +431,17 @@ impl Answer for Talk {
                 return Ok(None);
             }
             if let Some(result) = self.read()? {
-                if let Some(total) = usage_from_gemini(&result["usage"]) {
-                    self.usage_tokens = Some(total);
+                let u = &result["usage"];
+                if u.is_object() {
+                    let parsed = super::Usage {
+                        input_tokens: u["input_tokens"].as_u64().or_else(|| u["prompt_tokens"].as_u64()).or_else(|| u["inputTokens"].as_u64()),
+                        cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64().or_else(|| u["cachedWriteTokens"].as_u64()),
+                        cache_read_input_tokens: u["cache_read_input_tokens"].as_u64().or_else(|| u["cached_tokens"].as_u64()).or_else(|| u["cachedReadTokens"].as_u64()),
+                        output_tokens: u["output_tokens"].as_u64().or_else(|| u["completion_tokens"].as_u64()).or_else(|| u["outputTokens"].as_u64()),
+                    };
+                    if !parsed.is_empty() {
+                        self.usage.get_or_insert_default().add_assign(parsed);
+                    }
                 }
                 match result["stopReason"].as_str() {
                     Some("end_turn") => self.over = true,
@@ -460,8 +468,8 @@ impl Answer for Talk {
         }))
     }
 
-    fn usage_tokens(&self) -> Option<u64> {
-        self.usage_tokens
+    fn usage(&self) -> Option<super::Usage> {
+        self.usage
     }
 }
 
@@ -551,8 +559,17 @@ impl Talk {
                 }
             }
             Some("usage_update") => {
-                if let Some(total) = usage_from_gemini(&update["usage"]).or_else(|| update["used"].as_u64()) {
-                    self.usage_tokens = Some(total);
+                let u = &update["usage"];
+                if u.is_object() {
+                    let parsed = super::Usage {
+                        input_tokens: u["input_tokens"].as_u64().or_else(|| u["inputTokens"].as_u64()),
+                        cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64().or_else(|| u["cachedWriteTokens"].as_u64()),
+                        cache_read_input_tokens: u["cache_read_input_tokens"].as_u64().or_else(|| u["cachedReadTokens"].as_u64()),
+                        output_tokens: u["output_tokens"].as_u64().or_else(|| u["outputTokens"].as_u64()),
+                    };
+                    if !parsed.is_empty() {
+                        self.usage = Some(parsed);
+                    }
                 }
             }
             Some("tool_call" | "tool_call_update") => self.tool(update),
@@ -673,21 +690,6 @@ fn mode_of(options: &Value) -> Option<&Value> {
 fn is_older(version: &str) -> bool {
     let numbers: Vec<u64> = version.split(['.', '-', '+']).take(3).map_while(|p| p.parse().ok()).collect();
     !numbers.is_empty() && numbers.as_slice() < &OLDEST[..]
-}
-
-fn usage_from_gemini(usage: &Value) -> Option<u64> {
-    if !usage.is_object() {
-        return None;
-    }
-    usage["totalTokens"].as_u64().or_else(|| {
-        let parts = [
-            usage["inputTokens"].as_u64(),
-            usage["outputTokens"].as_u64(),
-            usage["cachedReadTokens"].as_u64(),
-            usage["cachedWriteTokens"].as_u64(),
-        ];
-        parts.iter().any(Option::is_some).then(|| parts.into_iter().flatten().sum())
-    })
 }
 
 fn problem(said: &Value) -> ProviderError {

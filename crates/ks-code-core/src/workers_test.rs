@@ -1134,6 +1134,85 @@ fn crash_before_first_checkpoint_recovers_base_branch_and_head_sha() {
 }
 
 #[test]
+fn helper_counts_billable_usage_across_tool_rounds_stops_at_cap_and_persists() {
+    use crate::fallback::FallbackEntry;
+    use crate::provider::Usage;
+
+    struct TwoRoundHelper {
+        provider: crate::provider::Provider,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl crate::provider::Adapter for TwoRoundHelper {
+        fn provider(&self) -> &crate::provider::Provider {
+            &self.provider
+        }
+        fn ask(&self, _req: &Request) -> Result<Box<dyn crate::provider::Answer>, crate::provider::ProviderError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            struct A {
+                step: usize,
+                usage: Usage,
+            }
+            impl crate::provider::Answer for A {
+                fn next(&mut self) -> Result<Option<Delta>, crate::provider::ProviderError> {
+                    self.step += 1;
+                    match self.step {
+                        1 => Ok(Some(Delta::ToolStarted { id: "c1".into(), name: "Read".into(), input: "{}".into() })),
+                        2 => {
+                            // Round 1 billable = 100 + 50 + 20 = 170 (cache_read 9000 excluded!).
+                            self.usage.add_assign(Usage {
+                                input_tokens: Some(100),
+                                cache_creation_input_tokens: Some(50),
+                                cache_read_input_tokens: Some(9_000),
+                                output_tokens: Some(20),
+                            });
+                            Ok(Some(Delta::ToolEnded { id: "c1".into(), good: true, output: "ok".into() }))
+                        }
+                        3 => panic!("helper MUST stop at token cap after round 1"),
+                        _ => Ok(None),
+                    }
+                }
+                fn usage(&self) -> Option<Usage> {
+                    (!self.usage.is_empty()).then_some(self.usage)
+                }
+            }
+            Ok(Box::new(A { step: 0, usage: Usage::default() }))
+        }
+    }
+
+    let place = Place::new("helper-cap");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let thread = "t-helper-cap";
+
+    let prov = crate::provider::Provider::parse(
+        "format = 1\nid = \"own-cap\"\nname = \"Capped\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let adapter = Arc::new(TwoRoundHelper { provider: prov, calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
+    let providers = Providers::new(vec![adapter]).with_helpers(Some(place.helpers()));
+    let model = ModelRef::new("own-cap", "m");
+    let list = vec![FallbackEntry::new(model.clone(), Some(150))];
+
+    let store = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread))));
+    let mut w = Workers::new(place.helpers(), place.project(), model.clone(), false, "cap-turn", Vec::new()).with_store(store);
+    w.set_fallback_list(list);
+
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "capped", "task": "run two rounds" })), &providers, None), Wants::Said(true, _)));
+    wait_until_idle(&w, Duration::from_secs(15));
+
+    // Reopen sealed store from disk to verify persistence across restarts.
+    let reopened = crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread));
+    assert_eq!(reopened.fallback_usage_for(&model), 170, "billable tokens (excl. cache_read) must persist");
+    let rec = reopened.record("w1").unwrap();
+    assert!(rec.last_report.contains("reached its token limit (170 / 150)"), "unexpected report: {}", rec.last_report);
+
+    drop(w);
+    place.clean();
+}
+
+#[test]
 fn cross_conversation_recovery_allows_apply_and_handover() {
     let place = Place::new("cross-conv-recover");
     let data = place.0.join("data");

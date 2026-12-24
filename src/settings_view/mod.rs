@@ -37,6 +37,9 @@ impl Shell {
         self.show_settings(&ShowSettings, window, cx);
         self.settings_at = section;
         self.extension_at = page;
+        if section == Section::Updates && !self.journal_loaded {
+            self.reload_journal_cache();
+        }
         cx.notify();
     }
 
@@ -44,6 +47,9 @@ impl Shell {
         self.settings_at = section;
         self.extension_at = None;
         self.popup = None;
+        if section == Section::Updates && !self.journal_loaded {
+            self.reload_journal_cache();
+        }
         cx.notify();
     }
 

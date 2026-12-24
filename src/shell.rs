@@ -234,6 +234,14 @@ pub struct Shell {
     logs_place: Entity<Field>,
     /// Settings, Dictation: words and names that the person adds to the dictionary.
     voice_words: Entity<Field>,
+    /// Settings, Updates & Support: one-sentence "Report a problem" note for the local journal.
+    journal_note: Entity<Field>,
+    report_open: bool,
+    report_severity: ks_code_core::journal::Severity,
+    report_status: Option<SharedString>,
+    saved_reports: Vec<ks_code_core::journal::SavedReport>,
+    recent_journal: Vec<ks_code_core::journal::Entry>,
+    journal_loaded: bool,
     own: OwnForm,
     updating: Updating,
     popup: Option<(Popup, usize)>,
@@ -277,6 +285,7 @@ impl Shell {
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
         let voice_words = cx.new(|cx| Field::new("voice-words", 4, cx));
         let fallback_token_field = cx.new(|cx| Field::new("fallback-token-limit", 1, cx));
+        let journal_note = cx.new(|cx| Field::new("journal-note", 1, cx));
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
@@ -310,6 +319,11 @@ impl Shell {
             cx.subscribe_in(&voice_words, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.add_voice_words(cx),
+                FieldEvent::Cancel => this.dismiss(window, cx),
+            }),
+            cx.subscribe_in(&journal_note, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => {}
+                FieldEvent::Submit => this.save_journal_note(cx),
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
@@ -363,6 +377,13 @@ impl Shell {
             logs_filter,
             logs_place,
             voice_words,
+            journal_note,
+            report_open: false,
+            report_severity: ks_code_core::journal::Severity::default(),
+            report_status: None,
+            saved_reports: Vec::new(),
+            recent_journal: Vec::new(),
+            journal_loaded: false,
             own,
             updating: Updating::new(updater, cx),
             popup: None,
@@ -432,6 +453,7 @@ impl Shell {
         self.logs_place.update(cx, |f, cx| f.set_words(l.t("logs.add"), l.t("logs.add.example"), cx));
         self.voice_words.update(cx, |f, cx| f.set_words(l.t("extensions.voice.words"), l.t("extensions.voice.words_example"), cx));
         self.fallback_token_field.update(cx, |f, cx| f.set_words(l.t("fallback.token_limit"), l.t("fallback.token_limit"), cx));
+        self.journal_note.update(cx, |f, cx| f.set_words(l.t("journal.note.label"), l.t("journal.note.placeholder"), cx));
         set_menus(l, cx);
         self.set_title(window);
         self.list.remeasure();
@@ -685,6 +707,7 @@ impl Shell {
                 } else {
                     self.fallback_overrides.remove(id.as_str());
                 }
+                self.fallback_states.entry(id.0.clone()).or_default().load_usage(guard.fallback_usage());
                 guard.file.records.iter().map(Helper::from_record).collect()
             }
             None => Vec::new(),
@@ -907,11 +930,24 @@ impl Shell {
             None => providers,
         };
         let shared_store = self.helper_store(&thread);
+        if let Some(store) = &shared_store {
+            let guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.fallback_states.entry(thread.0.clone()).or_default().load_usage(guard.fallback_usage());
+        }
+        let fb_list = self.effective_fallback(&thread).to_vec();
+        if !fb_list.is_empty()
+            && let Some((used, limit)) = self.fallback_states.get(thread.as_str()).and_then(|fb| fb.token_limit_reached(model, &fb_list))
+        {
+            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model: model.clone(), used, limit });
+            cx.notify();
+            return false;
+        }
         let started = Turn::start_with_store(&mut self.ledger, &providers, &thread, question, model, mode, shared_store);
-        let Some(Some((turn, next))) = self.ok(started) else {
+        let Some(Some((mut turn, next))) = self.ok(started) else {
             cx.notify();
             return false;
         };
+        turn.set_fallback_list(fb_list);
         self.fallback_states.entry(thread.0.clone()).or_default().begin_answer();
         self.fallback_notices.remove(thread.as_str());
         self.learn_words(question, cx);
@@ -1087,7 +1123,7 @@ impl Shell {
                 let mut answer = match asked {
                     Ok(answer) => answer,
                     Err(e) => {
-                        match this.update(cx, |this, cx| this.failed(&thread, &e, None, cx)) {
+                        match this.update(cx, |this, cx| this.failed(&thread, &e, None, 0, cx)) {
                             Ok(Some(retry)) => {
                                 next = retry;
                                 continue;
@@ -1097,6 +1133,7 @@ impl Shell {
                     }
                 };
                 let (stopper, replier) = (answer.stopper(), answer.replier());
+                let mut last_billed: u64 = 0;
                 let going_on = this.update(cx, |this, _| {
                     let running = this.running.get_mut(thread.as_str())?;
                     running.stopper = stopper;
@@ -1124,11 +1161,31 @@ impl Shell {
                         })
                         .await;
                     answer = same;
-                    let usage = answer.usage_tokens();
+                    let cur_usage = answer.usage();
+                    let cur_billed = cur_usage.map_or(0, |u| u.billable_tokens());
+                    let billed_delta = cur_billed.saturating_sub(last_billed);
+                    if cur_billed > last_billed {
+                        last_billed = cur_billed;
+                    }
                     let after = this.update(cx, |this, cx| match piece {
-                        Ok(Some(piece)) => this.arrived(&thread, piece, cx).then_some(None),
-                        Ok(None) => this.complete(&thread, usage, cx).map(Some),
-                        Err(e) => this.failed(&thread, &e, usage, cx).map(Some),
+                        Ok(Some(piece)) => {
+                            if billed_delta > 0
+                                && let Some((used, limit)) = this.record_billable_delta(&thread, billed_delta)
+                            {
+                                let model = this.running.get(thread.as_str()).map(|r| r.turn.model.clone());
+                                if let Some(mut running) = this.running.remove(thread.as_str()) {
+                                    let _ = running.turn.cancel(&mut this.ledger);
+                                }
+                                if let Some(model) = model {
+                                    this.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
+                                }
+                                this.after_turn(&thread, cx);
+                                return None;
+                            }
+                            this.arrived(&thread, piece, cx).then_some(None)
+                        }
+                        Ok(None) => this.complete(&thread, cur_usage, billed_delta, cx).map(Some),
+                        Err(e) => this.failed(&thread, &e, cur_usage, billed_delta, cx).map(Some),
                     });
                     match after {
                         Ok(Some(None)) => {}
@@ -1166,22 +1223,51 @@ impl Shell {
         good
     }
 
-    /// The model has said everything: what to ask next, or none when the turn is over.
-    fn complete(&mut self, thread: &ThreadId, usage: Option<u64>, cx: &mut Context<Self>) -> Option<Next> {
+    /// Records a billable token delta into both `fallback_states` and the thread's sealed
+    /// `HelperStore`, returning `Some((used, limit))` if the active model reached its cap.
+    fn record_billable_delta(&mut self, thread: &ThreadId, delta: u64) -> Option<(u64, u64)> {
+        let model = self.running.get(thread.as_str())?.turn.model.clone();
         let list = self.effective_fallback(thread).to_vec();
-        if let Some(running) = self.running.get(thread.as_str()) {
-            let model = running.turn.model.clone();
-            let est = usage.unwrap_or_else(|| running.turn.last_request_tokens().saturating_add(fallback::estimate_text_tokens(&running.turn.text)));
-            self.fallback_states.entry(thread.0.clone()).or_default().record_usage(&model, est);
+        if delta > 0 {
+            let store_total = self.helper_store(thread).and_then(|s| {
+                s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add_fallback_usage(&model, delta).ok()
+            });
+            let fb = self.fallback_states.entry(thread.0.clone()).or_default();
+            fb.record_usage(&model, delta);
+            if let Some(total) = store_total {
+                let mut m = std::collections::BTreeMap::new();
+                m.insert(ks_code_core::helpers_store::model_usage_key(&model), total);
+                fb.load_usage(&m);
+            }
+        }
+        (!list.is_empty())
+            .then(|| self.fallback_states.get(thread.as_str()).and_then(|fb| fb.token_limit_reached(&model, &list)))
+            .flatten()
+    }
+
+    /// The model has said everything: what to ask next, or none when the turn is over.
+    fn complete(&mut self, thread: &ThreadId, usage: Option<ks_code_core::provider::Usage>, billed_delta: u64, cx: &mut Context<Self>) -> Option<Next> {
+        let list = self.effective_fallback(thread).to_vec();
+        let est_delta = if billed_delta > 0 {
+            billed_delta
+        } else if usage.is_none()
+            && let Some(running) = self.running.get(thread.as_str())
+        {
+            running.turn.last_request_tokens().saturating_add(fallback::estimate_text_tokens(&running.turn.text))
+        } else {
+            0
+        };
+        let cap_hit = self.record_billable_delta(thread, est_delta);
+        if let Some(running) = self.running.get_mut(thread.as_str()) {
+            running.turn.record_usage(usage);
         }
         let finished = self.running.get_mut(thread.as_str())?.turn.finish(&mut self.ledger);
         let next = self.ok(finished).filter(|n| matches!(n, Next::Ask(..)));
         if let Some(Next::Ask(..)) = &next
             && !list.is_empty()
-            && let Some(running) = self.running.get(thread.as_str())
-            && let Some((used, limit)) = self.fallback_states.get(thread.as_str()).and_then(|fb| fb.token_limit_reached(&running.turn.model, &list))
+            && let Some((used, limit)) = cap_hit
         {
-            let model = running.turn.model.clone();
+            let model = self.running.get(thread.as_str())?.turn.model.clone();
             if let Some(mut running) = self.running.remove(thread.as_str()) {
                 let _ = running.turn.cancel(&mut self.ledger);
             }
@@ -1199,7 +1285,7 @@ impl Shell {
         next
     }
 
-    fn failed(&mut self, thread: &ThreadId, error: &ProviderError, usage: Option<u64>, cx: &mut Context<Self>) -> Option<Next> {
+    fn failed(&mut self, thread: &ThreadId, error: &ProviderError, usage: Option<ks_code_core::provider::Usage>, billed_delta: u64, cx: &mut Context<Self>) -> Option<Next> {
         let is_limit = error.problem == ks_code_core::provider::Problem::LimitReached;
         if is_limit {
             self.limit_resets.insert(thread.0.clone(), error.reset_at.clone());
@@ -1208,11 +1294,16 @@ impl Shell {
         }
         let list = self.effective_fallback(thread).to_vec();
         if is_limit && !list.is_empty() {
-            if let Some(running) = self.running.get(thread.as_str()) {
-                let model = running.turn.model.clone();
-                let est = usage.unwrap_or_else(|| running.turn.last_request_tokens().saturating_add(fallback::estimate_text_tokens(&running.turn.text)));
-                self.fallback_states.entry(thread.0.clone()).or_default().record_usage(&model, est);
-            }
+            let est_delta = if billed_delta > 0 {
+                billed_delta
+            } else if usage.is_none()
+                && let Some(running) = self.running.get(thread.as_str())
+            {
+                running.turn.last_request_tokens().saturating_add(fallback::estimate_text_tokens(&running.turn.text))
+            } else {
+                0
+            };
+            let _ = self.record_billable_delta(thread, est_delta);
             let fb = self.fallback_states.entry(thread.0.clone()).or_default();
             let result = {
                 let running = self.running.get_mut(thread.as_str())?;
@@ -1773,6 +1864,7 @@ impl Shell {
             HandOverTarget::Leader => {
                 let switched = self.ledger.switch_model(&thread.id, &model);
                 if self.ok(switched).is_some() {
+                    ks_code_core::journal::record_handover(&model.provider, &model.model);
                     self.settings.model = Some(model.clone());
                     let q = self.language().t("handover.continue_question").to_string();
                     self.begin(&q, &model, self.mode(), window, cx);

@@ -268,6 +268,27 @@ impl FallbackState {
         self.usage.get(model).copied().unwrap_or(0)
     }
 
+    /// Hydrates cumulative usage from a thread's sealed `HelperFile::fallback_usage` map.
+    /// Uses `max` so in-memory progress is never overwritten with a smaller persisted value.
+    pub fn load_usage(&mut self, map: &std::collections::BTreeMap<String, u64>) {
+        for (key, &tokens) in map {
+            if let Some((provider, model)) = key.split_once('/') {
+                let m = ModelRef::new(provider, model);
+                let slot = self.usage.entry(m).or_insert(0);
+                *slot = (*slot).max(tokens);
+            }
+        }
+    }
+
+    /// Exports cumulative usage for persistence in sealed `HelperFile::fallback_usage`.
+    pub fn export_usage(&self) -> std::collections::BTreeMap<String, u64> {
+        self.usage
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(m, &n)| (crate::helpers_store::model_usage_key(m), n))
+            .collect()
+    }
+
     /// Checks whether `model` has reached its configured `token_limit` in `list`.
     pub fn token_limit_reached(&self, model: &ModelRef, list: &[FallbackEntry]) -> Option<(u64, u64)> {
         let limit = list.iter().find(|e| e.model == *model).and_then(|e| e.token_limit)?;
@@ -692,5 +713,26 @@ mod tests {
         let override_empty: [FallbackEntry; 0] = [];
         assert_eq!(effective_list(&global, None), &global);
         assert_eq!(effective_list(&global, Some(&override_empty)), &[]);
+    }
+
+    #[test]
+    fn billable_tokens_exclude_cache_read_and_usage_round_trips() {
+        let u = crate::provider::Usage {
+            input_tokens: Some(12),
+            cache_creation_input_tokens: Some(200),
+            cache_read_input_tokens: Some(50_000),
+            output_tokens: Some(38),
+        };
+        assert_eq!(u.billable_tokens(), 250);
+
+        let m = ModelRef::new("own-1", "nvidia/nemotron-3.5-super-vl-120b");
+        let mut s1 = FallbackState::new();
+        s1.record_usage(&m, u.billable_tokens());
+        let exported = s1.export_usage();
+        assert_eq!(exported.get("own-1/nvidia/nemotron-3.5-super-vl-120b"), Some(&250));
+
+        let mut s2 = FallbackState::new();
+        s2.load_usage(&exported);
+        assert_eq!(s2.used_tokens(&m), 250);
     }
 }

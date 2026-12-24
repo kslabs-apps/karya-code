@@ -52,6 +52,7 @@ struct File {
     /// Ordered opt-in list of fallback models tried automatically on `LimitReached` (empty = off).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fallback: Vec<FallbackEntry>,
+    journal_off: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -84,6 +85,8 @@ pub struct Settings {
     pub pinned: Vec<String>,
     /// Ordered opt-in list of fallback models tried automatically on `LimitReached` (empty = off).
     pub fallback: Vec<FallbackEntry>,
+    /// When true, the local problem journal does not record new entries.
+    pub journal_off: bool,
 }
 
 /// The one word of Connected Computers in `settings.toml`, which the app reads anyway. Whether its program is
@@ -124,6 +127,7 @@ impl Settings {
                 own: f.own,
                 pinned: f.pinned,
                 fallback: f.fallback,
+                journal_off: f.journal_off,
             },
             Err(_) => {
                 let _ = std::fs::rename(path, path.with_file_name("settings-unreadable.toml"));
@@ -152,6 +156,7 @@ impl Settings {
             own: self.own.clone(),
             pinned: self.pinned.clone(),
             fallback: self.fallback.clone(),
+            journal_off: self.journal_off,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         write_atomic(path, text.as_bytes())
@@ -237,6 +242,7 @@ mod tests {
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],
             fallback: vec![FallbackEntry::new(ModelRef::new("own-1", "model"), Some(25_000))],
+            journal_off: true,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -349,6 +355,7 @@ mod tests {
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],
             fallback: Vec::new(),
+            journal_off: false,
         };
         s.save(&path).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
