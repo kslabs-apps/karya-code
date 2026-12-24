@@ -441,7 +441,7 @@ fn a_helper_that_hits_a_limit_after_changing_a_file_keeps_its_change() {
         (s.workers[0].helper.state, s.workers[0].report.clone())
     };
     println!("[proof] helper state={state:?}, report={report:?}");
-    assert_eq!(state, HelperState::Failed);
+    assert_eq!(state, HelperState::Waiting);
     assert!(report.to_lowercase().contains("limit"), "expected limit error in report, got: {report:?}");
 
     drop(w);
@@ -468,6 +468,452 @@ fn a_helper_goes_to_nobody_the_person_does_not_know_of() {
         assert_eq!(chosen(vec!["own-2 https://another.example/v1".into()], tier), "own-1", "a yes for another address is none");
     }
     assert_eq!(chosen(vec![known_as], "review"), "own-2");
+}
+
+/// Helper: local OpenAI-compatible HTTP server with optional custom status/headers per request.
+fn scripted_server(
+    handler: impl Fn(usize, &Value) -> (u32, String, String) + Send + Sync + 'static,
+) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let handler = Arc::new(handler);
+    let seq = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let handler = handler.clone();
+            let seq = seq.clone();
+            std::thread::spawn(move || {
+                let (mut read, mut length) = (BufReader::new(stream), 0);
+                let mut line = String::new();
+                while read.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                if length > 0 {
+                    let _ = read.read_exact(&mut body);
+                }
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let n = seq.fetch_add(1, Ordering::SeqCst);
+                let (status, extra_headers, resp_body) = handler(n, &parsed);
+                let ct = if status == 200 { "text/event-stream" } else { "application/json" };
+                let _ = write!(
+                    read.get_mut(),
+                    "HTTP/1.1 {status} X\r\nContent-Type: {ct}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+            });
+        }
+    });
+    address
+}
+
+fn sse_tool(name: &str, input: Value) -> String {
+    let said = uses(&[(name, input)]).unwrap();
+    let event = json!({ "choices": [{ "delta": said, "finish_reason": "tool_calls" }] });
+    format!("data: {event}\n\n")
+}
+
+fn sse_text(text: &str) -> String {
+    let event = json!({ "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }] });
+    format!("data: {event}\n\n")
+}
+
+fn wait_until_idle(w: &Workers, timeout: Duration) {
+    let end = Instant::now() + timeout;
+    while w.all().iter().any(|h| h.state == HelperState::Running) {
+        assert!(Instant::now() < end, "helpers did not finish in time: {:?}", w.all());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn hand_over_across_two_providers_applies_all_three_commits_whole() {
+    let place = Place::new("handover-3");
+    // Provider 1 writes file1.txt (commit 1), writes file2.txt (commit 2), then hits 429 with Retry-After.
+    let addr1 = scripted_server(|_, body| {
+        let done = body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
+        match done {
+            0 => (200, String::new(), sse_tool("Write", json!({ "path": "f1.txt", "content": "one\n" }))),
+            1 => (200, String::new(), sse_tool("Write", json!({ "path": "f2.txt", "content": "two\n" }))),
+            _ => (429, "Retry-After: 90\r\n".into(), r#"{"error":{"message":"limit reached"}}"#.into()),
+        }
+    });
+    // Provider 2 checks it received the hand-over context, writes file3.txt (commit 3), and finishes.
+    let saw_context = Arc::new(Mutex::new(String::new()));
+    let saw_c = saw_context.clone();
+    let addr2 = scripted_server(move |_, body| {
+        let msgs = body["messages"].as_array().unwrap();
+        let done = msgs.iter().filter(|m| m["role"] == "tool").count();
+        if done == 0 {
+            *saw_c.lock().unwrap() = msgs[1]["content"].as_str().unwrap_or_default().to_owned();
+            (200, String::new(), sse_tool("Write", json!({ "path": "f3.txt", "content": "three\n" })))
+        } else {
+            (200, String::new(), sse_text("all three done"))
+        }
+    });
+
+    let p1 = by_api("own-1", &addr1);
+    let p2 = by_api("own-2", &addr2);
+    let agreed = vec![crate::provider::Adapter::provider(&p2).known_as()];
+    let providers = Providers::default().with_own([p1, p2]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "ho-turn", agreed);
+
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "three files", "task": "create f1 f2 f3", "may_change": true })), &providers, None), Wants::Said(true, _)));
+    wait_until_idle(&w, Duration::from_secs(15));
+
+    let first = w.all().into_iter().find(|h| h.id == "w1").unwrap();
+    assert_eq!(first.state, HelperState::Waiting);
+    assert_eq!(first.reset_at.as_deref(), Some("in 1m 30s"));
+    let first_branch = first.branch.clone().expect("branch must be preserved");
+    let first_base = first.base.clone().expect("base must be preserved");
+    assert_eq!(place.git(&["rev-list", "--count", &format!("{first_base}..{first_branch}")]).trim(), "2");
+
+    // Hand w1 over to own-2.
+    let new_id = w.hand_over("w1", &ModelRef::new("own-2", "model"), &providers).unwrap();
+    assert_eq!(new_id, "w2");
+    wait_until_idle(&w, Duration::from_secs(15));
+
+    let old = w.all().into_iter().find(|h| h.id == "w1").unwrap();
+    assert_eq!(old.state, HelperState::HandedOver);
+    assert_eq!(old.handed_over_to.as_deref(), Some("w2"));
+    assert!(matches!(w.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None), Wants::Said(false, s) if s.contains("w2")));
+
+    let ctx = saw_context.lock().unwrap().clone();
+    assert!(ctx.contains("create f1 f2 f3") && ctx.contains("f1.txt") && ctx.contains("f2.txt"), "handover context missing: {ctx}");
+
+    let second = w.all().into_iter().find(|h| h.id == "w2").unwrap();
+    assert_eq!(second.state, HelperState::Done);
+    assert_eq!(second.base.as_deref(), Some(first_base.as_str()));
+    let second_branch = second.branch.clone().unwrap();
+    assert_eq!(place.git(&["rev-list", "--count", &format!("{first_base}..{second_branch}")]).trim(), "3");
+
+    // apply_worker on w2 offers ALL 3 files (base..HEAD), not just the last commit.
+    let Wants::Person(ask) = w.call(&call("apply_worker", json!({ "id": "w2" })), &providers, None) else {
+        panic!("expected TakeOver ask");
+    };
+    assert_eq!(ask.kind, AskKind::TakeOver);
+    assert!(ask.what.contains("f1.txt") && ask.what.contains("f2.txt") && ask.what.contains("f3.txt"), "{:?}", ask.what);
+    assert!(ask.detail.contains("+one") && ask.detail.contains("+two") && ask.detail.contains("+three"), "{:?}", ask.detail);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let replier = Replier::new(move |said| {
+        if let crate::provider::Said::Result { good, text, .. } = said {
+            let _ = tx.send((good, text.to_owned()));
+        }
+    });
+    assert!(matches!(w.go(&call("apply_worker", json!({ "id": "w2" })), &providers, Some(&replier)), Wants::Nothing));
+    let (good, msg) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(good, "{msg}");
+    for (name, body) in [("f1.txt", "one\n"), ("f2.txt", "two\n"), ("f3.txt", "three\n")] {
+        assert_eq!(std::fs::read_to_string(place.project().join(name)).unwrap().replace("\r\n", "\n"), body);
+    }
+    drop(w);
+    place.clean();
+}
+
+#[test]
+fn leader_with_five_helpers_limit_stop_and_crash_recovery() {
+    let place = Place::new("five-crash");
+    // 1. Five helpers: write unique files, then hit 429.
+    let addr = scripted_server(|_, body| {
+        let msgs = body["messages"].as_array().unwrap();
+        let done = msgs.iter().filter(|m| m["role"] == "tool").count();
+        let task = msgs[1]["content"].as_str().unwrap_or("x");
+        if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": format!("{task}.txt"), "content": format!("{task}\n") })))
+        } else {
+            (429, String::new(), r#"{"error":{"message":"limit"}}"#.into())
+        }
+    });
+    let providers = Providers::default().with_own([by_api("own-1", &addr)]).with_helpers(Some(Helpers { at_once: 5, ..place.helpers() }));
+    let mut w = Workers::new(Helpers { at_once: 5, ..place.helpers() }, place.project(), ModelRef::new("own-1", "model"), true, "five-t", Vec::new());
+    for i in 1..=5 {
+        assert!(matches!(w.call(&call("spawn_worker", json!({ "title": format!("h{i}"), "task": format!("file{i}"), "may_change": true })), &providers, None), Wants::Said(true, _)));
+    }
+    wait_until_idle(&w, Duration::from_secs(20));
+    assert_eq!(w.all().iter().filter(|h| h.state == HelperState::Waiting).count(), 5);
+    assert_eq!(place.branches(), 5);
+    drop(w);
+    place.clean();
+
+    // 2. Dirty crash recovery commits leftover edits before deleting the folder.
+    let repo = Repository::of(&place.project()).unwrap();
+    let crash_dir = place.helpers().folder.join("crashed/w1");
+    let wt = repo.copy(&crash_dir, "karya/crashed-w1").unwrap();
+    std::fs::write(wt.folder.join("recovered.txt"), "survived crash\n").unwrap();
+    std::mem::forget(wt); // simulate crash without Drop running
+
+    // 3. Failed recovery commit leaves the folder intact and records a warning.
+    let fail_dir = place.helpers().folder.join("crashed-fail/w1");
+    let wt_fail = repo.copy(&fail_dir, "karya/crashed-fail-w1").unwrap();
+    std::fs::write(wt_fail.folder.join("stuck.txt"), "must stay\n").unwrap();
+    let dot_git = std::fs::read_to_string(fail_dir.join(".git")).unwrap();
+    let git_dir = PathBuf::from(dot_git.trim().strip_prefix("gitdir:").unwrap().trim());
+    std::fs::write(git_dir.join("index.lock"), "locked").unwrap();
+    std::mem::forget(wt_fail);
+
+    let mut w2 = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "recover-t", Vec::new());
+    w2.room().unwrap();
+    assert!(!crash_dir.exists(), "cleanly recovered crash folder should be removed");
+    assert_eq!(place.git(&["show", "karya/crashed-w1:sub/recovered.txt"]).replace("\r\n", "\n"), "survived crash\n");
+    assert!(fail_dir.exists(), "folder with failed recovery commit must stay");
+    assert!(!w2.recovery_warnings().is_empty(), "failed recovery must record warning");
+    assert_eq!(std::fs::read_to_string(fail_dir.join("sub/stuck.txt")).unwrap(), "must stay\n");
+    // Clean up index.lock so Place::drop can remove everything.
+    let _ = std::fs::remove_file(git_dir.join("index.lock"));
+    drop(w2);
+}
+
+#[test]
+fn hundred_random_stops_lose_zero_finished_changes() {
+    let place = Place::new("rand-stops");
+    let addr = scripted_server(|_, body| {
+        let msgs = body["messages"].as_array().unwrap();
+        let done = msgs.iter().filter(|m| m["role"] == "tool").count();
+        let task = msgs[1]["content"].as_str().unwrap_or("x");
+        if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": format!("{task}.txt"), "content": "finished\n" })))
+        } else {
+            // Pause briefly after tool result so Stop lands at varied moments.
+            std::thread::sleep(Duration::from_millis(80));
+            (200, String::new(), sse_text("done"))
+        }
+    });
+    let providers = Providers::default().with_own([by_api("own-1", &addr)]).with_helpers(Some(place.helpers()));
+    let mut seed: u64 = 0x5eed_cafe_1234;
+    let mut next_ms = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % 60
+    };
+    let mut checked_branches = 0usize;
+    for i in 0..100 {
+        let task = format!("r{i}");
+        let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, &format!("s{i}"), Vec::new());
+        assert!(matches!(w.call(&call("spawn_worker", json!({ "title": task, "task": task, "may_change": true })), &providers, None), Wants::Said(true, _)));
+        let delay = next_ms();
+        std::thread::sleep(Duration::from_millis(delay));
+        let had_branch_before_drop = w.all().first().and_then(|h| h.branch.clone());
+        drop(w);
+        // Wait for cleanup thread to finish.
+        let end = Instant::now() + Duration::from_secs(10);
+        while place.helpers().folder.join(format!("s{i}")).exists() {
+            assert!(Instant::now() < end, "cleanup stalled on round {i}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // If a checkpoint happened (branch kept), the file MUST be intact on that branch!
+        let branch = format!("karya/s{i}-w1");
+        let exists = place.git(&["branch", "--list", &branch]).trim() != "";
+        if exists {
+            checked_branches += 1;
+            let content = place.git(&["show", &format!("{branch}:sub/{task}.txt")]);
+            assert_eq!(content.replace("\r\n", "\n"), "finished\n", "lost finished edit on round {i} (delay {delay}ms, before={had_branch_before_drop:?})");
+        }
+    }
+    println!("[bench] 100 random stops: {checked_branches} branches kept with intact finished changes, 0 lost");
+    assert!(checked_branches > 0, "expected at least some stops after Write completed");
+}
+
+#[test]
+fn twelve_concurrent_helpers_commit_without_lock_errors() {
+    let place = Place::new("12-commits");
+    let repo = Repository::of(&place.project()).unwrap();
+    let base = place.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let room = place.helpers().folder.join("bench");
+    std::fs::create_dir_all(&room).unwrap();
+
+    let mut copies: Vec<crate::git::Copy> = (1..=12)
+        .map(|i| repo.copy(&room.join(format!("w{i}")), &format!("karya/bench-w{i}")).unwrap())
+        .collect();
+    let rounds = 5usize;
+    let began = Instant::now();
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (i, mut c) in copies.drain(..).enumerate() {
+            handles.push(s.spawn(move || {
+                for r in 0..rounds {
+                    let f = c.folder.join(format!("h{i}_r{r}.txt"));
+                    std::fs::write(&f, format!("helper {i} round {r}\n")).unwrap();
+                    let changed = c.checkpoint(&format!("h{i} r{r}")).expect("checkpoint must not fail with lock error");
+                    assert!(changed.is_some());
+                }
+                c
+            }));
+        }
+        for h in handles {
+            let c = h.join().unwrap();
+            assert!(c.has_commits);
+            drop(c);
+        }
+    });
+    let elapsed = began.elapsed();
+    let total_commits = 12 * rounds;
+    let ms_per_commit = elapsed.as_secs_f64() * 1000.0 / total_commits as f64;
+    println!("[bench] 12 concurrent helpers x {rounds} commits = {total_commits} commits in {elapsed:?} ({ms_per_commit:.2} ms/commit, 0 lock errors)");
+    for i in 1..=12 {
+        let count = place.git(&["rev-list", "--count", &format!("{base}..karya/bench-w{i}")]).trim().parse::<usize>().unwrap();
+        assert_eq!(count, rounds, "helper w{i} missing commits");
+    }
+}
+
+#[test]
+fn provider_limit_pauses_only_that_provider_while_other_finishes() {
+    let place = Place::new("provider-scoped");
+    let addr_a = scripted_server(|_, _| (429, "Retry-After: 30\r\n".into(), r#"{"error":{"message":"provider A limit"}}"#.into()));
+    let addr_b = scripted_server(|_, _| {
+        std::thread::sleep(Duration::from_millis(80));
+        (200, String::new(), sse_text("provider B finished"))
+    });
+    let pa = by_api("own-a", &addr_a);
+    let pb = by_api("own-b", &addr_b);
+    let agreed = vec![crate::provider::Adapter::provider(&pb).known_as()];
+    let providers = Providers::default().with_own([pa, pb]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-a", "model"), true, "ps-t", agreed);
+
+    // Start w1 on provider A, then start w2 on provider B via hand_over or direct spawn_job.
+    let a_id = w.spawn_job("a".into(), "task a".into(), Vec::new(), ModelRef::new("own-a", "model"), 1024, false, None, &providers).unwrap();
+    let b_id = w.spawn_job("b".into(), "task b".into(), Vec::new(), ModelRef::new("own-b", "model"), 1024, false, None, &providers).unwrap();
+    wait_until_idle(&w, Duration::from_secs(10));
+
+    let ha = w.all().into_iter().find(|h| h.id == a_id).unwrap();
+    let hb = w.all().into_iter().find(|h| h.id == b_id).unwrap();
+    assert_eq!(ha.state, HelperState::Waiting);
+    assert_eq!(ha.reset_at.as_deref(), Some("in 30s"));
+    assert_eq!(hb.state, HelperState::Done);
+    assert!(w.is_limited("own-a") && !w.is_limited("own-b"));
+}
+
+#[test]
+fn ledger_remains_1_3_1_compatible_and_corrupt_helpers_file_survives() {
+    let place = Place::new("compat-corrupt");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", place.project().to_str()).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+
+    // Perform a helper run and handover using the sealed helpers store on disk.
+    let addr = scripted_server(|_, body| {
+        let done = body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
+        if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": "x.txt", "content": "x\n" })))
+        } else {
+            (429, String::new(), r#"{"error":{"message":"limit"}}"#.into())
+        }
+    });
+    let providers = Providers::default().with_own([by_api("own-1", &addr)]).with_helpers(Some(place.helpers()));
+    let store = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), thread.as_str().into(), ledger.helpers_seal(thread.as_str()))));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "compat", Vec::new()).with_store(store.clone());
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "t", "task": "t", "may_change": true })), &providers, None), Wants::Said(true, _)));
+    wait_until_idle(&w, Duration::from_secs(10));
+    drop(w);
+    place.clean();
+
+    // Check conversations.db stayed strictly at user_version == 2 and max(version) == 1.
+    drop(ledger);
+    let raw = rusqlite::Connection::open(data.join(crate::ledger::FILE)).unwrap();
+    let user_version: i64 = raw.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    let max_event_version: i64 = raw.query_row("SELECT max(version) FROM events", [], |r| r.get(0)).unwrap();
+    assert_eq!(user_version, 2);
+    assert_eq!(max_event_version, 1);
+    drop(raw);
+
+    // Corrupt <data>/helpers/<thread>: conversation still opens, branches intact, file untouched.
+    let hpath = crate::helpers_store::file_path(&data, thread.as_str()).unwrap();
+    let garbage = b"corrupt-helpers-bytes";
+    std::fs::write(&hpath, garbage).unwrap();
+    let reopened = Ledger::open(&data, &key).unwrap();
+    assert!(reopened.thread(&thread).unwrap().is_some(), "conversation must still open");
+    let corrupt_store = crate::helpers_store::HelperStore::open(data.clone(), thread.as_str().into(), reopened.helpers_seal(thread.as_str()));
+    assert!(corrupt_store.is_corrupt());
+    assert_eq!(std::fs::read(&hpath).unwrap(), garbage, "corrupt file must not be overwritten");
+    assert_eq!(place.branches(), 1, "branch must remain intact");
+}
+
+#[test]
+fn cross_turn_apply_worker_detects_missing_branch() {
+    let place = Place::new("cross-turn");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let addr = scripted_server(|_, body| {
+        let done = body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
+        if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": "cross.txt", "content": "across turns\n" })))
+        } else {
+            (200, String::new(), sse_text("done"))
+        }
+    });
+    let providers = Providers::default().with_own([by_api("own-1", &addr)]).with_helpers(Some(place.helpers()));
+    let store1 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), "t1".into(), ledger.helpers_seal("t1"))));
+    let mut w1 = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "turn1", Vec::new()).with_store(store1);
+    assert!(matches!(w1.call(&call("spawn_worker", json!({ "title": "cross", "task": "write cross", "may_change": true })), &providers, None), Wants::Said(true, _)));
+    wait_until_idle(&w1, Duration::from_secs(10));
+    drop(w1);
+    place.clean();
+
+    // New turn opens the persisted store and can apply w1 directly.
+    let store2 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), "t1".into(), ledger.helpers_seal("t1"))));
+    let mut w2 = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "turn2", Vec::new()).with_store(store2);
+    // Next id must continue monotonically as w2.
+    assert_eq!(lock_store(&w2.store()).allocate_id(), "w2");
+    let Wants::Person(ask) = w2.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None) else {
+        panic!("expected TakeOver ask from earlier turn");
+    };
+    assert!(ask.what.contains("cross.txt"));
+
+    // Delete the branch externally; apply must report the missing branch clearly.
+    place.git(&["branch", "-D", "karya/turn1-w1"]);
+    assert!(matches!(w2.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None), Wants::Said(false, s) if s.contains("gone")));
+}
+
+#[test]
+fn external_branch_change_refuses_apply_and_handover() {
+    let place = Place::new("ext-change");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let addr = scripted_server(|_, body| {
+        let done = body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
+        if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": "safe.txt", "content": "original\n" })))
+        } else {
+            (429, String::new(), r#"{"error":{"message":"limit"}}"#.into())
+        }
+    });
+    let providers = Providers::default().with_own([by_api("own-1", &addr)]).with_helpers(Some(place.helpers()));
+    let store = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), "t-ext".into(), ledger.helpers_seal("t-ext"))));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "ext", Vec::new()).with_store(store.clone());
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "ext", "task": "write safe", "may_change": true })), &providers, None), Wants::Said(true, _)));
+    wait_until_idle(&w, Duration::from_secs(10));
+
+    let h = w.all().into_iter().find(|h| h.id == "w1").unwrap();
+    assert_eq!(h.state, HelperState::Waiting);
+    let saved_sha = h.head_sha.clone().expect("head_sha must be recorded");
+    assert!(!saved_sha.is_empty());
+
+    // Move karya/ext-w1 externally using a separate temporary worktree.
+    let repo = Repository::of(&place.project()).unwrap();
+    let ext_dir = place.0.join("outside-wt");
+    let mut ext_wt = repo.copy_from_branch(&ext_dir, "karya/outside-tmp", "karya/ext-w1", h.base.as_deref().unwrap(), None).unwrap();
+    std::fs::write(ext_wt.folder.join("intruder.txt"), "external commit\n").unwrap();
+    let moved = ext_wt.checkpoint("external").unwrap().unwrap();
+    place.git(&["update-ref", "refs/heads/karya/ext-w1", &moved.head_sha]);
+    drop(ext_wt);
+
+    // Both apply_worker and hand_over must refuse because HEAD != saved head_sha.
+    assert!(matches!(w.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None), Wants::Said(false, s) if s.contains("changed outside Karya Code")));
+    let err = w.hand_over("w1", &ModelRef::new("own-1", "model"), &providers).unwrap_err();
+    assert!(err.contains("changed outside Karya Code"), "unexpected error: {err}");
+    drop(w);
+    place.clean();
 }
 
 /// Measures; it has nothing to fail at. `cargo test --release -p ks-code-core light_helper -- --ignored --nocapture`
