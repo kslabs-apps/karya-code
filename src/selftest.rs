@@ -35,7 +35,7 @@ const FAULT: &str = "KS_CODE_SELFTEST_FAULT";
 /// Each start of the app, and the steps it must report, in this order. The app can end without an
 /// error and without having done anything, so the steps count and not how it ended.
 const PARTS: [(&str, &[&str]); 5] = [
-    ("first", &["start", "project", "hindi-answer", "model-switch", "search", "themes", "languages", "window-resized"]),
+    ("first", &["start", "project", "hindi-answer", "model-switch", "search", "handover-popup", "themes", "languages", "window-resized"]),
     ("second", &["restart-threads", "restart-look", "restart-window", "one-copy"]),
     ("crash", &[CUT]),
     ("after", &["crash-recovered"]),
@@ -513,7 +513,43 @@ impl Drive {
         self.keys("enter")?;
         check(self.messages()?.first().is_some_and(|m| m.0 == HINDI), "the thread that was found is open")?;
         self.keys("secondary-f escape")?;
-        self.passed("search", "themes")?;
+        self.passed("search", "handover-popup")?;
+
+        // Verify Popup::HandOver actually renders with model options and Escape closes it cleanly
+        // (seeded purely in memory so ledger message counts stay unchanged for `second()`).
+        self.shell(|s, window, cx| {
+            s.thread_helpers = vec![ks_code_core::workers::Helper {
+                id: "w-selftest".into(),
+                title: "waiting".into(),
+                model: ModelRef::new("fake", "wide"),
+                state: ks_code_core::workers::HelperState::Waiting,
+                reset_at: None,
+                handed_over_to: None,
+                branch: None,
+                base: None,
+                head_sha: None,
+                files: String::new(),
+                applied: false,
+            }];
+            s.open_handover_picker(HandOverTarget::Helper("w-selftest".into()), window, cx);
+        })?;
+        let (popup_open, has_options) = self.window_do(|shell, _window, cx| {
+            let s = shell.read(cx);
+            let opts = s.choices(Popup::HandOver);
+            (
+                s.popup.is_some_and(|(p, _)| p == Popup::HandOver)
+                    && s.handover_target == Some(HandOverTarget::Helper("w-selftest".into())),
+                opts.iter().any(|(name, _)| name.contains("Test Narrow")),
+            )
+        })?;
+        check(popup_open && has_options, ("Popup::HandOver must open with model options", popup_open, has_options))?;
+        self.keys("escape")?;
+        let closed = self.shell(|s, _, _| {
+            s.thread_helpers.clear();
+            s.popup.is_none() && s.handover_target.is_none()
+        })?;
+        check(closed, "Escape must clear Popup::HandOver and handover_target")?;
+        self.passed("handover-popup", "themes")?;
 
         self.keys("secondary-,")?;
         for (keys, theme, dark) in [("down enter", ThemeMode::Dark, true), ("up enter", ThemeMode::Light, false), ("down enter", ThemeMode::Dark, true)] {
