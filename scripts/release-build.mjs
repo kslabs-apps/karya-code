@@ -25,6 +25,7 @@ import {
   readdirSync,
   rmSync,
   statfsSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -455,6 +456,13 @@ function runLocalMacBuild({ repoDir, version, commit, variant, workRoot, keychai
 
   for (const step of plan.steps) {
     if (step.name === "git-archive") continue;
+    if (step.name === "make-app") {
+      // make-app.sh and pack-archives.mjs read target/release/* even with custom CARGO_TARGET_DIR.
+      const localTarget = join(iso.sourceDir, "target");
+      const linkPath = join(localTarget, "release");
+      mkdirSync(localTarget, { recursive: true });
+      if (!existsSync(linkPath)) symlinkSync(join(iso.targetDir, "release"), linkPath, "dir");
+    }
     if (step.name === "verify-mac-cert-match") {
       const kcSha = readKeychainCertSha256(step.keychain, step.identity);
       const appSha = readAppCertSha256(step.installedApp);
@@ -495,6 +503,7 @@ function runRemoteWindowsBuild({ repoDir, version, commit, variant, winHost, out
       `tar -xf src.tar -C src`,
       `cd src`,
       `export PATH="$HOME/.cargo/bin:$PATH"`,
+      `export WIX="\${WIX:-C:\\Program Files (x86)\\WiX Toolset v3.14\\}"`,
       `export CARGO_TARGET_DIR="${remoteBase}/cargo-target"`,
       `export CARGO_HOME="${remoteBase}/cargo-home"`,
       `export RUSTC_WRAPPER="" SCCACHE_DIR="" STREAMFLIX_FFMPEG_CACHE=""`,
@@ -502,6 +511,8 @@ function runRemoteWindowsBuild({ repoDir, version, commit, variant, winHost, out
       `node scripts/set-version.mjs "v${version}"`,
       `cargo build --locked --release ${appFeat}`,
       `cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-voice ${extFeat}`,
+      `mkdir -p target`,
+      `[ -e target/release ] || cmd //c "mklink /J target\\\\release $(cygpath -w "${remoteBase}/cargo-target/release")"`,
       `sh desktop/windows/make-msi.sh "${variant}" "${remoteBase}/out/${prefix}-windows-x64.msi"`,
       `node scripts/pack-archives.mjs "${variant}" windows "${remoteBase}/out"`,
     ].join(" && ");
