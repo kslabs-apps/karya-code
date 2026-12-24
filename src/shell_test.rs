@@ -2275,7 +2275,6 @@ fn popup_with_35_models_is_bounded_scrollable_and_reachable(cx: &mut TestAppCont
     let providers = Providers::default().with_own([Web::new(src, None)]);
     let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
     shell.update_in(cx, |s, window, cx| {
-        window.resize(gpui::size(px(800.), px(420.)));
         s.reload_sidebar();
         s.show(&thread, window, cx);
     });
