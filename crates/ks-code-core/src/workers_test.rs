@@ -1702,7 +1702,7 @@ fn handed_over_helper_notice_and_report_survive_restart_without_repeating_after_
     };
 
     // Reopen fresh Ledger + HelperStore (simulates restart).
-    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let mut ledger = Ledger::reopen_owned(&data, &key);
     let (mut t1, Next::Ask(_, req1)) = Turn::start(&mut ledger, &providers, &thread, "what finished?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
     let req1_dump = format!("{:?}", req1.messages);
     assert!(!req1.system.contains("w_rst_1"), "changing helper notice must not sit in system prompt: {}", req1.system);
@@ -1722,7 +1722,7 @@ fn handed_over_helper_notice_and_report_survive_restart_without_repeating_after_
     // Reopen again (and clear in-process announced cache to simulate a real process restart):
     // because wait_workers for w_rst_1 is recorded in ledger history, do NOT re-announce!
     crate::turn::clear_announced_for_thread(thread.as_str());
-    let mut ledger2 = Ledger::open(&data, &key).unwrap();
+    let mut ledger2 = Ledger::reopen_owned(&data, &key);
     let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger2, &providers, &thread, "next?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
     let req2_last_user_text = match req2.messages.iter().rev().find(|m| m.role == crate::ledger::Role::User).unwrap().parts.last() {
         Some(crate::context::Part::Text(t)) => t.as_str(),

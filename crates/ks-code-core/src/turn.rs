@@ -1731,7 +1731,7 @@ mod tests {
         drop(ledger);
 
         // (2) After restart (fresh Ledger::open on the same data dir).
-        let mut reopened = Ledger::open(&data, &key).unwrap();
+        let mut reopened = Ledger::reopen_owned(&data, &key);
         let asked_restart = run(&mut reopened, &providers, &thread, "AFTER_RESTART_HELLO", &wide, usize::MAX);
         let dump_restart = dump_messages(&asked_restart[0]);
         assert!(!dump_restart.contains("PRE_CLEAR_SECRET_42"), "pre-clear entry leaked after restart: {dump_restart}");

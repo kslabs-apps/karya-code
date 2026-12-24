@@ -903,7 +903,7 @@ fn a_plain_ledger_stays_when_the_key_or_the_space_is_missing() {
     assert!(dir.open().is_err());
     assert!(fs::read(dir.plain()).unwrap() == before);
     fs::remove_dir(dir.0.join("conversations.new")).unwrap();
-    assert_eq!(old_titles(&dir.open().unwrap()), ["Second way", "Old question"]);
+    assert_eq!(old_titles(&Ledger::reopen_owned(&dir.0, &key())), ["Second way", "Old question"]);
 }
 
 // ---- Size ----
