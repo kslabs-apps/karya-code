@@ -246,6 +246,44 @@ fn a_stop_ends_the_wait_for_the_server_and_for_a_tool() {
 }
 
 #[test]
+fn rate_limit_reset_headers_are_parsed_from_allowlist_only() {
+    assert_eq!(parse_reset_headers("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nAuthorization: Bearer secret\r\n"), Some("in 45s".into()));
+    assert_eq!(parse_reset_headers("HTTP/1.1 429 Too Many Requests\r\nX-RateLimit-Reset-Tokens: 1m30s\r\n"), Some("in 1m30s".into()));
+    assert_eq!(parse_reset_headers("HTTP/1.1 429 Too Many Requests\r\nanthropic-ratelimit-unified-reset: 1766549200\r\n"), Some("2025-12-24 04:06 UTC".into()));
+    assert_eq!(parse_reset_headers("HTTP/1.1 429 Too Many Requests\r\nX-Custom-Secret: 123\r\n"), None);
+    // Earlier block header is cleared when a newer HTTP status line arrives.
+    assert_eq!(parse_reset_headers("HTTP/1.1 100 Continue\r\nRetry-After: 10\r\n\r\nHTTP/1.1 429 Too Many Requests\r\n"), None);
+
+    // End-to-end through curl --dump-header.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut read = BufReader::new(stream);
+        let mut len = 0usize;
+        let mut line = String::new();
+        while read.read_line(&mut line).is_ok_and(|n| n > 2) {
+            if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                len = n.trim().parse().unwrap();
+            }
+            line.clear();
+        }
+        let mut body = vec![0; len];
+        let _ = read.read_exact(&mut body);
+        let err_body = r#"{"error":{"message":"slow down"}}"#;
+        let _ = write!(
+            read.get_mut(),
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nX-Secret: must-not-leak\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+            err_body.len()
+        );
+    });
+    let err = run(&web(Kind::OpenAi, &address, false), "q").1.unwrap();
+    assert_eq!(err.problem, Problem::LimitReached);
+    assert_eq!(err.reset_at.as_deref(), Some("in 2m"));
+    assert!(!err.detail.contains("must-not-leak"));
+}
+
+#[test]
 fn a_stop_counts_while_somebody_could_still_reply() {
     let call = events(&[json!({ "choices": [{ "delta": { "tool_calls": [{ "id": "a", "function": { "name": "look", "arguments": {} } }] }, "finish_reason": "tool_calls" }] })]);
     let (address, _asked) = server(vec![(200, call)]);

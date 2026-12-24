@@ -61,7 +61,7 @@ fn has_servers(file: &Path) -> bool {
 }
 
 fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into() }
+    ProviderError { problem, detail: detail.into(), reset_at: None }
 }
 
 impl Adapter for Claude {
@@ -245,7 +245,8 @@ impl Script {
             Some("stream_event") => self.piece(&said["event"], out),
             Some("assistant") => {
                 if let Some(word) = said["error"].as_str() {
-                    return Err(problem(word, blocks().find_map(|b| b["text"].as_str()).unwrap_or(word)));
+                    let detail = blocks().find_map(|b| b["text"].as_str()).unwrap_or(word);
+                    return Err(problem(word, detail).with_reset(reset_from_claude(&said)));
                 }
                 for block in blocks() {
                     match block["type"].as_str() {
@@ -280,7 +281,7 @@ impl Script {
             Some("result") => {
                 if said["is_error"].as_bool() == Some(true) {
                     let detail = said["result"].as_str().or_else(|| said["subtype"].as_str()).unwrap_or_default();
-                    return Err(problem("", detail));
+                    return Err(problem("", detail).with_reset(reset_from_claude(&said)));
                 }
                 return Ok(true);
             }
@@ -364,6 +365,29 @@ fn output(content: &Value) -> String {
         Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
     }
+}
+
+/// Reads reset time ONLY from known rate-limit fields in Claude's stream; never logs values.
+fn reset_from_claude(said: &Value) -> Option<String> {
+    let candidates = [
+        &said["rate_limit_info"]["resetsAt"],
+        &said["resetsAt"],
+        &said["reset_at"],
+        &said["retry_after"],
+        &said["unifiedWindows"]["five_hour"]["resetsAt"],
+        &said["unifiedWindows"]["seven_day"]["resetsAt"],
+    ];
+    for value in candidates {
+        if let Some(text) = value.as_str()
+            && let Some(formatted) = super::format_reset_value(text)
+        {
+            return Some(formatted);
+        }
+        if let Some(secs) = value.as_u64() {
+            return super::format_reset_value(&secs.to_string());
+        }
+    }
+    None
 }
 
 /// The program's word for what went wrong, as the app's.
@@ -458,6 +482,16 @@ mod tests {
         }
         let end = read(&[json!({ "type": "result", "subtype": "error_max_turns", "is_error": true })]).1.unwrap_err();
         assert_eq!((end.problem, end.detail.as_str()), (Problem::Rejected, "error_max_turns"));
+        let mut limited = said(json!([{ "type": "text", "text": "hit limit" }]));
+        limited["error"] = json!("rate_limit");
+        limited["rate_limit_info"] = json!({ "resetsAt": 1766549200 });
+        let end = read(&[limited]).1.unwrap_err();
+        assert_eq!((end.problem, end.reset_at.as_deref()), (Problem::LimitReached, Some("2025-12-24 04:06 UTC")));
+        let mut unified = said(json!([{ "type": "text", "text": "hit limit" }]));
+        unified["error"] = json!("rate_limit");
+        unified["unifiedWindows"] = json!({ "five_hour": { "resetsAt": 1766549200 } });
+        let end = read(&[unified]).1.unwrap_err();
+        assert_eq!((end.problem, end.reset_at.as_deref()), (Problem::LimitReached, Some("2025-12-24 04:06 UTC")));
     }
 
     fn request(messages: Vec<Message>) -> Request {

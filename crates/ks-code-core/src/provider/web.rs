@@ -335,7 +335,7 @@ impl Web {
 }
 
 pub(super) fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into() }
+    ProviderError { problem, detail: detail.into(), reset_at: None }
 }
 
 impl Adapter for Web {
@@ -376,6 +376,7 @@ impl Adapter for Web {
             all_files: false,
             place: Shared::default(),
             running: None,
+            headers: None,
             heard: Heard::default(),
             ready: VecDeque::new(),
             calls: VecDeque::new(),
@@ -468,6 +469,7 @@ struct Talk {
     all_files: bool,
     place: Shared,
     running: Option<Running>,
+    headers: Option<HeaderFile>,
     heard: Heard,
     ready: VecDeque<Delta>,
     calls: VecDeque<Call>,
@@ -522,6 +524,7 @@ impl Talk {
         }
         // The one before has to be gone first: they share a place.
         self.running = None;
+        self.headers = None;
         self.heard = Heard::default();
         let mut input = settings(&self.source.url(), self.source.kind, self.key.as_ref());
         header(&mut input, "Content-Type: application/json");
@@ -537,6 +540,10 @@ impl Talk {
         }
         input.push_str(&format!("data-raw = {body}\n"));
         let mut command = sender(&self.source.host())?;
+        if let Ok(hdr) = HeaderFile::create() {
+            command.args(["--dump-header", &hdr.0.to_string_lossy()]);
+            self.headers = Some(hdr);
+        }
         // A model may think for long without a word.
         command.args(["--speed-limit", "1", "--speed-time", "900"]);
         self.running = Some(Running::start_in(&self.place, &mut command, input.to_string(), false).map_err(|e| error(Problem::Unreachable, e.to_string()))?);
@@ -685,10 +692,18 @@ impl Talk {
                     return Ok(false);
                 }
                 if status == 0 {
+                    self.headers = None;
                     let why = self.running.as_mut().map(Running::complaint).unwrap_or_default();
                     return Err(self.refusal(0, why.trim_start_matches("curl: ")));
                 }
-                return Err(self.refusal(status, &said));
+                let err = self.refusal(status, &said);
+                let reset_at = if err.problem == Problem::LimitReached {
+                    self.headers.take().and_then(|h| h.read_reset())
+                } else {
+                    self.headers = None;
+                    None
+                };
+                return Err(err.with_reset(reset_at));
             }
             if let Some(why) = self.heard.stopped.take() {
                 return Err(error(Problem::Rejected, why));
@@ -717,7 +732,13 @@ impl Talk {
                 Some("overloaded_error" | "api_error") => 503,
                 _ => 400,
             };
-            return Err(ProviderError { problem: self.refusal(problem, "").problem, ..self.refusal(400, &complaint_in(&said)) });
+            let p = self.refusal(problem, "").problem;
+            let reset_at = if p == Problem::LimitReached {
+                self.headers.take().and_then(|h| h.read_reset())
+            } else {
+                None
+            };
+            return Err(ProviderError { problem: p, reset_at, ..self.refusal(400, &complaint_in(&said)) });
         }
         if let Some(text) = self.heard.take(self.source.kind, &said).filter(|t| !t.is_empty()) {
             self.ready.push_back(Delta::Text(text));
@@ -1034,6 +1055,71 @@ fn ascii(json: &str) -> String {
         }
     }
     out
+}
+
+/// Temporary `0600` file for `curl --dump-header`, deleted immediately when dropped or read.
+/// Only allowlisted rate-limit reset headers are parsed; nothing else is retained or logged.
+struct HeaderFile(PathBuf);
+
+impl HeaderFile {
+    fn create() -> std::io::Result<HeaderFile> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("ks-code-hdr-{pid}-{n}"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            match opts.open(&path) {
+                Ok(_) => return Ok(HeaderFile(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::other("could not create header file"))
+    }
+
+    fn read_reset(self) -> Option<String> {
+        let bytes = std::fs::read(&self.0).ok()?;
+        let _ = std::fs::remove_file(&self.0);
+        let text = String::from_utf8_lossy(&bytes);
+        parse_reset_headers(&text)
+    }
+}
+
+impl Drop for HeaderFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Parses ONLY allowlisted rate-limit reset headers from the final HTTP response header block.
+fn parse_reset_headers(raw: &str) -> Option<String> {
+    const ALLOWED: [&str; 4] = [
+        "retry-after",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+        "anthropic-ratelimit-unified-reset",
+    ];
+    let mut found: [Option<String>; 4] = [None, None, None, None];
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("HTTP/") {
+            found = [None, None, None, None];
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else { continue };
+        let lower = name.trim().to_ascii_lowercase();
+        if let Some(at) = ALLOWED.iter().position(|a| *a == lower)
+            && let Some(formatted) = super::format_reset_value(val)
+        {
+            found[at] = Some(formatted);
+        }
+    }
+    found.into_iter().flatten().next()
 }
 
 fn curl() -> std::io::Result<PathBuf> {
