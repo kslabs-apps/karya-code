@@ -795,6 +795,17 @@ impl Ledger {
         Ok(())
     }
 
+    /// Writes partial assistant text attributed to `model` without ending the turn (used when
+    /// switching models mid-answer on `LimitReached`). Uses the existing `MessageAdded` event.
+    pub fn save_model_text(&mut self, thread: &ThreadId, model: &ModelRef, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let event = self.model_message(thread, model, text)?;
+        self.append(&[event])?;
+        Ok(())
+    }
+
     /// Writes down that a model calls a tool, after the text it wrote before that, if any.
     pub fn call_tool(&mut self, thread: &ThreadId, model: &ModelRef, text_before: &str, name: &str, input: &str) -> Result<CallId> {
         let call = CallId(self.new_id()?);

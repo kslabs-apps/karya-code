@@ -9,6 +9,7 @@ use ks_utility::atomic::write_atomic;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::fallback::FallbackEntry;
 use crate::ledger::{HelpersSeal, Ledger, ModelRef};
 
 const DIR: &str = "helpers";
@@ -19,11 +20,14 @@ pub struct HelperFile {
     pub next_id: usize,
     #[serde(default)]
     pub records: Vec<HelperRecord>,
+    /// Optional per-thread automatic-fallback override (never stored in `conversations.db`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_override: Option<Vec<FallbackEntry>>,
 }
 
 impl Default for HelperFile {
     fn default() -> Self {
-        HelperFile { next_id: 1, records: Vec::new() }
+        HelperFile { next_id: 1, records: Vec::new(), fallback_override: None }
     }
 }
 
@@ -194,6 +198,15 @@ impl HelperStore {
         }
         let Some((data, thread, seal)) = &self.disk else { return Ok(()) };
         save_with_seal(seal, data, thread, &self.file)
+    }
+
+    pub fn fallback_override(&self) -> Option<&[FallbackEntry]> {
+        self.file.fallback_override.as_deref()
+    }
+
+    pub fn set_fallback_override(&mut self, override_list: Option<Vec<FallbackEntry>>) -> io::Result<()> {
+        self.file.fallback_override = override_list;
+        self.persist()
     }
 }
 
