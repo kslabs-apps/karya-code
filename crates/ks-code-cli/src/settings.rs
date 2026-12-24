@@ -37,6 +37,8 @@ struct File {
     no_helpers: bool,
     max_helpers: usize,
     helpers_unasked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    helper_model: Option<ModelRef>,
     logs: Extension,
     voice: Voice,
     #[serde(skip_serializing_if = "ConnectedSwitch::is_off")]
@@ -62,6 +64,8 @@ pub struct Settings {
     pub max_helpers: usize,
     /// The strongest models start as helpers without asking the person.
     pub helpers_unasked: bool,
+    /// Optional fixed model for every helper, overriding tier/provider selection.
+    pub helper_model: Option<ModelRef>,
     /// The log helper.
     pub logs: Extension,
     /// Dictation.
@@ -106,6 +110,7 @@ impl Settings {
                 no_helpers: f.no_helpers,
                 max_helpers: f.max_helpers,
                 helpers_unasked: f.helpers_unasked,
+                helper_model: f.helper_model,
                 logs: f.logs,
                 voice: f.voice,
                 connected: f.connected,
@@ -131,6 +136,7 @@ impl Settings {
             no_helpers: self.no_helpers,
             max_helpers: self.max_helpers,
             helpers_unasked: self.helpers_unasked,
+            helper_model: self.helper_model.clone(),
             logs: self.logs,
             voice: self.voice,
             connected: self.connected,
@@ -146,7 +152,7 @@ impl Settings {
 impl Settings {
     /// What models may do with helpers, for an app with this data folder.
     pub fn helpers(&self, data: &Path) -> Option<Helpers> {
-        (!self.no_helpers).then(|| Helpers { folder: data.join("helpers"), ask_first: !self.helpers_unasked, at_once: self.at_once() })
+        (!self.no_helpers).then(|| Helpers { folder: data.join("helpers"), ask_first: !self.helpers_unasked, at_once: self.at_once(), helper_model: self.helper_model.clone() })
     }
 
     /// What models are told at the start of a turn, for an app with this data folder.
@@ -204,6 +210,7 @@ mod tests {
             no_helpers: true,
             max_helpers: 12,
             helpers_unasked: true,
+            helper_model: Some(ModelRef::new("own-1", "model")),
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true },

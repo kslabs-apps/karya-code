@@ -973,6 +973,7 @@ pub(super) fn sender(host: &str) -> Result<Command, ProviderError> {
 /// What `curl` reads from its input: where to, and the key.
 pub(super) fn settings(url: &str, kind: Kind, key: Option<&Secret>) -> Zeroizing<String> {
     let mut input = Zeroizing::new(format!("url = {}\n", quoted(url)));
+    header(&mut input, &format!("User-Agent: Karya-Code/{}", env!("CARGO_PKG_VERSION")));
     if kind == Kind::Anthropic {
         header(&mut input, "anthropic-version: 2023-06-01");
     }
