@@ -10,6 +10,7 @@ macro_rules! main_key {
 
 pub mod app;
 pub mod cli;
+pub mod compact_view;
 pub mod extensions;
 pub mod field;
 pub use ks_code_cli::handoff;
