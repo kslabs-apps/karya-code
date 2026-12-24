@@ -651,10 +651,10 @@
   "deleted.error.locked_or_corrupt": "हाल में हटाए गए की फ़ाइल खुल नहीं सकी, इसलिए कुछ नहीं बदला गया।",
   "deleted.error.io": "हाल में हटाए गए की फ़ाइल सेव नहीं हो सकी।",
   "notice.title": "विंडो सूचनाएँ",
-  "notice.text": "जब यह विंडो सामने न हो और Karya Code पूरा हो जाए या आपकी ज़रूरत हो, तो सिस्टम सूचना दिखाएँ।",
+  "notice.text": "जब यह विंडो सामने न हो और Karya Code पूरा हो जाए या आपकी ज़रूरत हो, तो सिस्टम सूचना दिखाएं।",
   "notice.toggle": "विंडो पीछे होने पर सूचना दें",
-  "tool.show_detail": "विवरण दिखाएँ",
-  "tool.hide_detail": "विवरण छिपाएँ",
+  "tool.show_detail": "विवरण दिखाएं",
+  "tool.hide_detail": "विवरण छिपाएं",
   "tool.open_file": "{file} खोलें",
   "swarm.pane.title": "एजेंट",
   "swarm.pane.open": "एजेंट ({count})",
@@ -699,5 +699,8 @@
   "compact.view.tokens_new": "नए: {count}",
   "compact.view.tokens_cache": "कैश: {count}",
   "compact.view.tokens_output": "जवाब: {count}",
-  "compact.view.planned": "बाद में"
+  "compact.view.planned": "बाद में",
+  "rules.consent.text": "{files} से प्रोजेक्ट नियम लोड करें? इन्हें अविश्वसनीय टेक्स्ट माना जाता है और इनसे कोई अतिरिक्त इजाज़त नहीं मिलती।",
+  "rules.consent.allow": "इजाज़त दें",
+  "rules.consent.skip": "छोड़ें"
 }

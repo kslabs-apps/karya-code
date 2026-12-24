@@ -699,5 +699,8 @@
   "compact.view.tokens_new": "New: {count}",
   "compact.view.tokens_cache": "Cached: {count}",
   "compact.view.tokens_output": "Answer: {count}",
-  "compact.view.planned": "Later"
+  "compact.view.planned": "Later",
+  "rules.consent.text": "Load project rules from {files}? They are treated as untrusted text and give no extra permissions.",
+  "rules.consent.allow": "Allow",
+  "rules.consent.skip": "Skip"
 }

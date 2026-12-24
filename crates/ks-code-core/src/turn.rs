@@ -12,7 +12,7 @@ use crate::fallback::{FallbackDecision, FallbackEntry, FallbackState};
 use crate::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
 use crate::ledger::{Body, CallId, Ledger, LedgerError, Mode, ModelRef, ProjectId, Result, Role, Standing, ThreadId, ToolStatus, TurnId, TurnOutcome};
 use crate::lookup;
-use crate::memory;
+use crate::rules::{self, RuleDoc};
 use crate::spec_file;
 use crate::swarm::{RedirectMode, SwarmConfig};
 use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply, Usage};
@@ -66,6 +66,12 @@ pub struct Turn {
     folder: Option<PathBuf>,
     /// What every model is told at the start, as it was when the turn began.
     memory: String,
+    /// Approved project/parent rules (placed immediately after `memory`).
+    rules: Vec<RuleDoc>,
+    /// Canonical paths of sub-folder `AGENTS.md` files already sent in this turn.
+    sent_subfolder_rules: HashSet<PathBuf>,
+    /// Sub-folder rules accumulated once when files in those sub-folders are read.
+    subfolder_rules: Vec<RuleDoc>,
     /// Tools that a provider's own program runs now, by its names for the calls.
     runs: HashMap<String, CallId>,
     pub mode: Mode,
@@ -150,6 +156,22 @@ impl Turn {
         shared_store: Option<Arc<Mutex<HelperStore>>>,
         swarm: Option<SwarmConfig>,
     ) -> Result<Option<(Turn, Next)>> {
+        Self::start_full(ledger, providers, thread, question, model, mode, shared_store, swarm, Vec::new())
+    }
+
+    /// Full turn entry point including approved project/parent rules (zero ledger events).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_full(
+        ledger: &mut Ledger,
+        providers: &Providers,
+        thread: &ThreadId,
+        question: &str,
+        model: &ModelRef,
+        mode: Mode,
+        shared_store: Option<Arc<Mutex<HelperStore>>>,
+        swarm: Option<SwarmConfig>,
+        approved_rules: Vec<RuleDoc>,
+    ) -> Result<Option<(Turn, Next)>> {
         let Some((adapter, description)) = providers.find(model) else { return Ok(None) };
         if question.trim().is_empty() {
             return Err(LedgerError::Refused("an empty question"));
@@ -171,6 +193,9 @@ impl Turn {
             called: false,
             folder: folder.map(PathBuf::from),
             memory,
+            rules: approved_rules.clone(),
+            sent_subfolder_rules: HashSet::new(),
+            subfolder_rules: Vec::new(),
             runs: HashMap::new(),
             mode,
             asks: VecDeque::new(),
@@ -201,6 +226,9 @@ impl Turn {
             if swarm.is_some() {
                 w.set_swarm(swarm);
             }
+            if !approved_rules.is_empty() {
+                w.set_rules(approved_rules);
+            }
             turn.workers = Some(w);
         }
         let next = turn.ask(ledger)?;
@@ -229,7 +257,9 @@ impl Turn {
             Some((text, file)) => (Some(text), Some(file)),
             None => (standing.spec.filter(|_| self.mode != Mode::Spec), None),
         };
-        let mut system = memory::within(&instructions(self.mode, spec.is_some(), file.as_deref()), &self.memory);
+        let mut rule_refs: Vec<&RuleDoc> = self.rules.iter().collect();
+        rule_refs.extend(self.subfolder_rules.iter());
+        let mut system = rules::append_after_memory(&instructions(self.mode, spec.is_some(), file.as_deref()), &self.memory, &rule_refs);
         if let Some(workers) = &self.workers {
             system = format!("{system}\n\n{}", workers.limits());
             let persisted = workers.persisted();
@@ -332,6 +362,14 @@ impl Turn {
 
     pub fn started_elapsed(&self) -> std::time::Duration {
         self.started.elapsed()
+    }
+
+    /// Loads sub-folder `AGENTS.md` files once for a file read inside this turn's project.
+    pub fn note_file_read(&mut self, path: &std::path::Path) {
+        if let Some(root) = &self.folder {
+            let found = rules::subfolder_rules_for(root, path, &mut self.sent_subfolder_rules);
+            self.subfolder_rules.extend(found);
+        }
     }
 
     pub fn swarm_config(&self) -> Option<&SwarmConfig> {

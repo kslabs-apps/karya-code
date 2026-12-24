@@ -276,6 +276,11 @@ pub struct Shell {
     swarm_tell: Entity<Field>,
     expanded_tools: HashSet<Seq>,
     window_focused: bool,
+    compact_ui: crate::compact_view::CompactViewState,
+    compact_record: Option<ks_code_core::compact::CompactRecord>,
+    compact_override: HashMap<String, ks_code_core::compact::CompactThreshold>,
+    rules_pending: Option<(ProjectId, ks_code_core::rules::ProjectRules, Telling)>,
+    rules_skipped: HashSet<String>,
     focus: FocusHandle,
     error: Option<SharedString>,
     ended: bool,
@@ -299,10 +304,14 @@ impl Shell {
         let journal_note = cx.new(|cx| Field::new("journal-note", 1, cx));
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
-            cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
+            cx.subscribe_in(&composer, window, |this, field, event, window, cx| match event {
                 FieldEvent::Submit => this.send(window, cx),
                 FieldEvent::Cancel => this.dismiss(window, cx),
-                FieldEvent::Changed => cx.notify(),
+                FieldEvent::Changed => {
+                    let current = field.read(cx).text().to_owned();
+                    this.compact_ui.slash_popup.update_from_input(&current);
+                    cx.notify();
+                }
             }),
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => this.find(cx),
@@ -419,6 +428,11 @@ impl Shell {
             swarm_tell,
             expanded_tools: HashSet::new(),
             window_focused: true,
+            compact_ui: crate::compact_view::CompactViewState::default(),
+            compact_record: None,
+            compact_override: HashMap::new(),
+            rules_pending: None,
+            rules_skipped: HashSet::new(),
             focus: cx.focus_handle(),
             error: None,
             ended: false,
@@ -783,6 +797,7 @@ impl Shell {
         self.files.preview = None;
         // Of another project, if it is one.
         self.refresh_files(cx);
+        self.load_compact_for(id);
         self.popup = None;
         true
     }
@@ -921,6 +936,10 @@ impl Shell {
         }
         let Some(model) = self.model() else { return };
         let question = self.composer.read(cx).text().to_owned();
+        if self.try_intercept_slash(&question, window, cx) {
+            self.composer.update(cx, |f, cx| f.set("", cx));
+            return;
+        }
         let trimmed = question.trim();
         if trimmed == "/swarm" {
             self.swarm_ui.bar_open = true;
@@ -1013,7 +1032,22 @@ impl Shell {
         } else {
             None
         };
-        let started = Turn::start_with_store_and_swarm(&mut self.ledger, &providers, &thread, question, model, mode, shared_store, swarm_cfg);
+        let approved_rules = match self.check_project_rules(&thread) {
+            Ok(docs) => docs,
+            Err(pending) if !self.rules_skipped.contains(pending.0.as_str()) => {
+                let (proj_id, found) = *pending;
+                self.rules_pending = Some((
+                    proj_id.clone(),
+                    found,
+                    Telling { thread, project: proj_id, provider: (String::new(), String::new()), question: question.into(), model: model.clone(), mode, handover: None },
+                ));
+                cx.notify();
+                return false;
+            }
+            Err(_) => Vec::new(),
+        };
+        let _ = self.try_auto_compact(&thread, cx);
+        let started = Turn::start_full(&mut self.ledger, &providers, &thread, question, model, mode, shared_store, swarm_cfg, approved_rules);
         let Some(Some((mut turn, next))) = self.ok(started) else {
             cx.notify();
             return false;
@@ -1463,6 +1497,20 @@ impl Shell {
         {
             self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
         }
+        let is_too_long = error.detail.contains(ks_code_core::turn::TOO_LONG)
+            || (error.problem == ks_code_core::provider::Problem::Rejected && error.detail.to_ascii_lowercase().contains("too long"));
+        if is_too_long
+            && !self.compact_record.as_ref().is_some_and(|r| r.retried_too_long)
+        {
+            let compacted = self.try_auto_compact(thread, cx);
+            if compacted
+                && let Some(mut rec) = self.compact_record.clone()
+            {
+                rec.retried_too_long = true;
+                self.save_compact_for(thread, &rec);
+                self.error = Some(self.language().t("compact.divider.show"));
+            }
+        }
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.fail(&mut self.ledger, error);
             self.ok(written);
@@ -1547,6 +1595,8 @@ impl Shell {
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.updating.popup {
             self.not_now(window, cx);
+        } else if self.compact_ui.handle_escape() {
+            cx.notify();
         } else if self.popup.is_some() {
             self.close_popup(window, cx);
         } else if self.error.take().is_some() {
@@ -2549,8 +2599,9 @@ impl Shell {
                 .border_color(c.border)
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
+        let (ctx_pill, ctx_panel) = self.context_pill_and_panel(l, c, cx);
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_divider_element(l, c, cx)).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -2559,6 +2610,7 @@ impl Shell {
                     .child(self.drop_down(Popup::Model, name, cx))
                     .child(self.drop_down(Popup::Mode, l.t(&format!("mode.{}", mode.word())), cx))
                     .children(trust)
+                    .child(ctx_pill)
                     // The hint is whole or not there: where it does not fit beside the first, empty part it goes
                     // to a second line, which is not seen.
                     .child(
@@ -2955,6 +3007,7 @@ impl Render for Shell {
             .child(self.sidebar(l, c, cx))
             .child(div().flex().flex_col().flex_1().min_w_0().h_full().children(error).child(div().flex_1().min_h_0().child(main)))
             .children(self.agents_pane(viewport_w, l, c, cx))
+            .children(self.summary_modal_element(l, c, cx).map(|m| deferred(div().absolute().inset_0().flex().items_center().justify_center().occlude().child(m)).with_priority(3)))
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
             // Under an open list: a click beside it only closes it.
             .when(self.popup.is_some(), |d| {
@@ -2964,6 +3017,8 @@ impl Render for Shell {
     }
 }
 
+#[path = "compact_glue.rs"]
+mod compact_glue;
 #[path = "connected_view.rs"]
 mod connected_view;
 #[path = "connected.rs"]

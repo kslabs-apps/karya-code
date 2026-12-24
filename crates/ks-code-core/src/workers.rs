@@ -19,6 +19,7 @@ use crate::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
 use crate::ledger::{ModelRef, Role, lock};
 use crate::lookup;
 use crate::provider::{Adapter, Ask, AskKind, Delta, LimitScope, Model, Problem, ProviderError, Providers, Replier, Reply, Stopper, Tier, Usage, plainly};
+use crate::rules::{self, RuleDoc};
 use crate::swarm::{self, BackoffDecision, ProviderBackoff, RedirectMode, SET_STEPS, Steps, SwarmConfig};
 use crate::tools::{Tool, Use};
 
@@ -267,6 +268,8 @@ pub struct Workers {
     fallback_list: Vec<FallbackEntry>,
     /// Optional `/swarm` configuration; `None` keeps 100% standard helper behavior.
     swarm: Option<SwarmConfig>,
+    /// Approved project/parent rules (placed after memory as untrusted text).
+    rules: Vec<RuleDoc>,
 }
 
 /// What a call of one of the tools needs next.
@@ -301,7 +304,13 @@ impl Workers {
             name: name.into(),
             fallback_list: Vec::new(),
             swarm: None,
+            rules: Vec::new(),
         }
+    }
+
+    /// Sets approved project/parent rules to pass to spawned helpers as untrusted text.
+    pub fn set_rules(&mut self, rules: Vec<RuleDoc>) {
+        self.rules = rules;
     }
 
     /// Enables or clears `/swarm` mode on this pool.
@@ -829,6 +838,12 @@ impl Workers {
         if is_swarm {
             tools.push(&SET_STEPS);
         }
+        let rule_refs: Vec<&RuleDoc> = self.rules.iter().collect();
+        let system = if rule_refs.is_empty() {
+            INSTRUCTIONS.to_owned()
+        } else {
+            rules::append_after_memory(INSTRUCTIONS, "", &rule_refs)
+        };
         let job = Job {
             at,
             id: id.clone(),
@@ -838,7 +853,7 @@ impl Workers {
             request: Request {
                 model,
                 max_output,
-                system: INSTRUCTIONS.into(),
+                system,
                 messages: vec![Message { role: Role::User, parts: vec![Part::Text(task)] }],
                 folder: Some(self.folder.clone()),
                 may_change: changes,
