@@ -27,7 +27,7 @@ Wrap heavy Rust builds with `../scripts/quiet-build.sh` (16 GB RAM build lock):
 
 ## Rules Broken Most Often
 
-1. **Author & zero AI attribution (D60):** Commit as `Kumar Sumit <coding.kumarsumit@gmail.com>` with no `Co-authored-by` or AI attribution lines anywhere.
+1. **Author & zero AI attribution (D60):** Commit with the git name that is already set, with no Co-authored-by or AI attribution lines.
 2. **Encryption & secret safety:** Keep the ledger encrypted under the single Keychain/Credential Manager key (`models`' keys sealed with it, never separate Keychain entries — CD-008). Reading tools (`read_lines`, `read_index`, `read_section`) must refuse git-ignored files and `.env`/key files (CD-018).
 3. **Wire crate separation & workspace versions:** The app may depend on `*-wire` crates only — never on extension engine crates like `ks-code-voice` (CD-120). Any new workspace crate must be added to `CRATES` in `scripts/set-version.mjs` (CD-161).
 4. **User-facing text & Hindi parity:** Every UI string must exist in both `lang/en.json` and `lang/hi.json`; Hindi uses `इजाज़त` and no company names in app texts (CD-162). Avoid duplicate accessibility IDs.
