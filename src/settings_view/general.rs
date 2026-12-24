@@ -9,10 +9,32 @@ impl Shell {
         };
         let language = self.drop_down(Popup::Language, l.t(&format!("settings.language.{}", self.settings.language.word())), cx);
         let theme = self.drop_down(Popup::Theme, theme_name(l, self.settings.theme), cx);
+        let notices = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .py_2()
+            .border_b_1()
+            .border_color(c.hairline)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(l.t("notice.title"))
+                    .child(div().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("notice.text")))),
+            )
+            .child(switch("notices", l.t("notice.toggle"), !self.settings.notices_off, c).on_click(cx.listener(|this, _, _, cx| {
+                this.settings.notices_off = !this.settings.notices_off;
+                this.save_settings();
+                cx.notify();
+            })));
         div()
             .child(section_heading(Section::General, l))
             .child(setting("settings.language", language))
             .child(setting("settings.theme", theme))
+            .child(notices)
             .child(self.command_section(l, c))
     }
 

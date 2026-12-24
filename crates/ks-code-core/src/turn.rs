@@ -14,6 +14,7 @@ use crate::ledger::{Body, CallId, Ledger, LedgerError, Mode, ModelRef, ProjectId
 use crate::lookup;
 use crate::memory;
 use crate::spec_file;
+use crate::swarm::{RedirectMode, SwarmConfig};
 use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply, Usage};
 use crate::tools::{Tool, Use};
 use crate::workers::{self, Helper, HelperFallbackOutcome, Wants, Workers};
@@ -93,6 +94,7 @@ pub struct Turn {
     last_request_tokens: u64,
     started: std::time::Instant,
     usage: Option<Usage>,
+    swarm: Option<SwarmConfig>,
     over: Over,
 }
 
@@ -132,6 +134,22 @@ impl Turn {
         mode: Mode,
         shared_store: Option<Arc<Mutex<HelperStore>>>,
     ) -> Result<Option<(Turn, Next)>> {
+        Self::start_with_store_and_swarm(ledger, providers, thread, question, model, mode, shared_store, None)
+    }
+
+    /// Like [`Turn::start_with_store`], with an optional `/swarm` configuration.
+    /// Passing `None` keeps 100% identical behavior and request bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_store_and_swarm(
+        ledger: &mut Ledger,
+        providers: &Providers,
+        thread: &ThreadId,
+        question: &str,
+        model: &ModelRef,
+        mode: Mode,
+        shared_store: Option<Arc<Mutex<HelperStore>>>,
+        swarm: Option<SwarmConfig>,
+    ) -> Result<Option<(Turn, Next)>> {
         let Some((adapter, description)) = providers.find(model) else { return Ok(None) };
         if question.trim().is_empty() {
             return Err(LedgerError::Refused("an empty question"));
@@ -168,6 +186,7 @@ impl Turn {
             last_request_tokens: 0,
             started: std::time::Instant::now(),
             usage: None,
+            swarm: swarm.clone(),
             over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
@@ -178,7 +197,11 @@ impl Turn {
                     None => HelperStore::in_memory(),
                 })),
             };
-            turn.workers = Some(Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str(), agreed).with_store(store));
+            let mut w = Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str(), agreed).with_store(store);
+            if swarm.is_some() {
+                w.set_swarm(swarm);
+            }
+            turn.workers = Some(w);
         }
         let next = turn.ask(ledger)?;
         Ok(Some((turn, next)))
@@ -289,6 +312,30 @@ impl Turn {
     /// The helpers of this turn, the first one first.
     pub fn helpers(&self) -> Vec<Helper> {
         self.workers.as_ref().map(Workers::all).unwrap_or_default()
+    }
+
+    /// Stops one running helper in this turn while leaving all others running.
+    pub fn stop_helper(&self, id: &str) -> std::result::Result<(), String> {
+        match &self.workers {
+            Some(w) => w.stop_one(id),
+            None => Err("Helpers are not enabled in this turn.".into()),
+        }
+    }
+
+    /// Redirects one helper (inline `Replier::tell` when supported, or stop+restart on same branch).
+    pub fn redirect_helper(&mut self, id: &str, message: &str) -> std::result::Result<RedirectMode, String> {
+        match &mut self.workers {
+            Some(w) => w.redirect_one(id, message, &self.providers),
+            None => Err("Helpers are not enabled in this turn.".into()),
+        }
+    }
+
+    pub fn started_elapsed(&self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+
+    pub fn swarm_config(&self) -> Option<&SwarmConfig> {
+        self.swarm.as_ref()
     }
 
     /// Any leftover crash folders whose recovery commit failed during this turn.

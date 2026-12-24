@@ -392,6 +392,7 @@ impl Adapter for Web {
             replies,
             waits: None,
             next: None,
+            redirects: Vec::new(),
             rounds: 0,
             bytes: 0,
             include_usage: true,
@@ -460,6 +461,7 @@ enum Act {
 enum Back {
     Result { id: String, good: bool, text: String },
     Reply { id: String, reply: Reply },
+    Tell(String),
 }
 
 /// One answer, with the rounds it takes while the model uses tools.
@@ -492,6 +494,8 @@ struct Talk {
     waits: Option<(Call, Waits)>,
     /// What is done next, once everything before it was said.
     next: Option<(Call, Act)>,
+    /// Redirect messages from the person waiting to be appended before the next HTTP round.
+    redirects: Vec<String>,
     rounds: usize,
     /// What has arrived in all rounds.
     bytes: usize,
@@ -624,6 +628,18 @@ impl Talk {
                 self.messages.push(json!({ "role": "user", "parts": results.iter().map(one).collect::<Vec<_>>() }));
             }
         }
+        // Drain any user redirect messages sent while this round ran. Redirects never add rights.
+        while let Ok(back) = self.replies.try_recv() {
+            if let Back::Tell(t) = back {
+                self.redirects.push(t);
+            }
+        }
+        for note in self.redirects.drain(..) {
+            let clean = super::plainly(&note);
+            if !clean.trim().is_empty() {
+                self.messages.push(message(self.source.kind, true, &format!("Message from the person: {clean}")));
+            }
+        }
         self.send_round()
     }
 
@@ -710,6 +726,8 @@ impl Talk {
                     }
                     return Ok(());
                 }
+                // Redirect sent while waiting on a tool or permission prompt: keep for next_round().
+                (_, Back::Tell(t)) => self.redirects.push(t),
                 // Of something that is over.
                 _ => {}
             }
@@ -888,10 +906,11 @@ impl Answer for Talk {
 
     fn replier(&self) -> Option<Replier> {
         let send = self.send.lock().unwrap_or_else(PoisonError::into_inner).take()?;
-        Some(Replier::new(move |said| {
+        Some(Replier::new_with_tell(move |said| {
             let _ = send.send(match said {
                 Said::Result { id, good, text } => Back::Result { id: id.into(), good, text: text.into() },
                 Said::Reply(ask, reply) => Back::Reply { id: ask.id.clone(), reply },
+                Said::Tell(text) => Back::Tell(text.into()),
             });
         }))
     }

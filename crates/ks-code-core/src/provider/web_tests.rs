@@ -691,3 +691,40 @@ fn openai_accumulates_token_usage_across_multiple_tool_rounds() {
     assert_eq!(usage.cache_read_input_tokens, Some(100));
     assert_eq!(usage.output_tokens, Some(35));
 }
+
+#[test]
+fn tell_redirect_is_injected_into_next_round_without_adding_rights() {
+    let tool = &crate::lookup::FILES[0];
+    let round1 = events(&[
+        json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": tool.name, "arguments": "{\"path\":\"a.txt\"}" } }] }, "finish_reason": "tool_calls" }] }),
+    ]) + "data: [DONE]\n\n";
+    let round2 = events(&[
+        json!({ "choices": [{ "delta": { "content": "redirected ok" }, "finish_reason": "stop" }] }),
+    ]) + "data: [DONE]\n\n";
+    let (address, heard) = server(vec![(200, round1), (200, round2)]);
+    let place = Place::new("tell-redirect");
+    let mut req = question("q");
+    req.folder = Some(place.0.clone());
+    req.may_change = false;
+    req.tools = vec![tool];
+    let mut answer = web(Kind::OpenAi, &address, false).ask(&req).unwrap();
+    let replier = answer.replier().unwrap();
+    assert!(replier.supports_tell());
+    let mut got_text = String::new();
+    while let Some(piece) = answer.next().unwrap() {
+        match piece {
+            Delta::Uses(call) => {
+                replier.tell("Focus only on foo.rs");
+                replier.result(&call.id, true, "one\n");
+            }
+            Delta::Text(t) => got_text.push_str(&t),
+            _ => {}
+        }
+    }
+    assert_eq!(got_text, "redirected ok");
+    let (_, _first) = heard.recv().unwrap();
+    let (_, second) = heard.recv().unwrap();
+    let msgs = second["messages"].as_array().unwrap();
+    assert!(msgs.iter().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("Focus only on foo.rs"))), "{msgs:?}");
+    assert!(second["messages"][0]["content"].as_str().unwrap().contains("You cannot change files"), "redirect must never add rights");
+}

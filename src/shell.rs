@@ -1,12 +1,12 @@
 //! The window: projects and threads on the left, the conversation and the composer on the right.
 //! Everything it shows is read from the ledger, and everything a person does is written there first.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FollowMode, Global, KeyBinding, ListAlignment, ListState, MouseButton, PathPromptOptions, Pixels,
@@ -15,6 +15,8 @@ use gpui::{
 use ks_code_core::fallback::{self, FallbackDecision, FallbackEntry, FallbackState};
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, SpecChange, Standing, Thread, ThreadId, TurnOutcome};
 use ks_code_core::provider::{Approver, Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
+use ks_code_core::swarm::{self, AT_ONCE_CHOICES, BudgetPreset};
+use ks_code_core::tool_summary::{self, ToolSummary};
 use ks_code_core::turn::{Next, Turn};
 use ks_code_core::helpers_store::HelperStore;
 use ks_code_core::workers::{AT_ONCE, Helper, HelperState, Workers};
@@ -103,6 +105,10 @@ enum Popup {
     Preset,
     VoiceLanguage,
     VoiceModel,
+    SwarmLeader,
+    SwarmHelper,
+    SwarmAtOnce,
+    SwarmLimit,
 }
 
 /// What the programs of a thread may do without a question. It is for one thread and never written down, so
@@ -266,6 +272,10 @@ pub struct Shell {
     /// Optional token-limit input in Settings -> Models & Agents -> Automatic switching.
     fallback_token_field: Entity<Field>,
     fallback_error: Option<SharedString>,
+    swarm_ui: swarm_view::SwarmUi,
+    swarm_tell: Entity<Field>,
+    expanded_tools: HashSet<Seq>,
+    window_focused: bool,
     focus: FocusHandle,
     error: Option<SharedString>,
     ended: bool,
@@ -285,6 +295,7 @@ impl Shell {
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
         let voice_words = cx.new(|cx| Field::new("voice-words", 4, cx));
         let fallback_token_field = cx.new(|cx| Field::new("fallback-token-limit", 1, cx));
+        let swarm_tell = cx.new(|cx| Field::new("swarm-tell", 2, cx));
         let journal_note = cx.new(|cx| Field::new("journal-note", 1, cx));
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
@@ -324,6 +335,11 @@ impl Shell {
             cx.subscribe_in(&journal_note, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.save_journal_note(cx),
+                FieldEvent::Cancel => this.dismiss(window, cx),
+            }),
+            cx.subscribe_in(&swarm_tell, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => {}
+                FieldEvent::Submit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
@@ -399,6 +415,10 @@ impl Shell {
             fallback_notices: HashMap::new(),
             fallback_token_field,
             fallback_error: None,
+            swarm_ui: swarm_view::SwarmUi::default(),
+            swarm_tell,
+            expanded_tools: HashSet::new(),
+            window_focused: true,
             focus: cx.focus_handle(),
             error: None,
             ended: false,
@@ -901,7 +921,40 @@ impl Shell {
         }
         let Some(model) = self.model() else { return };
         let question = self.composer.read(cx).text().to_owned();
-        if self.begin(&question, &model, self.mode(), window, cx) {
+        let trimmed = question.trim();
+        if trimmed == "/swarm" {
+            self.swarm_ui.bar_open = true;
+            if self.swarm_ui.leader.is_none() {
+                self.swarm_ui.leader = Some(model.clone());
+            }
+            if self.swarm_ui.helper.is_none() {
+                self.swarm_ui.helper = Some(model);
+            }
+            self.composer.update(cx, |f, cx| f.set("", cx));
+            cx.notify();
+            return;
+        }
+        if let Ok(Some(cmd)) = swarm::parse_swarm_command(&question) {
+            self.swarm_ui.bar_open = true;
+            if self.swarm_ui.leader.is_none() {
+                self.swarm_ui.leader = Some(model.clone());
+            }
+            if self.swarm_ui.helper.is_none() {
+                self.swarm_ui.helper = Some(model.clone());
+            }
+            let leader = self.swarm_ui.leader.clone().unwrap_or(model);
+            if self.begin(&cmd.task, &leader, self.mode(), window, cx) {
+                self.swarm_ui.open = true;
+                self.composer.update(cx, |f, cx| f.set("", cx));
+            }
+            return;
+        }
+        let active_model = if self.swarm_ui.bar_open {
+            self.swarm_ui.leader.clone().unwrap_or(model)
+        } else {
+            model
+        };
+        if self.begin(&question, &active_model, self.mode(), window, cx) {
             self.composer.update(cx, |f, cx| f.set("", cx));
         }
     }
@@ -942,7 +995,25 @@ impl Shell {
             cx.notify();
             return false;
         }
-        let started = Turn::start_with_store(&mut self.ledger, &providers, &thread, question, model, mode, shared_store);
+        let swarm_cfg = if self.swarm_ui.bar_open {
+            let cfg = self.swarm_ui.current_config(Some(model));
+            if let Some(c) = &cfg {
+                if let Err(err) = swarm::validate_swarm_start(c, &self.providers) {
+                    let msg = match err {
+                        swarm::SwarmError::LeaderCannotStartHelpers { reason, .. } => self.language().t(reason.key()),
+                        other => self.language().t(other.key()),
+                    };
+                    self.swarm_ui.error = Some(msg);
+                    cx.notify();
+                    return false;
+                }
+                self.swarm_ui.error = None;
+            }
+            cfg
+        } else {
+            None
+        };
+        let started = Turn::start_with_store_and_swarm(&mut self.ledger, &providers, &thread, question, model, mode, shared_store, swarm_cfg);
         let Some(Some((mut turn, next))) = self.ok(started) else {
             cx.notify();
             return false;
@@ -1209,10 +1280,14 @@ impl Shell {
     fn arrived(&mut self, thread: &ThreadId, piece: Delta, cx: &mut Context<Self>) -> bool {
         let Some(running) = self.running.get_mut(thread.as_str()) else { return false };
         let is_text = matches!(piece, Delta::Text(_));
+        let is_ask = matches!(piece, Delta::Asks(_));
         let added = running.turn.add(&mut self.ledger, piece);
         let good = self.ok(added).is_some();
         if good {
             self.allow_trusted(thread);
+            if is_ask && self.running.get(thread.as_str()).is_some_and(|r| r.turn.asked().is_some()) {
+                crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
+            }
         } else {
             self.running.remove(thread.as_str());
         }
@@ -1222,6 +1297,9 @@ impl Shell {
         if self.is_open(thread) {
             if good && is_text {
                 self.list.remeasure_items(self.entries.len()..self.rows());
+                if self.swarm_ui.open && !self.swarm_ui.should_redraw(Instant::now()) {
+                    return good;
+                }
             } else {
                 self.reload_thread();
             }
@@ -1296,6 +1374,7 @@ impl Shell {
                 fb.finish_answer();
             }
             self.running.remove(thread.as_str());
+            crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
         }
         self.after_turn(thread, cx);
         next
@@ -1477,6 +1556,16 @@ impl Shell {
             self.logs_page = LogsPage { plain: self.logs_page.plain, ..Default::default() };
             self.focus_main(window, cx);
             cx.notify();
+        } else if self.swarm_ui.selected.is_some() {
+            self.swarm_ui.selected = None;
+            cx.notify();
+        } else if self.swarm_ui.open {
+            self.swarm_ui.open = false;
+            cx.notify();
+        } else if self.swarm_ui.bar_open {
+            self.swarm_ui.bar_open = false;
+            self.swarm_ui.error = None;
+            cx.notify();
         } else if self.files.preview.is_some() {
             self.close_preview(window, cx);
         } else if !self.cancel_dictation(cx) {
@@ -1556,6 +1645,29 @@ impl Shell {
             Popup::Preset => PRESETS.iter().enumerate().map(|(n, p)| (p.name.into(), n == self.own.preset)).collect(),
             Popup::VoiceLanguage => VOICE_LANGUAGES.map(|v| (voice_language(l, v), v == self.settings.voice.language)).to_vec(),
             Popup::VoiceModel => Model::ALL.map(|m| (voice_model(l, m), m == self.settings.voice.model)).to_vec(),
+            Popup::SwarmLeader | Popup::SwarmHelper => {
+                let chosen = if popup == Popup::SwarmLeader {
+                    self.swarm_ui.leader.clone().or_else(|| self.model())
+                } else {
+                    self.swarm_ui.helper.clone().or_else(|| self.model())
+                };
+                self.swarm_popup_items(popup, l)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(label, m, _)| (label, m == chosen))
+                    .collect()
+            }
+            Popup::SwarmAtOnce => AT_ONCE_CHOICES.map(|n| (n.to_string().into(), n == self.swarm_ui.at_once)).to_vec(),
+            Popup::SwarmLimit => BudgetPreset::ALL
+                .into_iter()
+                .map(|p| {
+                    let label: SharedString = match p.symbol() {
+                        Some(sym) => sym.into(),
+                        None => l.t("swarm.budget.off"),
+                    };
+                    (label, p == self.swarm_ui.budget)
+                })
+                .collect(),
         }
     }
 
@@ -1613,6 +1725,24 @@ impl Shell {
             Popup::Preset => self.own.choose(at, cx),
             Popup::VoiceLanguage => self.settings.voice.language = VOICE_LANGUAGES[at],
             Popup::VoiceModel => self.settings.voice.model = Model::ALL[at],
+            Popup::SwarmLeader => {
+                self.swarm_ui.leader = self.providers.models().nth(at).map(|(m, _)| m);
+                self.swarm_ui.error = None;
+            }
+            Popup::SwarmHelper => {
+                self.swarm_ui.helper = self.providers.models().nth(at).map(|(m, _)| m);
+                self.swarm_ui.error = None;
+            }
+            Popup::SwarmAtOnce => {
+                if let Some(&n) = AT_ONCE_CHOICES.get(at) {
+                    self.swarm_ui.at_once = n;
+                }
+            }
+            Popup::SwarmLimit => {
+                if let Some(&p) = BudgetPreset::ALL.get(at) {
+                    self.swarm_ui.budget = p;
+                }
+            }
         }
         self.save_settings();
         self.close_popup(window, cx);
@@ -1638,6 +1768,10 @@ impl Shell {
             Popup::Preset => ("preset", l.t("models.from"), false),
             Popup::VoiceLanguage => ("voice-language", l.t("extensions.voice.language"), false),
             Popup::VoiceModel => ("voice-model", l.t("extensions.voice.model"), false),
+            Popup::SwarmLeader => ("swarm-leader", l.t("swarm.bar.leader"), true),
+            Popup::SwarmHelper => ("swarm-helper", l.t("swarm.bar.helper"), true),
+            Popup::SwarmAtOnce => ("swarm-at-once", l.t("swarm.bar.at_once"), true),
+            Popup::SwarmLimit => ("swarm-limit", l.t("swarm.bar.limit"), true),
         };
         let open = self.popup.filter(|(p, _)| *p == popup).map(|(_, at)| at);
         let trigger = button(id, shown.clone(), c)
@@ -2063,15 +2197,77 @@ impl Shell {
                         )
                 }
                 Body::Tool { name, input, result, .. } => {
+                    let seq = entry.seq;
                     let state = match result {
                         None => l.t("tool.running"),
                         Some((status, _)) => l.t(&format!("tool.{}", status.word().replace('-', "_"))),
                     };
-                    let shown = match result {
-                        Some((_, output)) if !output.is_empty() => format!("{input}\n\n{output}"),
-                        _ => input.clone(),
+                    let summary = tool_summary::summarize_tool_call(name, input);
+                    let expanded = self.expanded_tools.contains(&seq);
+                    let headline: SharedString = match &summary {
+                        ToolSummary::Readable { .. } => format!("{} · {state}", summary.format_with(|k| l.t(k).to_string())).into(),
+                        ToolSummary::Raw { .. } => format!("{} - {state}", l.with("tool.call", "name", name)).into(),
                     };
-                    div().child(note(format!("{} - {state}", l.with("tool.call", "name", name)).into())).child(code(("tool", n), shown, c))
+                    let has_detail = match &summary {
+                        ToolSummary::Readable { detail, .. } => detail.is_some() || result.as_ref().is_some_and(|(_, o)| !o.is_empty()),
+                        ToolSummary::Raw { .. } => true,
+                    };
+                    let target_btn = summary.target().map(|t| {
+                        let path_str = t.path.clone();
+                        let label_text = match t.line {
+                            Some(ln) => format!("{}:{}", t.path, ln),
+                            None => t.path.clone(),
+                        };
+                        let open_label = l.with("tool.open_file", "file", &label_text);
+                        button(("tool-file", n), label_text.into(), c)
+                            .aria_label(open_label)
+                            .text_size(px(12.))
+                            .border_color(c.hairline)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.look_at_file(&path_str, cx);
+                            }))
+                    });
+                    let toggle_btn = has_detail.then(|| {
+                        let label = l.t(if expanded { "tool.hide_detail" } else { "tool.show_detail" });
+                        button(("tool-toggle", n), label, c)
+                            .text_size(px(12.))
+                            .border_color(c.hairline)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_tools.remove(&seq) {
+                                    this.expanded_tools.insert(seq);
+                                }
+                                cx.notify();
+                            }))
+                    });
+                    let detail_text = expanded.then(|| {
+                        let mut parts = Vec::new();
+                        if let Some(d) = summary.detail() {
+                            parts.push(d.to_owned());
+                        } else {
+                            parts.push(input.clone());
+                        }
+                        if let Some((_, output)) = result
+                            && !output.is_empty()
+                        {
+                            parts.push(output.clone());
+                        }
+                        parts.join("\n\n")
+                    });
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(note(headline)))
+                                .children(target_btn)
+                                .children(toggle_btn),
+                        )
+                        .children(detail_text.map(|d| code(("tool", n), d, c)))
                 }
                 Body::Spec { path: Some(path), .. } => note(l.with(if is_update(&self.entries, n) { "spec.updated" } else { "spec.locked" }, "file", path)),
                 Body::Spec { path: None, .. } => note(l.t("plan.approved")),
@@ -2315,6 +2511,7 @@ impl Shell {
                     .child(div().id("thread-title").role(Role::Heading).aria_label(title.clone()).flex_1().min_w_0().truncate().text_size(px(16.)).child(title))
                     .child(div().flex_none().text_size(px(13.)).text_color(c.subtle).child(l.t("thread.private")))
                     .child(switch("private", l.t("thread.private.label"), thread.private, c).on_click(cx.listener(|this, _, _, cx| this.switch_private(cx))))
+                    .child(self.agents_button(l, c, cx))
                     .child(self.settings_button(l, c, cx)),
             )
             .children(self.parent.as_ref().map(|p| div().truncate().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("thread.branch", "title", p)))))
@@ -2353,7 +2550,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -2672,6 +2869,8 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_focused = window.is_window_active();
+        let viewport_w = f32::from(window.viewport_size().width);
         let Look { language: l, colors: c } = *cx.global::<Look>();
         let main = if self.settings_shown {
             self.settings_page(settings_view::nav::is_narrow(f32::from(window.viewport_size().width)), l, c, cx)
@@ -2755,6 +2954,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .child(self.sidebar(l, c, cx))
             .child(div().flex().flex_col().flex_1().min_w_0().h_full().children(error).child(div().flex_1().min_h_0().child(main)))
+            .children(self.agents_pane(viewport_w, l, c, cx))
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
             // Under an open list: a click beside it only closes it.
             .when(self.popup.is_some(), |d| {
@@ -2782,6 +2982,8 @@ mod models_view;
 mod servers_view;
 #[path = "settings_view/mod.rs"]
 pub mod settings_view;
+#[path = "swarm_view.rs"]
+mod swarm_view;
 #[path = "updates_view.rs"]
 pub mod updates_view;
 #[path = "voice_settings.rs"]

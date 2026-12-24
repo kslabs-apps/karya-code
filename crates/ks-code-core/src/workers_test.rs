@@ -1332,3 +1332,261 @@ fn what_a_light_helper_weighs() {
     }).collect();
     println!("12 helpers: {} KB each in the app (the test's own server included), and a curl of {} KB each ({})", (mine() - before) / 12, curls.iter().sum::<u64>() / curls.len().max(1) as u64, curls.len());
 }
+
+#[test]
+fn twenty_sequential_helpers_retire_cleanly_with_zero_leaked_worktrees() {
+    let place = Place::new("seq20");
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(Helpers { ask_first: false, ..place.helpers() }, place.project(), model.clone(), true, "seq20", Vec::new());
+    w.set_swarm(Some(SwarmConfig::new(model.clone(), model.clone()).with_at_once(5)));
+
+    for i in 1..=20 {
+        let res = w.call(&call("spawn_worker", json!({ "title": format!("t{i}"), "task": format!("task {i}"), "may_change": false })), &providers, None);
+        assert!(matches!(res, Wants::Said(true, _)), "helper {i} failed to start");
+        let end = Instant::now() + Duration::from_secs(10);
+        while w.all().iter().any(|h| h.state == HelperState::Running) {
+            assert!(Instant::now() < end, "helper {i} did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let all = w.all();
+        assert_eq!(all.iter().filter(|h| h.state == HelperState::Running).count(), 0);
+        assert_eq!(all.iter().filter(|h| h.state == HelperState::Done).count(), i);
+    }
+    drop(w);
+    place.clean();
+}
+
+#[test]
+fn stop_one_of_three_within_one_second_while_others_finish() {
+    struct SlowOrFast {
+        provider: crate::provider::Provider,
+    }
+    impl Adapter for SlowOrFast {
+        fn provider(&self) -> &crate::provider::Provider {
+            &self.provider
+        }
+        fn reads_with_app(&self) -> bool {
+            true
+        }
+        fn ask(&self, req: &crate::context::Request) -> Result<Box<dyn crate::provider::Answer>, ProviderError> {
+            let slow = req.messages.iter().any(|m| m.parts.iter().any(|p| matches!(p, crate::context::Part::Text(t) if t.contains("BLOCK"))));
+            struct Ans {
+                slow: bool,
+                ticks: usize,
+            }
+            impl crate::provider::Answer for Ans {
+                fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+                    if self.slow {
+                        if self.ticks >= 200 {
+                            return Ok(None);
+                        }
+                        self.ticks += 1;
+                        std::thread::sleep(Duration::from_millis(20));
+                        Ok(Some(Delta::Text(".".into())))
+                    } else if self.ticks == 0 {
+                        self.ticks += 1;
+                        std::thread::sleep(Duration::from_millis(40));
+                        Ok(Some(Delta::Text("fast done".into())))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+            Ok(Box::new(Ans { slow, ticks: 0 }))
+        }
+    }
+
+    let prov = crate::provider::Provider::parse(
+        "format = 1\nid = \"sf\"\nname = \"SF\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let place = Place::new("stop1of3");
+    let model = ModelRef::new("sf", "m");
+    let providers = Providers::new(vec![Arc::new(SlowOrFast { provider: prov })]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), model.clone(), false, "s3", Vec::new());
+
+    w.call(&call("spawn_worker", json!({ "title": "blocked", "task": "BLOCK forever" })), &providers, None);
+    w.call(&call("spawn_worker", json!({ "title": "fast1", "task": "quick 1" })), &providers, None);
+    w.call(&call("spawn_worker", json!({ "title": "fast2", "task": "quick 2" })), &providers, None);
+
+    let blocked_id = w.all().into_iter().find(|h| h.title == "blocked").unwrap().id;
+    let started = Instant::now();
+    w.stop_one(&blocked_id).unwrap();
+
+    let end = Instant::now() + Duration::from_secs(1);
+    while w.all().iter().any(|h| h.id == blocked_id && h.state == HelperState::Running) {
+        assert!(Instant::now() < end, "stopped helper did not exit within 1s");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.all().iter().any(|h| h.state == HelperState::Running) {
+        assert!(Instant::now() < end, "other helpers did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let all = w.all();
+    let blocked = all.iter().find(|h| h.id == blocked_id).unwrap();
+    assert_eq!(blocked.state, HelperState::Stopped);
+    assert_eq!(blocked.report, swarm::STOPPED_BY_PERSON_REPORT);
+    assert_eq!(all.iter().filter(|h| h.state == HelperState::Done).count(), 2);
+}
+
+#[test]
+fn redirect_works_twenty_out_of_twenty_tries_including_end_of_turn() {
+    let place = Place::new("redir20");
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(Helpers { ask_first: false, ..place.helpers() }, place.project(), model.clone(), false, "r20", Vec::new());
+    w.set_swarm(Some(SwarmConfig::new(model.clone(), model.clone()).with_at_once(5)));
+
+    let res = w.call(&call("spawn_worker", json!({ "title": "base", "task": "initial" })), &providers, None);
+    assert!(matches!(res, Wants::Said(true, _)));
+    let mut current_id = w.all()[0].id.clone();
+
+    for i in 1..=20 {
+        let end = Instant::now() + Duration::from_secs(5);
+        while w.all().iter().any(|h| h.id == current_id && h.state == HelperState::Running) {
+            assert!(Instant::now() < end, "helper did not settle before redirect {i}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mode = w.redirect_one(&current_id, &format!("change direction {i}"), &providers).unwrap();
+        assert_eq!(mode, RedirectMode::RestartWithContext);
+        let next_id = w.all().iter().find(|h| h.id == current_id).unwrap().handed_over_to.clone().expect("must spawn continuation");
+        let prev = w.all().into_iter().find(|h| h.id == current_id).unwrap();
+        assert!(prev.redirects.contains(&format!("change direction {i}")));
+        current_id = next_id;
+    }
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.all().iter().any(|h| h.state == HelperState::Running) {
+        assert!(Instant::now() < end, "final helper did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(w.all().iter().any(|h| h.id == current_id && h.state == HelperState::Done));
+}
+
+#[test]
+fn swarm_set_steps_usage_and_diff_stats_are_recorded() {
+    struct StepsAndUsage {
+        provider: crate::provider::Provider,
+    }
+    impl Adapter for StepsAndUsage {
+        fn provider(&self) -> &crate::provider::Provider {
+            &self.provider
+        }
+        fn reads_with_app(&self) -> bool {
+            true
+        }
+        fn ask(&self, req: &crate::context::Request) -> Result<Box<dyn crate::provider::Answer>, ProviderError> {
+            assert!(req.tools.iter().any(|t| t.name == SET_STEPS.name), "swarm helper must be offered set_steps");
+            let (tx, rx) = std::sync::mpsc::channel();
+            struct Ans {
+                step: usize,
+                tx: std::sync::mpsc::Sender<(bool, String)>,
+                rx: std::sync::mpsc::Receiver<(bool, String)>,
+            }
+            impl crate::provider::Answer for Ans {
+                fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+                    self.step += 1;
+                    match self.step {
+                        1 => Ok(Some(Delta::Uses(Use {
+                            id: "s1".into(),
+                            name: SET_STEPS.name.into(),
+                            input: json!({ "steps": [{ "label": "read", "done": true }, { "label": "write", "done": false }] }),
+                        }))),
+                        2 => {
+                            let (ok, _) = self.rx.recv().unwrap();
+                            assert!(ok);
+                            Ok(Some(Delta::Text("finished".into())))
+                        }
+                        _ => Ok(None),
+                    }
+                }
+                fn replier(&self) -> Option<Replier> {
+                    let tx = self.tx.clone();
+                    Some(Replier::new(move |said| {
+                        if let crate::provider::Said::Result { good, text, .. } = said {
+                            let _ = tx.send((good, text.into()));
+                        }
+                    }))
+                }
+                fn usage(&self) -> Option<Usage> {
+                    Some(Usage { input_tokens: Some(120), output_tokens: Some(30), ..Usage::default() })
+                }
+            }
+            Ok(Box::new(Ans { step: 0, tx, rx }))
+        }
+    }
+
+    let prov = crate::provider::Provider::parse(
+        "format = 1\nid = \"su\"\nname = \"SU\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let place = Place::new("stepsusage");
+    let model = ModelRef::new("su", "m");
+    let providers = Providers::new(vec![Arc::new(StepsAndUsage { provider: prov })]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), model.clone(), false, "su", Vec::new());
+    w.set_swarm(Some(SwarmConfig::new(model.clone(), model.clone())));
+    w.call(&call("spawn_worker", json!({ "title": "plan", "task": "do steps" })), &providers, None);
+
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.all().iter().any(|h| h.state == HelperState::Running) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let h = &w.all()[0];
+    assert_eq!(h.steps, vec![("read".into(), true), ("write".into(), false)]);
+    assert_eq!(h.usage.unwrap().billable_tokens(), 150);
+
+    let stats = diff_file_stats("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n+new1\n+new2\n-old1\n");
+    assert_eq!(stats, vec![("src/a.rs".into(), 2, 1)]);
+}
+
+#[test]
+fn without_swarm_request_tools_and_system_are_unchanged() {
+    type Captured = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+    struct Capture {
+        provider: crate::provider::Provider,
+        seen: Captured,
+    }
+    impl Adapter for Capture {
+        fn provider(&self) -> &crate::provider::Provider {
+            &self.provider
+        }
+        fn reads_with_app(&self) -> bool {
+            true
+        }
+        fn ask(&self, req: &crate::context::Request) -> Result<Box<dyn crate::provider::Answer>, ProviderError> {
+            self.seen.lock().unwrap().push((req.system.clone(), req.tools.iter().map(|t| t.name.to_owned()).collect()));
+            struct Done;
+            impl crate::provider::Answer for Done {
+                fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+                    Ok(None)
+                }
+            }
+            Ok(Box::new(Done))
+        }
+    }
+
+    let prov = crate::provider::Provider::parse(
+        "format = 1\nid = \"cap\"\nname = \"Cap\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let place = Place::new("noswarm");
+    let model = ModelRef::new("cap", "m");
+    let providers = Providers::new(vec![Arc::new(Capture { provider: prov, seen: seen.clone() })]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), model.clone(), false, "ns", Vec::new());
+    w.call(&call("spawn_worker", json!({ "title": "plain", "task": "hello" })), &providers, None);
+
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.all().iter().any(|h| h.state == HelperState::Running) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].0, INSTRUCTIONS);
+    assert!(!captured[0].1.iter().any(|t| t == SET_STEPS.name), "without /swarm, set_steps MUST NOT be offered");
+}

@@ -206,12 +206,14 @@ impl Answer for Reading {
             let id = match said {
                 Said::Reply(ask, _) => ask.id.as_str(),
                 Said::Result { id, .. } => id,
+                Said::Tell(_) => return,
             };
             let request = asked.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
             if let Some(request) = request {
                 let line = match said {
                     Said::Reply(_, reply) => said_to(&request, reply),
                     Said::Result { good, text, .. } => mcp(&request, tools::result(&request["request"]["message"], good, text)),
+                    Said::Tell(_) => return,
                 };
                 // When the program has ended, the answer says so.
                 let _ = input.send(format!("{line}\n"));

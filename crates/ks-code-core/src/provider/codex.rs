@@ -272,6 +272,7 @@ impl Answer for Talk {
             let id = match &said {
                 Said::Reply(ask, _) => ask.id.as_str(),
                 Said::Result { id, .. } => id,
+                Said::Tell(_) => return,
             };
             let waits = waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
             if let Some((number, of_server)) = waits {
@@ -280,6 +281,7 @@ impl Answer for Talk {
                     Said::Reply(_, reply) if of_server => action(reply != Reply::Deny),
                     Said::Reply(_, reply) => decision(reply != Reply::Deny),
                     Said::Result { good, text, .. } => json!({ "contentItems": [{ "type": "inputText", "text": text }], "success": good }),
+                    Said::Tell(_) => return,
                 };
                 // When the program has ended, the answer says so.
                 let _ = input.send(answer(&number, result));

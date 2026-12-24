@@ -114,7 +114,10 @@ pub enum Reply {
 
 /// Takes the person's replies to the waiting program. When it is dropped, nobody will reply any more.
 #[derive(Clone)]
-pub struct Replier(Arc<SayTo>);
+pub struct Replier {
+    say: Arc<SayTo>,
+    inline_tell: bool,
+}
 
 type SayTo = dyn Fn(Said<'_>) + Send + Sync;
 
@@ -122,20 +125,35 @@ pub(crate) enum Said<'a> {
     Reply(&'a Ask, Reply),
     /// Of the [`Use`] with this id.
     Result { id: &'a str, good: bool, text: &'a str },
+    /// A redirect message from the person for the next tool round. Never adds rights.
+    Tell(&'a str),
 }
 
 impl Replier {
     pub(crate) fn new(send: impl Fn(Said<'_>) + Send + Sync + 'static) -> Replier {
-        Replier(Arc::new(send))
+        Replier { say: Arc::new(send), inline_tell: false }
+    }
+
+    pub(crate) fn new_with_tell(send: impl Fn(Said<'_>) + Send + Sync + 'static) -> Replier {
+        Replier { say: Arc::new(send), inline_tell: true }
+    }
+
+    pub fn supports_tell(&self) -> bool {
+        self.inline_tell
     }
 
     pub fn reply(&self, ask: &Ask, reply: Reply) {
-        (self.0)(Said::Reply(ask, reply));
+        (self.say)(Said::Reply(ask, reply));
     }
 
     /// What one of the app's own tools says.
     pub fn result(&self, id: &str, good: bool, text: &str) {
-        (self.0)(Said::Result { id, good, text });
+        (self.say)(Said::Result { id, good, text });
+    }
+
+    /// Delivers a user redirect message for the next round. Never grants extra rights.
+    pub fn tell(&self, text: &str) {
+        (self.say)(Said::Tell(text));
     }
 }
 
