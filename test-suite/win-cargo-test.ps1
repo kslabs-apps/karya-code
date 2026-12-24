@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$RunId,
     [Parameter(Mandatory = $true)][string]$StatusFile,
-    [Parameter(Mandatory = $true)][string]$RepoDir
+    [Parameter(Mandatory = $true)][string]$RepoDir,
+    [Parameter(Mandatory = $true)][ValidateSet('prod', 'dev')][string]$Variant
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,16 +22,30 @@ function Write-Status([string]$result) {
     Move-Item -Force -Path $tmp -Destination $StatusFile
 }
 
-function Run-Step([string]$label, [string[]]$cmdArgs) {
+function Run-Step([string]$label, [string]$exe, [string[]]$cmdArgs) {
     $lines.Add("=== $label ===")
-    $cmd = $cmdArgs[0]
-    $rest = $cmdArgs[1..($cmdArgs.Length - 1)]
-    $out = & $cmd @rest 2>&1
-    $rc = $LASTEXITCODE
-    foreach ($l in $out) {
-        $lines.Add([string]$l)
+    $stepLog = "$StatusFile.$label.log"
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        & $exe @cmdArgs *> $stepLog
+        $rc = $LASTEXITCODE
+    } finally {
+        $sw.Stop()
+        $ErrorActionPreference = $prev
     }
-    $lines.Add("$label exit=$rc")
+    $dur = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+    if (Test-Path $stepLog) {
+        $kept = Get-Content $stepLog -ErrorAction SilentlyContinue | Where-Object {
+            $_ -match 'panicked|FAILED|failures:|test result:|running \d+ tests|^---- '
+        }
+        foreach ($k in $kept) {
+            $lines.Add([string]$k)
+        }
+        Remove-Item -Force $stepLog -ErrorAction SilentlyContinue
+    }
+    $lines.Add("$label exit=$rc dur=${dur}s")
     if ($rc -ne 0) {
         throw "$label failed with exit $rc"
     }
@@ -40,9 +55,18 @@ try {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Program Files\nodejs;C:\Program Files\Git\bin;C:\Program Files\Git\cmd;$env:PATH"
     $env:CARGO_TARGET_DIR = "C:\ks-windows-test\build\karya-target"
     Set-Location $RepoDir
-    Run-Step "cargo-test-prod" @("cargo", "test", "--locked", "--workspace", "--quiet")
-    Run-Step "cargo-build-browser-dev" @("cargo", "build", "--locked", "-p", "ks-code-browser", "--features", "dev", "--quiet")
-    Run-Step "cargo-test-dev" @("cargo", "test", "--locked", "--workspace", "--quiet", "--features", "ks-selftest")
+    if ($Variant -eq 'prod') {
+        Run-Step "cargo-test-prod" "cargo" @("test", "--locked", "--workspace", "--quiet")
+        $env:KS_CHECK_CLEANUP_SPEED = "1"
+        try {
+            Run-Step "cleanup-speed-solo" "cargo" @("test", "--locked", "-p", "ks-code-core", "--lib", "--", "workers::tests::no_more_than_allowed_run_and_all_end_with_the_turn", "--exact")
+        } finally {
+            Remove-Item Env:KS_CHECK_CLEANUP_SPEED -ErrorAction SilentlyContinue
+        }
+    } else {
+        Run-Step "cargo-build-browser-dev" "cargo" @("build", "--locked", "-p", "ks-code-browser", "--features", "dev", "--quiet")
+        Run-Step "cargo-test-dev" "cargo" @("test", "--locked", "--workspace", "--quiet", "--features", "ks-selftest")
+    }
     $verdict = 'PASS'
 } catch {
     $lines.Add("EXCEPTION: $($_.Exception.Message)")

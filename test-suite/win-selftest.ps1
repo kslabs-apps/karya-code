@@ -36,8 +36,14 @@ try {
     Set-Location $RepoDir
     $env:KS_CODE_DATA_DIR = $DataDir
     $env:KS_CODE_SELFTEST_SHOW = '1'
-    $out = & node 'node_modules\ks-utility\typescript\tools\run-selftest.mjs' $exe '--app' 'ks-code' '--required' 'selftest-required.json' 2>&1
-    $rc = $LASTEXITCODE
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & node 'node_modules\ks-utility\typescript\tools\run-selftest.mjs' $exe '--app' 'ks-code' '--required' 'selftest-required.json' 2>&1
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
     foreach ($l in $out) {
         $lines.Add([string]$l)
     }

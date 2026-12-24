@@ -10,7 +10,7 @@
     "licences.mjs check exits 0",
     "cargo clippy (prod and ks-selftest) exit 0 with -D warnings"
   ],
-  "seconds": 300,
+  "seconds": 120,
   "level": "core",
   "paths": [],
   "from": "Spec 12 §3e / D88"

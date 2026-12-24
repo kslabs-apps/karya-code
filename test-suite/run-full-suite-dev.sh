@@ -13,29 +13,28 @@ run_win_ps() {
 }
 
 if [ "$DEVICE" = "mac" ]; then
-  cargo test --locked --workspace --quiet
   cargo build --locked -p ks-code-browser --features dev --quiet
   cargo test --locked --workspace --quiet --features ks-selftest
-  echo "PASS 02-full-suite-prod-dev mac sha=$SHA"
+  echo "PASS 02b-full-suite-dev mac sha=$SHA"
 elif [ "$DEVICE" = "windows" ]; then
   REMOTE_DIR="C:/ks-windows-test/dev/karya-round-${SHORT}"
-  REMOTE_STATUS="C:\\ks-windows-test\\dev\\karya-round-suite-status-${SHORT}.txt"
+  REMOTE_STATUS="C:\\ks-windows-test\\dev\\karya-round-suite-dev-${SHORT}.txt"
   REPO_URL="$(git remote get-url origin)"
   WIN_TEST_JS="${KS_WIN_TEST_SCRIPT:-../../KS-Suite/scripts/win-test.mjs}"
   cleanup() {
-    run_win_ps "if (Test-Path 'C:/ks-windows-test/dev/karya-round-suite-status-${SHORT}.txt') { Remove-Item -Force 'C:/ks-windows-test/dev/karya-round-suite-status-${SHORT}.txt' }" >/dev/null 2>&1 || true
+    run_win_ps "if (Test-Path 'C:/ks-windows-test/dev/karya-round-suite-dev-${SHORT}.txt') { Remove-Item -Force 'C:/ks-windows-test/dev/karya-round-suite-dev-${SHORT}.txt' }" >/dev/null 2>&1 || true
   }
   trap cleanup EXIT
   PREP_SCRIPT="\$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force 'C:/ks-windows-test/dev' | Out-Null; if ((Test-Path '${REMOTE_DIR}/.git') -and ((git -C '${REMOTE_DIR}' rev-parse HEAD 2>\$null).Trim() -ne '${SHA}')) { Remove-Item -Recurse -Force '${REMOTE_DIR}' }; if (-not (Test-Path '${REMOTE_DIR}/.git')) { git clone --quiet '${REPO_URL}' '${REMOTE_DIR}'; git -C '${REMOTE_DIR}' checkout --quiet '${SHA}' }; if ((git -C '${REMOTE_DIR}' rev-parse HEAD).Trim() -ne '${SHA}') { throw 'SHA mismatch' }; Set-Location '${REMOTE_DIR}'; if (-not (Test-Path 'node_modules')) { npm ci --silent }"
   run_win_ps "$PREP_SCRIPT"
-  # Run inside Session 1 so Windows Credential Manager tests have a real logon session.
   node "$WIN_TEST_JS" run-ui-task \
     test-suite/win-cargo-test.ps1 \
     "$REMOTE_STATUS" \
-    585 \
+    465 \
     -- \
-    -RepoDir "C:\\ks-windows-test\\dev\\karya-round-${SHORT}"
-  echo "PASS 02-full-suite-prod-dev windows sha=$SHA"
+    -RepoDir "C:\\ks-windows-test\\dev\\karya-round-${SHORT}" \
+    -Variant dev
+  echo "PASS 02b-full-suite-dev windows sha=$SHA"
 else
   echo "Unsupported KS_TEST_DEVICE=$DEVICE" >&2
   exit 2

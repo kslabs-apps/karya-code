@@ -81,7 +81,7 @@ elif [ "$DEVICE" = "windows" ]; then
   node "$WIN_TEST_JS" run-ui-task \
     test-suite/win-selftest.ps1 \
     "$REMOTE_STATUS" \
-    150 \
+    50 \
     -- \
     -RepoDir "C:\\ks-windows-test\\dev\\karya-round-${SHORT}" \
     -DataDir "C:\\ks-windows-test\\dev\\karya-round-data-${SHORT}"
