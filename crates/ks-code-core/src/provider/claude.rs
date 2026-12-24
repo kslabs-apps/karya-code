@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 
 use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
-use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, ServerCall, as_text, plainly};
+use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, ServerCall, plainly};
 use crate::context::Request;
+use crate::ledger::Role;
 use crate::mcp::{self, Server};
 use crate::tools::{self, Heard, Tool, Use};
 
@@ -127,7 +128,7 @@ impl Adapter for Claude {
         command.current_dir(request.folder.clone().unwrap_or_else(std::env::temp_dir));
         // Set when the app itself was started from Claude Code, which then refuses to start another one.
         command.env_remove("CLAUDECODE");
-        let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": as_text(request) }] } }));
+        let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content_blocks(request) } }));
         let running = Running::start(&mut command, input, asks || servers || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asks, may_ask, asked: Arc::default(), tools: ours }))
     }
@@ -322,6 +323,26 @@ impl Script {
     }
 }
 
+/// Sends one text block per non-empty message so prior blocks stay byte-for-byte
+/// identical across turns and Anthropic's prompt cache hits on the unchanged prefix.
+fn content_blocks(request: &Request) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    for message in &request.messages {
+        let body = super::text(&message.parts);
+        if body.is_empty() {
+            continue;
+        }
+        let text = if blocks.is_empty() {
+            body
+        } else {
+            let who = if message.role == Role::User { "Person" } else { "You" };
+            format!("{who}:\n{body}")
+        };
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    blocks
+}
+
 /// The program's question in the app's words.
 fn ask(said: &Value) -> Ask {
     let (request, word) = (&said["request"], |v: &Value| v.as_str().unwrap_or_default().to_owned());
@@ -452,6 +473,7 @@ fn problem(word: &str, detail: &str) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::as_text;
     use crate::context::{Message, Part};
     use crate::ledger::{ModelRef, Role};
 
@@ -592,6 +614,96 @@ mod tests {
         assert_eq!(as_text(&request(vec![message(Role::User, "नमस्ते")])), "नमस्ते");
         let all = as_text(&request(vec![message(Role::User, "a"), message(Role::Assistant, "b"), message(Role::User, "c")]));
         assert!(all.contains("Person:\na\n\nYou:\nb\n\n") && all.ends_with("to answer now:\n\nc"), "{all}");
+    }
+
+    #[test]
+    fn content_blocks_preserve_exact_prefix_across_turns() {
+        let t1 = content_blocks(&request(vec![message(Role::User, "first question")]));
+        let t2 = content_blocks(&request(vec![
+            message(Role::User, "first question"),
+            message(Role::Assistant, "first answer"),
+            message(Role::User, "second question"),
+        ]));
+        let t3 = content_blocks(&request(vec![
+            message(Role::User, "first question"),
+            message(Role::Assistant, "first answer"),
+            message(Role::User, "second question"),
+            message(Role::Assistant, "second answer"),
+            message(Role::User, "third question"),
+        ]));
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0], json!({ "type": "text", "text": "first question" }));
+        assert_eq!(t2.len(), 3);
+        assert_eq!(t2[0], t1[0], "block 0 must stay byte-for-byte identical from turn 1 to turn 2");
+        assert_eq!(t2[1], json!({ "type": "text", "text": "You:\nfirst answer" }));
+        assert_eq!(t2[2], json!({ "type": "text", "text": "Person:\nsecond question" }));
+        assert_eq!(t3.len(), 5);
+        assert_eq!(&t3[..3], &t2[..3], "all prior blocks must stay identical from turn 2 to turn 3");
+        assert_eq!(t3[3], json!({ "type": "text", "text": "You:\nsecond answer" }));
+        assert_eq!(t3[4], json!({ "type": "text", "text": "Person:\nthird question" }));
+    }
+
+    #[test]
+    fn content_blocks_skip_empty_messages_and_produce_valid_stream_json() {
+        let req = request(vec![
+            message(Role::User, ""),
+            message(Role::User, "hello"),
+            message(Role::Assistant, ""),
+            message(Role::Assistant, "hi"),
+            message(Role::User, "follow up"),
+        ]);
+        let blocks = content_blocks(&req);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0], json!({ "type": "text", "text": "hello" }));
+        assert_eq!(blocks[1], json!({ "type": "text", "text": "You:\nhi" }));
+        assert_eq!(blocks[2], json!({ "type": "text", "text": "Person:\nfollow up" }));
+        let line = json!({ "type": "user", "message": { "role": "user", "content": blocks } }).to_string();
+        let parsed: Value = serde_json::from_str(&line).expect("valid stream-json");
+        assert_eq!(parsed["type"], "user");
+        assert_eq!(parsed["message"]["content"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn content_blocks_stay_byte_identical_when_old_results_are_shortened() {
+        use crate::context;
+        use crate::ledger::{Body, CallId, Entry, MessageId, ToolStatus};
+        use crate::provider::Model;
+
+        let big_output = "old log line ".repeat(6_000);
+        let entry = |seq, body| Entry { seq, at_ms: 0, inherited: false, body };
+        let user = |text: &str| Body::Message { id: MessageId(String::new()), role: Role::User, text: text.into(), model: None };
+        let says = |text: &str| Body::Message { id: MessageId(String::new()), role: Role::Assistant, text: text.into(), model: Some(ModelRef::new("claude", "haiku")) };
+        let tool = Body::Tool { id: CallId("c1".into()), name: "Read".into(), input: "{\"path\":\"a.rs\"}".into(), result: Some((ToolStatus::Done, big_output)) };
+
+        // Model window fits everything above LEAN once the old tool result is shortened.
+        let model = Model { id: "haiku".into(), name: "Haiku".into(), context_window: 20_000, max_output: 4_000, tools: false, tier: Default::default() };
+        let target = ModelRef::new("claude", "haiku");
+
+        let entries_n = vec![
+            entry(1, user("first question")),
+            entry(2, tool.clone()),
+            entry(3, says("first answer")),
+            entry(4, user("second question")),
+        ];
+        let mut entries_n1 = entries_n.clone();
+        entries_n1.push(entry(5, says("second answer")));
+        entries_n1.push(entry(6, user("third question")));
+
+        let compiled_n = context::compile(&entries_n, &model, &target, "Help.", None).expect("compile n");
+        let compiled_n1 = context::compile(&entries_n1, &model, &target, "Help.", None).expect("compile n+1");
+        assert!(compiled_n.shortened > 0, "turn n should shorten the old tool result");
+        assert!(compiled_n1.shortened > 0, "turn n+1 should shorten the old tool result");
+
+        let blocks_n = content_blocks(&compiled_n.request);
+        let blocks_n1 = content_blocks(&compiled_n1.request);
+        assert!(blocks_n1.len() > blocks_n.len(), "follow-up turn must append blocks");
+        for (i, earlier) in blocks_n.iter().enumerate() {
+            assert_eq!(
+                blocks_n1[i].to_string().as_bytes(),
+                earlier.to_string().as_bytes(),
+                "earlier block {i} must remain byte-for-byte identical after shortening old results and adding a question"
+            );
+        }
     }
 
     /// Programs of our own that stand for the real one.

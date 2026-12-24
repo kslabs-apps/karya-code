@@ -1,3 +1,10 @@
+---
+type: Report
+title: "D56 Spike: gpui + Devanagari"
+description: Pre-scale verification of standalone Apache-2.0 gpui with Devanagari shaping, wrapping, cursor offsets, binary size, and Windows cross-check.
+tags: [spike, gpui, devanagari, hindi]
+---
+
 # D56 Spike: Standalone `gpui` + Devanagari Shaping Verification
 
 - **Date:** 2026-12-16
