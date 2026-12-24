@@ -49,6 +49,8 @@ pub struct Helpers {
     pub ask_first: bool,
     /// How many run at the same time. [`AT_ONCE`] has the choices.
     pub at_once: usize,
+    /// Optional fixed model for every helper, overriding tier/provider selection.
+    pub helper_model: Option<ModelRef>,
 }
 
 impl Helpers {
@@ -182,13 +184,22 @@ impl Workers {
         }
     }
 
-    /// The model for a tier: of the parent's provider first.
+    /// The model for a tier: of the parent's provider first, unless the person chose a helper model.
     fn choose<'a>(&self, call: &Use, providers: &'a Providers) -> Result<(ModelRef, &'a Model, Tier), String> {
         if text(&call.input, "task").trim().is_empty() || text(&call.input, "title").trim().is_empty() {
             return Err("A helper needs a title and a task.".into());
         }
-        let word = text(&call.input, "tier");
         let known = |m: &ModelRef| m.provider == self.parent.provider || providers.elsewhere(m).is_none_or(|p| self.agreed.contains(&p.known_as()));
+        if let Some(target) = &self.helpers.helper_model {
+            let Some((_, about)) = providers.models().find(|(m, _)| m == target) else {
+                return Err(format!("The chosen helper model {}/{} is not available. Choose another in Settings, under Helpers.", target.provider, target.model));
+            };
+            if !known(target) {
+                return Err(format!("The chosen helper model {}/{} is on an external provider that is not approved for this project. Approve it or choose another in Settings, under Helpers.", target.provider, target.model));
+            }
+            return Ok((target.clone(), about, about.tier));
+        }
+        let word = text(&call.input, "tier");
         let all: Vec<(ModelRef, &Model)> = providers.models().filter(|(m, _)| known(m)).collect();
         let found = if word == "review" {
             let other = all.iter().find(|(m, _)| m.provider != self.parent.provider).or(all.iter().find(|(m, _)| *m != self.parent));

@@ -150,6 +150,8 @@
   "helpers.on": "A model may give tasks to other models",
   "helpers.text": "Helpers work side by side. One that changes files does so in its own copy, and you decide whether the changes come into your project. Stop ends them all.",
   "helpers.most": "Helpers at the same time",
+  "helpers.model": "Model for helpers",
+  "helpers.model.default": "Default (same provider)",
   "helpers.ask": "Ask me before a strong model starts as a helper",
   "helpers.running": "working",
   "helpers.done": "done",

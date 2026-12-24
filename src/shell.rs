@@ -94,6 +94,7 @@ enum Popup {
     Language,
     Theme,
     Helpers,
+    HelperModel,
     Preset,
     VoiceLanguage,
     VoiceModel,
@@ -1158,6 +1159,11 @@ impl Shell {
             Popup::Language => LanguageChoice::ALL.map(|c| (l.t(&format!("settings.language.{}", c.word())), c == self.settings.language)).to_vec(),
             Popup::Theme => THEMES.map(|t| (theme_name(l, t), t == self.settings.theme)).to_vec(),
             Popup::Helpers => AT_ONCE.map(|n| (n.to_string().into(), n == self.settings.at_once())).to_vec(),
+            Popup::HelperModel => {
+                let mut list = vec![(l.t("helpers.model.default"), self.settings.helper_model.is_none())];
+                list.extend(self.providers.models().map(|(m, d)| (SharedString::from(d.name.clone()), self.settings.helper_model.as_ref() == Some(&m))));
+                list
+            }
             Popup::Preset => PRESETS.iter().enumerate().map(|(n, p)| (p.name.into(), n == self.own.preset)).collect(),
             Popup::VoiceLanguage => VOICE_LANGUAGES.map(|v| (voice_language(l, v), v == self.settings.voice.language)).to_vec(),
             Popup::VoiceModel => Model::ALL.map(|m| (voice_model(l, m), m == self.settings.voice.model)).to_vec(),
@@ -1198,6 +1204,9 @@ impl Shell {
             Popup::Language => self.settings.language = LanguageChoice::ALL[at],
             Popup::Theme => self.settings.theme = THEMES[at],
             Popup::Helpers => self.settings.max_helpers = AT_ONCE[at],
+            Popup::HelperModel => {
+                self.settings.helper_model = if at == 0 { None } else { self.providers.models().nth(at - 1).map(|(m, _)| m) };
+            }
             Popup::Preset => self.own.choose(at, cx),
             Popup::VoiceLanguage => self.settings.voice.language = VOICE_LANGUAGES[at],
             Popup::VoiceModel => self.settings.voice.model = Model::ALL[at],
@@ -1220,6 +1229,7 @@ impl Shell {
             Popup::Language => ("language", l.t("settings.language"), false),
             Popup::Theme => ("theme", l.t("settings.theme"), false),
             Popup::Helpers => ("helpers-most", l.t("helpers.most"), false),
+            Popup::HelperModel => ("helpers-model", l.t("helpers.model"), false),
             Popup::Preset => ("preset", l.t("models.from"), false),
             Popup::VoiceLanguage => ("voice-language", l.t("extensions.voice.language"), false),
             Popup::VoiceModel => ("voice-model", l.t("extensions.voice.model"), false),

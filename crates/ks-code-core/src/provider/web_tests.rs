@@ -117,6 +117,7 @@ fn openais_way_with_two_tools_and_a_second_round() {
     let (head, body) = asked.recv().unwrap();
     assert!(head.starts_with("POST /v1/chat/completions ") && head.contains(&format!("Authorization: Bearer {KEY}\r\n")), "{head}");
     assert!(head.contains("\r\nAccept: text/event-stream\r\n"), "{head}");
+    assert!(head.contains(&format!("\r\nUser-Agent: Karya-Code/{}\r\n", env!("CARGO_PKG_VERSION"))), "{head}");
     assert_eq!(body["messages"][3]["content"], "look \"there\"\n\\ हाँ");
     assert!(body["messages"][0]["content"].as_str().unwrap().starts_with("Be short."));
     assert_eq!((&body["max_tokens"], &body["tools"][0]["function"]["name"]), (&json!(100), &json!("look")));
