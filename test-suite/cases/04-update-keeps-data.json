@@ -1,0 +1,14 @@
+{
+  "id": "04-update-keeps-data",
+  "title": "Update checks and data preservation tests",
+  "devices": ["mac", "windows"],
+  "run": "test-suite/run-update-keeps-data.sh",
+  "expect": [
+    "updates::tests::nothing_is_due_with_the_switch_off_or_in_a_dev_build passes",
+    "updates::tests::models_keys_and_settings_survive_an_in_app_update passes"
+  ],
+  "seconds": 60,
+  "level": "core",
+  "paths": [],
+  "from": "Spec 12 §3e / D88"
+}

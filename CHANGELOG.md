@@ -4,6 +4,41 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-24
+
+### Added
+- **Agents pane:** see active and finished helpers side by side with elapsed time and token counts.
+- **Stop & redirect helpers:** stop any running helper or send it updated instructions without restarting the conversation.
+- **`/swarm`:** coordinate multiple helpers on a task together as one run.
+- **Automatic switching at a limit:** when you set up an ordered fallback list in Settings, Karya Code moves on to the next model at a limit (counting new tokens only, and never looping back to a limited model without a reset time).
+- **`/clear` with Undo and context view:** start fresh in a conversation with one click to undo, and inspect what is sent to the model.
+- **Project rules with consent:** reads project `AGENTS.md` rules only after you approve them, with the question tied strictly to each conversation.
+- **`"Select all"` for models of a key:** pick all chat models offered by an API key at once while leaving likely non-chat models unchecked.
+- **Readable one-line tool calls:** tool activity is shown cleanly on a single line.
+- **Window alerts:** optional system notice when Karya Code finishes or needs you while the window is in the background.
+
+### Fixed
+- Rules consent prompt now sends the current text in the input field for both Allow and Skip, and never leaks or overwrites prompts across conversations or projects.
+- `/clear` `"New start"` divider now sits right where you cleared, above newer messages.
+- Settings -> General -> `"Window alerts"` now wraps cleanly with the Agents pane open so its switch stays reachable.
+- Waiting-notice fixes and flushing pending fallback token counts on quit.
+
+## [1.4.0] - 2026-12-24
+
+### Added
+- **Hand-over at a limit:** when a leader or helper hits a provider limit mid-task, finished file edits stay safely saved on its branch and can be handed over to another model without losing work (including across restarts and crashes).
+- **Model for helpers:** choose a separate model for background helpers in Settings.
+- **Problem journal & Report a problem:** local encrypted journal (on by default, can be turned off in Settings) recording crashes, failed turns, hand-overs, and token counts (no prompts, answers, file paths, or keys ever stored or sent), plus a private `"Report a problem"` note saved locally (and viewable under `"Your saved reports"` in Settings for 30 days) alongside the public GitHub issue form.
+
+### Changed
+- **Lower Claude token use:** sends earlier conversation turns as separate content blocks so Claude reuses its prompt cache instead of rewriting it on follow-up turns.
+- **Token counting:** OpenAI-compatible servers (such as NVIDIA and OpenRouter) are asked for stream usage across every tool round, retrying cleanly without `stream_options` on HTTP 400 or 422.
+- Sends an honest `Karya-Code/<version>` `User-Agent` header.
+
+### Fixed
+- In-app updates preserve chats, models, keys, and settings (covered by automated update test).
+- Checking for updates works more reliably.
+
 ## [1.3.1] - 2026-12-22
 
 ### Added

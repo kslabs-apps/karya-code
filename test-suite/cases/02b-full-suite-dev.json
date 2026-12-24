@@ -1,0 +1,14 @@
+{
+  "id": "02b-full-suite-dev",
+  "title": "Full workspace cargo test suite (ks-selftest DEV variant)",
+  "devices": ["mac", "windows"],
+  "run": "test-suite/run-full-suite-dev.sh",
+  "expect": [
+    "cargo build --locked -p ks-code-browser --features dev exits 0",
+    "cargo test --locked --workspace --quiet --features ks-selftest exits 0"
+  ],
+  "seconds": 480,
+  "level": "core",
+  "paths": [],
+  "from": "Spec 12 §3e / D88"
+}
