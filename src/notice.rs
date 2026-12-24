@@ -1,12 +1,16 @@
 //! Cross-platform OS notification helper that only fires when the app window is unfocused.
 //! Uses built-in OS tools (`osascript`, PowerShell toast, `notify-send`) with no extra crates.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Fixed short notification title.
 pub const DEFAULT_TITLE: &str = "Karya Code";
 /// Fixed short notice body (no conversation content is leaked).
 pub const NEEDS_YOU_BODY: &str = "Karya Code needs you";
+
+/// Windows `CREATE_NO_WINDOW` flag so PowerShell never flashes a console window (matches `program.rs`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MAX_TITLE_CHARS: usize = 64;
 const MAX_BODY_CHARS: usize = 160;
@@ -39,11 +43,28 @@ impl Platform {
     }
 }
 
+/// Full path to Windows PowerShell, respecting `SystemRoot` and defaulting to `C:\Windows`.
+pub fn windows_powershell_path() -> String {
+    let root = std::env::var("SystemRoot").ok();
+    windows_powershell_path_from(root.as_deref())
+}
+
+/// Pure helper for building the Windows PowerShell path from an optional `SystemRoot` value.
+pub fn windows_powershell_path_from(system_root: Option<&str>) -> String {
+    let base = system_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(r"C:\Windows")
+        .trim_end_matches(['\\', '/']);
+    format!(r"{base}\System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
 /// A sanitized notification command invoked directly (never through a shell interpreter).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoticeCommand {
-    pub program: &'static str,
+    pub program: String,
     pub args: Vec<String>,
+    pub no_window: bool,
 }
 
 /// Delivers a prepared [`NoticeCommand`]. Implemented for closures so tests can inject a spy.
@@ -60,20 +81,29 @@ where
     }
 }
 
-/// Default sender that executes the OS notification tool directly without a shell.
+/// Default sender that spawns the OS notification tool without blocking the caller or opening a console.
 pub struct SystemSender;
 
 impl NoticeSender for SystemSender {
     fn send(&mut self, command: &NoticeCommand) -> Result<(), String> {
-        let output = Command::new(command.program)
+        let mut proc_cmd = Command::new(&command.program);
+        proc_cmd
             .args(&command.args)
-            .output()
-            .map_err(|err| err.to_string())?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!("{} exited with {}", command.program, output.status))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        if command.no_window {
+            std::os::windows::process::CommandExt::creation_flags(&mut proc_cmd, CREATE_NO_WINDOW);
         }
+        let mut child = proc_cmd.spawn().map_err(|err| err.to_string())?;
+        // Reap the spawned notification process off the UI thread so we never block or leave zombies.
+        let _ = std::thread::Builder::new()
+            .name("notice-wait".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(())
     }
 }
 
@@ -136,8 +166,9 @@ pub fn build_command(platform: Platform, title: &str, body: &str) -> Option<Noti
                 escape_applescript(&title),
             );
             Some(NoticeCommand {
-                program: "osascript",
+                program: "osascript".to_owned(),
                 args: vec!["-e".to_owned(), script],
+                no_window: false,
             })
         }
         Platform::Windows => {
@@ -155,7 +186,7 @@ pub fn build_command(platform: Platform, title: &str, body: &str) -> Option<Noti
                  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Karya Code').Show($toast)"
             );
             Some(NoticeCommand {
-                program: "powershell",
+                program: windows_powershell_path(),
                 args: vec![
                     "-NoProfile".to_owned(),
                     "-NonInteractive".to_owned(),
@@ -164,16 +195,18 @@ pub fn build_command(platform: Platform, title: &str, body: &str) -> Option<Noti
                     "-Command".to_owned(),
                     script,
                 ],
+                no_window: true,
             })
         }
         Platform::Linux => Some(NoticeCommand {
-            program: "notify-send",
+            program: "notify-send".to_owned(),
             args: vec![
                 "--app-name=Karya Code".to_owned(),
                 "--".to_owned(),
                 title,
                 body,
             ],
+            no_window: false,
         }),
         Platform::Other => None,
     }
@@ -198,7 +231,7 @@ pub fn notify_with<S: NoticeSender>(
     sender.send(&command).is_ok()
 }
 
-/// Sends the default `"Karya Code needs you"` notice using the system sender when unfocused.
+/// Sends the default `"Karya Code needs you"` notice using the non-blocking system sender when unfocused.
 pub fn notify_needs_you(enabled: bool, window_focused: bool) -> bool {
     let mut sender = SystemSender;
     notify_with(
@@ -250,6 +283,7 @@ mod tests {
         )
         .expect("macos command");
         assert_eq!(cmd.program, "osascript");
+        assert!(!cmd.no_window);
         assert_eq!(cmd.args.len(), 2);
         assert_eq!(cmd.args[0], "-e");
         let script = &cmd.args[1];
@@ -262,14 +296,25 @@ mod tests {
     }
 
     #[test]
-    fn windows_command_uses_single_quoted_xml_and_escapes_metacharacters() {
+    fn windows_command_uses_full_powershell_path_no_window_and_escaped_xml() {
+        assert_eq!(
+            windows_powershell_path_from(None),
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        );
+        assert_eq!(
+            windows_powershell_path_from(Some(r"D:\WinRoot\")),
+            r"D:\WinRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+        );
+
         let cmd = build_command(
             Platform::Windows,
             "Karya <Code>",
             "It's \"ready\" & $(whoami)",
         )
         .expect("windows command");
-        assert_eq!(cmd.program, "powershell");
+        assert!(cmd.program.ends_with(r"\System32\WindowsPowerShell\v1.0\powershell.exe"));
+        assert!(cmd.no_window);
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
         let script = cmd.args.last().expect("ps script");
         assert!(script.contains("&lt;Code&gt;"));
         assert!(script.contains("&quot;ready&quot;"));
@@ -283,6 +328,7 @@ mod tests {
     fn linux_command_separates_options_with_double_dash() {
         let cmd = build_command(Platform::Linux, "--evil-flag", "-u critical").expect("linux command");
         assert_eq!(cmd.program, "notify-send");
+        assert!(!cmd.no_window);
         assert_eq!(
             cmd.args,
             vec!["--app-name=Karya Code", "--", "--evil-flag", "-u critical"]

@@ -1,4 +1,5 @@
-//! Concise, human-readable summaries for tool calls, with safe fallback to raw input.
+//! Structured, human-readable summaries for tool calls, with safe fallback to raw input.
+//! User-visible verbs live in `lang/en.json` and `lang/hi.json` under `tool.summary.*`.
 
 use serde_json::Value;
 
@@ -15,16 +16,103 @@ pub struct FileTarget {
     pub line: Option<usize>,
 }
 
+/// Language-independent kind and values for a summarized tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SummaryKind {
+    Changed {
+        path: String,
+        more: usize,
+        added: usize,
+        removed: usize,
+    },
+    Wrote {
+        path: String,
+    },
+    Read {
+        path: String,
+        line: Option<usize>,
+    },
+    Ran {
+        command: String,
+    },
+    Searched {
+        query: String,
+    },
+    Listed {
+        dir: String,
+    },
+}
+
+impl SummaryKind {
+    /// Translation key in `lang/en.json` and `lang/hi.json`.
+    pub fn key(&self) -> &'static str {
+        match self {
+            SummaryKind::Changed { more, added, removed, .. } => {
+                let has_counts = *added > 0 || *removed > 0;
+                match (*more > 0, has_counts) {
+                    (true, true) => "tool.summary.changed_more_counts",
+                    (true, false) => "tool.summary.changed_more",
+                    (false, true) => "tool.summary.changed_counts",
+                    (false, false) => "tool.summary.changed",
+                }
+            }
+            SummaryKind::Wrote { .. } => "tool.summary.wrote",
+            SummaryKind::Read { line: Some(_), .. } => "tool.summary.read_line",
+            SummaryKind::Read { line: None, .. } => "tool.summary.read",
+            SummaryKind::Ran { .. } => "tool.summary.ran",
+            SummaryKind::Searched { .. } => "tool.summary.searched",
+            SummaryKind::Listed { .. } => "tool.summary.listed",
+        }
+    }
+
+    /// Placeholder values matching the template returned by [`SummaryKind::key`].
+    pub fn params(&self) -> Vec<(&'static str, String)> {
+        match self {
+            SummaryKind::Changed { path, more, added, removed } => {
+                let mut out = vec![("path", path.clone())];
+                if *more > 0 {
+                    out.push(("more", more.to_string()));
+                }
+                if *added > 0 || *removed > 0 {
+                    out.push(("added", added.to_string()));
+                    out.push(("removed", removed.to_string()));
+                }
+                out
+            }
+            SummaryKind::Wrote { path } => vec![("path", path.clone())],
+            SummaryKind::Read { path, line } => {
+                let mut out = vec![("path", path.clone())];
+                if let Some(n) = line {
+                    out.push(("line", n.to_string()));
+                }
+                out
+            }
+            SummaryKind::Ran { command } => vec![("command", command.clone())],
+            SummaryKind::Searched { query } => vec![("query", query.clone())],
+            SummaryKind::Listed { dir } => vec![("dir", dir.clone())],
+        }
+    }
+
+    /// Fills `{name}` placeholders in `template` using [`SummaryKind::params`].
+    pub fn render(&self, template: &str) -> String {
+        let mut out = template.to_owned();
+        for (name, value) in self.params() {
+            out = out.replace(&format!("{{{name}}}"), &value);
+        }
+        out
+    }
+}
+
 /// Human-readable form of one tool call, or the raw input when it cannot be summarized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolSummary {
-    /// One concise line plus an optional clickable file target and expandable diff or detail text.
+    /// Structured summary plus an optional clickable file target and expandable diff or detail text.
     Readable {
-        line: String,
+        kind: SummaryKind,
         target: Option<FileTarget>,
         detail: Option<String>,
     },
-    /// Unknown tool name or malformed JSON: keep the original input unchanged.
+    /// Unknown tool name or malformed JSON: keeps the original input stored unchanged.
     Raw {
         tool: String,
         input: String,
@@ -32,11 +120,32 @@ pub enum ToolSummary {
 }
 
 impl ToolSummary {
-    /// The single line to show in the tool row.
-    pub fn line(&self) -> &str {
+    /// Display-safe single line: for [`ToolSummary::Raw`], returns the input sanitized with
+    /// [`plainly`]; for [`ToolSummary::Readable`], returns the localization key (use
+    /// [`ToolSummary::format_with`] to render translated text).
+    pub fn line(&self) -> String {
         match self {
-            ToolSummary::Readable { line, .. } => line,
-            ToolSummary::Raw { input, .. } => input,
+            ToolSummary::Readable { kind, .. } => kind.key().to_owned(),
+            ToolSummary::Raw { input, .. } => plainly(input),
+        }
+    }
+
+    /// Formats the summary using a translation lookup function, or returns `plainly(input)` for raw calls.
+    pub fn format_with<F>(&self, lookup: F) -> String
+    where
+        F: Fn(&str) -> String,
+    {
+        match self {
+            ToolSummary::Readable { kind, .. } => kind.render(&lookup(kind.key())),
+            ToolSummary::Raw { input, .. } => plainly(input),
+        }
+    }
+
+    /// Structured summary kind, when the tool call was recognized.
+    pub fn kind(&self) -> Option<&SummaryKind> {
+        match self {
+            ToolSummary::Readable { kind, .. } => Some(kind),
+            ToolSummary::Raw { .. } => None,
         }
     }
 
@@ -86,8 +195,8 @@ pub fn parse_file_target(raw: &str) -> Option<FileTarget> {
     Some(FileTarget { path: clean_path, line })
 }
 
-/// Formats a known tool call into one concise readable line, or returns [`ToolSummary::Raw`]
-/// for unknown tool names, malformed JSON, or missing required fields.
+/// Formats a known tool call into a structured [`ToolSummary::Readable`], or returns
+/// [`ToolSummary::Raw`] for unknown tool names, malformed JSON, or missing required fields.
 pub fn summarize_tool_call(name: &str, input: &str) -> ToolSummary {
     let raw = || ToolSummary::Raw {
         tool: plainly(name),
@@ -169,14 +278,14 @@ fn summarize_edit(value: &Value) -> Option<ToolSummary> {
         }
     };
 
-    let shown_path = short(&target.path);
-    let line = if added > 0 || removed > 0 {
-        format!("Changed {shown_path} +{added} -{removed}")
-    } else {
-        format!("Changed {shown_path}")
+    let kind = SummaryKind::Changed {
+        path: short(&target.path),
+        more: 0,
+        added,
+        removed,
     };
     let detail = (!diff_text.is_empty()).then(|| plainly(&diff_text));
-    Some(ToolSummary::Readable { line, target: Some(target), detail })
+    Some(ToolSummary::Readable { kind, target: Some(target), detail })
 }
 
 fn summarize_change_list(changes: &[Value]) -> Option<ToolSummary> {
@@ -202,32 +311,24 @@ fn summarize_change_list(changes: &[Value]) -> Option<ToolSummary> {
             combined.push_str(d);
         }
     }
-    let shown_path = short(&target.path);
-    let extra = changes.len().saturating_sub(1);
-    let mut line = if extra > 0 {
-        format!("Changed {shown_path} (+{extra} more)")
-    } else {
-        format!("Changed {shown_path}")
+    let kind = SummaryKind::Changed {
+        path: short(&target.path),
+        more: changes.len().saturating_sub(1),
+        added,
+        removed,
     };
-    if added > 0 || removed > 0 {
-        line.push_str(&format!(" +{added} -{removed}"));
-    }
     let detail = (!combined.is_empty()).then(|| plainly(&combined));
-    Some(ToolSummary::Readable { line, target: Some(target), detail })
+    Some(ToolSummary::Readable { kind, target: Some(target), detail })
 }
 
 fn summarize_write(value: &Value) -> Option<ToolSummary> {
     let raw_path = first_str(value, &["file_path", "path"])?;
     let target = parse_file_target(raw_path)?;
-    let shown_path = short(&target.path);
+    let kind = SummaryKind::Wrote { path: short(&target.path) };
     let detail = first_str(value, &["content", "text"])
         .filter(|c| !c.is_empty())
         .map(plainly);
-    Some(ToolSummary::Readable {
-        line: format!("Created {shown_path}"),
-        target: Some(target),
-        detail,
-    })
+    Some(ToolSummary::Readable { kind, target: Some(target), detail })
 }
 
 fn summarize_read(value: &Value) -> Option<ToolSummary> {
@@ -236,12 +337,9 @@ fn summarize_read(value: &Value) -> Option<ToolSummary> {
     if target.line.is_none() {
         target.line = first_line_number(value, &["line", "from", "offset", "start_line"]);
     }
-    let shown = match target.line {
-        Some(n) => format!("Read {}:{n}", short(&target.path)),
-        None => format!("Read {}", short(&target.path)),
-    };
+    let kind = SummaryKind::Read { path: short(&target.path), line: target.line };
     let detail = first_str(value, &["heading"]).map(plainly);
-    Some(ToolSummary::Readable { line: shown, target: Some(target), detail })
+    Some(ToolSummary::Readable { kind, target: Some(target), detail })
 }
 
 fn summarize_command(value: &Value) -> Option<ToolSummary> {
@@ -253,7 +351,7 @@ fn summarize_command(value: &Value) -> Option<ToolSummary> {
     let full = plainly(raw_cmd);
     let detail = (full != preview || raw_cmd.contains('\n')).then_some(full);
     Some(ToolSummary::Readable {
-        line: format!("Ran {preview}"),
+        kind: SummaryKind::Ran { command: preview },
         target: None,
         detail,
     })
@@ -269,7 +367,7 @@ fn summarize_search(value: &Value) -> Option<ToolSummary> {
         .filter(|s| !s.trim().is_empty())
         .map(plainly);
     Some(ToolSummary::Readable {
-        line: format!("Searched '{query}'"),
+        kind: SummaryKind::Searched { query },
         target: None,
         detail,
     })
@@ -285,7 +383,7 @@ fn summarize_list(value: &Value) -> Option<ToolSummary> {
         dir.push('/');
     }
     Some(ToolSummary::Readable {
-        line: format!("Listed {dir}"),
+        kind: SummaryKind::Listed { dir },
         target: None,
         detail: None,
     })
@@ -348,6 +446,16 @@ fn short_to(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
+    fn en(key: &str) -> String {
+        let json: Value = serde_json::from_str(include_str!("../../../lang/en.json")).unwrap();
+        json[key].as_str().unwrap_or_else(|| panic!("missing en key: {key}")).to_owned()
+    }
+
+    fn hi(key: &str) -> String {
+        let json: Value = serde_json::from_str(include_str!("../../../lang/hi.json")).unwrap();
+        json[key].as_str().unwrap_or_else(|| panic!("missing hi key: {key}")).to_owned()
+    }
+
     #[test]
     fn summarizes_edit_with_line_counts_and_diff_detail() {
         let old = (1..=4).map(|n| format!("old {n}")).collect::<Vec<_>>().join("\n");
@@ -360,7 +468,17 @@ mod tests {
         .to_string();
 
         let summary = summarize_tool_call("Edit", &input);
-        assert_eq!(summary.line(), "Changed src/date.rs +12 -4");
+        assert_eq!(
+            summary.kind(),
+            Some(&SummaryKind::Changed {
+                path: "src/date.rs".into(),
+                more: 0,
+                added: 12,
+                removed: 4,
+            })
+        );
+        assert_eq!(summary.format_with(en), "Changed src/date.rs +12 -4");
+        assert_eq!(summary.format_with(hi), "src/date.rs बदला +12 -4");
         assert_eq!(
             summary.target(),
             Some(&FileTarget { path: "src/date.rs".into(), line: None })
@@ -381,7 +499,7 @@ mod tests {
         })
         .to_string();
         let summary = summarize_tool_call("MultiEdit", &multi);
-        assert_eq!(summary.line(), "Changed src/app.rs +3 -3");
+        assert_eq!(summary.format_with(en), "Changed src/app.rs +3 -3");
         assert_eq!(
             summary.target(),
             Some(&FileTarget { path: "src/app.rs".into(), line: Some(15) })
@@ -395,7 +513,7 @@ mod tests {
         })
         .to_string();
         let codex_summary = summarize_tool_call("edit", &codex);
-        assert_eq!(codex_summary.line(), "Changed src/a.rs (+1 more) +2 -1");
+        assert_eq!(codex_summary.format_with(en), "Changed src/a.rs (+1 more) +2 -1");
         assert_eq!(
             codex_summary.target(),
             Some(&FileTarget { path: "src/a.rs".into(), line: None })
@@ -403,33 +521,36 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_read_write_command_search_and_list() {
+    fn summarizes_read_write_command_search_and_list_with_lang_keys() {
         let read = summarize_tool_call("Read", r#"{"file_path":"src/shell.rs"}"#);
-        assert_eq!(read.line(), "Read src/shell.rs");
+        assert_eq!(read.format_with(en), "Read src/shell.rs");
+        assert_eq!(read.format_with(hi), "src/shell.rs पढ़ा");
         assert_eq!(read.target(), Some(&FileTarget { path: "src/shell.rs".into(), line: None }));
 
         let read_line = summarize_tool_call("read_lines", r#"{"path":"src/shell.rs","from":42}"#);
-        assert_eq!(read_line.line(), "Read src/shell.rs:42");
+        assert_eq!(read_line.format_with(en), "Read src/shell.rs:42");
         assert_eq!(
             read_line.target(),
             Some(&FileTarget { path: "src/shell.rs".into(), line: Some(42) })
         );
 
         let write = summarize_tool_call("Write", r#"{"file_path":"foo.rs","content":"fn main() {}"}"#);
-        assert_eq!(write.line(), "Created foo.rs");
+        assert_eq!(write.kind(), Some(&SummaryKind::Wrote { path: "foo.rs".into() }));
+        assert_eq!(write.format_with(en), "Wrote foo.rs");
+        assert_eq!(write.format_with(hi), "foo.rs लिखा");
         assert_eq!(write.target(), Some(&FileTarget { path: "foo.rs".into(), line: None }));
         assert_eq!(write.detail(), Some("fn main() {}"));
 
         let ran = summarize_tool_call("Bash", r#"{"command":"cargo test"}"#);
-        assert_eq!(ran.line(), "Ran cargo test");
+        assert_eq!(ran.format_with(en), "Ran cargo test");
         assert_eq!(ran.target(), None);
 
         let searched = summarize_tool_call("Grep", r#"{"pattern":"foo","path":"src"}"#);
-        assert_eq!(searched.line(), "Searched 'foo'");
+        assert_eq!(searched.format_with(en), "Searched 'foo'");
         assert_eq!(searched.detail(), Some("src"));
 
         let listed = summarize_tool_call("LS", r#"{"path":"src"}"#);
-        assert_eq!(listed.line(), "Listed src/");
+        assert_eq!(listed.format_with(en), "Listed src/");
     }
 
     #[test]
@@ -484,20 +605,21 @@ mod tests {
         let evil = "src/\u{202E}rs.date\u{200B}.rs";
         let read_input = serde_json::json!({ "file_path": evil }).to_string();
         let summary = summarize_tool_call("Read", &read_input);
-        assert!(!summary.line().contains('\u{202E}'));
-        assert!(!summary.line().contains('\u{200B}'));
-        assert!(summary.line().contains("\\u{202e}"));
-        assert!(summary.line().contains("\\u{200b}"));
+        let rendered = summary.format_with(en);
+        assert!(!rendered.contains('\u{202E}'));
+        assert!(!rendered.contains('\u{200B}'));
+        assert!(rendered.contains("\\u{202e}"));
+        assert!(rendered.contains("\\u{200b}"));
 
         let cmd_input = serde_json::json!({ "command": "echo hi\u{0007}\nnext line" }).to_string();
         let cmd = summarize_tool_call("Bash", &cmd_input);
-        assert_eq!(cmd.line(), "Ran echo hi\\u{7} next line");
+        assert_eq!(cmd.format_with(en), "Ran echo hi\\u{7} next line");
         assert!(cmd.detail().is_some_and(|d| d.contains("\\u{7}")));
     }
 
     #[test]
-    fn raw_summary_sanitizes_tool_name_and_keeps_input_unchanged() {
-        let input = "{\"a\":1}";
+    fn raw_summary_line_sanitizes_both_tool_name_and_input() {
+        let input = "{\"msg\":\"hi\u{202E}\u{200B}\u{0007}\"}";
         let summary = summarize_tool_call("bad\u{202E}name", input);
         assert_eq!(
             summary,
@@ -506,5 +628,34 @@ mod tests {
                 input: input.into(),
             }
         );
+        let line = summary.line();
+        assert!(!line.contains('\u{202E}'));
+        assert!(!line.contains('\u{200B}'));
+        assert!(!line.contains('\u{0007}'));
+        assert!(line.contains("\\u{202e}"));
+        assert!(line.contains("\\u{200b}"));
+        assert!(line.contains("\\u{7}"));
+        assert_eq!(summary.format_with(en), line);
+    }
+
+    #[test]
+    fn all_summary_keys_exist_in_en_and_hi_lang_files() {
+        let kinds = [
+            SummaryKind::Changed { path: "a.rs".into(), more: 0, added: 0, removed: 0 },
+            SummaryKind::Changed { path: "a.rs".into(), more: 0, added: 2, removed: 1 },
+            SummaryKind::Changed { path: "a.rs".into(), more: 2, added: 0, removed: 0 },
+            SummaryKind::Changed { path: "a.rs".into(), more: 2, added: 2, removed: 1 },
+            SummaryKind::Wrote { path: "a.rs".into() },
+            SummaryKind::Read { path: "a.rs".into(), line: None },
+            SummaryKind::Read { path: "a.rs".into(), line: Some(3) },
+            SummaryKind::Ran { command: "cargo test".into() },
+            SummaryKind::Searched { query: "foo".into() },
+            SummaryKind::Listed { dir: "src/".into() },
+        ];
+        for kind in kinds {
+            let key = kind.key();
+            assert!(!kind.render(&en(key)).is_empty());
+            assert!(!kind.render(&hi(key)).is_empty());
+        }
     }
 }
