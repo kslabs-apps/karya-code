@@ -494,6 +494,43 @@ mod tests {
         assert_eq!((end.problem, end.reset_at.as_deref()), (Problem::LimitReached, Some("2025-12-24 04:06 UTC")));
     }
 
+    /// Exact `rate_limit_event` shape emitted by Claude Code 2.1.332 (Stage 0 probe #48):
+    /// must read the exhausted window's `resetsAt`, not blindly pick `five_hour`.
+    #[test]
+    fn rate_limit_event_picks_the_exhausted_window() {
+        let mut five_err = said(json!([{ "type": "text", "text": "limit" }]));
+        five_err["error"] = json!("rate_limit");
+        let five_event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "resetsAt": 1766549200,
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 1.0, "resetsAt": 1766549200, "status": "rejected" },
+                    "seven_day": { "utilization": 0.25, "resetsAt": 1767154000, "status": "allowed" }
+                }
+            }
+        });
+        let err = read(&[five_event, five_err.clone()]).1.unwrap_err();
+        assert_eq!(err.problem, Problem::LimitReached);
+        assert_eq!(err.reset_at.as_deref(), Some("2025-12-24 04:06 UTC"));
+
+        // Seven-day window exhausted while five_hour is still allowed: must pick seven_day!
+        let seven_event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 0.58, "resetsAt": 1766549200, "status": "allowed" },
+                    "seven_day": { "utilization": 1.0, "resetsAt": 1767154000, "status": "rejected" }
+                }
+            }
+        });
+        let err = read(&[seven_event, five_err]).1.unwrap_err();
+        assert_eq!(err.problem, Problem::LimitReached);
+        assert_eq!(err.reset_at.as_deref(), Some("2025-12-31 04:06 UTC"));
+    }
+
     fn request(messages: Vec<Message>) -> Request {
         Request { model: ModelRef::new("claude", "haiku"), max_output: 100, system: "Help.".into(), messages, folder: None, may_change: false, connectors: false, tools: Vec::new() }
     }
