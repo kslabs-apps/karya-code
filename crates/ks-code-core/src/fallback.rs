@@ -377,8 +377,10 @@ impl FallbackState {
 }
 
 /// Parses reset time strings emitted by `provider::format_reset_value`:
+///
 /// - relative durations: `"in 90s"`, `"in 1m 30s"`, `"in 2h"`, `"in 2h 15m"`, `"in 1.5s"`
 /// - UTC timestamps: `"YYYY-MM-DD HH:MM UTC"`
+///
 /// Returns `None` for any unknown format so the caller conservatively keeps skipping until manual re-selection.
 pub fn parse_reset_deadline(reset_at: &str, now: u64) -> Option<u64> {
     let s = reset_at.trim();
@@ -400,10 +402,8 @@ fn parse_relative_seconds(text: &str) -> Option<u64> {
             (n, 3600.0)
         } else if let Some(n) = part.strip_suffix('m') {
             (n, 60.0)
-        } else if let Some(n) = part.strip_suffix('s') {
-            (n, 1.0)
         } else {
-            return None;
+            (part.strip_suffix('s')?, 1.0)
         };
         let value = num.parse::<f64>().ok()?;
         if !value.is_finite() || value < 0.0 {

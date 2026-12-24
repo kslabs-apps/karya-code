@@ -1214,7 +1214,8 @@ impl Shell {
                 self.fallback_states.entry(thread.0.clone()).or_default().record_usage(&model, est);
             }
             let fb = self.fallback_states.entry(thread.0.clone()).or_default();
-            let result = if let Some(running) = self.running.get_mut(thread.as_str()) {
+            let result = {
+                let running = self.running.get_mut(thread.as_str())?;
                 let failed_model = running.turn.model.clone();
                 let turn_project = running.turn.project().clone();
                 let turn_mode = running.turn.mode;
@@ -1222,8 +1223,6 @@ impl Shell {
                     .turn
                     .switch_with_fallback(&mut self.ledger, fb, &list, error, fallback::now_unix())
                     .map(|(d, n)| (failed_model, turn_project, turn_mode, d, n))
-            } else {
-                return None;
             };
             if let Some((failed_model, turn_project, turn_mode, decision, next)) = self.ok(result) {
                 match decision {

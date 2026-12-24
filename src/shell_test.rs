@@ -2100,7 +2100,7 @@ fn background_fallback_consent_stays_on_project_a_when_project_b_is_open(cx: &mu
     // Project B must NOT have consent written or pending; consent MUST be keyed to thread A / project A.
     shell.read_with(cx, |s, _| {
         assert!(s.telling.is_none(), "background consent must not hijack active telling slot");
-        assert!(s.background_consents.get(thread_b.as_str()).is_none(), "project B must not get thread A's consent");
+        assert!(!s.background_consents.contains_key(thread_b.as_str()), "project B must not get thread A's consent");
         let pending = s.background_consents.get(thread_a.as_str()).expect("thread A must hold pending consent");
         assert_eq!(pending.project, proj_a);
         assert_eq!(pending.provider.0, ext_known);
