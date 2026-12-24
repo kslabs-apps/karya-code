@@ -4,16 +4,16 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const CLI_LOCK: &str = "karya-cli.lock";
 const WAIT_PROGRESS_STEP: Duration = Duration::from_secs(3);
-const WAIT_POLL: Duration = Duration::from_millis(100);
 
-fn format_waiting(model: &str, secs: u64) -> String {
-    format!("waiting for {model}, {secs} s")
+fn format_waiting(l: Language, model: &str, secs: u64) -> String {
+    l.text("cli.waiting")
+        .replace("{model}", model)
+        .replace("{seconds}", &secs.to_string())
 }
 
 /// Acquires an OS-released lock marking that a `karya` terminal command is answering right now.
@@ -41,47 +41,64 @@ fn other_cli_running(data: &Path) -> bool {
     }
 }
 
-/// Prints periodic `waiting for <model>, <N> s` notices on stderr until output arrives or dropped.
+/// Prints periodic localized `waiting for <model>, <N> s` notices on a TTY stderr until output
+/// arrives or dropped. Prints nothing when stderr is not a terminal.
 struct WaitingNotice {
-    done: Arc<AtomicBool>,
+    state: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WaitingNotice {
-    fn start(model: String, interval: Duration, is_tty: bool, mut sink: impl Write + Send + 'static) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&done);
+    fn start(l: Language, model: String, interval: Duration, is_tty: bool, mut sink: impl Write + Send + 'static) -> Self {
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        if !is_tty {
+            return Self { state, handle: None };
+        }
+        let shared = Arc::clone(&state);
         let started = Instant::now();
         let handle = std::thread::spawn(move || {
+            let (lock, cv) = &*shared;
             let mut next_tick = interval;
             let mut shown_len = 0usize;
-            while !flag.load(Ordering::Relaxed) {
+            loop {
+                let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *done {
+                    break;
+                }
+                let elapsed = started.elapsed();
+                if elapsed < next_tick {
+                    let wait = next_tick.saturating_sub(elapsed);
+                    let (guard, _) = cv.wait_timeout(done, wait).unwrap_or_else(|e| e.into_inner());
+                    done = guard;
+                    if *done {
+                        break;
+                    }
+                }
+                drop(done);
                 let elapsed = started.elapsed();
                 if elapsed >= next_tick {
-                    let line = format_waiting(&model, elapsed.as_secs().max(1));
-                    if is_tty {
-                        let _ = write!(sink, "\r{line}");
-                        let _ = sink.flush();
-                        shown_len = line.len();
-                    } else {
-                        let _ = writeln!(sink, "{line}");
-                        let _ = sink.flush();
-                    }
+                    let line = format_waiting(l, &model, elapsed.as_secs().max(1));
+                    let _ = write!(sink, "\r{line}");
+                    let _ = sink.flush();
+                    shown_len = line.len();
                     next_tick += interval;
                 }
-                std::thread::sleep(WAIT_POLL.min(interval));
             }
-            if is_tty && shown_len > 0 {
+            if shown_len > 0 {
                 let spaces = " ".repeat(shown_len);
                 let _ = write!(sink, "\r{spaces}\r");
                 let _ = sink.flush();
             }
         });
-        Self { done, handle: Some(handle) }
+        Self { state, handle: Some(handle) }
     }
 
     fn stop(&mut self) {
-        self.done.store(true, Ordering::Relaxed);
+        let (lock, cv) = &*self.state;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cv.notify_all();
+        drop(done);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -624,7 +641,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         let Some((mut turn, mut next)) = Turn::start(&mut self.ledger, &self.providers, thread, question, model, mode)? else { return Ok(false) };
         let model_label = format!("{}/{}", model.provider, model.model);
         while let Next::Ask(adapter, request) = next {
-            let mut waiting = Some(WaitingNotice::start(model_label.clone(), WAIT_PROGRESS_STEP, io::stderr().is_terminal(), io::stderr()));
+            let mut waiting = Some(WaitingNotice::start(self.l, model_label.clone(), WAIT_PROGRESS_STEP, io::stderr().is_terminal(), io::stderr()));
             let mut answer = match adapter.ask(&request) {
                 Ok(answer) => answer,
                 Err(e) => {
@@ -934,10 +951,11 @@ mod tests {
                 Ok(())
             }
         }
-        assert_eq!(format_waiting("claude/sonnet", 12), "waiting for claude/sonnet, 12 s");
+        assert_eq!(format_waiting(Language::English, "claude/sonnet", 12), "waiting for claude/sonnet, 12 s");
+        assert!(format_waiting(Language::Hindi, "claude/sonnet", 12).contains("claude/sonnet"));
 
         let buf = Buf::default();
-        let mut notice = WaitingNotice::start("fake/wide".into(), Duration::from_millis(60), true, buf.clone());
+        let mut notice = WaitingNotice::start(Language::English, "fake/wide".into(), Duration::from_millis(60), true, buf.clone());
         std::thread::sleep(Duration::from_millis(160));
         notice.stop();
         let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
@@ -946,6 +964,19 @@ mod tests {
         let len_after_stop = buf.0.lock().unwrap().len();
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(buf.0.lock().unwrap().len(), len_after_stop, "notice must emit nothing after stop");
+
+        // Non-TTY stderr must print NOTHING at all.
+        let quiet = Buf::default();
+        let mut non_tty = WaitingNotice::start(Language::English, "fake/wide".into(), Duration::from_millis(20), false, quiet.clone());
+        std::thread::sleep(Duration::from_millis(80));
+        non_tty.stop();
+        assert!(quiet.0.lock().unwrap().is_empty(), "non-TTY notice must emit nothing");
+
+        // Stop must wake via Condvar and return in <25 ms even with a long interval.
+        let mut long = WaitingNotice::start(Language::English, "fake/wide".into(), Duration::from_secs(10), true, Buf::default());
+        let before_stop = Instant::now();
+        long.stop();
+        assert!(before_stop.elapsed() < Duration::from_millis(25), "stop took {:?}", before_stop.elapsed());
     }
 
     #[test]
