@@ -9,6 +9,32 @@ use crate::keys;
 /// So many models of a list are drawn; the person finds the others by a part of their name.
 const MOST_DRAWN: usize = 50;
 
+/// The tri-state of the "Select all" checkbox for matching normal models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllState {
+    Empty,
+    Partly,
+    Ticked,
+}
+
+impl AllState {
+    fn toggled(self) -> gpui::Toggled {
+        match self {
+            AllState::Empty => gpui::Toggled::False,
+            AllState::Partly => gpui::Toggled::Mixed,
+            AllState::Ticked => gpui::Toggled::True,
+        }
+    }
+
+    fn mark(self) -> &'static str {
+        match self {
+            AllState::Empty => "\u{25A1}",
+            AllState::Partly => "\u{2212}",
+            AllState::Ticked => "\u{2713}",
+        }
+    }
+}
+
 /// The models that an address says it has, and which of them the person ticked.
 pub(super) struct Offers {
     kind: Kind,
@@ -18,6 +44,48 @@ pub(super) struct Offers {
     /// The connection that gets the models. None: a new one.
     to: Option<String>,
     models: Vec<(Offered, bool)>,
+}
+
+impl Offers {
+    /// Indices of matching normal models and matching models that are probably not for chat.
+    fn matching(&self, wanted: &str) -> (Vec<usize>, Vec<usize>) {
+        let mut normal = Vec::new();
+        let mut non_chat = Vec::new();
+        for (n, (o, _)) in self.models.iter().enumerate() {
+            if o.model.to_lowercase().contains(wanted) {
+                if o.is_probably_non_chat() {
+                    non_chat.push(n);
+                } else {
+                    normal.push(n);
+                }
+            }
+        }
+        (normal, non_chat)
+    }
+
+    fn all_state(&self, normal: &[usize]) -> AllState {
+        let ticked = normal.iter().filter(|&&n| self.models[n].1).count();
+        if ticked == 0 {
+            AllState::Empty
+        } else if ticked == normal.len() {
+            AllState::Ticked
+        } else {
+            AllState::Partly
+        }
+    }
+
+    /// Toggles all matching normal models: ticked -> none; empty or partly -> all.
+    /// Non-chat models and models outside the search filter are left untouched.
+    fn toggle_all(&mut self, wanted: &str) {
+        let (normal, _) = self.matching(wanted);
+        if normal.is_empty() {
+            return;
+        }
+        let target = self.all_state(&normal) != AllState::Ticked;
+        for n in normal {
+            self.models[n].1 = target;
+        }
+    }
 }
 
 const WORDS: [&str; 5] = ["address", "model", "name", "window", "key"];
@@ -86,6 +154,10 @@ impl OwnForm {
 
 impl Shell {
     pub(super) fn add_own(&mut self, cx: &mut Context<Self>) {
+        // When a key is entered without a model name, behave like "Show the models there".
+        if self.own.model.read(cx).text().trim().is_empty() && !self.own.key.read(cx).text().trim().is_empty() {
+            return self.look_for_own(cx);
+        }
         let l = self.language();
         let text = |f: &Entity<Field>| f.read(cx).text().to_owned();
         let typed = zeroize::Zeroizing::new(text(&self.own.key));
@@ -302,13 +374,22 @@ impl Shell {
         self.look_for_own(cx);
     }
 
+    fn toggle_all_offered(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.own.find.read(cx).text().trim().to_lowercase();
+        if let Some(offers) = self.own.offers.as_mut() {
+            offers.toggle_all(&wanted);
+        }
+        cx.notify();
+    }
+
     /// The list of an address, with a box to tick before each model.
     fn offers(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Div> {
         let offers = self.own.offers.as_ref()?;
         let wanted = self.own.find.read(cx).text().trim().to_lowercase();
-        let found: Vec<_> = offers.models.iter().enumerate().filter(|(_, (o, _))| o.model.to_lowercase().contains(&wanted)).collect();
-        let hidden = found.len().saturating_sub(MOST_DRAWN);
-        let lines = found.into_iter().take(MOST_DRAWN).map(|(n, (o, ticked))| {
+        let (normal, non_chat) = offers.matching(&wanted);
+        let hidden = normal.len().saturating_sub(MOST_DRAWN) + non_chat.len().saturating_sub(MOST_DRAWN);
+        let offer_row = |n: usize| {
+            let (o, ticked) = &offers.models[n];
             row(("own-offer", n), o.model.clone().into(), false, c)
                 .role(Role::CheckBox)
                 .aria_toggled(gpui::Toggled::from(*ticked))
@@ -322,7 +403,34 @@ impl Shell {
                     }
                     cx.notify();
                 }))
+        };
+        let select_all = (!normal.is_empty()).then(|| {
+            let state = offers.all_state(&normal);
+            let normal_count = normal.len().to_string();
+            let excluded_count = non_chat.len().to_string();
+            let label: SharedString = match (wanted.is_empty(), non_chat.is_empty()) {
+                (true, true) => l.with("models.select_all", "count", &normal_count),
+                (true, false) => l.t("models.select_all_without").replace("{count}", &normal_count).replace("{excluded}", &excluded_count).into(),
+                (false, true) => l.with("models.select_all_found", "count", &normal_count),
+                (false, false) => l.t("models.select_all_found_without").replace("{count}", &normal_count).replace("{excluded}", &excluded_count).into(),
+            };
+            row("own-offer-all", label.clone(), false, c)
+                .role(Role::CheckBox)
+                .aria_toggled(state.toggled())
+                .flex()
+                .gap_2()
+                .child(div().flex_none().w(px(16.)).child(state.mark()))
+                .child(div().flex_1().min_w_0().child(label))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_all_offered(cx)))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "space" && !event.keystroke.modifiers.modified() {
+                        this.toggle_all_offered(cx);
+                        cx.stop_propagation();
+                    }
+                }))
         });
+        let normal_lines = normal.iter().copied().take(MOST_DRAWN).map(offer_row);
+        let non_chat_lines = non_chat.iter().copied().take(MOST_DRAWN).map(offer_row);
         let count = offers.models.iter().filter(|(_, ticked)| *ticked).count();
         Some(
             div()
@@ -331,7 +439,20 @@ impl Shell {
                 .gap_2()
                 .child(text!(l.t("models.tick")))
                 .child(self.own.find.clone())
-                .child(div().id("own-offers").max_h(px(260.)).overflow_y_scroll().flex().flex_col().children(lines))
+                .children(select_all)
+                .child(
+                    div()
+                        .id("own-offers")
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(normal_lines)
+                        .when(!non_chat.is_empty(), |d| {
+                            d.child(div().pt_2().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("models.not_for_chat"))))
+                                .children(non_chat_lines)
+                        }),
+                )
                 .when(hidden > 0, |d| d.child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("models.hidden", "count", &hidden.to_string())))))
                 .child(div().flex().child(button("own-add-offered", l.with("models.add_ticked", "count", &count.to_string()), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.add_offered(cx))))),
         )
@@ -355,7 +476,7 @@ impl Shell {
     }
 
     pub(super) fn own_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
-        let small = |said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(said));
+        let small = |id: ElementId, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id, said));
         let there = self.settings.own.iter().enumerate().map(|(at, source)| {
             let id = source.id.clone();
             let models = source.models().into_iter().enumerate().map(|(n, (model, alone))| {
@@ -367,7 +488,7 @@ impl Shell {
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .child(div().flex_1().min_w_0().child(div().truncate().child(alone.title())).child(small(format!("{} · {place}", alone.model).into())))
+                    .child(div().flex_1().min_w_0().child(div().truncate().child(alone.title())).child(small(SharedString::from(format!("own-place-{at}-{n}")).into(), format!("{} · {place}", alone.model).into())))
                     .child(button(SharedString::from(format!("own-remove-{at}-{n}")), l.t("models.remove.short"), c).aria_label(remove).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| this.remove_own_model(&id, &model, cx))))
             });
             let more = button(("own-more", at), l.t("models.more"), c).aria_label(l.with("models.more_of", "place", &source.host())).border_color(c.border);
@@ -382,7 +503,7 @@ impl Shell {
             .gap_2()
             .pt_6()
             .child(heading("models-title", l.t("models.title")))
-            .child(small(l.t("models.about")))
+            .child(small("models-about".into(), l.t("models.about")))
             .children(there)
             .child(
                 div().flex().items_center().justify_between().gap_4().child(div().flex_1().min_w_0().child(l.t("models.from"))).child(self.drop_down(Popup::Preset, PRESETS[self.own.preset].name.into(), cx)),
@@ -529,5 +650,281 @@ mod tests {
         });
         assert!(spoken.contains("Add the chosen models (0)") && spoken.contains("CheckBox"), "{spoken}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn a11y_tree(cx: &mut VisualTestContext) -> String {
+        cx.run_until_parked();
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window.debug_a11y_tree_json().unwrap()
+        })
+    }
+
+    fn server_with(list: String) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut read = BufReader::new(stream);
+                while read.read_line(&mut String::new()).is_ok_and(|n| n > 2) {}
+                let _ = write!(read.get_mut(), "HTTP/1.1 200 x\r\nConnection: close\r\n\r\n{list}");
+            }
+        });
+        address
+    }
+
+    fn sixty_models_json() -> String {
+        let items: Vec<String> = (0..60).map(|i| {
+            let prefix = if i == 2 || i == 55 { "alpha" } else { "beta" };
+            format!(r#"{{"id":"{prefix}-{i:02}"}}"#)
+        }).collect();
+        format!(r#"{{"data":[{}]}}"#, items.join(","))
+    }
+
+    #[gpui::test]
+    fn select_all_adds_all_sixty_even_when_only_fifty_are_drawn(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("ks-code-select-all-60-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let address = server_with(sixty_models_json());
+        let (shell, cx) = open(cx, Settings::default(), path.clone());
+        // Key entered and no model name: "Add the model" queries the list like "Show the models there".
+        shell.update(cx, |s, cx| {
+            assert!(s.own.offers.is_none() && s.own.looking.is_none(), "nothing is asked before the click");
+            s.own.address.clone().update(cx, |f, cx| f.set(&address, cx));
+            s.own.key.clone().update(cx, |f, cx| f.set("sk-60", cx));
+            s.add_own(cx);
+        });
+        until(&shell, cx, |s| s.own.offers.is_some());
+        cx.simulate_keystrokes("secondary-,");
+        shell.update(cx, |s, cx| s.choose_section(Section::Models, cx));
+        let spoken = a11y_tree(cx);
+        assert!(spoken.contains("Select all (60)") && spoken.contains("10 more"), "{spoken}");
+        shell.update(cx, |s, cx| {
+            s.toggle_all_offered(cx);
+            assert_eq!(s.own.offers.as_ref().unwrap().models.iter().filter(|(_, t)| *t).count(), 60);
+            s.add_offered(cx);
+            assert_eq!(s.settings.own.len(), 1, "one connection entry");
+            assert_eq!(s.settings.own[0].models().len(), 60, "all 60 added");
+            assert_eq!(keys::model_key(&s.ledger, &dir, &s.settings.own[0]).unwrap().reveal(), "sk-60");
+        });
+        let kept = Settings::load(&path);
+        assert_eq!(kept.own.len(), 1);
+        assert_eq!(kept.own[0].models().len(), 60);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-60"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn select_all_found_toggles_only_matching_models_including_beyond_fifty(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("ks-code-select-found-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        // 55 beta models + 6 alpha models sorted after index 50 when named z-alpha-*.
+        let mut items: Vec<String> = (0..54).map(|i| format!(r#"{{"id":"b-{i:02}"}}"#)).collect();
+        for i in 0..6 {
+            items.push(format!(r#"{{"id":"z-alpha-{i:02}"}}"#));
+        }
+        let address = server_with(format!(r#"{{"data":[{}]}}"#, items.join(",")));
+        let (shell, cx) = open(cx, Settings::default(), path.clone());
+        shell.update(cx, |s, cx| {
+            s.own.address.clone().update(cx, |f, cx| f.set(&address, cx));
+            s.look_for_own(cx);
+        });
+        until(&shell, cx, |s| s.own.offers.is_some());
+        cx.simulate_keystrokes("secondary-,");
+        shell.update(cx, |s, cx| {
+            s.choose_section(Section::Models, cx);
+            // Pre-tick one non-matching model to verify search-scoped toggle leaves it alone.
+            tick(s, "b-00");
+            s.own.find.clone().update(cx, |f, cx| f.set("alpha", cx));
+        });
+        let spoken = a11y_tree(cx);
+        assert!(spoken.contains("Select all found (6)"), "{spoken}");
+        shell.update(cx, |s, cx| {
+            s.toggle_all_offered(cx);
+            let ticked: Vec<_> = s.own.offers.as_ref().unwrap().models.iter().filter(|(_, t)| *t).map(|(o, _)| o.model.as_str()).collect();
+            assert_eq!(ticked, ["b-00", "z-alpha-00", "z-alpha-01", "z-alpha-02", "z-alpha-03", "z-alpha-04", "z-alpha-05"]);
+            // Unticking all found leaves b-00 ticked.
+            s.toggle_all_offered(cx);
+            let ticked: Vec<_> = s.own.offers.as_ref().unwrap().models.iter().filter(|(_, t)| *t).map(|(o, _)| o.model.as_str()).collect();
+            assert_eq!(ticked, ["b-00"]);
+            // Re-tick all found and un-tick b-00, then save only the 6 found.
+            s.toggle_all_offered(cx);
+            s.own.offers.as_mut().unwrap().models.iter_mut().find(|(o, _)| o.model == "b-00").unwrap().1 = false;
+            s.add_offered(cx);
+            assert_eq!(s.settings.own.len(), 1);
+            assert_eq!(s.settings.own[0].models().len(), 6);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn select_all_tristate_cycles_empty_partly_all_and_none(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("ks-code-select-tristate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let address = server(r#"{"data":[{"id":"one"},{"id":"two"},{"id":"three"}]}"#);
+        let (shell, cx) = open(cx, Settings::default(), dir.join("settings.toml"));
+        shell.update(cx, |s, cx| {
+            s.own.address.clone().update(cx, |f, cx| f.set(&address, cx));
+            s.look_for_own(cx);
+        });
+        until(&shell, cx, |s| s.own.offers.is_some());
+        let state = |cx: &mut VisualTestContext| shell.read_with(cx, |s, _| {
+            let offers = s.own.offers.as_ref().unwrap();
+            let (normal, _) = offers.matching("");
+            offers.all_state(&normal)
+        });
+        assert_eq!(state(cx), AllState::Empty);
+        // Partly -> All
+        shell.update(cx, |s, _| tick(s, "two"));
+        assert_eq!(state(cx), AllState::Partly);
+        shell.update(cx, |s, cx| s.toggle_all_offered(cx));
+        assert_eq!(state(cx), AllState::Ticked);
+        // All -> None
+        shell.update(cx, |s, cx| s.toggle_all_offered(cx));
+        assert_eq!(state(cx), AllState::Empty);
+        // Empty -> All
+        shell.update(cx, |s, cx| s.toggle_all_offered(cx));
+        assert_eq!(state(cx), AllState::Ticked);
+        // Verify accessibility reports Mixed when partly ticked.
+        cx.simulate_keystrokes("secondary-,");
+        shell.update(cx, |s, cx| {
+            s.own.offers.as_mut().unwrap().models[0].1 = false;
+            s.choose_section(Section::Models, cx);
+        });
+        let spoken = a11y_tree(cx);
+        assert!(spoken.contains("Select all (3)") && spoken.contains("Mixed"), "{spoken}");
+        // Focus the search field, Tab to "Select all", and toggle it with Space (partly -> all, all -> none).
+        let find = shell.read_with(cx, |s, _| s.own.find.clone());
+        cx.update(|window, cx| window.focus(&find.focus_handle(cx), cx));
+        cx.simulate_keystrokes("tab space");
+        cx.run_until_parked();
+        assert_eq!(state(cx), AllState::Ticked, "Space on partly-ticked Select all selects all");
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        assert_eq!(state(cx), AllState::Empty, "Space on ticked Select all clears all");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn non_chat_models_stay_out_of_select_all_and_can_be_ticked_alone(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("ks-code-select-nonchat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let address = server(r#"{"data":[{"id":"chat-a"},{"id":"chat-b"},{"id":"nvidia/nv-embedqa-e5-v5"},{"id":"meta/llama-guard-3-8b"}]}"#);
+        let (shell, cx) = open(cx, Settings::default(), dir.join("settings.toml"));
+        shell.update(cx, |s, cx| {
+            s.own.address.clone().update(cx, |f, cx| f.set(&address, cx));
+            s.own.key.clone().update(cx, |f, cx| f.set("sk-nc", cx));
+            s.look_for_own(cx);
+        });
+        until(&shell, cx, |s| s.own.offers.is_some());
+        cx.simulate_keystrokes("secondary-,");
+        shell.update(cx, |s, cx| s.choose_section(Section::Models, cx));
+        let spoken = a11y_tree(cx);
+        assert!(spoken.contains("Select all (2; 2 probably not for chat left out)"), "{spoken}");
+        let chat_pos = spoken.find("chat-b").unwrap();
+        let heading_pos = spoken.find("Probably not for chat").unwrap();
+        let embed_pos = spoken.find("nvidia/nv-embedqa-e5-v5").unwrap();
+        assert!(chat_pos < heading_pos && heading_pos < embed_pos, "non-chat group must come last");
+        shell.update(cx, |s, cx| {
+            s.toggle_all_offered(cx);
+            let ticked: Vec<_> = s.own.offers.as_ref().unwrap().models.iter().filter(|(_, t)| *t).map(|(o, _)| o.model.as_str()).collect();
+            assert_eq!(ticked, ["chat-a", "chat-b"]);
+            // Non-chat model can still be ticked individually, and Select all unticking leaves it ticked.
+            tick(s, "nvidia/nv-embedqa-e5-v5");
+            s.toggle_all_offered(cx);
+            let ticked: Vec<_> = s.own.offers.as_ref().unwrap().models.iter().filter(|(_, t)| *t).map(|(o, _)| o.model.as_str()).collect();
+            assert_eq!(ticked, ["nvidia/nv-embedqa-e5-v5"]);
+            s.add_offered(cx);
+            assert_eq!(s.settings.own.len(), 1);
+            assert_eq!(s.settings.own[0].models().len(), 1);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn select_all_saves_once_all_or_none_and_keeps_one_key(cx: &mut TestAppContext) {
+        // Put a file where the settings directory should be so saving fails after key storage would be attempted.
+        let blocker = std::env::temp_dir().join(format!("ks-code-select-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&blocker);
+        let _ = std::fs::remove_file(&blocker);
+        std::fs::write(&blocker, "").unwrap();
+        let address = server(r#"{"data":[{"id":"one"},{"id":"two"}]}"#);
+        let (shell, cx) = open(cx, Settings::default(), blocker.join("settings.toml"));
+        shell.update(cx, |s, cx| {
+            s.own.address.clone().update(cx, |f, cx| f.set(&address, cx));
+            s.own.key.clone().update(cx, |f, cx| f.set("sk-fail", cx));
+            s.look_for_own(cx);
+        });
+        until(&shell, cx, |s| s.own.offers.is_some());
+        shell.update(cx, |s, cx| {
+            s.toggle_all_offered(cx);
+            s.add_offered(cx);
+            assert!(s.settings.own.is_empty(), "all or none: nothing added when saving fails");
+            assert!(s.own.offers.is_some(), "selection stays open after failed save");
+        });
+        std::fs::remove_file(&blocker).unwrap();
+
+        // Now verify saving succeeds once with one key for an existing connection receiving more models via Select all.
+        let dir = std::env::temp_dir().join(format!("ks-code-select-more-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let address = server(r#"{"data":[{"id":"one"},{"id":"two"},{"id":"three"},{"id":"four"}]}"#);
+        let (shell, cx) = open(cx, Settings::default(), path.clone());
+        shell.update(cx, |s, cx| {
+            s.own.address.clone().update(cx, |f, cx| f.set(&address, cx));
+            s.own.key.clone().update(cx, |f, cx| f.set("sk-one-key", cx));
+            s.look_for_own(cx);
+        });
+        until(&shell, cx, |s| s.own.offers.is_some());
+        shell.update(cx, |s, cx| {
+            tick(s, "one");
+            s.add_offered(cx);
+            assert_eq!((s.settings.own.len(), s.settings.own[0].models().len()), (1, 1));
+        });
+        let id = shell.read_with(cx, |s, _| s.settings.own[0].id.clone());
+        shell.update(cx, |s, cx| s.more_of_own(&id, cx));
+        until(&shell, cx, |s| s.own.offers.is_some());
+        shell.update(cx, |s, cx| {
+            assert_eq!(s.own.offers.as_ref().unwrap().models.len(), 3, "existing model is not offered again");
+            s.toggle_all_offered(cx);
+            s.add_offered(cx);
+            assert_eq!(s.settings.own.len(), 1, "still one connection");
+            assert_eq!(s.settings.own[0].models().len(), 4, "all four models under the same connection");
+            assert_eq!(keys::model_key(&s.ledger, &dir, &s.settings.own[0]).unwrap().reveal(), "sk-one-key");
+        });
+        assert_eq!(Settings::load(&path).own.len(), 1);
+        assert_eq!(Settings::load(&path).own[0].models().len(), 4);
+        let keys_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("model-keys.json")).unwrap()).unwrap();
+        assert_eq!(keys_json.as_object().unwrap().len(), 1, "one key kept");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-one-key"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn select_all_texts_exist_in_english_and_hindi() {
+        for l in [Language::English, Language::Hindi] {
+            for key in ["models.select_all", "models.select_all_found"] {
+                let text = l.with(key, "count", "6");
+                assert!(text.contains('6') && !text.contains('{') && !text.contains(key), "{l:?} {key}: {text}");
+            }
+            for key in ["models.select_all_without", "models.select_all_found_without"] {
+                let text = l.t(key).replace("{count}", "6").replace("{excluded}", "2");
+                assert!(text.contains('6') && text.contains('2') && !text.contains('{') && !text.contains(key), "{l:?} {key}: {text}");
+            }
+            let heading = l.t("models.not_for_chat");
+            assert!(!heading.is_empty() && !heading.contains("models.not_for_chat"), "{l:?}: {heading}");
+        }
+        assert!(Language::English.with("models.select_all", "count", "27").contains("Select all (27)"));
+        assert!(Language::English.with("models.select_all_found", "count", "6").contains("Select all found (6)"));
+        assert_eq!(Language::English.t("models.not_for_chat").as_ref(), "Probably not for chat");
     }
 }
