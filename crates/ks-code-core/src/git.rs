@@ -42,6 +42,8 @@ pub(crate) struct Change {
     pub diff: String,
 }
 
+const RECOVERY_COMMIT: &str = "recovered after stop";
+
 /// What `Repository::recover_worktree` found (and committed if dirty) in a leftover worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Recovered {
@@ -147,13 +149,29 @@ impl Repository {
         if let Some(expected) = expected_head
             && head != expected
         {
-            return Err(io::Error::other(format!(
-                "the branch {branch} was changed outside Karya Code (expected {}, found {})",
-                short_sha(expected),
-                short_sha(&head)
-            )));
+            if !self.is_recovery_child(&head, expected) {
+                return Err(io::Error::other(format!(
+                    "the branch {branch} was changed outside Karya Code (expected {}, found {})",
+                    short_sha(expected),
+                    short_sha(&head)
+                )));
+            }
         }
         Ok(head)
+    }
+
+    /// True only when `head` has exactly one parent equal to `expected` and its commit subject is
+    /// literally [`RECOVERY_COMMIT`] (i.e., created by another conversation's crash recovery).
+    fn is_recovery_child(&self, head: &str, expected: &str) -> bool {
+        let Ok(parents) = git(&self.root, &["rev-list", "--parents", "-n", "1", head]) else {
+            return false;
+        };
+        let parts: Vec<&str> = parents.split_whitespace().collect();
+        if parts.len() != 2 || parts[0] != head || parts[1] != expected {
+            return false;
+        }
+        git(&self.root, &["show", "-s", "--format=%s", head])
+            .is_ok_and(|s| s.trim() == RECOVERY_COMMIT)
     }
 
     /// `git diff --stat` between `base` and `branch`, verifying `branch` still exists and matches `expected_head`.
@@ -180,7 +198,7 @@ impl Repository {
             false
         } else {
             git(folder, &["add", "--all"])?;
-            git(folder, &["commit", "--quiet", "--no-verify", "-m", "recovered after stop"])?;
+            git(folder, &["commit", "--quiet", "--no-verify", "-m", RECOVERY_COMMIT])?;
             true
         };
         let branch = git(folder, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_owned();

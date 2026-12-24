@@ -388,10 +388,16 @@ impl Workers {
         let from = match (&old.base, &old.branch) {
             (Some(base), Some(branch)) if old.may_change => {
                 let repo = Repository::of(&self.folder).map_err(|e| format!("Cannot read repository: {e}"))?;
-                let files = repo
-                    .branch_files(base, branch, old.head_sha.as_deref())
+                let actual_head = repo
+                    .verify_branch_at(branch, old.head_sha.as_deref())
                     .map_err(|e| format!("Cannot continue from branch {branch}: {e}"))?;
-                Some((base.clone(), branch.clone(), old.head_sha.clone(), files))
+                if old.head_sha.as_deref() != Some(actual_head.as_str()) {
+                    self.record_recovered_head(id, &actual_head);
+                }
+                let files = repo
+                    .branch_files(base, branch, Some(&actual_head))
+                    .map_err(|e| format!("Cannot continue from branch {branch}: {e}"))?;
+                Some((base.clone(), branch.clone(), Some(actual_head), files))
             }
             _ => None,
         };
@@ -610,7 +616,22 @@ impl Workers {
         if change.diff.is_empty() {
             return Err("This helper has changed nothing, or its changes are in the project already.".into());
         }
+        if record.head_sha.as_deref() != Some(change.head_sha.as_str()) {
+            self.record_recovered_head(id, &change.head_sha);
+        }
         Ok((record.title, change))
+    }
+
+    fn record_recovered_head(&self, id: &str, head_sha: &str) {
+        {
+            let mut state = look(&self.shared);
+            if let Some(at) = find_worker(&state, id) {
+                state.workers[at].helper.head_sha = Some(head_sha.into());
+            }
+        }
+        let _ = lock_store(&self.store).update(id, |r| {
+            r.head_sha = Some(head_sha.into());
+        });
     }
 
     fn apply(&mut self, call: &Use, replier: Option<&Replier>) -> Wants {
