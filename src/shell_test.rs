@@ -1958,3 +1958,89 @@ fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
     host.kill().unwrap();
     host.wait().unwrap();
 }
+
+#[gpui::test]
+fn single_helper_store_and_fresh_consent_across_turn_and_handover(cx: &mut TestAppContext) {
+    use ks_code_core::helpers_store::{self, HelperFile, HelperRecord, HelperRecordState};
+    use ks_code_core::provider::{Kind, Source, Web};
+
+    let dir = std::env::temp_dir().join(format!("ks-code-window-single-store-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let project_dir = dir.join("project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", project_dir.to_str()).unwrap();
+    let thread = ledger.start_thread(&project, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    // Seed w1 as Waiting in <data>/helpers/<thread>.
+    helpers_store::save(
+        &ledger,
+        &data,
+        thread.as_str(),
+        &HelperFile {
+            next_id: 2,
+            records: vec![HelperRecord {
+                id: "w1".into(),
+                title: "first".into(),
+                task: "task one".into(),
+                model: ModelRef::new("fake", "wide"),
+                steps: Vec::new(),
+                last_report: String::new(),
+                base: None,
+                branch: None,
+                head_sha: None,
+                state: HelperRecordState::Waiting { reset_at: None },
+                may_change: false,
+                applied: false,
+            }],
+            fallback_override: None,
+        },
+    )
+    .unwrap();
+
+    let ext = Web::new(Source::new("own-2", Kind::OpenAi, "https://models.example/v1", "m", "32000", false).unwrap(), None);
+    let ext_known = ks_code_core::provider::Adapter::provider(&ext).known_as();
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_own([ext]);
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        // 1. Hand over w1 after turn ended -> creates standalone_workers and spawns w2.
+        s.execute_handover(HandOverTarget::Helper("w1".into()), ModelRef::new("fake", "wide"), window, cx);
+    });
+    until(&shell, cx, "standalone w2 done", |s| {
+        s.standalone_workers
+            .get(thread.as_str())
+            .is_some_and(|w| w.all().iter().any(|h| h.id == "w2" && h.state != HelperState::Running))
+    });
+
+    // 2. Ask a new question that starts helpers via Turn -> must share the SAME store (no duplicate w2, no reverted Running).
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.begin("/helpers", &ModelRef::new("fake", "wide"), Mode::Plan, window, cx));
+    });
+    until(&shell, cx, "turn finished", |s| s.running.is_empty());
+
+    let records = shell.read_with(cx, |s, _| {
+        helpers_store::load(&s.ledger, &data, thread.as_str()).unwrap().records
+    });
+    let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+    let unique: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    assert_eq!(ids.len(), unique.len(), "duplicate helper ids across Turn and standalone_workers: {ids:?}");
+    assert!(ids.contains(&"w1".into()) && ids.contains(&"w2".into()) && ids.contains(&"w3".into()) && ids.contains(&"w4".into()), "missing records: {ids:?}");
+    assert!(records.iter().all(|r| r.state != HelperRecordState::Running), "finished helper reverted to Running: {records:?}");
+
+    // 3. Newly agreed provider must be accepted on a second hand-over through the kept standalone_workers.
+    shell.update_in(cx, |s, window, cx| {
+        s.ledger.agree(&project, &ext_known).unwrap();
+        s.error = None;
+        s.execute_handover(HandOverTarget::Helper("w2".into()), ModelRef::new("own-2", "model"), window, cx);
+    });
+    let err = shell.read_with(cx, |s, _| s.error.as_ref().map(|e| e.to_string()));
+    assert!(!err.as_deref().unwrap_or_default().contains("has not been allowed"), "stale agreed list refused newly allowed provider: {err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -672,14 +672,17 @@ fn leader_with_five_helpers_limit_stop_and_crash_recovery() {
 #[test]
 fn hundred_random_stops_lose_zero_finished_changes() {
     let place = Place::new("rand-stops");
-    let addr = scripted_server(|_, body| {
+    let finished_writes: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
+    let fw = finished_writes.clone();
+    let addr = scripted_server(move |_, body| {
         let msgs = body["messages"].as_array().unwrap();
         let done = msgs.iter().filter(|m| m["role"] == "tool").count();
-        let task = msgs[1]["content"].as_str().unwrap_or("x");
+        let task = msgs[1]["content"].as_str().unwrap_or("x").to_owned();
         if done == 0 {
             (200, String::new(), sse_tool("Write", json!({ "path": format!("{task}.txt"), "content": "finished\n" })))
         } else {
-            // Pause briefly after tool result so Stop lands at varied moments.
+            // By the time round 2 arrives, Write has completed and ToolEnded + checkpoint already ran.
+            fw.lock().unwrap().insert(task);
             std::thread::sleep(Duration::from_millis(80));
             (200, String::new(), sse_text("done"))
         }
@@ -688,9 +691,10 @@ fn hundred_random_stops_lose_zero_finished_changes() {
     let mut seed: u64 = 0x5eed_cafe_1234;
     let mut next_ms = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (seed >> 33) % 60
+        (seed >> 33) % 120
     };
     let mut checked_branches = 0usize;
+    let mut completed_verified = 0usize;
     for i in 0..100 {
         let task = format!("r{i}");
         let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, &format!("s{i}"), Vec::new());
@@ -705,17 +709,21 @@ fn hundred_random_stops_lose_zero_finished_changes() {
             assert!(Instant::now() < end, "cleanup stalled on round {i}");
             std::thread::sleep(Duration::from_millis(5));
         }
-        // If a checkpoint happened (branch kept), the file MUST be intact on that branch!
         let branch = format!("karya/s{i}-w1");
         let exists = place.git(&["branch", "--list", &branch]).trim() != "";
+        let write_ended = finished_writes.lock().unwrap().contains(&task);
+        if write_ended {
+            assert!(exists, "completed write {task} lost its branch {branch} (delay {delay}ms, before={had_branch_before_drop:?})");
+            completed_verified += 1;
+        }
         if exists {
             checked_branches += 1;
             let content = place.git(&["show", &format!("{branch}:sub/{task}.txt")]);
             assert_eq!(content.replace("\r\n", "\n"), "finished\n", "lost finished edit on round {i} (delay {delay}ms, before={had_branch_before_drop:?})");
         }
     }
-    println!("[bench] 100 random stops: {checked_branches} branches kept with intact finished changes, 0 lost");
-    assert!(checked_branches > 0, "expected at least some stops after Write completed");
+    println!("[bench] 100 random stops: {completed_verified} completed writes verified on branch, {checked_branches} total branches kept with intact changes, 0 lost");
+    assert!(completed_verified > 0, "expected at least some writes to complete before Stop");
 }
 
 #[test]
@@ -986,6 +994,122 @@ fn helper_group_auto_fallback_hands_over_waiting_helpers_preserving_edits() {
         let branch = h.branch.as_deref().unwrap();
         assert_eq!(place.git(&["rev-list", "--count", &format!("{}..{branch}", bases[idx])]).trim(), "2");
     }
+    drop(w);
+    place.clean();
+}
+
+#[test]
+fn crashed_running_helper_becomes_stopped_and_recovered_head_sha_applies() {
+    let place = Place::new("crash-running-sha");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let thread = "t-crash-sha";
+
+    // Create a worktree, checkpoint first.txt, then leave second.txt uncommitted to simulate a crash.
+    let repo = Repository::of(&place.project()).unwrap();
+    let crash_dir = place.helpers().folder.join("crashed/w1");
+    let mut wt = repo.copy(&crash_dir, "karya/crashed-w1").unwrap();
+    std::fs::write(wt.folder.join("first.txt"), "one\n").unwrap();
+    let cp = wt.checkpoint("first").unwrap().unwrap();
+    std::fs::write(wt.folder.join("second.txt"), "two\n").unwrap();
+    std::mem::forget(wt);
+
+    // Persist the helper as Running with the pre-crash checkpoint head_sha.
+    {
+        let mut store = crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread));
+        let id = store.allocate_id();
+        assert_eq!(id, "w1");
+        store
+            .upsert(crate::helpers_store::HelperRecord {
+                id,
+                title: "crashed task".into(),
+                task: "write first and second".into(),
+                model: ModelRef::new("own-1", "model"),
+                steps: Vec::new(),
+                last_report: String::new(),
+                base: Some(cp.base.clone()),
+                branch: Some("karya/crashed-w1".into()),
+                head_sha: Some(cp.head_sha.clone()),
+                state: crate::helpers_store::HelperRecordState::Running,
+                may_change: true,
+                applied: false,
+            })
+            .unwrap();
+    }
+
+    // Reopen after crash: call apply_worker directly WITHOUT calling w.room() manually first.
+    let store2 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread))));
+    let providers = Providers::default().with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "after-crash", Vec::new()).with_store(store2.clone());
+
+    // Both changes must be recovered and offerable via apply_worker without hitting "changed outside Karya Code".
+    let Wants::Person(ask) = w.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None) else {
+        panic!("expected TakeOver ask after crash recovery");
+    };
+    let rec = lock_store(&store2).record("w1").unwrap().clone();
+    assert_eq!(rec.state, crate::helpers_store::HelperRecordState::Stopped, "orphaned Running helper must become Stopped");
+    let recovered_sha = place.git(&["rev-parse", "karya/crashed-w1"]).trim().to_owned();
+    assert_ne!(recovered_sha, cp.head_sha, "recovery must have created a new commit");
+    assert_eq!(rec.head_sha.as_deref(), Some(recovered_sha.as_str()), "stored head_sha must match recovered commit");
+    assert!(ask.what.contains("first.txt") && ask.what.contains("second.txt"), "{:?}", ask.what);
+    assert!(ask.detail.contains("+one") && ask.detail.contains("+two"), "{:?}", ask.detail);
+    drop(w);
+    place.clean();
+}
+
+#[test]
+fn crash_before_first_checkpoint_recovers_base_branch_and_head_sha() {
+    let place = Place::new("crash-no-base");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let thread = "t-crash-no-base";
+    let main_base = place.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Create a worktree, write first.txt WITHOUT any prior checkpoint, and simulate crash.
+    let repo = Repository::of(&place.project()).unwrap();
+    let crash_dir = place.helpers().folder.join("crashed/w1");
+    let wt = repo.copy(&crash_dir, "karya/crashed-nobase-w1").unwrap();
+    std::fs::write(wt.folder.join("first.txt"), "before first checkpoint\n").unwrap();
+    std::mem::forget(wt);
+
+    // Persist record with base: None and head_sha: None (crashed before first checkpoint).
+    {
+        let mut store = crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread));
+        let id = store.allocate_id();
+        store
+            .upsert(crate::helpers_store::HelperRecord {
+                id,
+                title: "early crash".into(),
+                task: "write first".into(),
+                model: ModelRef::new("own-1", "model"),
+                steps: Vec::new(),
+                last_report: String::new(),
+                base: None,
+                branch: Some("karya/crashed-nobase-w1".into()),
+                head_sha: None,
+                state: crate::helpers_store::HelperRecordState::Running,
+                may_change: true,
+                applied: false,
+            })
+            .unwrap();
+    }
+
+    let store2 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread))));
+    let providers = Providers::default().with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "after-early-crash", Vec::new()).with_store(store2.clone());
+
+    let Wants::Person(ask) = w.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None) else {
+        panic!("expected TakeOver ask after early crash recovery");
+    };
+    let rec = lock_store(&store2).record("w1").unwrap().clone();
+    assert_eq!(rec.state, crate::helpers_store::HelperRecordState::Stopped);
+    assert_eq!(rec.base.as_deref(), Some(main_base.as_str()), "base must be recovered when missing");
+    assert!(rec.head_sha.is_some(), "head_sha must be recovered");
+    assert!(ask.what.contains("first.txt") && ask.detail.contains("+before first checkpoint"), "{:?}", ask);
     drop(w);
     place.clean();
 }

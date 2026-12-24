@@ -229,6 +229,8 @@ struct Script {
     calls: HashSet<String>,
     /// The last question of the program to the person, whole.
     asked: Option<Value>,
+    /// Exhausted window reset time from the most recent `rate_limit_event`.
+    reset_at: Option<String>,
 }
 
 impl Script {
@@ -246,7 +248,11 @@ impl Script {
             Some("assistant") => {
                 if let Some(word) = said["error"].as_str() {
                     let detail = blocks().find_map(|b| b["text"].as_str()).unwrap_or(word);
-                    return Err(problem(word, detail).with_reset(reset_from_claude(&said)));
+                    let err = problem(word, detail);
+                    let reset = (err.problem == Problem::LimitReached)
+                        .then(|| reset_from_claude(&said).or_else(|| self.reset_at.clone()))
+                        .flatten();
+                    return Err(err.with_reset(reset));
                 }
                 for block in blocks() {
                     match block["type"].as_str() {
@@ -278,10 +284,17 @@ impl Script {
             }
             Some("control_request") if said["request"]["subtype"] == "mcp_message" => self.asked = Some(said),
             Some("control_cancel_request") => out.push_back(Delta::AskGone(said["request_id"].as_str().unwrap_or_default().into())),
+            Some("rate_limit_event") => {
+                self.reset_at = reset_from_rate_limit_event(&said);
+            }
             Some("result") => {
                 if said["is_error"].as_bool() == Some(true) {
                     let detail = said["result"].as_str().or_else(|| said["subtype"].as_str()).unwrap_or_default();
-                    return Err(problem("", detail).with_reset(reset_from_claude(&said)));
+                    let err = problem("", detail);
+                    let reset = (err.problem == Problem::LimitReached)
+                        .then(|| reset_from_claude(&said).or_else(|| self.reset_at.clone()))
+                        .flatten();
+                    return Err(err.with_reset(reset));
                 }
                 return Ok(true);
             }
@@ -367,6 +380,46 @@ fn output(content: &Value) -> String {
     }
 }
 
+/// Extracts the reset time of the actually exhausted window from Claude Code's `rate_limit_event`.
+/// Returns `None` when no window is exhausted (never blindly falls back to an allowed window).
+fn reset_from_rate_limit_event(said: &Value) -> Option<String> {
+    let info = &said["rate_limit_info"];
+    let windows = said["unifiedWindows"]
+        .as_object()
+        .or_else(|| info["unifiedWindows"].as_object());
+    if let Some(windows) = windows {
+        for win in windows.values() {
+            if is_window_exhausted(win)
+                && let Some(formatted) = format_json_reset(&win["resetsAt"])
+            {
+                return Some(formatted);
+            }
+        }
+        return None;
+    }
+    if is_window_exhausted(info) {
+        return format_json_reset(&info["resetsAt"]);
+    }
+    None
+}
+
+fn is_window_exhausted(window: &Value) -> bool {
+    let status = window["status"].as_str();
+    let status_exhausted = matches!(status, Some(s) if !matches!(s, "allowed" | "allowed_warning" | "ok"));
+    let util_exhausted = window["utilization"].as_f64().is_some_and(|u| u >= 1.0);
+    status_exhausted || util_exhausted
+}
+
+fn format_json_reset(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return super::format_reset_value(text);
+    }
+    if let Some(secs) = value.as_u64() {
+        return super::format_reset_value(&secs.to_string());
+    }
+    None
+}
+
 /// Reads reset time ONLY from known rate-limit fields in Claude's stream; never logs values.
 fn reset_from_claude(said: &Value) -> Option<String> {
     let candidates = [
@@ -378,13 +431,8 @@ fn reset_from_claude(said: &Value) -> Option<String> {
         &said["unifiedWindows"]["seven_day"]["resetsAt"],
     ];
     for value in candidates {
-        if let Some(text) = value.as_str()
-            && let Some(formatted) = super::format_reset_value(text)
-        {
+        if let Some(formatted) = format_json_reset(value) {
             return Some(formatted);
-        }
-        if let Some(secs) = value.as_u64() {
-            return super::format_reset_value(&secs.to_string());
         }
     }
     None
@@ -492,6 +540,43 @@ mod tests {
         unified["unifiedWindows"] = json!({ "five_hour": { "resetsAt": 1766549200 } });
         let end = read(&[unified]).1.unwrap_err();
         assert_eq!((end.problem, end.reset_at.as_deref()), (Problem::LimitReached, Some("2025-12-24 04:06 UTC")));
+    }
+
+    /// Exact `rate_limit_event` shape emitted by Claude Code 2.1.332 (Stage 0 probe #48):
+    /// must read the exhausted window's `resetsAt`, not blindly pick `five_hour`.
+    #[test]
+    fn rate_limit_event_picks_the_exhausted_window() {
+        let mut five_err = said(json!([{ "type": "text", "text": "limit" }]));
+        five_err["error"] = json!("rate_limit");
+        let five_event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "resetsAt": 1766549200,
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 1.0, "resetsAt": 1766549200, "status": "rejected" },
+                    "seven_day": { "utilization": 0.25, "resetsAt": 1767154000, "status": "allowed" }
+                }
+            }
+        });
+        let err = read(&[five_event, five_err.clone()]).1.unwrap_err();
+        assert_eq!(err.problem, Problem::LimitReached);
+        assert_eq!(err.reset_at.as_deref(), Some("2025-12-24 04:06 UTC"));
+
+        // Seven-day window exhausted while five_hour is still allowed: must pick seven_day!
+        let seven_event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 0.58, "resetsAt": 1766549200, "status": "allowed" },
+                    "seven_day": { "utilization": 1.0, "resetsAt": 1767154000, "status": "rejected" }
+                }
+            }
+        });
+        let err = read(&[seven_event, five_err]).1.unwrap_err();
+        assert_eq!(err.problem, Problem::LimitReached);
+        assert_eq!(err.reset_at.as_deref(), Some("2025-12-31 04:06 UTC"));
     }
 
     fn request(messages: Vec<Message>) -> Request {

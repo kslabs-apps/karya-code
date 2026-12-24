@@ -192,6 +192,22 @@ impl HelperStore {
         Ok(())
     }
 
+    /// Marks any persisted `Running` record whose id is NOT in `live_ids` as `Stopped`
+    /// (used after a crash or app restart when no live owner runs it).
+    pub fn stop_orphaned_except(&mut self, live_ids: &std::collections::HashSet<String>) -> io::Result<usize> {
+        let mut changed = 0;
+        for r in &mut self.file.records {
+            if matches!(r.state, HelperRecordState::Running) && !live_ids.contains(&r.id) {
+                r.state = HelperRecordState::Stopped;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.persist()?;
+        }
+        Ok(changed)
+    }
+
     pub fn persist(&self) -> io::Result<()> {
         if !self.writable {
             return Ok(());
