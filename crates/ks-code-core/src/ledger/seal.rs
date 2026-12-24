@@ -247,6 +247,19 @@ impl Seal {
         self.open(record, &self.deleted_bound())
     }
 
+    /// Project rules first-use consent (`<data>/rules-consent`), bound to this ledger.
+    fn rules_bound(&self) -> Vec<u8> {
+        [b"ks-code rules consent 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_rules(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.rules_bound())
+    }
+
+    pub fn open_rules(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.rules_bound())
+    }
+
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
         self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
     }
@@ -373,6 +386,23 @@ mod tests {
             let mut changed = kept.clone();
             changed[at] ^= 1;
             assert!(seal.open_helpers("thread-a", &changed).is_none() && seal.open_helpers("thread-a", &kept[..at]).is_none(), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn rules_consent_opens_only_in_its_own_ledger() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let kept = seal.close_rules(b"rules").unwrap();
+        assert_eq!(**seal.open_rules(&kept).unwrap(), *b"rules");
+        assert!(seal.open_deleted(&kept).is_none() && seal.open_computers(&kept).is_none() && seal.open_words(&kept).is_none() && seal.open_head(&kept).is_none());
+        assert!(seal.open_rules(&seal.close_deleted(b"rules").unwrap()).is_none());
+        assert!(Seal::new(&key, [2; 16]).open_rules(&kept).is_none(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_rules(&kept).is_none(), "with another key");
+        for at in 0..kept.len() {
+            let mut changed = kept.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_rules(&changed).is_none() && seal.open_rules(&kept[..at]).is_none(), "byte {at}");
         }
     }
 

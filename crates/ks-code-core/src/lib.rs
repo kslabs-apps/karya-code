@@ -20,6 +20,7 @@ pub mod lookup;
 pub mod mcp;
 pub mod memory;
 pub mod provider;
+pub mod rules;
 pub mod slash;
 mod spec_file;
 pub mod swarm;
