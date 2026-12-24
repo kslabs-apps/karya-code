@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use serde_json::Value;
 
 use crate::context::{Message, Part, Request};
-use crate::fallback::{FallbackDecision, FallbackEntry, FallbackState};
+use crate::fallback::{FallbackCaller, FallbackDecision, FallbackEntry, FallbackState};
 use crate::git::{Change, Copy as WorkCopy, Repository};
 use crate::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
 use crate::ledger::{ModelRef, Role, lock};
@@ -292,13 +292,14 @@ impl Workers {
         }
         let mut outcomes = Vec::new();
         for (failed_model, error) in events {
+            let caller = FallbackCaller::HelperGroup(failed_model.provider.clone());
             let group_ids = self.waiting_ids_of(&failed_model.provider);
             if group_ids.is_empty() {
                 // Already handed over with an earlier helper from the same provider.
-                fallback.record_limit(&failed_model, &error, now);
+                fallback.record_limit_for(&caller, &failed_model, &error, now);
                 continue;
             }
-            let decision = fallback.decide_after_error(&failed_model, &error, list, providers, &self.agreed, now);
+            let decision = fallback.decide_for_caller(caller, &failed_model, &error, list, providers, &self.agreed, now);
             let (started, hand_err) = match &decision {
                 FallbackDecision::Switch { next, .. } => {
                     let all_waiting = self.waiting_ids();

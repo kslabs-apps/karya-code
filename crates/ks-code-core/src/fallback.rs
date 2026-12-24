@@ -90,9 +90,9 @@ pub fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Conservative token estimate when a provider omits usage (approx 4 chars/token, min 1 if non-empty).
-pub fn estimate_tokens(chars: usize) -> u64 {
-    if chars == 0 { 0 } else { (chars as u64).div_ceil(4) }
+/// Conservative token estimate when a provider omits usage, delegating to [`crate::context::estimate`].
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    crate::context::estimate(text) as u64
 }
 
 /// A provider or specific model currently skipped due to a limit.
@@ -156,17 +156,28 @@ pub enum FallbackDecision {
     },
 }
 
+/// Identifies who is invoking fallback within a conversation so that the leader and each
+/// helper group keep independent `tried_in_answer` / `active_from` / `active_to` tracking while
+/// still sharing `skips` and cumulative `usage` across the thread.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FallbackCaller {
+    Leader,
+    HelperGroup(String),
+}
+
+#[derive(Debug, Clone, Default)]
+struct CallerState {
+    active_from: Option<ModelRef>,
+    active_to: Option<ModelRef>,
+    tried_in_answer: Vec<ModelRef>,
+}
+
 /// Per-thread runtime state for automatic fallback (kept in memory; never written to `conversations.db`).
 #[derive(Debug, Clone, Default)]
 pub struct FallbackState {
     skips: Vec<SkipEntry>,
     usage: HashMap<ModelRef, u64>,
-    /// Original model before automatic fallback began for the current chain (never auto-return mid-answer).
-    pub active_from: Option<ModelRef>,
-    /// Current fallback model automatically switched to, if any.
-    pub active_to: Option<ModelRef>,
-    /// Models already attempted in the current answer (4d.8 no-circles guard).
-    tried_in_answer: Vec<ModelRef>,
+    callers: HashMap<FallbackCaller, CallerState>,
 }
 
 impl FallbackState {
@@ -176,27 +187,38 @@ impl FallbackState {
 
     /// Starts tracking a fresh user answer. Keeps active skip entries and cumulative token usage.
     pub fn begin_answer(&mut self) {
-        self.tried_in_answer.clear();
-        self.active_from = None;
-        self.active_to = None;
+        self.callers.clear();
     }
 
-    /// Marks the active fallback notice resolved (e.g., after the answer ends or user stops).
+    /// Marks the active answer finished (clears per-caller tried models, preserves skips & usage).
     pub fn finish_answer(&mut self) {
-        self.tried_in_answer.clear();
+        for c in self.callers.values_mut() {
+            c.tried_in_answer.clear();
+        }
     }
 
-    /// Manually selecting a model clears any skip covering that model/provider and resets the chain.
+    /// Manually selecting a model clears any skip covering that model/provider and resets chains.
     pub fn clear_manual(&mut self, model: &ModelRef) {
         self.skips.retain(|s| !s.matches(model));
-        self.active_from = None;
-        self.active_to = None;
-        self.tried_in_answer.clear();
+        self.callers.clear();
+    }
+
+    pub fn active_from(&self, caller: &FallbackCaller) -> Option<&ModelRef> {
+        self.callers.get(caller).and_then(|c| c.active_from.as_ref())
+    }
+
+    pub fn active_to(&self, caller: &FallbackCaller) -> Option<&ModelRef> {
+        self.callers.get(caller).and_then(|c| c.active_to.as_ref())
     }
 
     /// Records a `LimitReached` error against `model` with its provider/model scope and optional reset time.
     /// Non-limit errors are ignored.
     pub fn record_limit(&mut self, model: &ModelRef, error: &ProviderError, now: u64) {
+        self.record_limit_for(&FallbackCaller::Leader, model, error, now);
+    }
+
+    /// Records a `LimitReached` error for a specific caller (`Leader` or `HelperGroup`).
+    pub fn record_limit_for(&mut self, caller: &FallbackCaller, model: &ModelRef, error: &ProviderError, now: u64) {
         if error.problem != Problem::LimitReached {
             return;
         }
@@ -213,8 +235,9 @@ impl FallbackState {
             reset_at: error.reset_at.clone(),
             reset_after_unix,
         });
-        if !self.tried_in_answer.contains(model) {
-            self.tried_in_answer.push(model.clone());
+        let cs = self.callers.entry(caller.clone()).or_default();
+        if !cs.tried_in_answer.contains(model) {
+            cs.tried_in_answer.push(model.clone());
         }
     }
 
@@ -252,9 +275,26 @@ impl FallbackState {
         (used >= limit).then_some((used, limit))
     }
 
-    /// Decides what to do after `failed_model` failed with `error`.
+    /// Decides what to do after `failed_model` failed with `error` (defaults to [`FallbackCaller::Leader`]).
     pub fn decide_after_error(
         &mut self,
+        failed_model: &ModelRef,
+        error: &ProviderError,
+        list: &[FallbackEntry],
+        providers: &Providers,
+        agreed: &[String],
+        now: u64,
+    ) -> FallbackDecision {
+        self.decide_for_caller(FallbackCaller::Leader, failed_model, error, list, providers, agreed, now)
+    }
+
+    /// Decides what to do for a specific caller (`Leader` vs a `HelperGroup`).
+    /// Skips and cumulative token usage are shared across the conversation, while `tried_in_answer`
+    /// and `active_from`/`active_to` are isolated per caller.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_for_caller(
+        &mut self,
+        caller: FallbackCaller,
         failed_model: &ModelRef,
         error: &ProviderError,
         list: &[FallbackEntry],
@@ -269,13 +309,21 @@ impl FallbackState {
             return FallbackDecision::Disabled;
         }
         self.prune_expired(now);
-        self.record_limit(failed_model, error, now);
-        let original = self.active_from.clone().unwrap_or_else(|| failed_model.clone());
+        self.record_limit_for(&caller, failed_model, error, now);
+        let original = self
+            .callers
+            .get(&caller)
+            .and_then(|c| c.active_from.clone())
+            .unwrap_or_else(|| failed_model.clone());
 
         for (index, entry) in list.iter().enumerate() {
-            // 4d.8 no-circles guard: never bounce back to the failed model, any model already tried
-            // in this answer, or the original model mid-answer.
-            if entry.model == *failed_model || self.tried_in_answer.contains(&entry.model) || entry.model == original {
+            // 4d.8 no-circles guard (per caller): never bounce back to the failed model, any
+            // model already tried by THIS caller in this answer, or its original model mid-answer.
+            let already_tried = self
+                .callers
+                .get(&caller)
+                .is_some_and(|c| c.tried_in_answer.contains(&entry.model));
+            if entry.model == *failed_model || already_tried || entry.model == original {
                 continue;
             }
             if self.is_skipped(&entry.model, now) {
@@ -311,9 +359,10 @@ impl FallbackState {
                     };
                 }
             }
-            self.active_from = Some(original.clone());
-            self.active_to = Some(entry.model.clone());
-            self.tried_in_answer.push(entry.model.clone());
+            let cs = self.callers.entry(caller).or_default();
+            cs.active_from = Some(original.clone());
+            cs.active_to = Some(entry.model.clone());
+            cs.tried_in_answer.push(entry.model.clone());
             return FallbackDecision::Switch {
                 next: entry.model.clone(),
                 index,
@@ -573,9 +622,59 @@ mod tests {
             FallbackDecision::TokenLimitReached { next: m_ext.clone(), used: 100, limit: 100 }
         );
         assert_eq!(state.token_limit_reached(&m_ext, &list), Some((100, 100)));
-        assert_eq!(estimate_tokens(0), 0);
-        assert_eq!(estimate_tokens(1), 1);
-        assert_eq!(estimate_tokens(12), 3);
+        assert_eq!(estimate_text_tokens(""), 0);
+        assert!(estimate_text_tokens("hello world!") > 0);
+    }
+
+    #[test]
+    fn single_entry_fallback_works_independently_for_leader_and_helpers_in_both_orders() {
+        let providers = two_local_own();
+        let primary = ModelRef::new("fake", "wide");
+        let x = ModelRef::new("own-a", "model");
+        let list = [FallbackEntry::new(x.clone(), None)];
+
+        // (a) Leader hits limit -> X, then helpers hit limit -> X.
+        let mut s1 = FallbackState::new();
+        s1.begin_answer();
+        assert_eq!(
+            s1.decide_for_caller(FallbackCaller::Leader, &primary, &limit_err(LimitScope::Provider, None), &list, &providers, &[], 1_000),
+            FallbackDecision::Switch { next: x.clone(), index: 0, original: primary.clone() }
+        );
+        assert_eq!(
+            s1.decide_for_caller(FallbackCaller::HelperGroup("fake".into()), &primary, &limit_err(LimitScope::Provider, None), &list, &providers, &[], 1_001),
+            FallbackDecision::Switch { next: x.clone(), index: 0, original: primary.clone() }
+        );
+        // Leader hitting limit again on X still exhausts (no circles inside same caller).
+        assert!(matches!(
+            s1.decide_for_caller(FallbackCaller::Leader, &x, &limit_err(LimitScope::Provider, None), &list, &providers, &[], 1_002),
+            FallbackDecision::Exhausted { .. }
+        ));
+
+        // (b) Helpers hit limit -> X, then leader hits limit -> X.
+        let mut s2 = FallbackState::new();
+        s2.begin_answer();
+        assert_eq!(
+            s2.decide_for_caller(FallbackCaller::HelperGroup("fake".into()), &primary, &limit_err(LimitScope::Provider, None), &list, &providers, &[], 2_000),
+            FallbackDecision::Switch { next: x.clone(), index: 0, original: primary.clone() }
+        );
+        assert_eq!(
+            s2.decide_for_caller(FallbackCaller::Leader, &primary, &limit_err(LimitScope::Provider, None), &list, &providers, &[], 2_001),
+            FallbackDecision::Switch { next: x, index: 0, original: primary }
+        );
+    }
+
+    #[test]
+    fn limit_scope_from_text_defaults_to_provider_and_only_models_explicit_model_limits() {
+        use crate::provider::limit_scope_from_text;
+        assert_eq!(limit_scope_from_text("rate_limit_exceeded: model rate limit reached"), LimitScope::Model);
+        assert_eq!(limit_scope_from_text("Quota exceeded for this model"), LimitScope::Model);
+        assert_eq!(limit_scope_from_text("model_rate_limit"), LimitScope::Model);
+        assert_eq!(limit_scope_from_text("deployment quota exceeded"), LimitScope::Model);
+        // Account / plan / ambiguous errors MUST stay provider-wide.
+        assert_eq!(limit_scope_from_text("429 Too Many Requests"), LimitScope::Provider);
+        assert_eq!(limit_scope_from_text("account quota exceeded for this model"), LimitScope::Provider);
+        assert_eq!(limit_scope_from_text("five_hour plan limit reached"), LimitScope::Provider);
+        assert_eq!(limit_scope_from_text("organization billing limit"), LimitScope::Provider);
     }
 
     #[test]
