@@ -3180,7 +3180,7 @@ fn rules_consent_allow_and_skip_send_edited_composer_text_and_clear_field(cx: &m
             s.show(&thread, window, cx);
             s.composer.update(cx, |f, cx| f.set("ORIGINAL_TEXT", cx));
             s.send(window, cx);
-            assert!(s.rules_pending.is_some(), "expected rules prompt for AGENTS.md");
+            assert!(s.rules_pending.contains_key(thread.as_str()), "expected rules prompt for AGENTS.md");
             // Edit the composer text while the rules prompt is open.
             s.composer.update(cx, |f, cx| f.set("EDITED_NEW_TEXT", cx));
             s.answer_rules_consent(allow, window, cx);
@@ -3261,5 +3261,265 @@ fn settings_window_alerts_row_stays_visible_with_agents_pane_open(cx: &mut gpui:
     });
     let a11y = spoken(cx);
     assert!(a11y.contains("Notify when window is in background"), "notices switch must remain rendered and reachable with Agents pane open: {a11y}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rules_consent_is_tied_to_its_conversation_and_cannot_leak_across_threads(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-rules-thread-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(proj_dir.join("AGENTS.md"), "# Rules\nKeep edits small.\n").unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", proj_dir.to_str()).unwrap();
+    let model_a = ModelRef::new("fake", "wide");
+    let model_b = ModelRef::new("fake", "narrow");
+    let thread_a = ledger.start_thread(&project, Some(model_a.clone())).unwrap();
+    let thread_b = ledger.start_thread(&project, Some(model_b.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    // 1. A asks, switch to B: no panel, answering on B is a strict no-op.
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread_a, window, cx);
+        s.composer.update(cx, |f, cx| f.set("WRONG PLACE TEST", cx));
+        s.send(window, cx);
+        assert!(s.rules_pending.contains_key(thread_a.as_str()));
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_some(), "panel must show on thread A");
+
+        s.show(&thread_b, window, cx);
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_none(), "panel must hide on thread B");
+        s.answer_rules_consent(true, window, cx);
+        assert!(s.rules_pending.contains_key(thread_a.as_str()), "answering on B must not consume A's prompt");
+        assert!(s.ledger.entries(&thread_b).unwrap().is_empty(), "answering on B must not send into B");
+        let store = ks_code_core::rules::ConsentStore::open(&s.ledger, &data);
+        let found = ks_code_core::rules::load_project_rules(&proj_dir);
+        assert!(store.needs_consent(project.as_str(), &found), "project must not be approved while answering on B");
+
+        // 2. Back to A: panel returns with A's draft, Allow sends into A with A's model.
+        s.show(&thread_a, window, cx);
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_some(), "panel must return on thread A");
+        assert_eq!(s.composer.read(cx).text(), "WRONG PLACE TEST");
+        s.answer_rules_consent(true, window, cx);
+    });
+    until(&shell, cx, "thread A turn finished", |s| s.running.is_empty());
+    shell.read_with(cx, |s, _| {
+        assert!(s.ledger.entries(&thread_b).unwrap().is_empty(), "thread B must remain untouched");
+        let entries_a = s.ledger.entries(&thread_a).unwrap();
+        let user_texts: Vec<&str> = entries_a
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Message { role: Writer::User, text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let assistant_models: Vec<Option<&ModelRef>> = entries_a
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Message { role: Writer::Assistant, model, .. } => Some(model.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_texts, vec!["WRONG PLACE TEST"]);
+        assert_eq!(assistant_models, vec![Some(&model_a)]);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rules_consent_two_threads_same_project_do_not_overwrite(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-rules-both-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(proj_dir.join("AGENTS.md"), "# Rules\nOne prompt per thread.\n").unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", proj_dir.to_str()).unwrap();
+    let model_a = ModelRef::new("fake", "wide");
+    let model_b = ModelRef::new("fake", "narrow");
+    let thread_a = ledger.start_thread(&project, Some(model_a.clone())).unwrap();
+    let thread_b = ledger.start_thread(&project, Some(model_b.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread_a, window, cx);
+        s.composer.update(cx, |f, cx| f.set("MSG_A", cx));
+        s.send(window, cx);
+        s.show(&thread_b, window, cx);
+        s.composer.update(cx, |f, cx| f.set("MSG_B", cx));
+        s.send(window, cx);
+        assert_eq!(s.rules_pending.len(), 2, "B must not overwrite A's pending question");
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_some());
+        s.answer_rules_consent(true, window, cx);
+        assert_eq!(s.rules_pending.len(), 1, "answering B must leave A pending");
+        assert!(s.rules_pending.contains_key(thread_a.as_str()));
+    });
+    until(&shell, cx, "thread B turn finished", |s| s.running.is_empty());
+    shell.update_in(cx, |s, window, cx| {
+        s.show(&thread_a, window, cx);
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_some(), "A's panel must still show");
+        assert_eq!(s.composer.read(cx).text(), "MSG_A");
+        s.answer_rules_consent(true, window, cx);
+    });
+    until(&shell, cx, "thread A turn finished", |s| s.running.is_empty());
+    shell.read_with(cx, |s, _| {
+        for (thread, expected_text, expected_model) in [
+            (&thread_a, "MSG_A", &model_a),
+            (&thread_b, "MSG_B", &model_b),
+        ] {
+            let entries = s.ledger.entries(thread).unwrap();
+            let user_texts: Vec<&str> = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::User, text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let assistant_models: Vec<Option<&ModelRef>> = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::Assistant, model, .. } => Some(model.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(user_texts, vec![expected_text]);
+            assert_eq!(assistant_models, vec![Some(expected_model)]);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rules_consent_two_projects_stay_isolated(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-rules-proj-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let proj_a_dir = dir.join("proj_a");
+    let proj_b_dir = dir.join("proj_b");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj_a_dir).unwrap();
+    std::fs::create_dir_all(&proj_b_dir).unwrap();
+    std::fs::write(proj_a_dir.join("AGENTS.md"), "# Project A rules\n").unwrap();
+    std::fs::write(proj_b_dir.join("AGENTS.md"), "# Project B rules\n").unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj_a = ledger.add_project("pa", proj_a_dir.to_str()).unwrap();
+    let proj_b = ledger.add_project("pb", proj_b_dir.to_str()).unwrap();
+    let model_a = ModelRef::new("fake", "wide");
+    let model_b = ModelRef::new("fake", "narrow");
+    let thread_a = ledger.start_thread(&proj_a, Some(model_a.clone())).unwrap();
+    let thread_b = ledger.start_thread(&proj_b, Some(model_b.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread_a, window, cx);
+        s.composer.update(cx, |f, cx| f.set("FROM_PROJ_A", cx));
+        s.send(window, cx);
+        assert!(s.rules_pending.contains_key(thread_a.as_str()));
+
+        s.show(&thread_b, window, cx);
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_none(), "B must not show A's project prompt");
+        s.composer.update(cx, |f, cx| f.set("FROM_PROJ_B", cx));
+        s.send(window, cx);
+        assert_eq!(s.rules_pending.len(), 2);
+        s.answer_rules_consent(true, window, cx);
+
+        let store = ks_code_core::rules::ConsentStore::open(&s.ledger, &data);
+        let rules_a = ks_code_core::rules::load_project_rules(&proj_a_dir);
+        let rules_b = ks_code_core::rules::load_project_rules(&proj_b_dir);
+        assert!(!store.needs_consent(proj_b.as_str(), &rules_b), "project B should be approved");
+        assert!(store.needs_consent(proj_a.as_str(), &rules_a), "project A must remain unapproved");
+    });
+    until(&shell, cx, "project B turn finished", |s| s.running.is_empty());
+    shell.update_in(cx, |s, window, cx| {
+        s.show(&thread_a, window, cx);
+        assert!(s.rules_consent_panel(s.language(), Colors::new(false), cx).is_some(), "A's prompt must return");
+        assert_eq!(s.composer.read(cx).text(), "FROM_PROJ_A");
+        s.answer_rules_consent(true, window, cx);
+    });
+    until(&shell, cx, "project A turn finished", |s| s.running.is_empty());
+    shell.read_with(cx, |s, _| {
+        let store = ks_code_core::rules::ConsentStore::open(&s.ledger, &data);
+        let rules_a = ks_code_core::rules::load_project_rules(&proj_a_dir);
+        assert!(!store.needs_consent(proj_a.as_str(), &rules_a), "project A should now be approved");
+        for (thread, expected_text, expected_model) in [
+            (&thread_a, "FROM_PROJ_A", &model_a),
+            (&thread_b, "FROM_PROJ_B", &model_b),
+        ] {
+            let entries = s.ledger.entries(thread).unwrap();
+            let user_texts: Vec<&str> = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::User, text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let assistant_models: Vec<Option<&ModelRef>> = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::Assistant, model, .. } => Some(model.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(user_texts, vec![expected_text]);
+            assert_eq!(assistant_models, vec![Some(expected_model)]);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rules_consent_pruned_when_thread_removed_from_sidebar(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-rules-prune-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(proj_dir.join("AGENTS.md"), "# Rules\n").unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", proj_dir.to_str()).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread_a = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread_a, window, cx);
+        s.composer.update(cx, |f, cx| f.set("LIVE", cx));
+        s.send(window, cx);
+        assert!(s.rules_pending.contains_key(thread_a.as_str()));
+
+        let (proj_id, found, t) = s.rules_pending.get(thread_a.as_str()).unwrap();
+        let orphan = (
+            proj_id.clone(),
+            found.clone(),
+            Telling {
+                thread: ThreadId("deleted-thread".into()),
+                project: proj_id.clone(),
+                provider: t.provider.clone(),
+                question: t.question.clone(),
+                model: t.model.clone(),
+                mode: t.mode,
+                handover: None,
+            },
+        );
+        s.rules_pending.insert("deleted-thread".into(), orphan);
+        assert_eq!(s.rules_pending.len(), 2);
+
+        s.reload_sidebar();
+        assert!(!s.rules_pending.contains_key("deleted-thread"), "removed thread's pending rules prompt must be pruned");
+        assert!(s.rules_pending.contains_key(thread_a.as_str()), "live thread's pending rules prompt must remain");
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }

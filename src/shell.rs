@@ -293,7 +293,7 @@ pub struct Shell {
     compact_ui: crate::compact_view::CompactViewState,
     compact_record: Option<ks_code_core::compact::CompactRecord>,
     compact_override: HashMap<String, ks_code_core::compact::CompactThreshold>,
-    rules_pending: Option<(ProjectId, ks_code_core::rules::ProjectRules, Telling)>,
+    rules_pending: HashMap<String, (ProjectId, ks_code_core::rules::ProjectRules, Telling)>,
     rules_skipped: HashSet<String>,
     focus: FocusHandle,
     error: Option<SharedString>,
@@ -452,7 +452,7 @@ impl Shell {
             compact_ui: crate::compact_view::CompactViewState::default(),
             compact_record: None,
             compact_override: HashMap::new(),
-            rules_pending: None,
+            rules_pending: HashMap::new(),
             rules_skipped: HashSet::new(),
             focus: cx.focus_handle(),
             error: None,
@@ -713,6 +713,9 @@ impl Shell {
         let read = self.ledger.projects().and_then(|projects| projects.into_iter().map(|p| self.ledger.threads(&p.id, false).map(|t| (p, t))).collect());
         if let Some(projects) = self.ok(read) {
             self.projects = projects;
+            self.rules_pending.retain(|tid, _| {
+                self.projects.iter().any(|(_, threads)| threads.iter().any(|t| t.id.0 == *tid))
+            });
         }
         self.read_elsewhere();
     }
@@ -1099,11 +1102,14 @@ impl Shell {
             Ok(docs) => docs,
             Err(pending) if !self.rules_skipped.contains(pending.0.as_str()) => {
                 let (proj_id, found) = *pending;
-                self.rules_pending = Some((
-                    proj_id.clone(),
-                    found,
-                    Telling { thread, project: proj_id, provider: (String::new(), String::new()), question: question.into(), model: model.clone(), mode, handover: None },
-                ));
+                self.rules_pending.insert(
+                    thread.0.clone(),
+                    (
+                        proj_id.clone(),
+                        found,
+                        Telling { thread, project: proj_id, provider: (String::new(), String::new()), question: question.into(), model: model.clone(), mode, handover: None },
+                    ),
+                );
                 cx.notify();
                 return false;
             }

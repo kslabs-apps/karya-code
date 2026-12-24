@@ -325,7 +325,11 @@ impl Shell {
     }
 
     pub(in crate::shell) fn rules_consent_panel(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        let (_, found, _) = self.rules_pending.as_ref()?;
+        let open_id = self.open.as_ref().map(|t| t.id.as_str())?;
+        let (_, found, t) = self.rules_pending.get(open_id)?;
+        if t.thread.as_str() != open_id {
+            return None;
+        }
         let files: String = found.all().iter().map(|d| d.label.as_str()).collect::<Vec<_>>().join(", ");
         let msg = l.with("rules.consent.text", "files", &files);
         Some(
@@ -357,7 +361,11 @@ impl Shell {
     }
 
     pub(in crate::shell) fn answer_rules_consent(&mut self, include: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((proj_id, found, t)) = self.rules_pending.take() else { return };
+        let Some(open_id) = self.open.as_ref().map(|t| t.id.0.clone()) else { return };
+        let Some((proj_id, found, t)) = self.rules_pending.remove(&open_id) else { return };
+        if t.thread.0 != open_id {
+            return;
+        }
         if include
             && let Some(data) = self.data_folder()
         {
