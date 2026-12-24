@@ -38,7 +38,7 @@ impl Place {
     }
 
     fn helpers(&self) -> Helpers {
-        Helpers { folder: self.0.join("helpers"), ask_first: true, at_once: AT_ONCE[0] }
+        Helpers { folder: self.0.join("helpers"), ask_first: true, at_once: AT_ONCE[0], helper_model: None }
     }
 
     /// Nothing of the copies is left.
@@ -1123,6 +1123,37 @@ fn cross_conversation_recovery_allows_apply_and_handover() {
     wait_until_idle(&w1, Duration::from_secs(10));
     drop(w1);
     place.clean();
+}
+
+#[test]
+fn a_chosen_helper_model_is_used_if_agreed_and_available_and_refused_otherwise() {
+    let place = Place::new("helper-model");
+    let other = by_api("own-2", "https://models.example/v1");
+    let known_as = crate::provider::Adapter::provider(&other).known_as();
+    let providers = Providers::default().with_own([by_api("own-1", "http://127.0.0.1:9/v1"), other]);
+    let target = ModelRef::new("own-2", "model");
+    let missing = ModelRef::new("own-2", "m:gone");
+
+    // Without helper_model, existing default behavior stays unchanged.
+    let w_default = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), false, "t", vec![known_as.clone()]);
+    assert_eq!(w_default.choose(&call("spawn_worker", json!({ "title": "t", "task": "t", "tier": "standard" })), &providers).unwrap().0, ModelRef::new("own-1", "model"));
+
+    // With helper_model set and provider approved, every tier uses the exact target model.
+    let helpers = Helpers { helper_model: Some(target.clone()), ..place.helpers() };
+    let w_agreed = Workers::new(helpers.clone(), place.project(), ModelRef::new("own-1", "model"), false, "t", vec![known_as]);
+    for tier in ["", "fast", "standard", "deep", "review"] {
+        assert_eq!(w_agreed.choose(&call("spawn_worker", json!({ "title": "t", "task": "t", "tier": tier })), &providers).unwrap().0, target, "{tier}");
+    }
+
+    // With helper_model on an unapproved external provider, refuse clearly instead of falling back.
+    let w_unagreed = Workers::new(helpers, place.project(), ModelRef::new("own-1", "model"), false, "t", Vec::new());
+    let err = w_unagreed.choose(&call("spawn_worker", json!({ "title": "t", "task": "t" })), &providers).unwrap_err();
+    assert!(err.contains("own-2/model") && err.contains("not approved"), "{err}");
+
+    // With helper_model missing from providers, refuse clearly instead of falling back.
+    let w_missing = Workers::new(Helpers { helper_model: Some(missing), ..place.helpers() }, place.project(), ModelRef::new("own-1", "model"), false, "t", Vec::new());
+    let err = w_missing.choose(&call("spawn_worker", json!({ "title": "t", "task": "t" })), &providers).unwrap_err();
+    assert!(err.contains("own-2/m:gone") && err.contains("not available"), "{err}");
 }
 
 /// Measures; it has nothing to fail at. `cargo test --release -p ks-code-core light_helper -- --ignored --nocapture`
