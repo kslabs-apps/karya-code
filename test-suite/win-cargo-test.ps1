@@ -65,7 +65,10 @@ try {
         }
     } else {
         Run-Step "cargo-build-browser-dev" "cargo" @("build", "--locked", "-p", "ks-code-browser", "--features", "dev", "--quiet")
-        Run-Step "cargo-test-dev" "cargo" @("test", "--locked", "--workspace", "--quiet", "--features", "ks-selftest")
+        Run-Step "cargo-test-app-dev" "cargo" @("test", "--locked", "-p", "ks-code", "--quiet", "--features", "ks-selftest")
+        Run-Step "cargo-test-browser-dev" "cargo" @("test", "--locked", "-p", "ks-code-browser", "--quiet", "--features", "dev")
+        Run-Step "cargo-test-cli-dev" "cargo" @("test", "--locked", "-p", "ks-code-cli", "--quiet", "--features", "dev")
+        Run-Step "cargo-test-core-codex" "cargo" @("test", "--locked", "-p", "ks-code-core", "--lib", "--features", "fake-provider,codex,gemini", "--", "provider::tests::a_build_has_the_test_provider_only_with_its_feature", "--exact")
     }
     $verdict = 'PASS'
 } catch {

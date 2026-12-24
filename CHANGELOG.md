@@ -4,6 +4,16 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-24
+
+### Added
+- **Model-written `/compact`:** summarizes older messages off the window thread with a visible **Stop** button, Undo, post-`/clear` safety, token-budget chunking, provider consent check, and optional automatic compacting when a conversation fills up.
+- **Question before quitting:** warns before closing the window or quitting while a conversation or helper is still working.
+- **`"Needs you"` count in the window title:** shows how many conversations are waiting for your reply and clears to zero when none remain.
+
+### Changed
+- **Faster startup, search, and streaming:** deferred ledger indexing with larger cache, coalesced streaming redraws, `Condvar` helper waits (no polling while idle), and slimmer release build (`thin` LTO, `codegen-units = 1`, size-optimized log helper).
+
 ## [1.5.0] - 2026-12-24
 
 ### Added

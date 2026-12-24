@@ -37,10 +37,10 @@ test("ci-pass job has if: always(), needs: [test], and runs fast checks", () => 
     "node node_modules/ks-utility/typescript/tools/suite-check.mjs .",
     "npm run test:lang",
     "npm test",
-    "node scripts/licences.mjs check",
   ]) {
     assert.ok(ciPassBlock.includes(check), `ci-pass must run: ${check}`);
   }
+  assert.ok(!workflow.includes("licences.mjs check"), "ci.yml must not run licences.mjs check (D92)");
 });
 
 test("test job runs prod and dev variants in parallel matrix with cargo test and clippy", () => {

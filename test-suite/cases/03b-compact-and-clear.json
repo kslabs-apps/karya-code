@@ -1,0 +1,19 @@
+{
+  "id": "03b-compact-and-clear",
+  "title": "Model-written /compact, Stop/Undo, provider consent, and /clear safety tests",
+  "devices": ["mac", "windows"],
+  "run": "test-suite/run-compact-and-clear.sh",
+  "expect": [
+    "ks-code-core compact::tests pass",
+    "ks-code shell /compact and /clear tests pass (post-clear safety, consent, cancel, budget chunking)"
+  ],
+  "seconds": 60,
+  "level": "core",
+  "paths": [
+    "crates/ks-code-core/src/compact.rs",
+    "crates/ks-code-core/src/context.rs",
+    "src/compact_glue.rs",
+    "src/compact_view.rs"
+  ],
+  "from": "Spec 09 §7a / Karya 1.6.0"
+}

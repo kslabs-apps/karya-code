@@ -14,7 +14,10 @@ run_win_ps() {
 
 if [ "$DEVICE" = "mac" ]; then
   cargo build --locked -p ks-code-browser --features dev --quiet
-  cargo test --locked --workspace --quiet --features ks-selftest
+  cargo test --locked -p ks-code --quiet --features ks-selftest
+  cargo test --locked -p ks-code-browser --quiet --features dev
+  cargo test --locked -p ks-code-cli --quiet --features dev
+  cargo test --locked -p ks-code-core --lib --features fake-provider,codex,gemini -- provider::tests::a_build_has_the_test_provider_only_with_its_feature --exact
   echo "PASS 02b-full-suite-dev mac sha=$SHA"
 elif [ "$DEVICE" = "windows" ]; then
   REMOTE_DIR="C:/ks-windows-test/dev/karya-round-${SHORT}"
@@ -30,7 +33,7 @@ elif [ "$DEVICE" = "windows" ]; then
   node "$WIN_TEST_JS" run-ui-task \
     test-suite/win-cargo-test.ps1 \
     "$REMOTE_STATUS" \
-    465 \
+    345 \
     -- \
     -RepoDir "C:\\ks-windows-test\\dev\\karya-round-${SHORT}" \
     -Variant dev

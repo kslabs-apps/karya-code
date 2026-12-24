@@ -10,8 +10,15 @@ REPO_URL="$(git remote get-url origin)"
 echo "=== Pre-building Mac (SHA=$SHORT) ==="
 cargo test --locked --workspace --no-run --quiet
 cargo build --locked -p ks-code-browser --features dev --quiet
-cargo test --locked --workspace --no-run --quiet --features ks-selftest
+cargo test --locked -p ks-code --no-run --quiet --features ks-selftest
+cargo test --locked -p ks-code-browser --no-run --quiet --features dev
+cargo test --locked -p ks-code-cli --no-run --quiet --features dev
+cargo test --locked -p ks-code-core --lib --no-run --quiet --features fake-provider,codex,gemini
 cargo build --locked --features ks-selftest --bin ks-code --bin karya-logs --quiet
+cargo clippy --locked --workspace --all-targets --quiet -- -D warnings
+cargo clippy --locked --workspace --all-targets --features ks-selftest --quiet -- -D warnings
+cargo test --locked -p ks-code-core --lib --no-run --quiet
+cargo test --locked -p ks-code --lib --features ks-selftest --no-run --quiet
 echo "Mac prebuild OK"
 
 echo "=== Pre-building Sumit-PC (SHA=$SHORT) ==="
@@ -38,8 +45,15 @@ if (-not (Test-Path "node_modules")) {
 }
 cargo test --locked --workspace --no-run --quiet; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
 cargo build --locked -p ks-code-browser --features dev --quiet; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
-cargo test --locked --workspace --no-run --quiet --features ks-selftest; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+cargo test --locked -p ks-code --no-run --quiet --features ks-selftest; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+cargo test --locked -p ks-code-browser --no-run --quiet --features dev; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+cargo test --locked -p ks-code-cli --no-run --quiet --features dev; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+cargo test --locked -p ks-code-core --lib --no-run --quiet --features fake-provider,codex,gemini; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
 cargo build --locked --features ks-selftest --bin ks-code --bin karya-logs --quiet; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+cargo clippy --locked --workspace --all-targets --quiet -- -D warnings; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+cargo clippy --locked --workspace --all-targets --features ks-selftest --quiet -- -D warnings; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+cargo test --locked -p ks-code-core --lib --no-run --quiet; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+cargo test --locked -p ks-code --lib --features ks-selftest --no-run --quiet; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
 Write-Output "Windows prebuild OK"
 EOF
 )
