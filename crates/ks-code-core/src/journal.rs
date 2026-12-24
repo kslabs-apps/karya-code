@@ -66,6 +66,15 @@ impl Severity {
             Severity::Idea => "idea",
         }
     }
+
+    pub fn from_word(word: &str) -> Option<Severity> {
+        match word {
+            "cannot-work" => Some(Severity::CannotWork),
+            "annoying" => Some(Severity::Annoying),
+            "idea" => Some(Severity::Idea),
+            _ => None,
+        }
+    }
 }
 
 /// Auto-added metadata shown to the user before saving a `"Report a problem"` entry.
@@ -501,11 +510,22 @@ pub fn saved_reports_in(data_dir: &Path, ledger: &Ledger, limit: usize) -> Vec<S
     if limit == 0 {
         return Vec::new();
     }
+    let mut reports = load_saved_reports(data_dir, ledger, None);
+    let start = reports.len().saturating_sub(limit);
+    reports.split_off(start)
+}
+
+/// Returns ALL `"from you"` reports from the last 30 days (`MAX_AGE_SECS`), newest last.
+pub fn saved_reports_last_30_days_in(data_dir: &Path, ledger: &Ledger, now: u64) -> Vec<SavedReport> {
+    load_saved_reports(data_dir, ledger, Some(now.saturating_sub(MAX_AGE_SECS)))
+}
+
+fn load_saved_reports(data_dir: &Path, ledger: &Ledger, min_time: Option<u64>) -> Vec<SavedReport> {
     let Ok(content) = fs::read_to_string(file_of(data_dir)) else { return Vec::new() };
-    let mut reports: Vec<SavedReport> = content
+    content
         .lines()
         .filter_map(|line| serde_json::from_str::<Entry>(line.trim()).ok())
-        .filter(|e| e.from_you == Some(true))
+        .filter(|e| e.from_you == Some(true) && min_time.is_none_or(|min| e.time >= min))
         .filter_map(|e| {
             let note = open_report_note(ledger, &e)?;
             Some(SavedReport {
@@ -516,9 +536,22 @@ pub fn saved_reports_in(data_dir: &Path, ledger: &Ledger, limit: usize) -> Vec<S
                 note,
             })
         })
-        .collect();
-    let start = reports.len().saturating_sub(limit);
-    reports.split_off(start)
+        .collect()
+}
+
+/// Formats a Unix timestamp (seconds) as a UTC calendar date `YYYY-MM-DD`.
+pub fn format_date(unix_secs: u64) -> String {
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Appends `entry` to `<data_dir>/journal/journal.jsonl` and prunes when over age or size limits.
@@ -928,6 +961,36 @@ mod tests {
         assert_eq!(reports[1].model.as_deref(), Some("nvidia/nemotron-3.5-super-vl-120b"));
         assert_eq!(saved_reports_in(&dir, &ledger, 1).len(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_reports_last_30_days_returns_more_than_five_formats_date_and_maps_severity() {
+        let dir = temp_dir("saved-30d");
+        let ledger = Ledger::in_memory().unwrap();
+        let now = 1_798_070_400u64; // 2026-12-24 UTC
+        let old = now - MAX_AGE_SECS - 10;
+        record_report_in(&dir, &ledger, "Old note", Severity::Idea, ReportContext { place: "settings", provider: None, model: None }, old).unwrap();
+        for i in 0..7u64 {
+            record_report_in(
+                &dir,
+                &ledger,
+                &format!("Recent note {i}"),
+                Severity::CannotWork,
+                ReportContext { place: "settings", provider: Some("claude"), model: None },
+                now - 100 + i,
+            )
+            .unwrap();
+        }
+        let reports = saved_reports_last_30_days_in(&dir, &ledger, now);
+        assert_eq!(reports.len(), 7, "all 7 reports in last 30 days must be returned");
+        assert!(reports.iter().all(|r| r.note != "Old note"));
+        assert_eq!(format_date(0), "1970-01-01");
+        assert_eq!(format_date(now), "2026-12-24");
+        assert_eq!(Severity::from_word("cannot-work"), Some(Severity::CannotWork));
+        assert_eq!(Severity::from_word("annoying"), Some(Severity::Annoying));
+        assert_eq!(Severity::from_word("idea"), Some(Severity::Idea));
+        assert_eq!(Severity::from_word("unknown"), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

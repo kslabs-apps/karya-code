@@ -4,6 +4,18 @@ use super::*;
 use ks_code_core::journal::{self, ReportContext, ReportError, Severity};
 
 impl Shell {
+    pub(in crate::shell) fn reload_journal_cache(&mut self) {
+        self.journal_loaded = true;
+        let Some(data) = self.data_folder() else {
+            self.saved_reports.clear();
+            self.recent_journal.clear();
+            return;
+        };
+        let now = journal::now_secs();
+        self.saved_reports = journal::saved_reports_last_30_days_in(&data, &self.ledger, now);
+        self.recent_journal = journal::recent_entries_in(&data, 5);
+    }
+
     pub(in crate::shell) fn updates_and_support(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         div()
             .child(section_heading(Section::Updates, l))
@@ -28,6 +40,7 @@ impl Shell {
             return section.child(div().flex().child(button("problem-report", l.t("problem_report.title"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
                 this.report_open = true;
                 this.report_status = None;
+                this.reload_journal_cache();
                 cx.notify();
             }))));
         }
@@ -50,7 +63,6 @@ impl Shell {
 
         let provider = self.settings.model.as_ref().map(|m| m.provider.as_str());
         let model = self.settings.model.as_ref().map(|m| m.model.as_str());
-        let last_five = self.data_folder().map(|d| journal::recent_entries_in(&d, 5)).unwrap_or_default();
         let meta = format!(
             "v{} · {} · settings · {} · {}",
             crate::updates::VERSION,
@@ -74,7 +86,7 @@ impl Shell {
             .text_color(c.subtle)
             .child(l.t("journal.report.context"))
             .child(text!(SharedString::from(meta)))
-            .children(last_five.into_iter().enumerate().map(|(i, e)| div().child(text!(id = ("report-ctx", i), SharedString::from(e.summary())))));
+            .children(self.recent_journal.iter().enumerate().map(|(i, e)| div().child(text!(id = ("report-ctx", i), SharedString::from(e.summary())))));
 
         section.child(
             div()
@@ -96,13 +108,15 @@ impl Shell {
         )
     }
 
-    /// Local-only problem journal: on/off toggle, show folder, delete, and decrypted saved reports.
+    /// Local-only problem journal: on/off toggle, show folder, delete, and decrypted saved reports
+    /// from the last 30 days (cached on `Shell` so drawing never hits the disk).
     fn journal_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         let on = !self.settings.journal_off;
         let toggle = switch("journal-on", l.t("journal.toggle"), on, c).on_click(cx.listener(|this, _, _, cx| {
             this.settings.journal_off = !this.settings.journal_off;
             journal::set_enabled(!this.settings.journal_off);
             this.save_settings();
+            this.reload_journal_cache();
             cx.notify();
         }));
         let show = button("journal-show", l.t("journal.show"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
@@ -116,18 +130,25 @@ impl Shell {
             if let Some(data) = this.data_folder() {
                 let _ = journal::delete_all_in(&data);
             }
+            this.reload_journal_cache();
             cx.notify();
         }));
-        let saved = self.data_folder().map(|d| journal::saved_reports_in(&d, &self.ledger, 5)).unwrap_or_default();
         let saved_list = div()
             .flex()
             .flex_col()
             .gap_1()
             .pt_2()
             .child(div().text_size(px(13.)).child(l.t("journal.saved_reports.title")))
-            .when(saved.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("journal.saved_reports.empty")))))
-            .children(saved.into_iter().rev().enumerate().map(|(i, r)| {
-                let meta = format!("{} · {}", r.severity.as_deref().unwrap_or("-"), r.model.as_deref().or(r.provider.as_deref()).unwrap_or("-"));
+            .when(self.saved_reports.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("journal.saved_reports.empty")))))
+            .children(self.saved_reports.iter().rev().enumerate().map(|(i, r)| {
+                let sev_label = match r.severity.as_deref().and_then(Severity::from_word) {
+                    Some(Severity::CannotWork) => l.t("journal.severity.cannot_work"),
+                    Some(Severity::Annoying) => l.t("journal.severity.annoying"),
+                    Some(Severity::Idea) => l.t("journal.severity.idea"),
+                    None => SharedString::from("-"),
+                };
+                let date = journal::format_date(r.time);
+                let meta = format!("{date} · {sev_label} · {}", r.model.as_deref().or(r.provider.as_deref()).unwrap_or("-"));
                 div()
                     .flex()
                     .flex_col()
@@ -135,7 +156,7 @@ impl Shell {
                     .rounded_md()
                     .border_1()
                     .border_color(c.hairline)
-                    .child(div().text_size(px(13.)).child(text!(id = ("saved-report-note", i), SharedString::from(r.note))))
+                    .child(div().text_size(px(13.)).child(text!(id = ("saved-report-note", i), SharedString::from(r.note.clone()))))
                     .child(div().text_size(px(12.)).text_color(c.subtle).child(text!(id = ("saved-report-meta", i), SharedString::from(meta))))
             }));
         div()
@@ -168,6 +189,7 @@ impl Shell {
             Ok(()) => {
                 self.journal_note.update(cx, |f, cx| f.set("", cx));
                 self.report_status = Some(l.t("journal.report.saved"));
+                self.reload_journal_cache();
             }
             Err(ReportError::ContainsSecret) => self.report_status = Some(l.t("journal.report.secret")),
             Err(ReportError::Empty) => self.report_status = Some(l.t("journal.report.empty")),

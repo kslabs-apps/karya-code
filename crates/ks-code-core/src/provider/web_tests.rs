@@ -641,22 +641,53 @@ fn openai_requests_stream_usage_and_retry_without_stream_options_on_400() {
     assert_eq!(usage.cache_read_input_tokens, Some(4));
     assert_eq!(usage.output_tokens, Some(3));
 
-    // (b) HTTP 400 rejecting stream_options triggers a single retry without it.
-    let (address, heard) = server(vec![
-        (400, json!({ "error": { "message": "Unknown parameter: stream_options" } }).to_string()),
-        ends("recovered"),
+    // (b) HTTP 400 and 422 rejecting stream_options trigger a single retry without it.
+    for status in [400u32, 422u32] {
+        let (address, heard) = server(vec![
+            (status, json!({ "error": { "message": "Unknown parameter: stream_options" } }).to_string()),
+            ends("recovered"),
+        ]);
+        let mut answer = web(Kind::OpenAi, &address, false).ask(&question("q")).unwrap();
+        let mut text = String::new();
+        while let Some(piece) = answer.next().unwrap() {
+            if let Delta::Text(t) = piece {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "recovered");
+        let (_, first) = heard.recv().unwrap();
+        let (_, second) = heard.recv().unwrap();
+        assert_eq!(first["stream_options"], json!({ "include_usage": true }));
+        assert!(second.get("stream_options").is_none(), "status {status}: second request must omit stream_options: {second}");
+        assert!(heard.try_recv().is_err(), "expected exactly 2 requests");
+    }
+}
+
+#[test]
+fn openai_accumulates_token_usage_across_multiple_tool_rounds() {
+    let tool = &crate::lookup::FILES[0];
+    let round1 = events(&[
+        json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": tool.name, "arguments": "{\"path\":\"a.txt\"}" } }] }, "finish_reason": "tool_calls" }] }),
+        json!({ "choices": [], "usage": { "prompt_tokens": 100, "prompt_tokens_details": { "cached_tokens": 20 }, "completion_tokens": 10 } }),
     ]);
-    let mut answer = web(Kind::OpenAi, &address, false).ask(&question("q")).unwrap();
-    let mut text = String::new();
+    let round2 = events(&[
+        json!({ "choices": [{ "delta": { "content": "done" }, "finish_reason": "stop" }] }),
+        json!({ "choices": [], "usage": { "prompt_tokens": 150, "prompt_tokens_details": { "cached_tokens": 80 }, "completion_tokens": 25 } }),
+    ]);
+    let (address, _heard) = server(vec![(200, round1), (200, round2)]);
+    let place = Place::new("usage-rounds");
+    let mut req = question("q");
+    req.folder = Some(place.0.clone());
+    req.tools = vec![tool];
+    let mut answer = web(Kind::OpenAi, &address, false).ask(&req).unwrap();
+    let replier = answer.replier().unwrap();
     while let Some(piece) = answer.next().unwrap() {
-        if let Delta::Text(t) = piece {
-            text.push_str(&t);
+        if let Delta::Uses(call) = piece {
+            replier.result(&call.id, true, "one\n");
         }
     }
-    assert_eq!(text, "recovered");
-    let (_, first) = heard.recv().unwrap();
-    let (_, second) = heard.recv().unwrap();
-    assert_eq!(first["stream_options"], json!({ "include_usage": true }));
-    assert!(second.get("stream_options").is_none(), "second request must omit stream_options: {second}");
-    assert!(heard.try_recv().is_err(), "expected exactly 2 requests");
+    let usage = answer.usage().expect("expected accumulated usage across rounds");
+    assert_eq!(usage.input_tokens, Some(250));
+    assert_eq!(usage.cache_read_input_tokens, Some(100));
+    assert_eq!(usage.output_tokens, Some(35));
 }

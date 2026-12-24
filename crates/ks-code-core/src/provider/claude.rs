@@ -304,7 +304,7 @@ impl Script {
                         output_tokens: u["output_tokens"].as_u64(),
                     };
                     if !usage.is_empty() {
-                        self.usage = Some(usage);
+                        self.usage.get_or_insert_default().add_assign(usage);
                     }
                 }
                 if said["is_error"].as_bool() == Some(true) {

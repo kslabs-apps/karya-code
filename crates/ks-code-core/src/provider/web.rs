@@ -378,6 +378,7 @@ impl Adapter for Web {
             running: None,
             headers: None,
             heard: Heard::default(),
+            total_usage: None,
             ready: VecDeque::new(),
             calls: VecDeque::new(),
             results: Vec::new(),
@@ -472,6 +473,8 @@ struct Talk {
     running: Option<Running>,
     headers: Option<HeaderFile>,
     heard: Heard,
+    /// Usage accumulated across earlier rounds of this answer.
+    total_usage: Option<super::Usage>,
     ready: VecDeque<Delta>,
     calls: VecDeque<Call>,
     results: Vec<(Call, bool, String)>,
@@ -532,6 +535,9 @@ impl Talk {
         // The one before has to be gone first: they share a place.
         self.running = None;
         self.headers = None;
+        if let Some(u) = self.heard.usage.take() {
+            self.total_usage.get_or_insert_default().add_assign(u);
+        }
         self.heard = Heard::default();
         let mut input = settings(&self.source.url(), self.source.kind, self.key.as_ref());
         header(&mut input, "Content-Type: application/json");
@@ -565,6 +571,9 @@ impl Talk {
     fn next_round(&mut self) -> Result<(), ProviderError> {
         let results = std::mem::take(&mut self.results);
         let said = std::mem::take(&mut self.heard);
+        if let Some(u) = said.usage {
+            self.total_usage.get_or_insert_default().add_assign(u);
+        }
         match self.source.kind {
             Kind::OpenAi => {
                 let calls: Vec<Value> =
@@ -689,8 +698,8 @@ impl Talk {
             let status = status.trim().parse().unwrap_or(0);
             if !(200..300).contains(&status) {
                 let said = complaint_of(&self.heard.rest);
-                // Some OpenAI-compatible servers reject `stream_options.include_usage`. Retry once without it.
-                if status == 400
+                // Some OpenAI-compatible servers reject `stream_options.include_usage` with 400 or 422. Retry once without it.
+                if matches!(status, 400 | 422)
                     && self.source.kind == Kind::OpenAi
                     && self.include_usage
                     && self.rounds == 1
@@ -838,7 +847,11 @@ impl Answer for Talk {
     }
 
     fn usage(&self) -> Option<super::Usage> {
-        self.heard.usage
+        let mut total = self.total_usage;
+        if let Some(u) = self.heard.usage {
+            total.get_or_insert_default().add_assign(u);
+        }
+        total
     }
 }
 
