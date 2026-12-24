@@ -1,10 +1,14 @@
 //! Headless swarm state and rules (`Spec 07 §§4, 4a, 5, 6, 7`).
 //!
-//! Tracks a leader and up to 50 monotonic single-task helpers (up to 12 running at once),
-//! honest `set_steps` progress, a new-token-only budget, shared per-provider HTTP 429
-//! backoff, per-helper redirect delivery, `/swarm` command validation, and live file
-//! conflict detection. Contains no window code, opens no sockets, and leaves the ledger
-//! format untouched.
+//! Tracks a leader and up to 50 monotonic single-task helpers (up to 12 running at once,
+//! with additional helpers queued in `Waiting`), honest `set_steps` progress, a
+//! new-token-only budget (counting `cache_write_tokens` as new tokens and excluding
+//! `cache_read_tokens`), shared per-provider HTTP 429 backoff waves, per-helper redirect
+//! delivery, `/swarm` command validation, and live file conflict detection. Contains no
+//! window code, opens no sockets, and leaves the ledger format untouched.
+//!
+//! All user-visible labels are exposed as structured kinds/keys backed by `lang/en.json`
+//! and `lang/hi.json`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -31,20 +35,25 @@ pub const MIN_INITIAL_STEPS: usize = 2;
 pub const MAX_INITIAL_STEPS: usize = 8;
 /// Maximum actions kept in memory per helper.
 pub const MAX_ACTIONS_PER_HELPER: usize = 200;
-/// Number of rate-limit tries before a helper fails.
+/// Number of rate-limit waves before a helper fails.
 pub const MAX_RATE_LIMIT_TRIES: u32 = 5;
 /// Default starting wait after a provider returns HTTP 429 (milliseconds).
 pub const DEFAULT_BACKOFF_BASE_MS: u64 = 1_000;
 /// Default ceiling wait after repeated HTTP 429 responses (milliseconds).
 pub const DEFAULT_BACKOFF_MAX_MS: u64 = 30_000;
-/// Prefix added to a helper's report when the person redirected it.
+/// Protocol prefix added to a helper's report sent to the leader model when redirected.
 pub const LEADER_REPORT_PREFIX: &str = "The person told this helper: ";
-/// Notice returned to the leader when the person stops a helper.
+/// Protocol notice sent to the leader model when the person stops a helper.
 pub const STOPPED_BY_PERSON_REPORT: &str =
     "The person stopped this helper. Do not start the same task again unless they ask.";
-/// Soft-stop message sent to running helpers when the swarm token limit is reached.
+/// Protocol soft-stop message sent to running helper models at the swarm token limit.
 pub const BUDGET_SOFT_STOP_MESSAGE: &str =
     "Token limit reached. Finish your current step and report what you have done.";
+
+/// Language key appended to budget summaries when a provider omitted cache-read splits.
+pub const BUDGET_INCLUDES_CACHE_READ_KEY: &str = "swarm.budget.includes_cache_read";
+/// Language key appended to budget summaries when helpers omitted usage figures.
+pub const BUDGET_WITHOUT_KEY: &str = "swarm.budget.without";
 
 /// Tool definition allowing a helper to declare and update its own honest step list.
 /// Progress is always `done / total` steps, never a guessed percentage.
@@ -53,6 +62,23 @@ pub const SET_STEPS: Tool = Tool {
     about: "Declares or updates your concrete steps for this task (2 to 8 steps initially; new steps may be added later). Never give a percentage.",
     input: r#"{"type":"object","properties":{"steps":{"type":"array","minItems":2,"items":{"type":"object","properties":{"label":{"type":"string"},"done":{"type":"boolean"}},"required":["label"]}}},"required":["steps"]}"#,
 };
+
+/// Reason a leader provider cannot start helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaderToolGap {
+    AntigravityNoHelperTools,
+    ProviderNoHelperTools,
+}
+
+impl LeaderToolGap {
+    /// Language key in `lang/{en,hi}.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            LeaderToolGap::AntigravityNoHelperTools => "swarm.err.leader_antigravity",
+            LeaderToolGap::ProviderNoHelperTools => "swarm.err.leader_no_helpers",
+        }
+    }
+}
 
 /// Errors returned by swarm parsing, validation, and state transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,58 +91,66 @@ pub enum SwarmError {
     InvalidInitialStepCount { count: usize },
     InvalidStepIndex { index: usize, total: usize },
     MissingLeaderModel(ModelRef),
-    LeaderCannotStartHelpers { provider: String, reason: String },
+    LeaderCannotStartHelpers { provider: String, reason: LeaderToolGap },
     MissingHelperModel(ModelRef),
     SwarmStopped,
     BudgetReached,
-    ConcurrencyLimitReached { limit: usize },
     TotalHelperCapReached { cap: usize },
     UnknownHelper(String),
     CannotReuseHelper(String),
     BadStepsInput(String),
 }
 
+impl SwarmError {
+    /// Language key in `lang/{en,hi}.json` for displaying this error.
+    pub fn key(&self) -> &'static str {
+        match self {
+            SwarmError::EmptyTask => "swarm.err.empty_task",
+            SwarmError::EmptyTitle => "swarm.err.empty_title",
+            SwarmError::EmptyRedirect => "swarm.err.empty_redirect",
+            SwarmError::EmptyStep => "swarm.err.empty_step",
+            SwarmError::InvalidConcurrency { .. } => "swarm.err.invalid_concurrency",
+            SwarmError::InvalidInitialStepCount { .. } => "swarm.err.invalid_initial_steps",
+            SwarmError::InvalidStepIndex { .. } => "swarm.err.invalid_step_index",
+            SwarmError::MissingLeaderModel(_) => "swarm.err.missing_leader_model",
+            SwarmError::LeaderCannotStartHelpers { .. } => "swarm.err.leader_no_helpers",
+            SwarmError::MissingHelperModel(_) => "swarm.err.missing_helper_model",
+            SwarmError::SwarmStopped => "swarm.err.stopped",
+            SwarmError::BudgetReached => "swarm.err.budget_reached",
+            SwarmError::TotalHelperCapReached { .. } => "swarm.err.total_cap",
+            SwarmError::UnknownHelper(_) => "swarm.err.unknown_helper",
+            SwarmError::CannotReuseHelper(_) => "swarm.err.cannot_reuse",
+            SwarmError::BadStepsInput(_) => "swarm.err.bad_steps_input",
+        }
+    }
+}
+
 impl fmt::Display for SwarmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SwarmError::EmptyTask => write!(f, "A swarm needs a task."),
-            SwarmError::EmptyTitle => write!(f, "A helper needs a title."),
-            SwarmError::EmptyRedirect => write!(f, "A message to a helper cannot be empty."),
-            SwarmError::EmptyStep => write!(f, "A step needs a label."),
             SwarmError::InvalidConcurrency { requested, max } => {
-                write!(f, "At-once limit must be between 1 and {max}, got {requested}.")
+                write!(f, "{} (requested={requested}, max={max})", self.key())
             }
             SwarmError::InvalidInitialStepCount { count } => {
-                write!(
-                    f,
-                    "A helper must start with {MIN_INITIAL_STEPS} to {MAX_INITIAL_STEPS} steps, got {count}."
-                )
+                write!(f, "{} (count={count})", self.key())
             }
             SwarmError::InvalidStepIndex { index, total } => {
-                write!(f, "Step index {index} is out of range for {total} steps.")
+                write!(f, "{} (index={index}, total={total})", self.key())
             }
-            SwarmError::MissingLeaderModel(m) => {
-                write!(f, "Leader model {}/{} is not available.", m.provider, m.model)
+            SwarmError::MissingLeaderModel(m) | SwarmError::MissingHelperModel(m) => {
+                write!(f, "{} ({}/{})", self.key(), m.provider, m.model)
             }
             SwarmError::LeaderCannotStartHelpers { provider, reason } => {
-                write!(f, "Leader provider {provider} cannot start helpers: {reason}")
-            }
-            SwarmError::MissingHelperModel(m) => {
-                write!(f, "Helper model {}/{} is not available.", m.provider, m.model)
-            }
-            SwarmError::SwarmStopped => write!(f, "This swarm has been stopped."),
-            SwarmError::BudgetReached => write!(f, "The swarm token limit has been reached."),
-            SwarmError::ConcurrencyLimitReached { limit } => {
-                write!(f, "{limit} helpers are already running.")
+                write!(f, "{} ({provider}: {})", self.key(), reason.key())
             }
             SwarmError::TotalHelperCapReached { cap } => {
-                write!(f, "This swarm has reached its limit of {cap} helpers.")
+                write!(f, "{} (cap={cap})", self.key())
             }
-            SwarmError::UnknownHelper(id) => write!(f, "There is no helper {id}."),
-            SwarmError::CannotReuseHelper(id) => {
-                write!(f, "Helper {id} is already finished; start a new helper for a new task.")
+            SwarmError::UnknownHelper(id) | SwarmError::CannotReuseHelper(id) => {
+                write!(f, "{} ({id})", self.key())
             }
-            SwarmError::BadStepsInput(reason) => write!(f, "Invalid set_steps input: {reason}"),
+            SwarmError::BadStepsInput(reason) => write!(f, "{} ({reason})", self.key()),
+            _ => write!(f, "{}", self.key()),
         }
     }
 }
@@ -169,13 +203,13 @@ pub fn validate_swarm_start(config: &SwarmConfig, providers: &Providers) -> Resu
         .ok_or_else(|| SwarmError::MissingLeaderModel(config.leader.clone()))?;
     if !leader_adapter.takes_tools() {
         let reason = if leader_adapter.provider().id == "gemini" {
-            "Antigravity cannot receive the app's helper tools directly."
+            LeaderToolGap::AntigravityNoHelperTools
         } else {
-            "this provider cannot call the app's helper tools."
+            LeaderToolGap::ProviderNoHelperTools
         };
         return Err(SwarmError::LeaderCannotStartHelpers {
             provider: leader_adapter.provider().id.clone(),
-            reason: reason.into(),
+            reason,
         });
     }
     if providers.find(&config.helper_model).is_none() {
@@ -184,9 +218,10 @@ pub fn validate_swarm_start(config: &SwarmConfig, providers: &Providers) -> Resu
     Ok(())
 }
 
-/// User-facing state word for the leader or a helper (`Spec 07 §4`).
+/// State of the leader or a helper (`Spec 07 §4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentState {
+    /// Queued until an execution slot frees up.
     Waiting,
     Working,
     WaitingForProvider,
@@ -197,16 +232,16 @@ pub enum AgentState {
 }
 
 impl AgentState {
-    /// Always shown as a word, never only a colour.
-    pub fn label(self) -> &'static str {
+    /// Language key in `lang/{en,hi}.json`. Always shown as a word, never only a colour.
+    pub fn label_key(self) -> &'static str {
         match self {
-            AgentState::Waiting => "Waiting",
-            AgentState::Working => "Working",
-            AgentState::WaitingForProvider => "Waiting for the provider",
-            AgentState::Stopping => "Stopping",
-            AgentState::Done => "Done",
-            AgentState::Stopped => "Stopped",
-            AgentState::Failed => "Failed",
+            AgentState::Waiting => "swarm.state.waiting",
+            AgentState::Working => "swarm.state.working",
+            AgentState::WaitingForProvider => "swarm.state.waiting_for_provider",
+            AgentState::Stopping => "swarm.state.stopping",
+            AgentState::Done => "swarm.state.done",
+            AgentState::Stopped => "swarm.state.stopped",
+            AgentState::Failed => "swarm.state.failed",
         }
     }
 
@@ -216,6 +251,14 @@ impl AgentState {
 
     pub fn is_active(self) -> bool {
         !self.is_terminal()
+    }
+
+    /// True while occupying one of the swarm's `at_once` execution slots.
+    pub fn is_executing(self) -> bool {
+        matches!(
+            self,
+            AgentState::Working | AgentState::WaitingForProvider | AgentState::Stopping
+        )
     }
 }
 
@@ -292,14 +335,20 @@ impl BudgetPreset {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    /// Language-neutral numeric symbol for limit presets (`None` for [`BudgetPreset::Off`]).
+    pub fn symbol(self) -> Option<&'static str> {
         match self {
-            BudgetPreset::K200 => "200k",
-            BudgetPreset::K500 => "500k",
-            BudgetPreset::M1 => "1M",
-            BudgetPreset::M2 => "2M",
-            BudgetPreset::Off => "Off",
+            BudgetPreset::K200 => Some("200k"),
+            BudgetPreset::K500 => Some("500k"),
+            BudgetPreset::M1 => Some("1M"),
+            BudgetPreset::M2 => Some("2M"),
+            BudgetPreset::Off => None,
         }
+    }
+
+    /// Language key for [`BudgetPreset::Off`], or `None` when [`Self::symbol`] applies.
+    pub fn label_key(self) -> Option<&'static str> {
+        matches!(self, BudgetPreset::Off).then_some("swarm.budget.off")
     }
 
     pub fn parse(word: &str) -> Option<Self> {
@@ -316,12 +365,15 @@ impl BudgetPreset {
 
 /// Token usage reported by a provider (`Spec 07 §6.5`).
 ///
-/// Only new input tokens and output tokens count toward the budget. Cache-read tokens
-/// are kept separately for the detail view. If a provider omits the cache-read split,
-/// all reported input tokens count and `includes_cache_read` is set to `true`.
+/// New input tokens, `cache_write_tokens` (`cache_creation_input_tokens`), and output
+/// tokens count toward the budget. `cache_read_tokens` (`cache_read_input_tokens`) are
+/// stored separately for the detail view and never counted toward the budget. If a
+/// provider omits the cache-read split, all reported input tokens count and
+/// `includes_cache_read` is set to `true`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
+    pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: Option<u64>,
     pub includes_cache_read: bool,
@@ -334,12 +386,23 @@ impl TokenUsage {
         TokenUsage::default()
     }
 
-    /// Builds usage when `input_new` already excludes `cache_read` (Anthropic-style split).
-    /// When `cache_read` is `None`, all reported input tokens count and
-    /// `includes_cache_read` is flagged `true`.
-    pub fn from_split(input_new: u64, output: u64, cache_read: Option<u64>) -> Self {
+    /// Builds usage when `input_new` already excludes `cache_read` and `cache_write`
+    /// (Anthropic/Claude-style split).
+    ///
+    /// **`cache_write` (`cache_creation_input_tokens`) counts as NEW tokens toward the
+    /// swarm budget** alongside `input_new` and `output`. `cache_read`
+    /// (`cache_read_input_tokens`) is kept separately for the detail view and excluded
+    /// from the budget. When `cache_read` is `None`, all reported input tokens count
+    /// and `includes_cache_read` is flagged `true`.
+    pub fn from_split(
+        input_new: u64,
+        output: u64,
+        cache_write: u64,
+        cache_read: Option<u64>,
+    ) -> Self {
         TokenUsage {
             input_tokens: input_new,
+            cache_write_tokens: cache_write,
             output_tokens: output,
             cache_read_tokens: cache_read,
             includes_cache_read: cache_read.is_none(),
@@ -357,6 +420,7 @@ impl TokenUsage {
         };
         TokenUsage {
             input_tokens: counted_input,
+            cache_write_tokens: 0,
             output_tokens: output,
             cache_read_tokens: cache_read,
             includes_cache_read,
@@ -364,11 +428,14 @@ impl TokenUsage {
         }
     }
 
-    /// Tokens counted toward the swarm budget (`input_tokens + output_tokens`), or `None`
-    /// when the provider reported no figures.
+    /// Tokens counted toward the swarm budget (`input_tokens + cache_write_tokens + output_tokens`),
+    /// or `None` when the provider reported no figures.
     pub fn counted_tokens(&self) -> Option<u64> {
-        self.has_figures
-            .then(|| self.input_tokens.saturating_add(self.output_tokens))
+        self.has_figures.then(|| {
+            self.input_tokens
+                .saturating_add(self.cache_write_tokens)
+                .saturating_add(self.output_tokens)
+        })
     }
 
     /// Accumulates another usage reading into this total.
@@ -378,10 +445,14 @@ impl TokenUsage {
         }
         self.has_figures = true;
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.includes_cache_read |= other.includes_cache_read;
         if let Some(cached) = other.cache_read_tokens {
-            self.cache_read_tokens = Some(self.cache_read_tokens.unwrap_or(0).saturating_add(cached));
+            self.cache_read_tokens =
+                Some(self.cache_read_tokens.unwrap_or(0).saturating_add(cached));
         }
     }
 
@@ -411,11 +482,32 @@ pub fn format_token_count(tokens: u64) -> String {
     }
 }
 
+/// Structured budget summary for UI rendering via `lang/{en,hi}.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetSummary {
+    pub spent: String,
+    pub limit: Option<&'static str>,
+    pub includes_cache_read: bool,
+    pub missing_agents: Vec<String>,
+}
+
+impl BudgetSummary {
+    /// Primary language key (`swarm.budget.of_limit` or `swarm.budget.total`).
+    pub fn key(&self) -> &'static str {
+        if self.limit.is_some() {
+            "swarm.budget.of_limit"
+        } else {
+            "swarm.budget.total"
+        }
+    }
+}
+
 /// New-token-only budget tracker for a whole swarm (`Spec 07 §6.5`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenBudget {
     pub preset: BudgetPreset,
     pub spent_new_tokens: u64,
+    pub cache_write_tokens: u64,
     pub cache_read_tokens: u64,
     pub includes_cache_read: bool,
     pub missing_agents: BTreeSet<String>,
@@ -427,6 +519,7 @@ impl TokenBudget {
         TokenBudget {
             preset,
             spent_new_tokens: 0,
+            cache_write_tokens: 0,
             cache_read_tokens: 0,
             includes_cache_read: false,
             missing_agents: BTreeSet::new(),
@@ -435,6 +528,7 @@ impl TokenBudget {
     }
 
     /// Records a single incremental usage reading for an agent (`"leader"` or `"wN"`).
+    /// Counts `input_tokens + cache_write_tokens + output_tokens` only.
     /// Returns `true` if this update newly triggered the soft stop.
     pub fn record_delta(&mut self, agent_id: &str, usage: &TokenUsage) -> bool {
         if !usage.has_figures {
@@ -445,7 +539,11 @@ impl TokenBudget {
         self.spent_new_tokens = self
             .spent_new_tokens
             .saturating_add(usage.input_tokens)
+            .saturating_add(usage.cache_write_tokens)
             .saturating_add(usage.output_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(usage.cache_write_tokens);
         if let Some(cached) = usage.cache_read_tokens {
             self.cache_read_tokens = self.cache_read_tokens.saturating_add(cached);
         }
@@ -480,21 +578,45 @@ impl TokenBudget {
             .map(|limit| limit.saturating_sub(self.spent_new_tokens))
     }
 
-    /// Human-readable budget summary, including `"without w4"` when figures are missing.
-    pub fn summary(&self) -> String {
-        let spent = format_token_count(self.spent_new_tokens);
-        let mut out = match self.preset.limit() {
-            Some(_) => format!("{spent} tokens of {}", self.preset.label()),
-            None => format!("{spent} tokens"),
-        };
-        if self.includes_cache_read {
-            out.push_str(" (includes cache read)");
+    /// Structured summary for UI localization via `lang/{en,hi}.json`.
+    pub fn summary(&self) -> BudgetSummary {
+        BudgetSummary {
+            spent: format_token_count(self.spent_new_tokens),
+            limit: self.preset.symbol(),
+            includes_cache_read: self.includes_cache_read,
+            missing_agents: self.missing_agents.iter().cloned().collect(),
         }
-        if !self.missing_agents.is_empty() {
-            let list: Vec<&str> = self.missing_agents.iter().map(String::as_str).collect();
-            out.push_str(&format!(" (without {})", list.join(", ")));
+    }
+}
+
+/// Structured honest progress for a helper, rendered via `lang/{en,hi}.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressSummary {
+    Steps { done: usize, total: usize },
+    NoSteps { state: AgentState },
+}
+
+impl ProgressSummary {
+    /// Language key in `lang/{en,hi}.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            ProgressSummary::Steps { .. } => "swarm.progress.steps",
+            ProgressSummary::NoSteps { .. } => "swarm.progress.no_steps",
         }
-        out
+    }
+}
+
+/// Structured swarm-level honest progress (`helpers done / total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwarmProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
+impl SwarmProgress {
+    /// Language key in `lang/{en,hi}.json`.
+    pub fn key(self) -> &'static str {
+        "swarm.progress.helpers"
     }
 }
 
@@ -602,8 +724,11 @@ impl Steps {
         (self.done_count(), self.total_count())
     }
 
-    pub fn progress_text(&self) -> String {
-        format!("{} of {} steps", self.done_count(), self.total_count())
+    pub fn progress(&self) -> ProgressSummary {
+        ProgressSummary::Steps {
+            done: self.done_count(),
+            total: self.total_count(),
+        }
     }
 }
 
@@ -633,10 +758,12 @@ pub enum BackoffDecision {
         retry_at_ms: u64,
         attempt: u32,
         new_concurrency: usize,
+        /// `true` when this 429 fell inside an already-active backoff wave and was ignored.
+        same_wave: bool,
     },
     Fail {
         attempts: u32,
-        reason: String,
+        provider: String,
     },
 }
 
@@ -650,6 +777,9 @@ pub struct ProviderBackoffState {
 }
 
 /// Shared per-provider exponential backoff and concurrency reducer (`Spec 07 §6.6`).
+///
+/// Counts at most once per backoff wave: new HTTP 429 responses arriving while
+/// `now_ms < backoff_until_ms` are ignored for streak, delay, and concurrency updates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderBackoff {
     pub config: BackoffConfig,
@@ -672,8 +802,9 @@ impl ProviderBackoff {
 
     /// Records an HTTP 429 for `provider` on `helper_attempt` (1-indexed).
     ///
-    /// Reduces provider concurrency and extends the shared wait window for all helpers
-    /// of that provider. Returns `Fail` only once `helper_attempt >= max_tries` (5).
+    /// While `now_ms < backoff_until_ms`, ignores the duplicate hit from the same wave
+    /// so parallel helpers do not multiply the backoff or collapse concurrency early.
+    /// Returns `Fail` only once `helper_attempt >= max_tries` (5) on a fresh wave.
     pub fn record_429(
         &mut self,
         provider: &str,
@@ -688,10 +819,21 @@ impl ProviderBackoff {
             .entry(provider.into())
             .or_insert(ProviderBackoffState {
                 consecutive_429s: 0,
-                backoff_until_ms: now_ms,
+                backoff_until_ms: 0,
                 last_delay_ms: 0,
                 effective_at_once: base_limit,
             });
+        // Count at most once per backoff wave.
+        if now_ms < state.backoff_until_ms {
+            return BackoffDecision::Wait {
+                wait_ms: state.backoff_until_ms - now_ms,
+                retry_at_ms: state.backoff_until_ms,
+                attempt: helper_attempt,
+                new_concurrency: state.effective_at_once,
+                same_wave: true,
+            };
+        }
+
         let shift = state.consecutive_429s.min(10);
         let exp_delay = self
             .config
@@ -701,10 +843,8 @@ impl ProviderBackoff {
         let wait_ms = retry_after_ms.unwrap_or(0).max(exp_delay);
         state.consecutive_429s = state.consecutive_429s.saturating_add(1);
         state.last_delay_ms = wait_ms;
-        state.backoff_until_ms = state
-            .backoff_until_ms
-            .max(now_ms.saturating_add(wait_ms));
-        // Halve concurrency down to at least 1 on each rate-limit hit.
+        state.backoff_until_ms = now_ms.saturating_add(wait_ms);
+        // Halve concurrency down to at least 1 once per wave.
         state.effective_at_once = (state.effective_at_once / 2).max(1);
         let new_concurrency = state.effective_at_once;
         let retry_at_ms = state.backoff_until_ms;
@@ -712,9 +852,7 @@ impl ProviderBackoff {
         if helper_attempt >= self.config.max_tries {
             BackoffDecision::Fail {
                 attempts: helper_attempt,
-                reason: format!(
-                    "Provider {provider} returned HTTP 429 on {helper_attempt} tries."
-                ),
+                provider: provider.into(),
             }
         } else {
             BackoffDecision::Wait {
@@ -722,6 +860,7 @@ impl ProviderBackoff {
                 retry_at_ms,
                 attempt: helper_attempt,
                 new_concurrency,
+                same_wave: false,
             }
         }
     }
@@ -767,10 +906,11 @@ pub enum RedirectMode {
 }
 
 impl RedirectMode {
-    pub fn hint(self) -> &'static str {
+    /// Language key in `lang/{en,hi}.json`.
+    pub fn hint_key(self) -> &'static str {
         match self {
-            RedirectMode::NextStep => "It reads this at its next step",
-            RedirectMode::RestartWithContext => "This starts the helper again",
+            RedirectMode::NextStep => "swarm.redirect.next_step",
+            RedirectMode::RestartWithContext => "swarm.redirect.restart",
         }
     }
 }
@@ -875,7 +1015,7 @@ impl RedirectQueue {
         self.unread_count() > 0
     }
 
-    /// Prefix shown to the leader when reporting a redirected helper's outcome.
+    /// Protocol prefix shown to the leader model when reporting a redirected helper's outcome.
     pub fn leader_report_prefix(&self) -> Option<String> {
         if self.messages.is_empty() {
             return None;
@@ -964,6 +1104,7 @@ pub struct SwarmAgent {
     pub task: String,
     pub model: ModelRef,
     pub state: AgentState,
+    /// Last sanitized action text from the model (empty before any action; UI shows state key).
     pub current_action: String,
     pub steps: Option<Steps>,
     pub usage: TokenUsage,
@@ -1003,11 +1144,11 @@ impl SwarmAgent {
         self.bucket() == AgentBucket::Retired
     }
 
-    /// Progress line: `"4 of 5 steps"` when declared, otherwise `"Working (no steps given)"`.
-    pub fn progress_text(&self) -> String {
+    /// Structured progress summary for UI localization via `lang/{en,hi}.json`.
+    pub fn progress(&self) -> ProgressSummary {
         match &self.steps {
-            Some(steps) => steps.progress_text(),
-            None => format!("{} (no steps given)", self.state.label()),
+            Some(steps) => steps.progress(),
+            None => ProgressSummary::NoSteps { state: self.state },
         }
     }
 
@@ -1054,6 +1195,7 @@ pub struct Swarm {
     pub config: SwarmConfig,
     pub task: String,
     pub leader_state: AgentState,
+    /// Last sanitized action text from the leader (empty before any action).
     pub leader_action: String,
     pub leader_usage: TokenUsage,
     pub started_at_ms: u64,
@@ -1090,7 +1232,7 @@ impl Swarm {
             config,
             task: clean_task,
             leader_state: AgentState::Working,
-            leader_action: "Planning".into(),
+            leader_action: String::new(),
             leader_usage: TokenUsage::missing(),
             started_at_ms: now_ms,
             stopped: false,
@@ -1116,7 +1258,10 @@ impl Swarm {
     }
 
     /// Spawns a new helper with a monotonic id (`w1`, `w2`, ...).
-    /// Always uses `config.helper_model` with no silent fallback.
+    ///
+    /// Always uses `config.helper_model` with no silent fallback. When all `at_once`
+    /// execution slots are busy, queues the helper in [`AgentState::Waiting`] (up to the
+    /// 50-helper cap) and promotes it automatically when a slot frees up.
     pub fn spawn_helper(
         &mut self,
         title: &str,
@@ -1143,16 +1288,11 @@ impl Swarm {
         if self.agents.len() >= cap {
             return Err(SwarmError::TotalHelperCapReached { cap });
         }
-        let limit = self.effective_at_once();
-        let running = self.count_running();
-        if running >= limit {
-            return Err(SwarmError::ConcurrencyLimitReached { limit });
-        }
 
-        let number = self.next_number;
-        self.next_number += 1;
-        let id = format!("w{number}");
-        let state = if self
+        let limit = self.effective_at_once();
+        let state = if self.count_executing() >= limit {
+            AgentState::Waiting
+        } else if self
             .backoff
             .remaining_wait_ms(&self.config.helper_model.provider, now_ms)
             .is_some()
@@ -1161,6 +1301,10 @@ impl Swarm {
         } else {
             AgentState::Working
         };
+
+        let number = self.next_number;
+        self.next_number += 1;
+        let id = format!("w{number}");
         let agent = SwarmAgent {
             id,
             number,
@@ -1168,7 +1312,7 @@ impl Swarm {
             task: clean_task,
             model: self.config.helper_model.clone(),
             state,
-            current_action: state.label().into(),
+            current_action: String::new(),
             steps: None,
             usage: TokenUsage::missing(),
             actions: VecDeque::new(),
@@ -1190,6 +1334,37 @@ impl Swarm {
         };
         self.agents.push(agent);
         Ok(self.agents.last().expect("just pushed"))
+    }
+
+    /// Starts queued (`Waiting`) helpers in FIFO order when execution slots open up.
+    /// Returns the IDs of helpers promoted during this call.
+    pub fn promote_queued_helpers(&mut self, now_ms: u64) -> Vec<String> {
+        let mut promoted = Vec::new();
+        if self.stopped || self.budget.is_limit_reached() {
+            return promoted;
+        }
+        let limit = self.effective_at_once();
+        let mut executing = self.count_executing();
+        let provider_waiting = self
+            .backoff
+            .remaining_wait_ms(&self.config.helper_model.provider, now_ms)
+            .is_some();
+
+        for agent in &mut self.agents {
+            if executing >= limit {
+                break;
+            }
+            if agent.state == AgentState::Waiting {
+                agent.state = if provider_waiting {
+                    AgentState::WaitingForProvider
+                } else {
+                    AgentState::Working
+                };
+                executing += 1;
+                promoted.push(agent.id.clone());
+            }
+        }
+        promoted
     }
 
     /// Declares or updates a helper's steps from a `set_steps` tool payload.
@@ -1341,6 +1516,7 @@ impl Swarm {
 
     /// Completes a helper. Retires it automatically when no changes await the person;
     /// otherwise keeps it in `NeedsYou` until [`Self::resolve_pending_changes`].
+    /// Promotes the next queued helper when a slot frees up.
     pub fn complete_helper(
         &mut self,
         id: &str,
@@ -1348,20 +1524,25 @@ impl Swarm {
         has_pending_changes: bool,
         now_ms: u64,
     ) -> Result<AgentBucket, SwarmError> {
-        let agent = self.agent_mut(id)?;
-        if agent.state.is_terminal() {
-            return Err(SwarmError::CannotReuseHelper(id.into()));
-        }
-        agent.state = AgentState::Done;
-        agent.ended_at_ms = Some(now_ms);
-        agent.report = Some(plainly(report));
-        agent.has_pending_changes = has_pending_changes;
-        agent.needs_restart = agent.redirects.has_unread();
-        agent.retire_if_ready();
-        Ok(agent.bucket())
+        let bucket = {
+            let agent = self.agent_mut(id)?;
+            if agent.state.is_terminal() {
+                return Err(SwarmError::CannotReuseHelper(id.into()));
+            }
+            agent.state = AgentState::Done;
+            agent.ended_at_ms = Some(now_ms);
+            agent.report = Some(plainly(report));
+            agent.has_pending_changes = has_pending_changes;
+            agent.needs_restart = agent.redirects.has_unread();
+            agent.retire_if_ready();
+            agent.bucket()
+        };
+        self.promote_queued_helpers(now_ms);
+        Ok(bucket)
     }
 
-    /// Fails a helper with a sanitized reason.
+    /// Fails an active helper with a sanitized reason. Leaves already-ended helpers
+    /// (`Done`, `Stopped`, `Failed`) untouched. Promotes the next queued helper.
     pub fn fail_helper(
         &mut self,
         id: &str,
@@ -1369,14 +1550,21 @@ impl Swarm {
         has_pending_changes: bool,
         now_ms: u64,
     ) -> Result<AgentBucket, SwarmError> {
-        let agent = self.agent_mut(id)?;
-        agent.state = AgentState::Failed;
-        agent.ended_at_ms = Some(now_ms);
-        agent.failure_reason = Some(plainly(reason));
-        agent.has_pending_changes = has_pending_changes;
-        agent.needs_restart = agent.redirects.has_unread();
-        agent.retire_if_ready();
-        Ok(agent.bucket())
+        let bucket = {
+            let agent = self.agent_mut(id)?;
+            if agent.state.is_terminal() {
+                return Err(SwarmError::CannotReuseHelper(id.into()));
+            }
+            agent.state = AgentState::Failed;
+            agent.ended_at_ms = Some(now_ms);
+            agent.failure_reason = Some(plainly(reason));
+            agent.has_pending_changes = has_pending_changes;
+            agent.needs_restart = agent.redirects.has_unread();
+            agent.retire_if_ready();
+            agent.bucket()
+        };
+        self.promote_queued_helpers(now_ms);
+        Ok(bucket)
     }
 
     /// Marks a helper's failure notice as seen after the person opens it.
@@ -1393,14 +1581,22 @@ impl Swarm {
         Ok(agent.bucket())
     }
 
-    /// Stops one helper while the others keep running (`Spec 07 §5`).
+    /// Stops one active helper while the others keep running (`Spec 07 §5`).
+    /// Leaves already-ended helpers (`Done`, `Stopped`, `Failed`) untouched.
+    /// Promotes the next queued helper when a slot frees up.
     pub fn stop_helper(&mut self, id: &str, now_ms: u64) -> Result<String, SwarmError> {
-        let agent = self.agent_mut(id)?;
-        agent.state = AgentState::Stopped;
-        agent.ended_at_ms = Some(now_ms);
-        agent.runtime = None;
-        agent.report = Some(STOPPED_BY_PERSON_REPORT.into());
-        agent.retire_if_ready();
+        {
+            let agent = self.agent_mut(id)?;
+            if agent.state.is_terminal() {
+                return Err(SwarmError::CannotReuseHelper(id.into()));
+            }
+            agent.state = AgentState::Stopped;
+            agent.ended_at_ms = Some(now_ms);
+            agent.runtime = None;
+            agent.report = Some(STOPPED_BY_PERSON_REPORT.into());
+            agent.retire_if_ready();
+        }
+        self.promote_queued_helpers(now_ms);
         Ok(STOPPED_BY_PERSON_REPORT.into())
     }
 
@@ -1419,22 +1615,47 @@ impl Swarm {
         }
     }
 
-    /// Records an HTTP 429 for a helper, pausing all active helpers on the same provider
-    /// together and failing this helper only on its 5th try (`Spec 07 §6.6`).
+    /// Records an HTTP 429 for a helper, pausing all executing helpers on the same
+    /// provider together and counting at most once per backoff wave (`Spec 07 §6.6`).
+    /// Fails this helper only on its 5th wave attempt.
     pub fn record_helper_429(
         &mut self,
         id: &str,
         now_ms: u64,
         retry_after_ms: Option<u64>,
     ) -> Result<BackoffDecision, SwarmError> {
-        let (provider, attempts) = {
+        let (provider, current_attempts) = {
             let agent = self.agent_mut(id)?;
-            agent.rate_limit_attempts = agent.rate_limit_attempts.saturating_add(1);
+            if agent.state.is_terminal() {
+                return Err(SwarmError::CannotReuseHelper(id.into()));
+            }
             (agent.model.provider.clone(), agent.rate_limit_attempts)
         };
+        // Ignore additional 429s arriving inside the current backoff wave.
+        if let Some(wait_ms) = self.backoff.remaining_wait_ms(&provider, now_ms) {
+            let retry_at_ms = now_ms.saturating_add(wait_ms);
+            let new_concurrency = self
+                .backoff
+                .effective_at_once(&provider, self.config.at_once);
+            for agent in &mut self.agents {
+                if agent.model.provider == provider && agent.state.is_executing() {
+                    agent.state = AgentState::WaitingForProvider;
+                }
+            }
+            return Ok(BackoffDecision::Wait {
+                wait_ms,
+                retry_at_ms,
+                attempt: current_attempts,
+                new_concurrency,
+                same_wave: true,
+            });
+        }
+
+        let next_attempt = current_attempts.saturating_add(1);
+        self.agent_mut(id)?.rate_limit_attempts = next_attempt;
         let decision = self.backoff.record_429(
             &provider,
-            attempts,
+            next_attempt,
             now_ms,
             retry_after_ms,
             self.config.at_once,
@@ -1442,25 +1663,31 @@ impl Swarm {
         match &decision {
             BackoffDecision::Wait { .. } => {
                 for agent in &mut self.agents {
-                    if agent.model.provider == provider && agent.state.is_active() {
+                    if agent.model.provider == provider && agent.state.is_executing() {
                         agent.state = AgentState::WaitingForProvider;
                     }
                 }
             }
-            BackoffDecision::Fail { reason, .. } => {
-                let agent = self.agent_mut(id)?;
-                agent.state = AgentState::Failed;
-                agent.ended_at_ms = Some(now_ms);
-                agent.failure_reason = Some(plainly(reason));
-                agent.retire_if_ready();
+            BackoffDecision::Fail { attempts, .. } => {
+                {
+                    let agent = self.agent_mut(id)?;
+                    agent.state = AgentState::Failed;
+                    agent.ended_at_ms = Some(now_ms);
+                    agent.failure_reason = Some(format!(
+                        "HTTP 429 from {} after {attempts} tries",
+                        plainly(&provider)
+                    ));
+                    agent.retire_if_ready();
+                }
+                self.promote_queued_helpers(now_ms);
             }
         }
         Ok(decision)
     }
 
     /// Records a successful provider reply for a helper, waking waiting helpers on the
-    /// same provider and gradually restoring concurrency.
-    pub fn record_helper_provider_ok(&mut self, id: &str) -> Result<(), SwarmError> {
+    /// same provider, gradually restoring concurrency, and promoting queued helpers.
+    pub fn record_helper_provider_ok(&mut self, id: &str, now_ms: u64) -> Result<(), SwarmError> {
         let provider = {
             let agent = self.agent_mut(id)?;
             agent.rate_limit_attempts = 0;
@@ -1472,6 +1699,7 @@ impl Swarm {
                 agent.state = AgentState::Working;
             }
         }
+        self.promote_queued_helpers(now_ms);
         Ok(())
     }
 
@@ -1556,10 +1784,27 @@ impl Swarm {
             .count()
     }
 
+    /// Helpers in `AgentBucket::Running` (executing + queued waiting for a slot).
     pub fn count_running(&self) -> usize {
         self.agents
             .iter()
             .filter(|a| a.bucket() == AgentBucket::Running)
+            .count()
+    }
+
+    /// Helpers currently occupying an `at_once` execution slot.
+    pub fn count_executing(&self) -> usize {
+        self.agents
+            .iter()
+            .filter(|a| a.state.is_executing())
+            .count()
+    }
+
+    /// Helpers queued in `AgentState::Waiting` for a free execution slot.
+    pub fn count_queued(&self) -> usize {
+        self.agents
+            .iter()
+            .filter(|a| a.state == AgentState::Waiting)
             .count()
     }
 
@@ -1586,9 +1831,12 @@ impl Swarm {
             .collect()
     }
 
-    /// Swarm-level honest progress text: `"3 of 8 helpers done"`.
-    pub fn progress_text(&self) -> String {
-        format!("{} of {} helpers done", self.count_done(), self.agents.len())
+    /// Structured swarm-level honest progress (`helpers done / started`).
+    pub fn progress(&self) -> SwarmProgress {
+        SwarmProgress {
+            done: self.count_done(),
+            total: self.agents.len(),
+        }
     }
 }
 
@@ -1636,6 +1884,7 @@ mod tests {
                 .clone();
             assert_eq!(id, format!("w{i}"));
             assert_eq!(swarm.count_running(), 1);
+            assert_eq!(swarm.count_executing(), 1);
             assert_eq!(swarm.count_retired(), i - 1);
 
             let bucket = swarm
@@ -1648,7 +1897,14 @@ mod tests {
             assert!(agent.runtime.is_none(), "retired helper must hold no live runtime");
             assert_eq!(agent.branch.as_deref(), Some(format!("karya/w{i}").as_str()));
         }
-        assert_eq!(swarm.progress_text(), "20 of 20 helpers done");
+        assert_eq!(
+            swarm.progress(),
+            SwarmProgress {
+                done: 20,
+                total: 20
+            }
+        );
+        assert_eq!(swarm.progress().key(), "swarm.progress.helpers");
         assert!(matches!(
             swarm.complete_helper("w1", "again", false, 9999),
             Err(SwarmError::CannotReuseHelper(_))
@@ -1656,25 +1912,95 @@ mod tests {
     }
 
     #[test]
-    fn fifty_helper_cap_enforced_and_concurrency_limited() {
-        let mut swarm = Swarm::new_unchecked(fake_config().with_at_once(3), "big run", 0);
-        // Concurrency cap of 3.
-        for i in 1..=3 {
-            swarm
-                .spawn_helper(&format!("H{i}"), "work", None, None, 10)
-                .unwrap();
-        }
+    fn terminal_helpers_cannot_be_stopped_or_failed_again() {
+        let mut swarm = Swarm::new_unchecked(fake_config(), "terminal guard", 0);
+        let w1 = swarm.spawn_helper("DoneH", "t", None, None, 0).unwrap().id.clone();
+        let w2 = swarm.spawn_helper("StopH", "t", None, None, 0).unwrap().id.clone();
+        let w3 = swarm.spawn_helper("FailH", "t", None, None, 0).unwrap().id.clone();
+
+        swarm.complete_helper(&w1, "original report", false, 10).unwrap();
         assert!(matches!(
-            swarm.spawn_helper("H4", "work", None, None, 10),
-            Err(SwarmError::ConcurrencyLimitReached { limit: 3 })
+            swarm.stop_helper(&w1, 20),
+            Err(SwarmError::CannotReuseHelper(_))
         ));
-        // Finish first 3, then run through 50 total.
+        assert!(matches!(
+            swarm.fail_helper(&w1, "boom", true, 20),
+            Err(SwarmError::CannotReuseHelper(_))
+        ));
+        let a1 = swarm.agent(&w1).unwrap();
+        assert_eq!(a1.state, AgentState::Done);
+        assert_eq!(a1.ended_at_ms, Some(10));
+        assert_eq!(a1.report.as_deref(), Some("original report"));
+        assert!(!a1.has_pending_changes);
+
+        swarm.stop_helper(&w2, 30).unwrap();
+        assert!(matches!(
+            swarm.fail_helper(&w2, "late err", false, 40),
+            Err(SwarmError::CannotReuseHelper(_))
+        ));
+        assert!(matches!(
+            swarm.complete_helper(&w2, "late ok", false, 40),
+            Err(SwarmError::CannotReuseHelper(_))
+        ));
+        assert_eq!(swarm.agent(&w2).unwrap().state, AgentState::Stopped);
+        assert_eq!(swarm.agent(&w2).unwrap().ended_at_ms, Some(30));
+
+        swarm.fail_helper(&w3, "first err", false, 50).unwrap();
+        assert!(matches!(
+            swarm.stop_helper(&w3, 60),
+            Err(SwarmError::CannotReuseHelper(_))
+        ));
+        assert!(matches!(
+            swarm.fail_helper(&w3, "second err", true, 60),
+            Err(SwarmError::CannotReuseHelper(_))
+        ));
+        let a3 = swarm.agent(&w3).unwrap();
+        assert_eq!(a3.state, AgentState::Failed);
+        assert_eq!(a3.ended_at_ms, Some(50));
+        assert_eq!(a3.failure_reason.as_deref(), Some("first err"));
+    }
+
+    #[test]
+    fn spawn_queues_waiting_helpers_promotes_on_completion_and_enforces_50_cap() {
+        let mut swarm = Swarm::new_unchecked(fake_config().with_at_once(3), "big run", 0);
+        // First 3 execute immediately.
         for i in 1..=3 {
-            swarm
-                .complete_helper(&format!("w{i}"), "ok", false, 20)
-                .unwrap();
+            let state = swarm
+                .spawn_helper(&format!("H{i}"), "work", None, None, 10)
+                .unwrap()
+                .state;
+            assert_eq!(state, AgentState::Working);
         }
-        for i in 4..=50 {
+        // Helpers 4 and 5 queue in Waiting instead of failing.
+        assert_eq!(
+            swarm.spawn_helper("H4", "work", None, None, 11).unwrap().state,
+            AgentState::Waiting
+        );
+        assert_eq!(
+            swarm.spawn_helper("H5", "work", None, None, 12).unwrap().state,
+            AgentState::Waiting
+        );
+        assert_eq!(swarm.count_executing(), 3);
+        assert_eq!(swarm.count_queued(), 2);
+        assert_eq!(swarm.count_running(), 5);
+
+        // Completing w1 promotes w4 automatically.
+        swarm.complete_helper("w1", "ok", false, 20).unwrap();
+        assert_eq!(swarm.agent("w4").unwrap().state, AgentState::Working);
+        assert_eq!(swarm.agent("w5").unwrap().state, AgentState::Waiting);
+        assert_eq!(swarm.count_executing(), 3);
+        assert_eq!(swarm.count_queued(), 1);
+
+        // Stopping w2 promotes w5 automatically.
+        swarm.stop_helper("w2", 25).unwrap();
+        assert_eq!(swarm.agent("w5").unwrap().state, AgentState::Working);
+        assert_eq!(swarm.count_queued(), 0);
+
+        // Finish active 3, then run through 50 total.
+        for id in ["w3", "w4", "w5"] {
+            swarm.complete_helper(id, "ok", false, 30).unwrap();
+        }
+        for i in 6..=50 {
             let id = swarm
                 .spawn_helper(&format!("H{i}"), "work", None, None, i as u64)
                 .unwrap()
@@ -1710,16 +2036,17 @@ mod tests {
     }
 
     #[test]
-    fn new_token_budget_ignores_cache_reads_and_flags_missing_split() {
-        let mut config = fake_config();
+    fn new_token_budget_counts_cache_writes_ignores_cache_reads_and_flags_missing_split() {
+        let config = fake_config();
         assert_eq!(config.budget_limit, BudgetPreset::M1);
-        config.budget_limit = BudgetPreset::M1;
 
         assert_eq!(BudgetPreset::K200.limit(), Some(200_000));
         assert_eq!(BudgetPreset::K500.limit(), Some(500_000));
         assert_eq!(BudgetPreset::M1.limit(), Some(1_000_000));
         assert_eq!(BudgetPreset::M2.limit(), Some(2_000_000));
         assert_eq!(BudgetPreset::Off.limit(), None);
+        assert_eq!(BudgetPreset::Off.label_key(), Some("swarm.budget.off"));
+        assert_eq!(BudgetPreset::M1.symbol(), Some("1M"));
 
         let mut swarm = Swarm::new_unchecked(config, "tokens", 0);
         let w1 = swarm.spawn_helper("W1", "t", None, None, 0).unwrap().id.clone();
@@ -1728,34 +2055,48 @@ mod tests {
         let w4 = swarm.spawn_helper("W4", "t", None, None, 0).unwrap().id.clone();
         assert_eq!(w4, "w4");
 
-        // 400k new input + output with 3.3M cache read -> only 400k counts!
-        let triggered = swarm
-            .record_helper_usage_delta(&w1, TokenUsage::from_split(350_000, 50_000, Some(3_300_000)))
-            .unwrap();
+        // Claude-style figures: input=2, output=85, cache_write=10_127 (counts as NEW),
+        // cache_read=9_731 (excluded from budget, stored separately).
+        let claude_usage = TokenUsage::from_split(2, 85, 10_127, Some(9_731));
+        assert_eq!(claude_usage.counted_tokens(), Some(10_214));
+        assert_eq!(claude_usage.cache_read_tokens, Some(9_731));
+        assert!(!claude_usage.includes_cache_read);
+
+        let triggered = swarm.record_helper_usage_delta(&w1, claude_usage).unwrap();
         assert!(!triggered);
-        assert_eq!(swarm.budget.spent_new_tokens, 400_000);
-        assert_eq!(swarm.budget.cache_read_tokens, 3_300_000);
+        assert_eq!(swarm.budget.spent_new_tokens, 10_214);
+        assert_eq!(swarm.budget.cache_write_tokens, 10_127);
+        assert_eq!(swarm.budget.cache_read_tokens, 9_731);
+        assert!(!swarm.budget.includes_cache_read);
+
+        // Large cache read with modest new tokens stays well under 1M.
+        swarm
+            .record_helper_usage_delta(&w1, TokenUsage::from_split(350_000, 50_000, 0, Some(3_300_000)))
+            .unwrap();
+        assert_eq!(swarm.budget.spent_new_tokens, 410_214);
+        assert_eq!(swarm.budget.cache_read_tokens, 3_309_731);
         assert!(!swarm.budget.includes_cache_read);
 
         // OpenAI-style total_input including cached tokens.
         swarm
             .record_helper_usage_delta(&w2, TokenUsage::from_total_input(500_000, 20_000, Some(400_000)))
             .unwrap();
-        assert_eq!(swarm.budget.spent_new_tokens, 520_000);
-        assert_eq!(swarm.budget.cache_read_tokens, 3_700_000);
+        assert_eq!(swarm.budget.spent_new_tokens, 530_214);
+        assert_eq!(swarm.budget.cache_read_tokens, 3_709_731);
 
-        // Missing usage figure displays "–" and "without w4".
+        // Missing usage figure displays "–" and records missing_agents = ["w4"].
         swarm.record_helper_usage_delta(&w4, TokenUsage::missing()).unwrap();
         assert_eq!(swarm.agent(&w4).unwrap().usage.display_short(), "–");
-        assert!(swarm.budget.summary().contains("without w4"));
+        assert_eq!(swarm.budget.summary().missing_agents, vec!["w4".to_string()]);
 
         // Provider omits cache-read split -> counts all input and flags includes_cache_read.
         let triggered = swarm
-            .record_helper_usage_delta(&w2, TokenUsage::from_split(500_000, 0, None))
+            .record_helper_usage_delta(&w2, TokenUsage::from_split(500_000, 0, 0, None))
             .unwrap();
         assert!(triggered);
-        assert!(swarm.budget.includes_cache_read);
-        assert!(swarm.budget.summary().contains("includes cache read"));
+        let summary = swarm.budget.summary();
+        assert!(summary.includes_cache_read);
+        assert_eq!(summary.key(), "swarm.budget.of_limit");
         assert!(swarm.budget.is_limit_reached());
         assert!(swarm.agent(&w1).unwrap().soft_stop_requested);
         assert!(matches!(
@@ -1765,7 +2106,7 @@ mod tests {
     }
 
     #[test]
-    fn http_429_backoff_is_provider_scoped_reduces_concurrency_and_fails_on_fifth_try() {
+    fn http_429_counts_once_per_wave_is_provider_scoped_and_fails_on_fifth_wave() {
         let mut swarm = Swarm::new_unchecked(fake_config().with_at_once(8), "backoff", 0);
         let w1 = swarm.spawn_helper("W1", "t", None, None, 0).unwrap().id.clone();
         let w2 = swarm.spawn_helper("W2", "t", None, None, 0).unwrap().id.clone();
@@ -1777,7 +2118,7 @@ mod tests {
             task: "t".into(),
             model: ModelRef::new("claude", "haiku"),
             state: AgentState::Working,
-            current_action: "Working".into(),
+            current_action: String::new(),
             steps: None,
             usage: TokenUsage::missing(),
             actions: VecDeque::new(),
@@ -1799,22 +2140,44 @@ mod tests {
         };
         swarm.agents.push(other);
 
-        let mut prev_wait = 0;
+        let mut now = 1_000u64;
+        let mut prev_wait = 0u64;
         for attempt in 1..=4 {
-            let decision = swarm.record_helper_429(&w1, 1000, None).unwrap();
-            match decision {
+            let decision = swarm.record_helper_429(&w1, now, None).unwrap();
+            let (wait_ms, retry_at_ms, wave_conc) = match decision {
                 BackoffDecision::Wait {
                     wait_ms,
+                    retry_at_ms,
                     attempt: got_attempt,
                     new_concurrency,
-                    ..
+                    same_wave,
                 } => {
+                    assert!(!same_wave, "expected fresh wave");
                     assert_eq!(got_attempt, attempt);
                     assert!(wait_ms > prev_wait, "delay should grow exponentially");
                     assert!(new_concurrency < 8);
                     prev_wait = wait_ms;
+                    (wait_ms, retry_at_ms, new_concurrency)
                 }
-                BackoffDecision::Fail { .. } => panic!("must not fail before 5th try"),
+                BackoffDecision::Fail { .. } => panic!("must not fail before 5th wave"),
+            };
+
+            // Another 429 from w2 inside the SAME wave (now < backoff_until) must be ignored!
+            let dup = swarm.record_helper_429(&w2, now + wait_ms / 2, None).unwrap();
+            match dup {
+                BackoffDecision::Wait {
+                    retry_at_ms: dup_retry,
+                    new_concurrency: dup_conc,
+                    same_wave,
+                    attempt: dup_attempt,
+                    ..
+                } => {
+                    assert!(same_wave, "duplicate hit inside wave must be ignored");
+                    assert_eq!(dup_retry, retry_at_ms);
+                    assert_eq!(dup_conc, wave_conc);
+                    assert_eq!(dup_attempt, 0, "w2 attempt count must not advance in same wave");
+                }
+                BackoffDecision::Fail { .. } => panic!("same-wave hit must not fail"),
             }
             assert_eq!(swarm.agent(&w1).unwrap().state, AgentState::WaitingForProvider);
             assert_eq!(swarm.agent(&w2).unwrap().state, AgentState::WaitingForProvider);
@@ -1823,10 +2186,13 @@ mod tests {
                 AgentState::Working,
                 "other provider must not be paused"
             );
+
+            // Advance past backoff_until to start the next wave.
+            now = retry_at_ms;
         }
 
-        // 5th try fails only w1.
-        let decision = swarm.record_helper_429(&w1, 2000, Some(5000)).unwrap();
+        // 5th wave fails only w1.
+        let decision = swarm.record_helper_429(&w1, now, Some(5_000)).unwrap();
         assert!(matches!(decision, BackoffDecision::Fail { attempts: 5, .. }));
         assert_eq!(swarm.agent(&w1).unwrap().state, AgentState::Failed);
         assert_eq!(swarm.unseen_failures(), vec!["w1"]);
@@ -1834,7 +2200,7 @@ mod tests {
         assert!(swarm.unseen_failures().is_empty());
 
         // Provider recovery wakes w2.
-        swarm.record_helper_provider_ok(&w2).unwrap();
+        swarm.record_helper_provider_ok(&w2, now + 100).unwrap();
         assert_eq!(swarm.agent(&w2).unwrap().state, AgentState::Working);
     }
 
@@ -1848,6 +2214,7 @@ mod tests {
                 .redirect_helper(&id, &format!("focus on case {i}"), true, i * 10)
                 .unwrap();
             assert_eq!(mode, RedirectMode::NextStep);
+            assert_eq!(mode.hint_key(), "swarm.redirect.next_step");
             let msg = swarm
                 .agent(&id)
                 .unwrap()
@@ -1876,6 +2243,7 @@ mod tests {
             .redirect_helper(&id, "also check edge case", true, 600)
             .unwrap();
         assert_eq!(mode, RedirectMode::RestartWithContext);
+        assert_eq!(mode.hint_key(), "swarm.redirect.restart");
         let restart_ctx = swarm.take_restart_context(&id).unwrap().unwrap();
         assert!(restart_ctx.contains("original task"));
         assert!(restart_ctx.contains("all cases fixed"));
@@ -1928,7 +2296,8 @@ mod tests {
         );
         assert!(matches!(
             validate_swarm_start(&gemini_leader, &providers),
-            Err(SwarmError::LeaderCannotStartHelpers { provider, .. }) if provider == "gemini"
+            Err(SwarmError::LeaderCannotStartHelpers { provider, reason })
+                if provider == "gemini" && reason == LeaderToolGap::AntigravityNoHelperTools
         ));
 
         // Missing helper model is refused with no silent fallback.
@@ -1956,7 +2325,13 @@ mod tests {
     fn set_steps_enforces_initial_bounds_and_allows_dynamic_additions() {
         let mut swarm = Swarm::new_unchecked(fake_config(), "steps", 0);
         let id = swarm.spawn_helper("S", "do steps", None, None, 0).unwrap().id.clone();
-        assert_eq!(swarm.agent(&id).unwrap().progress_text(), "Working (no steps given)");
+        assert_eq!(
+            swarm.agent(&id).unwrap().progress(),
+            ProgressSummary::NoSteps {
+                state: AgentState::Working
+            }
+        );
+        assert_eq!(swarm.agent(&id).unwrap().progress().key(), "swarm.progress.no_steps");
         assert_eq!(SET_STEPS.name, "set_steps");
 
         assert!(matches!(
@@ -1977,12 +2352,18 @@ mod tests {
             .unwrap();
         assert_eq!(frac, (0, 3));
         assert_eq!(swarm.mark_helper_step(&id, 0, true).unwrap(), (1, 3));
-        assert_eq!(swarm.agent(&id).unwrap().progress_text(), "1 of 3 steps");
-        assert!(!swarm.agent(&id).unwrap().progress_text().contains('%'));
+        assert_eq!(
+            swarm.agent(&id).unwrap().progress(),
+            ProgressSummary::Steps { done: 1, total: 3 }
+        );
+        assert_eq!(swarm.agent(&id).unwrap().progress().key(), "swarm.progress.steps");
 
         // Dynamic addition works and keeps honest done / total.
         assert_eq!(swarm.add_helper_step(&id, "verify").unwrap(), (1, 4));
-        assert_eq!(swarm.agent(&id).unwrap().progress_text(), "1 of 4 steps");
+        assert_eq!(
+            swarm.agent(&id).unwrap().progress(),
+            ProgressSummary::Steps { done: 1, total: 4 }
+        );
     }
 
     #[test]

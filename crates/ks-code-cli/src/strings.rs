@@ -181,8 +181,13 @@ mod tests {
     fn the_code_and_the_files_agree() {
         // The texts are asked for in the window (`src`) and in the command (this crate).
         let mut source = String::new();
-        // Also in folders such as `src/settings_view`.
+        // Also in folders such as `src/settings_view`, plus core modules exposing i18n keys.
         let mut folders: Vec<std::path::PathBuf> = ["/src", "/../../src"].map(|f| format!("{}{f}", env!("CARGO_MANIFEST_DIR")).into()).to_vec();
+        let extra_files = [format!("{}/../ks-code-core/src/swarm.rs", env!("CARGO_MANIFEST_DIR"))];
+        for file in extra_files {
+            let text = std::fs::read_to_string(file).unwrap();
+            source.push_str(text.split("#[cfg(test)]").next().unwrap());
+        }
         while let Some(folder) = folders.pop() {
             for file in std::fs::read_dir(folder).unwrap() {
                 let path = file.unwrap().path();
