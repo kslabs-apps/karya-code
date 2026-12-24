@@ -127,6 +127,9 @@ test("release workflow uses release-proofs gate (3e/D88), omits test jobs, and k
     assert.match(body, wantedNeeds, `${name} must depend on proofs (${name === "package-mac" ? "[version, proofs]" : "[version, approve, proofs]"})`);
     assert.match(body, new RegExp(`^    runs-on: ${runner}$`, "m"), `${name} must run on ${runner}`);
     assert.ok(body.includes("github.event_name == 'push' || github.event_name == 'workflow_dispatch'"), `${name} must keep allowlist event guard`);
+    if (name === "package-windows") {
+      assert.ok(body.includes("needs.proofs.result == 'success'"), "package-windows must require proofs success");
+    }
   }
 
   const publish = jobBlock(wf, "publish");

@@ -7,7 +7,7 @@ SHORT="${SHA:0:12}"
 
 run_win_ps() {
   local enc prefix
-  prefix='$ProgressPreference="SilentlyContinue"; $env:PATH="$env:USERPROFILE\.cargo\bin;C:\Program Files\nodejs;C:\Program Files\Git\bin;C:\Program Files\Git\cmd;$env:PATH"; '
+  prefix='$ProgressPreference="SilentlyContinue"; $env:PATH="$env:USERPROFILE\.cargo\bin;C:\Program Files\nodejs;C:\Program Files\Git\bin;C:\Program Files\Git\cmd;$env:PATH"; $env:CARGO_TARGET_DIR="C:\ks-windows-test\build\karya-target"; New-Item -ItemType Directory -Force $env:CARGO_TARGET_DIR | Out-Null; '
   enc="$(printf '%s%s' "$prefix" "$1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
   ssh win-test "powershell -NoProfile -NonInteractive -EncodedCommand $enc"
 }
@@ -32,7 +32,7 @@ elif [ "$DEVICE" = "windows" ]; then
   node "$WIN_TEST_JS" run-ui-task \
     test-suite/win-cargo-test.ps1 \
     "$REMOTE_STATUS" \
-    540 \
+    585 \
     -- \
     -RepoDir "C:\\ks-windows-test\\dev\\karya-round-${SHORT}"
   echo "PASS 02-full-suite-prod-dev windows sha=$SHA"

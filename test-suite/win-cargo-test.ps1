@@ -38,6 +38,7 @@ function Run-Step([string]$label, [string[]]$cmdArgs) {
 
 try {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Program Files\nodejs;C:\Program Files\Git\bin;C:\Program Files\Git\cmd;$env:PATH"
+    $env:CARGO_TARGET_DIR = "C:\ks-windows-test\build\karya-target"
     Set-Location $RepoDir
     Run-Step "cargo-test-prod" @("cargo", "test", "--locked", "--workspace", "--quiet")
     Run-Step "cargo-build-browser-dev" @("cargo", "build", "--locked", "-p", "ks-code-browser", "--features", "dev", "--quiet")

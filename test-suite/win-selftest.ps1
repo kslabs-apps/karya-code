@@ -24,7 +24,10 @@ function Write-Status([string]$result) {
 try {
     $env:PATH = "C:\Program Files\nodejs;C:\Program Files\Git\cmd;$env:PATH"
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-    $exe = Join-Path $RepoDir 'target\debug\ks-code.exe'
+    $exe = Join-Path 'C:\ks-windows-test\build\karya-target' 'debug\ks-code.exe'
+    if (-not (Test-Path $exe)) {
+        $exe = Join-Path $RepoDir 'target\debug\ks-code.exe'
+    }
     if (-not (Test-Path $exe)) {
         $lines.Add("ERROR: missing $exe")
         Write-Status 'FAIL'
