@@ -333,7 +333,7 @@ impl Gemini {
 }
 
 fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into(), reset_at: None }
+    ProviderError { problem, detail: detail.into(), reset_at: None, scope: super::LimitScope::Provider }
 }
 
 impl Adapter for Gemini {
@@ -435,8 +435,8 @@ impl Answer for Talk {
                 if u.is_object() {
                     let parsed = super::Usage {
                         input_tokens: u["input_tokens"].as_u64().or_else(|| u["prompt_tokens"].as_u64()).or_else(|| u["inputTokens"].as_u64()),
-                        cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(),
-                        cache_read_input_tokens: u["cache_read_input_tokens"].as_u64().or_else(|| u["cached_tokens"].as_u64()),
+                        cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64().or_else(|| u["cachedWriteTokens"].as_u64()),
+                        cache_read_input_tokens: u["cache_read_input_tokens"].as_u64().or_else(|| u["cached_tokens"].as_u64()).or_else(|| u["cachedReadTokens"].as_u64()),
                         output_tokens: u["output_tokens"].as_u64().or_else(|| u["completion_tokens"].as_u64()).or_else(|| u["outputTokens"].as_u64()),
                     };
                     if !parsed.is_empty() {
@@ -556,6 +556,20 @@ impl Talk {
             Some("agent_message_chunk") => {
                 if let Some(text) = update["content"]["text"].as_str().filter(|t| !t.is_empty()) {
                     self.ready.push_back(Delta::Text(text.into()));
+                }
+            }
+            Some("usage_update") => {
+                let u = &update["usage"];
+                if u.is_object() {
+                    let parsed = super::Usage {
+                        input_tokens: u["input_tokens"].as_u64().or_else(|| u["inputTokens"].as_u64()),
+                        cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64().or_else(|| u["cachedWriteTokens"].as_u64()),
+                        cache_read_input_tokens: u["cache_read_input_tokens"].as_u64().or_else(|| u["cachedReadTokens"].as_u64()),
+                        output_tokens: u["output_tokens"].as_u64().or_else(|| u["outputTokens"].as_u64()),
+                    };
+                    if !parsed.is_empty() {
+                        self.usage = Some(parsed);
+                    }
                 }
             }
             Some("tool_call" | "tool_call_update") => self.tool(update),
@@ -685,7 +699,8 @@ fn problem(said: &Value) -> ProviderError {
         _ if detail.contains("RESOURCE_EXHAUSTED") || detail.contains("429") => Problem::LimitReached,
         _ => Problem::Rejected,
     };
-    error(problem, detail)
+    let scope = if problem == Problem::LimitReached { super::limit_scope_from_text(detail) } else { super::LimitScope::Provider };
+    error(problem, detail).with_scope(scope)
 }
 
 #[cfg(test)]

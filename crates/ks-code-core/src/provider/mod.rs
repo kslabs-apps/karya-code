@@ -219,6 +219,16 @@ pub enum Problem {
     NoFolder,
 }
 
+/// Whether a `LimitReached` error applies to the whole provider or only to one model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LimitScope {
+    /// The whole provider (account/plan/key) hit its limit; skip all models of that provider.
+    #[default]
+    Provider,
+    /// Only this specific model hit a limit; other models of the same provider may still be tried.
+    Model,
+}
+
 /// `detail` is for a person who looks for the cause. It must never hold a key or a header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderError {
@@ -226,11 +236,18 @@ pub struct ProviderError {
     pub detail: String,
     /// When the provider said the limit resets (e.g. from `Retry-After`). Never holds keys or raw headers.
     pub reset_at: Option<String>,
+    /// Whether this limit applies to the whole provider or only to one model.
+    pub scope: LimitScope,
 }
 
 impl ProviderError {
     pub fn with_reset(mut self, reset_at: Option<String>) -> Self {
         self.reset_at = reset_at;
+        self
+    }
+
+    pub fn with_scope(mut self, scope: LimitScope) -> Self {
+        self.scope = scope;
         self
     }
 }
@@ -266,8 +283,42 @@ impl std::error::Error for ProviderError {}
 /// does not start at all, and that would look as if the program were missing.
 pub(crate) fn folder_is_there(request: &Request) -> Result<(), ProviderError> {
     match &request.folder {
-        Some(folder) if !folder.is_dir() => Err(ProviderError { problem: Problem::NoFolder, detail: folder.display().to_string(), reset_at: None }),
+        Some(folder) if !folder.is_dir() => Err(ProviderError { problem: Problem::NoFolder, detail: folder.display().to_string(), reset_at: None, scope: LimitScope::Provider }),
         _ => Ok(()),
+    }
+}
+
+/// Determines `LimitScope` from a provider's `LimitReached` detail text.
+/// Returns `LimitScope::Model` ONLY when the message explicitly indicates a model- or
+/// deployment-specific limit (and not an account/plan/org/billing-wide limit). Safe default: `Provider`.
+pub(crate) fn limit_scope_from_text(detail: &str) -> LimitScope {
+    let lower = detail.to_ascii_lowercase();
+    const PROVIDER_WIDE: [&str; 9] = [
+        "account",
+        "organization",
+        "org ",
+        "plan",
+        "billing",
+        "credit",
+        "subscription",
+        "five_hour",
+        "seven_day",
+    ];
+    if PROVIDER_WIDE.iter().any(|w| lower.contains(w)) || lower.contains("session limit") || lower.contains("usage limit") {
+        return LimitScope::Provider;
+    }
+    const MODEL_SPECIFIC: [&str; 6] = [
+        "model_rate_limit",
+        "model rate limit",
+        "model quota",
+        "for this model",
+        "per-model",
+        "deployment",
+    ];
+    if MODEL_SPECIFIC.iter().any(|w| lower.contains(w)) {
+        LimitScope::Model
+    } else {
+        LimitScope::Provider
     }
 }
 
@@ -286,6 +337,15 @@ impl Usage {
             && self.cache_creation_input_tokens.is_none()
             && self.cache_read_input_tokens.is_none()
             && self.output_tokens.is_none()
+    }
+
+    /// Billable / new tokens counted toward paid fallback caps:
+    /// `input_tokens + cache_creation_input_tokens + output_tokens` (excluding `cache_read_input_tokens`).
+    pub fn billable_tokens(&self) -> u64 {
+        self.input_tokens
+            .unwrap_or(0)
+            .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
+            .saturating_add(self.output_tokens.unwrap_or(0))
     }
 
     pub fn add_assign(&mut self, other: Usage) {
@@ -383,6 +443,11 @@ pub trait Answer: Send {
     /// Token usage reported by the provider, when available.
     fn usage(&self) -> Option<Usage> {
         None
+    }
+    /// Tells the answer not to start any tool or send any further round after the current paid
+    /// round finishes delivering its remaining text. Returns `true` when the adapter honors it.
+    fn stop_next_round(&self) -> bool {
+        false
     }
 }
 

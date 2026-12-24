@@ -944,6 +944,80 @@ fn external_branch_change_refuses_apply_and_handover() {
 }
 
 #[test]
+fn helper_group_auto_fallback_hands_over_waiting_helpers_preserving_edits() {
+    use crate::fallback::{FallbackDecision, FallbackEntry, FallbackState};
+
+    let place = Place::new("group-fallback");
+    // Provider 1: each helper writes its own file (commit 1), then hits 429 LimitReached.
+    let addr1 = scripted_server(|_, body| {
+        let msgs = body["messages"].as_array().unwrap();
+        let done = msgs.iter().filter(|m| m["role"] == "tool").count();
+        let task = msgs[1]["content"].as_str().unwrap_or_default();
+        let fname = if task.contains("alpha") { "alpha.txt" } else { "beta.txt" };
+        if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": fname, "content": format!("from {fname}\n") })))
+        } else {
+            (429, "Retry-After: 120\r\n".into(), r#"{"error":{"message":"limit reached"}}"#.into())
+        }
+    });
+    // Provider 2 (fallback): finishes both handed-over helpers.
+    let addr2 = scripted_server(|_, body| {
+        let msgs = body["messages"].as_array().unwrap();
+        let done = msgs.iter().filter(|m| m["role"] == "tool").count();
+        let task = msgs[1]["content"].as_str().unwrap_or_default();
+        let fname = if task.contains("alpha") { "alpha2.txt" } else { "beta2.txt" };
+        if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": fname, "content": format!("done {fname}\n") })))
+        } else {
+            (200, String::new(), sse_text("continued and finished"))
+        }
+    });
+
+    let p1 = by_api("own-1", &addr1);
+    let p2 = by_api("own-2", &addr2);
+    let agreed = vec![crate::provider::Adapter::provider(&p2).known_as()];
+    let providers = Providers::default().with_own([p1, p2]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "gf-turn", agreed);
+
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "alpha", "task": "write alpha", "may_change": true })), &providers, None), Wants::Said(true, _)));
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "beta", "task": "write beta", "may_change": true })), &providers, None), Wants::Said(true, _)));
+    wait_until_idle(&w, Duration::from_secs(15));
+
+    let before = w.all();
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|h| h.state == HelperState::Waiting));
+    let bases: Vec<String> = before.iter().map(|h| h.base.clone().unwrap()).collect();
+
+    // Auto-fallback hands BOTH waiting helpers of own-1 to own-2 as one group.
+    let list = vec![FallbackEntry::new(ModelRef::new("own-2", "model"), None)];
+    let mut fb = FallbackState::new();
+    let outcomes = w.apply_fallback(&mut fb, &list, &providers, 1_000);
+    assert_eq!(outcomes.len(), 1, "both helpers of own-1 must switch in ONE group call");
+    assert!(matches!(outcomes[0].decision, FallbackDecision::Switch { ref next, .. } if next == &ModelRef::new("own-2", "model")));
+    assert_eq!(outcomes[0].started.len(), 2);
+    assert!(outcomes[0].error.is_none());
+    wait_until_idle(&w, Duration::from_secs(15));
+
+    let after = w.all();
+    assert_eq!(after.len(), 4);
+    for old_id in ["w1", "w2"] {
+        let old = after.iter().find(|h| h.id == old_id).unwrap();
+        assert_eq!(old.state, HelperState::HandedOver);
+    }
+    for (idx, new_id) in outcomes[0].started.iter().enumerate() {
+        let h = after.iter().find(|h| h.id == *new_id).unwrap();
+        assert_eq!(h.state, HelperState::Done);
+        assert_eq!(h.model, ModelRef::new("own-2", "model"));
+        assert_eq!(h.base.as_deref(), Some(bases[idx].as_str()), "original base must be preserved");
+        assert!(h.head_sha.is_some());
+        let branch = h.branch.as_deref().unwrap();
+        assert_eq!(place.git(&["rev-list", "--count", &format!("{}..{branch}", bases[idx])]).trim(), "2");
+    }
+    drop(w);
+    place.clean();
+}
+
+#[test]
 fn crashed_running_helper_becomes_stopped_and_recovered_head_sha_applies() {
     let place = Place::new("crash-running-sha");
     let data = place.0.join("data");
@@ -1055,6 +1129,85 @@ fn crash_before_first_checkpoint_recovers_base_branch_and_head_sha() {
     assert_eq!(rec.base.as_deref(), Some(main_base.as_str()), "base must be recovered when missing");
     assert!(rec.head_sha.is_some(), "head_sha must be recovered");
     assert!(ask.what.contains("first.txt") && ask.detail.contains("+before first checkpoint"), "{:?}", ask);
+    drop(w);
+    place.clean();
+}
+
+#[test]
+fn helper_counts_billable_usage_across_tool_rounds_stops_at_cap_and_persists() {
+    use crate::fallback::FallbackEntry;
+    use crate::provider::Usage;
+
+    struct TwoRoundHelper {
+        provider: crate::provider::Provider,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl crate::provider::Adapter for TwoRoundHelper {
+        fn provider(&self) -> &crate::provider::Provider {
+            &self.provider
+        }
+        fn ask(&self, _req: &Request) -> Result<Box<dyn crate::provider::Answer>, crate::provider::ProviderError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            struct A {
+                step: usize,
+                usage: Usage,
+            }
+            impl crate::provider::Answer for A {
+                fn next(&mut self) -> Result<Option<Delta>, crate::provider::ProviderError> {
+                    self.step += 1;
+                    match self.step {
+                        1 => Ok(Some(Delta::ToolStarted { id: "c1".into(), name: "Read".into(), input: "{}".into() })),
+                        2 => {
+                            // Round 1 billable = 100 + 50 + 20 = 170 (cache_read 9000 excluded!).
+                            self.usage.add_assign(Usage {
+                                input_tokens: Some(100),
+                                cache_creation_input_tokens: Some(50),
+                                cache_read_input_tokens: Some(9_000),
+                                output_tokens: Some(20),
+                            });
+                            Ok(Some(Delta::ToolEnded { id: "c1".into(), good: true, output: "ok".into() }))
+                        }
+                        3 => panic!("helper MUST stop at token cap after round 1"),
+                        _ => Ok(None),
+                    }
+                }
+                fn usage(&self) -> Option<Usage> {
+                    (!self.usage.is_empty()).then_some(self.usage)
+                }
+            }
+            Ok(Box::new(A { step: 0, usage: Usage::default() }))
+        }
+    }
+
+    let place = Place::new("helper-cap");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let thread = "t-helper-cap";
+
+    let prov = crate::provider::Provider::parse(
+        "format = 1\nid = \"own-cap\"\nname = \"Capped\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let adapter = Arc::new(TwoRoundHelper { provider: prov, calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
+    let providers = Providers::new(vec![adapter]).with_helpers(Some(place.helpers()));
+    let model = ModelRef::new("own-cap", "m");
+    let list = vec![FallbackEntry::new(model.clone(), Some(150))];
+
+    let store = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread))));
+    let mut w = Workers::new(place.helpers(), place.project(), model.clone(), false, "cap-turn", Vec::new()).with_store(store);
+    w.set_fallback_list(list);
+
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "capped", "task": "run two rounds" })), &providers, None), Wants::Said(true, _)));
+    wait_until_idle(&w, Duration::from_secs(15));
+
+    // Reopen sealed store from disk to verify persistence across restarts.
+    let reopened = crate::helpers_store::HelperStore::open(data.clone(), thread.into(), ledger.helpers_seal(thread));
+    assert_eq!(reopened.fallback_usage_for(&model), 170, "billable tokens (excl. cache_read) must persist");
+    let rec = reopened.record("w1").unwrap();
+    assert!(rec.last_report.contains("reached its token limit (170 / 150)"), "unexpected report: {}", rec.last_report);
+
     drop(w);
     place.clean();
 }

@@ -9,6 +9,7 @@ use ks_utility::atomic::write_atomic;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::fallback::FallbackEntry;
 use crate::ledger::{HelpersSeal, Ledger, ModelRef};
 
 const DIR: &str = "helpers";
@@ -19,12 +20,24 @@ pub struct HelperFile {
     pub next_id: usize,
     #[serde(default)]
     pub records: Vec<HelperRecord>,
+    /// Optional per-thread automatic-fallback override (never stored in `conversations.db`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_override: Option<Vec<FallbackEntry>>,
+    /// Cumulative billable tokens used per model (`"provider/model"` -> tokens) for paid fallback caps.
+    /// Kept in this sealed file so restarting Karya does not reset the cap; `conversations.db` is untouched.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fallback_usage: std::collections::BTreeMap<String, u64>,
 }
 
 impl Default for HelperFile {
     fn default() -> Self {
-        HelperFile { next_id: 1, records: Vec::new() }
+        HelperFile { next_id: 1, records: Vec::new(), fallback_override: None, fallback_usage: std::collections::BTreeMap::new() }
     }
+}
+
+/// Stable map key for `HelperFile::fallback_usage` (provider IDs never contain `/`).
+pub fn model_usage_key(model: &ModelRef) -> String {
+    format!("{}/{}", model.provider, model.model)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +223,34 @@ impl HelperStore {
         }
         let Some((data, thread, seal)) = &self.disk else { return Ok(()) };
         save_with_seal(seal, data, thread, &self.file)
+    }
+
+    pub fn fallback_override(&self) -> Option<&[FallbackEntry]> {
+        self.file.fallback_override.as_deref()
+    }
+
+    pub fn set_fallback_override(&mut self, override_list: Option<Vec<FallbackEntry>>) -> io::Result<()> {
+        self.file.fallback_override = override_list;
+        self.persist()
+    }
+
+    pub fn fallback_usage(&self) -> &std::collections::BTreeMap<String, u64> {
+        &self.file.fallback_usage
+    }
+
+    pub fn fallback_usage_for(&self, model: &ModelRef) -> u64 {
+        self.file.fallback_usage.get(&model_usage_key(model)).copied().unwrap_or(0)
+    }
+
+    pub fn add_fallback_usage(&mut self, model: &ModelRef, tokens: u64) -> io::Result<u64> {
+        let key = model_usage_key(model);
+        let entry = self.file.fallback_usage.entry(key).or_insert(0);
+        *entry = entry.saturating_add(tokens);
+        let total = *entry;
+        if tokens > 0 {
+            self.persist()?;
+        }
+        Ok(total)
     }
 }
 

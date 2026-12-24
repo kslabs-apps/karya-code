@@ -12,6 +12,7 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FollowMode, Global, KeyBinding, ListAlignment, ListState, MouseButton, PathPromptOptions, Pixels,
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
+use ks_code_core::fallback::{self, FallbackDecision, FallbackEntry, FallbackState};
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, SpecChange, Standing, Thread, ThreadId, TurnOutcome};
 use ks_code_core::provider::{Approver, Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::turn::{Next, Turn};
@@ -94,6 +95,7 @@ enum Popup {
     Trust,
     Model,
     HandOver,
+    FallbackModel,
     Language,
     Theme,
     Helpers,
@@ -162,6 +164,14 @@ enum HandOverTarget {
     AllWaiting,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FallbackNotice {
+    Switched { from: ModelRef, to: ModelRef, first: ModelRef },
+    Exhausted,
+    TokenLimitReached { model: ModelRef, used: u64, limit: u64 },
+    HelpersSwitched { to: ModelRef },
+}
+
 struct Telling {
     thread: ThreadId,
     project: ProjectId,
@@ -199,6 +209,9 @@ pub struct Shell {
     elsewhere: bool,
     /// A question that waits until the person knows where it goes.
     telling: Option<Telling>,
+    /// Per-thread pending consent requests queued by background fallback failures (keyed by thread id
+    /// so a limit on project A never shows on or writes consent for an open project B).
+    background_consents: HashMap<String, Telling>,
     list: ListState,
     /// What is written but not sent, for each thread but the open one. Not stored.
     drafts: HashMap<String, String>,
@@ -244,6 +257,15 @@ pub struct Shell {
     helper_stores: HashMap<String, Arc<Mutex<HelperStore>>>,
     /// Helpers handed over after a turn ended, kept alive per thread until done.
     standalone_workers: HashMap<String, Workers>,
+    /// Per-thread automatic fallback runtime state (in memory only; never in `conversations.db`).
+    fallback_states: HashMap<String, FallbackState>,
+    /// Per-thread fallback list override loaded from sealed `<data>/helpers/<thread>`.
+    fallback_overrides: HashMap<String, Vec<FallbackEntry>>,
+    /// Active fallback notice shown above the composer per thread.
+    fallback_notices: HashMap<String, FallbackNotice>,
+    /// Optional token-limit input in Settings -> Models & Agents -> Automatic switching.
+    fallback_token_field: Entity<Field>,
+    fallback_error: Option<SharedString>,
     focus: FocusHandle,
     error: Option<SharedString>,
     ended: bool,
@@ -262,6 +284,7 @@ impl Shell {
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
         let voice_words = cx.new(|cx| Field::new("voice-words", 4, cx));
+        let fallback_token_field = cx.new(|cx| Field::new("fallback-token-limit", 1, cx));
         let journal_note = cx.new(|cx| Field::new("journal-note", 1, cx));
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
@@ -339,6 +362,7 @@ impl Shell {
             trusts: HashMap::new(),
             elsewhere: false,
             telling: None,
+            background_consents: HashMap::new(),
             composer,
             search,
             hits: None,
@@ -370,6 +394,11 @@ impl Shell {
             thread_helpers: Vec::new(),
             helper_stores: HashMap::new(),
             standalone_workers: HashMap::new(),
+            fallback_states: HashMap::new(),
+            fallback_overrides: HashMap::new(),
+            fallback_notices: HashMap::new(),
+            fallback_token_field,
+            fallback_error: None,
             focus: cx.focus_handle(),
             error: None,
             ended: false,
@@ -423,6 +452,7 @@ impl Shell {
         self.logs_filter.update(cx, |f, cx| f.set_words(l.t("logs.filter"), l.t("logs.filter"), cx));
         self.logs_place.update(cx, |f, cx| f.set_words(l.t("logs.add"), l.t("logs.add.example"), cx));
         self.voice_words.update(cx, |f, cx| f.set_words(l.t("extensions.voice.words"), l.t("extensions.voice.words_example"), cx));
+        self.fallback_token_field.update(cx, |f, cx| f.set_words(l.t("fallback.token_limit"), l.t("fallback.token_limit"), cx));
         self.journal_note.update(cx, |f, cx| f.set_words(l.t("journal.note.label"), l.t("journal.note.placeholder"), cx));
         set_menus(l, cx);
         self.set_title(window);
@@ -516,6 +546,46 @@ impl Shell {
         }
         self.connected_look(cx);
         // Helpers come to an end without a word to the window.
+        let running_threads: Vec<ThreadId> = self.running.keys().map(|id| ThreadId(id.clone())).collect();
+        for thread in running_threads {
+            let list = self.effective_fallback(&thread).to_vec();
+            if list.is_empty() {
+                continue;
+            }
+            let Some(running) = self.running.get_mut(thread.as_str()) else { continue };
+            let turn_project = running.turn.project().clone();
+            let turn_mode = running.turn.mode;
+            let fb = self.fallback_states.entry(thread.0.clone()).or_default();
+            let outcomes = running.turn.apply_helper_fallback(fb, &list, fallback::now_unix());
+            for outcome in outcomes {
+                match outcome.decision {
+                    FallbackDecision::Switch { next, .. } if outcome.error.is_none() => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::HelpersSwitched { to: next });
+                        cx.notify();
+                    }
+                    FallbackDecision::Exhausted { .. } => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::Exhausted);
+                        cx.notify();
+                    }
+                    FallbackDecision::TokenLimitReached { next, used, limit } => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model: next, used, limit });
+                        cx.notify();
+                    }
+                    FallbackDecision::NeedsConsent { next, provider_name, provider_known_as, .. } => {
+                        self.queue_fallback_consent(
+                            thread.clone(),
+                            turn_project.clone(),
+                            (provider_known_as, provider_name),
+                            next,
+                            turn_mode,
+                            HandOverTarget::AllWaiting,
+                        );
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }
+        }
         let has_active_helpers = self.open_turn().is_some_and(|t| !t.helpers().is_empty())
             || self.open.as_ref().is_some_and(|t| self.standalone_workers.contains_key(t.id.as_str()));
         if has_active_helpers {
@@ -632,6 +702,12 @@ impl Shell {
                 let live = self.live_helper_ids(id.as_str());
                 let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let _ = guard.stop_orphaned_except(&live);
+                if let Some(ov) = guard.fallback_override() {
+                    self.fallback_overrides.insert(id.0.clone(), ov.to_vec());
+                } else {
+                    self.fallback_overrides.remove(id.as_str());
+                }
+                self.fallback_states.entry(id.0.clone()).or_default().load_usage(guard.fallback_usage());
                 guard.file.records.iter().map(Helper::from_record).collect()
             }
             None => Vec::new(),
@@ -854,11 +930,26 @@ impl Shell {
             None => providers,
         };
         let shared_store = self.helper_store(&thread);
+        if let Some(store) = &shared_store {
+            let guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.fallback_states.entry(thread.0.clone()).or_default().load_usage(guard.fallback_usage());
+        }
+        let fb_list = self.effective_fallback(&thread).to_vec();
+        if !fb_list.is_empty()
+            && let Some((used, limit)) = self.fallback_states.get(thread.as_str()).and_then(|fb| fb.token_limit_reached(model, &fb_list))
+        {
+            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model: model.clone(), used, limit });
+            cx.notify();
+            return false;
+        }
         let started = Turn::start_with_store(&mut self.ledger, &providers, &thread, question, model, mode, shared_store);
-        let Some(Some((turn, next))) = self.ok(started) else {
+        let Some(Some((mut turn, next))) = self.ok(started) else {
             cx.notify();
             return false;
         };
+        turn.set_fallback_list(fb_list);
+        self.fallback_states.entry(thread.0.clone()).or_default().begin_answer();
+        self.fallback_notices.remove(thread.as_str());
         self.learn_words(question, cx);
         if let Next::Ask(..) = next {
             let task = self.ask(thread.clone(), next, cx);
@@ -878,7 +969,9 @@ impl Shell {
         if !self.may_write() {
             return cx.notify();
         }
-        let Some(t) = self.telling.take() else { return };
+        let open_id = self.open.as_ref().map(|t| t.id.0.clone());
+        let taken = self.telling.take().or_else(|| open_id.and_then(|id| self.background_consents.remove(&id)));
+        let Some(t) = taken else { return };
         let agreed = self.ledger.agree(&t.project, &t.provider.0);
         if self.ok(agreed).is_some() {
             self.refresh_agreed_for(&t.thread, &t.project);
@@ -1029,9 +1122,19 @@ impl Shell {
                 let asked = background.spawn(async move { adapter.ask(&request) }).await;
                 let mut answer = match asked {
                     Ok(answer) => answer,
-                    Err(e) => return drop(this.update(cx, |this, cx| this.failed(&thread, &e, cx))),
+                    Err(e) => {
+                        match this.update(cx, |this, cx| this.failed(&thread, &e, None, 0, None, cx)) {
+                            Ok(Some(retry)) => {
+                                next = retry;
+                                continue;
+                            }
+                            _ => return,
+                        }
+                    }
                 };
                 let (stopper, replier) = (answer.stopper(), answer.replier());
+                let mut last_billed: u64 = 0;
+                let mut cap_reached: Option<(u64, u64)> = None;
                 let going_on = this.update(cx, |this, _| {
                     let running = this.running.get_mut(thread.as_str())?;
                     running.stopper = stopper;
@@ -1059,13 +1162,37 @@ impl Shell {
                         })
                         .await;
                     answer = same;
+                    let cur_usage = answer.usage();
+                    let cur_billed = cur_usage.map_or(0, |u| u.billable_tokens());
+                    let billed_delta = cur_billed.saturating_sub(last_billed);
+                    if cur_billed > last_billed {
+                        last_billed = cur_billed;
+                    }
                     let after = this.update(cx, |this, cx| match piece {
-                        Ok(Some(piece)) => this.arrived(&thread, piece, cx).then_some(None),
-                        Ok(None) => this.complete(&thread, answer.usage(), cx).map(Some),
-                        Err(e) => {
-                            this.failed(&thread, &e, cx);
-                            None
+                        Ok(Some(piece)) => {
+                            let is_text = matches!(&piece, Delta::Text(_));
+                            let is_tool = matches!(&piece, Delta::ToolCall { .. } | Delta::ToolStarted { .. } | Delta::Asks(_) | Delta::Uses(_));
+                            if billed_delta > 0
+                                && let Some(hit) = this.record_billable_delta(&thread, billed_delta)
+                            {
+                                // Keep remaining text of this already-paid round; prevent any tool or next round.
+                                cap_reached = Some(hit);
+                            }
+                            if cap_reached.is_some() {
+                                let stops_round = answer.stop_next_round();
+                                if is_tool && !stops_round {
+                                    // Adapter cannot block the next round itself: stop cleanly at the first tool piece.
+                                    return this.complete(&thread, cur_usage, 0, cap_reached, cx).map(Some);
+                                }
+                                if !is_text {
+                                    // Skip tool-starting pieces emitted in the same round after crossing the cap.
+                                    return Some(None);
+                                }
+                            }
+                            this.arrived(&thread, piece, cx).then_some(None)
                         }
+                        Ok(None) => this.complete(&thread, cur_usage, billed_delta, cap_reached, cx).map(Some),
+                        Err(e) => this.failed(&thread, &e, cur_usage, billed_delta, cap_reached, cx).map(Some),
                     });
                     match after {
                         Ok(Some(None)) => {}
@@ -1103,30 +1230,166 @@ impl Shell {
         good
     }
 
+    /// Records a billable token delta into both `fallback_states` and the thread's sealed
+    /// `HelperStore`, returning `Some((used, limit))` if the active model reached its cap.
+    fn record_billable_delta(&mut self, thread: &ThreadId, delta: u64) -> Option<(u64, u64)> {
+        let model = self.running.get(thread.as_str())?.turn.model.clone();
+        let list = self.effective_fallback(thread).to_vec();
+        if delta > 0 {
+            let store_total = self.helper_store(thread).and_then(|s| {
+                s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add_fallback_usage(&model, delta).ok()
+            });
+            let fb = self.fallback_states.entry(thread.0.clone()).or_default();
+            fb.record_usage(&model, delta);
+            if let Some(total) = store_total {
+                let mut m = std::collections::BTreeMap::new();
+                m.insert(ks_code_core::helpers_store::model_usage_key(&model), total);
+                fb.load_usage(&m);
+            }
+        }
+        (!list.is_empty())
+            .then(|| self.fallback_states.get(thread.as_str()).and_then(|fb| fb.token_limit_reached(&model, &list)))
+            .flatten()
+    }
+
     /// The model has said everything: what to ask next, or none when the turn is over.
-    fn complete(&mut self, thread: &ThreadId, usage: Option<ks_code_core::provider::Usage>, cx: &mut Context<Self>) -> Option<Next> {
-        let turn = &mut self.running.get_mut(thread.as_str())?.turn;
-        turn.record_usage(usage);
-        let finished = turn.finish(&mut self.ledger);
+    fn complete(
+        &mut self,
+        thread: &ThreadId,
+        usage: Option<ks_code_core::provider::Usage>,
+        billed_delta: u64,
+        prior_cap: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) -> Option<Next> {
+        let list = self.effective_fallback(thread).to_vec();
+        let est_delta = if billed_delta > 0 {
+            billed_delta
+        } else if usage.is_none()
+            && let Some(running) = self.running.get(thread.as_str())
+        {
+            running.turn.last_request_tokens().saturating_add(fallback::estimate_text_tokens(&running.turn.text))
+        } else {
+            0
+        };
+        let cap_hit = self.record_billable_delta(thread, est_delta).or(prior_cap);
+        let model = self.running.get(thread.as_str())?.turn.model.clone();
+        if let Some(running) = self.running.get_mut(thread.as_str()) {
+            running.turn.record_usage(usage);
+        }
+        let finished = self.running.get_mut(thread.as_str())?.turn.finish(&mut self.ledger);
         let next = self.ok(finished).filter(|n| matches!(n, Next::Ask(..)));
+        if let Some((used, limit)) = cap_hit
+            && !list.is_empty()
+        {
+            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
+            if let Some(Next::Ask(..)) = &next {
+                // Paid response finished; refuse sending any follow-up request / tool round.
+                if let Some(mut running) = self.running.remove(thread.as_str()) {
+                    let _ = running.turn.cancel(&mut self.ledger);
+                }
+                self.after_turn(thread, cx);
+                return None;
+            }
+        }
         if next.is_none() {
+            if let Some(fb) = self.fallback_states.get_mut(thread.as_str()) {
+                fb.finish_answer();
+            }
             self.running.remove(thread.as_str());
         }
         self.after_turn(thread, cx);
         next
     }
 
-    fn failed(&mut self, thread: &ThreadId, error: &ProviderError, cx: &mut Context<Self>) {
-        if error.problem == ks_code_core::provider::Problem::LimitReached {
+    fn failed(
+        &mut self,
+        thread: &ThreadId,
+        error: &ProviderError,
+        usage: Option<ks_code_core::provider::Usage>,
+        billed_delta: u64,
+        prior_cap: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) -> Option<Next> {
+        let is_limit = error.problem == ks_code_core::provider::Problem::LimitReached;
+        if is_limit {
             self.limit_resets.insert(thread.0.clone(), error.reset_at.clone());
         } else {
             self.limit_resets.remove(thread.as_str());
+        }
+        let list = self.effective_fallback(thread).to_vec();
+        let mut recorded_cap: Option<(u64, u64)> = None;
+        if is_limit && !list.is_empty() {
+            let est_delta = if billed_delta > 0 {
+                billed_delta
+            } else if usage.is_none()
+                && let Some(running) = self.running.get(thread.as_str())
+            {
+                running.turn.last_request_tokens().saturating_add(fallback::estimate_text_tokens(&running.turn.text))
+            } else {
+                0
+            };
+            recorded_cap = self.record_billable_delta(thread, est_delta);
+            let fb = self.fallback_states.entry(thread.0.clone()).or_default();
+            let result = {
+                let running = self.running.get_mut(thread.as_str())?;
+                let failed_model = running.turn.model.clone();
+                let turn_project = running.turn.project().clone();
+                let turn_mode = running.turn.mode;
+                running
+                    .turn
+                    .switch_with_fallback(&mut self.ledger, fb, &list, error, fallback::now_unix())
+                    .map(|(d, n)| (failed_model, turn_project, turn_mode, d, n))
+            };
+            if let Some((failed_model, turn_project, turn_mode, decision, next)) = self.ok(result) {
+                match decision {
+                    FallbackDecision::Switch { next: to, original, .. } => {
+                        if let Some(next_step) = next {
+                            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::Switched { from: failed_model, to, first: original });
+                            self.reload_thread();
+                            cx.notify();
+                            return Some(next_step);
+                        }
+                    }
+                    FallbackDecision::NeedsConsent { next: target, provider_name, provider_known_as, .. } => {
+                        if let Some(mut running) = self.running.remove(thread.as_str()) {
+                            let written = running.turn.fail(&mut self.ledger, error);
+                            self.ok(written);
+                        }
+                        self.queue_fallback_consent(
+                            thread.clone(),
+                            turn_project,
+                            (provider_known_as, provider_name),
+                            target,
+                            turn_mode,
+                            HandOverTarget::Leader,
+                        );
+                        self.after_turn(thread, cx);
+                        return None;
+                    }
+                    FallbackDecision::TokenLimitReached { next: model, used, limit } => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
+                    }
+                    FallbackDecision::Exhausted { .. } => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::Exhausted);
+                    }
+                    FallbackDecision::NotLimit | FallbackDecision::Disabled => {}
+                }
+            }
+        } else if billed_delta > 0 {
+            recorded_cap = self.record_billable_delta(thread, billed_delta);
+        }
+        if let Some((used, limit)) = recorded_cap.or(prior_cap)
+            && !list.is_empty()
+            && let Some(model) = self.running.get(thread.as_str()).map(|r| r.turn.model.clone())
+        {
+            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
         }
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.fail(&mut self.ledger, error);
             self.ok(written);
             self.after_turn(thread, cx);
         }
+        None
     }
 
     fn stop(&mut self, _: &Stop, _: &mut Window, cx: &mut Context<Self>) {
@@ -1269,6 +1532,19 @@ impl Shell {
             Popup::HandOver => {
                 self.providers.models().map(|(_, d)| (SharedString::from(d.name.clone()), false)).collect()
             }
+            Popup::FallbackModel => {
+                self.providers
+                    .models()
+                    .map(|(m, d)| {
+                        let label = if self.settings.is_paid_api(&m) {
+                            format!("{} ({})", d.name, l.t("fallback.paid"))
+                        } else {
+                            d.name.clone()
+                        };
+                        (SharedString::from(label), false)
+                    })
+                    .collect()
+            }
             Popup::Language => LanguageChoice::ALL.map(|c| (l.t(&format!("settings.language.{}", c.word())), c == self.settings.language)).to_vec(),
             Popup::Theme => THEMES.map(|t| (theme_name(l, t), t == self.settings.theme)).to_vec(),
             Popup::Helpers => AT_ONCE.map(|n| (n.to_string().into(), n == self.settings.at_once())).to_vec(),
@@ -1307,6 +1583,8 @@ impl Shell {
                     if let Some(thread) = self.open.as_ref().map(|t| t.id.clone())
                         && self.may_write()
                     {
+                        self.fallback_states.entry(thread.0.clone()).or_default().clear_manual(&model);
+                        self.fallback_notices.remove(thread.as_str());
                         let switched = self.ledger.switch_model(&thread, &model);
                         self.ok(switched);
                         self.reload_thread();
@@ -1318,6 +1596,12 @@ impl Shell {
                 let model = self.providers.models().nth(at).map(|(m, _)| m);
                 if let (Some(model), Some(target)) = (model, self.handover_target.take()) {
                     self.request_handover(target, model, window, cx);
+                }
+            }
+            Popup::FallbackModel => {
+                let model = self.providers.models().nth(at).map(|(m, _)| m);
+                if let Some(model) = model {
+                    self.add_fallback_model(model, cx);
                 }
             }
             Popup::Language => self.settings.language = LanguageChoice::ALL[at],
@@ -1346,6 +1630,7 @@ impl Shell {
             Popup::Trust => ("trust", l.t("composer.trust"), true),
             Popup::Model => ("model", l.t("composer.model"), true),
             Popup::HandOver => ("handover", l.t("handover.go_on"), true),
+            Popup::FallbackModel => ("fallback-add", l.t("fallback.add"), false),
             Popup::Language => ("language", l.t("settings.language"), false),
             Popup::Theme => ("theme", l.t("settings.theme"), false),
             Popup::Helpers => ("helpers-most", l.t("helpers.most"), false),
@@ -1840,6 +2125,173 @@ impl Shell {
         div().w_full().flex().justify_center().px_4().py_2().child(content.w_full().min_w_0().max_w(px(760.))).into_any_element()
     }
 
+    fn queue_fallback_consent(
+        &mut self,
+        thread: ThreadId,
+        project: ProjectId,
+        provider: (String, String),
+        model: ModelRef,
+        mode: Mode,
+        handover: HandOverTarget,
+    ) {
+        self.background_consents.insert(
+            thread.0.clone(),
+            Telling {
+                thread,
+                project,
+                provider,
+                question: String::new(),
+                model,
+                mode,
+                handover: Some(handover),
+            },
+        );
+    }
+
+    fn effective_fallback(&self, thread: &ThreadId) -> &[FallbackEntry] {
+        fallback::effective_list(&self.settings.fallback, self.fallback_overrides.get(thread.as_str()).map(Vec::as_slice))
+    }
+
+    fn add_fallback_model(&mut self, model: ModelRef, cx: &mut Context<Self>) {
+        let raw = self.fallback_token_field.read(cx).text().trim().replace([',', '_', ' '], "");
+        let token_limit = if raw.is_empty() { None } else { raw.parse::<u64>().ok() };
+        let entry = FallbackEntry::new(model.clone(), token_limit);
+        if let Err(err) = fallback::validate_entry_paid(&entry, self.settings.is_paid_api(&model)) {
+            self.fallback_error = Some(match err {
+                fallback::FallbackConfigError::MissingTokenLimit(_) | fallback::FallbackConfigError::ZeroTokenLimit(_) => {
+                    self.language().t("fallback.token_required")
+                }
+            });
+            cx.notify();
+            return;
+        }
+        self.fallback_error = None;
+        self.settings.fallback.push(entry);
+        self.fallback_token_field.update(cx, |f, cx| f.set("", cx));
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn move_fallback(&mut self, idx: usize, delta: isize, cx: &mut Context<Self>) {
+        let next = idx as isize + delta;
+        if next >= 0 && (next as usize) < self.settings.fallback.len() {
+            self.settings.fallback.swap(idx, next as usize);
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    fn remove_fallback(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.settings.fallback.len() {
+            self.settings.fallback.remove(idx);
+            self.fallback_error = None;
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    fn fallback_notice_line(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let thread = self.open.as_ref()?;
+        let notice = self.fallback_notices.get(thread.id.as_str())?;
+        let tid = thread.id.clone();
+        match notice {
+            FallbackNotice::Switched { from, to, first } => {
+                let text = l
+                    .t("fallback.switched")
+                    .replace("{from}", &self.model_name(from))
+                    .replace("{to}", &self.model_name(to));
+                let back_label = l.with("fallback.back_to", "model", &self.model_name(first));
+                let first_model = first.clone();
+                let tid_stop = tid.clone();
+                Some(
+                    div()
+                        .id("fallback-notice")
+                        .role(Role::Status)
+                        .aria_label(text.clone())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(c.border)
+                        .bg(c.raised)
+                        .text_size(px(13.))
+                        .child(div().flex_1().min_w_0().child(text!(text)))
+                        .child(button("fallback-stop", l.t("composer.stop"), c).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| {
+                            this.stop_thread(&tid_stop, cx);
+                            this.fallback_notices.remove(tid_stop.as_str());
+                            cx.notify();
+                        })))
+                        .child(button("fallback-back", back_label, c).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| {
+                            this.stop_thread(&tid, cx);
+                            this.fallback_states.entry(tid.0.clone()).or_default().clear_manual(&first_model);
+                            this.fallback_notices.remove(tid.as_str());
+                            if this.may_write() {
+                                let switched = this.ledger.switch_model(&tid, &first_model);
+                                this.ok(switched);
+                                this.reload_thread();
+                            }
+                            this.settings.model = Some(first_model.clone());
+                            this.save_settings();
+                            cx.notify();
+                        }))),
+                )
+            }
+            FallbackNotice::Exhausted => Some(
+                div()
+                    .id("fallback-notice")
+                    .role(Role::Status)
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c.warning)
+                    .bg(c.raised)
+                    .text_size(px(13.))
+                    .child(text!(l.t("fallback.exhausted"))),
+            ),
+            FallbackNotice::TokenLimitReached { model, used, limit } => {
+                let msg = l
+                    .t("fallback.token_reached")
+                    .replace("{model}", &self.model_name(model))
+                    .replace("{used}", &used.to_string())
+                    .replace("{limit}", &limit.to_string());
+                Some(
+                    div()
+                        .id("fallback-notice")
+                        .role(Role::Status)
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(c.warning)
+                        .bg(c.raised)
+                        .text_size(px(13.))
+                        .child(text!(msg)),
+                )
+            }
+            FallbackNotice::HelpersSwitched { to } => {
+                let msg = l.with("fallback.helpers_switched", "model", &self.model_name(to));
+                Some(
+                    div()
+                        .id("fallback-notice")
+                        .role(Role::Status)
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(c.border)
+                        .bg(c.raised)
+                        .text_size(px(13.))
+                        .child(text!(msg)),
+                )
+            }
+        }
+    }
+
     fn model_name(&self, model: &ModelRef) -> SharedString {
         match self.providers.find(model) {
             Some((_, description)) => description.name.clone().into(),
@@ -1901,7 +2353,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.helpers_line(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -1959,10 +2411,20 @@ impl Shell {
                     ),
             );
         }
-        if let Some(t) = self.telling.as_ref().filter(|t| self.open.as_ref().is_some_and(|o| o.id == t.thread)) {
+        let pending = self
+            .telling
+            .as_ref()
+            .filter(|t| self.open.as_ref().is_some_and(|o| o.id == t.thread))
+            .or_else(|| self.open.as_ref().and_then(|o| self.background_consents.get(o.id.as_str())));
+        if let Some(t) = pending {
             let text = l.with("leaves.text", "provider", &t.provider.1);
-            let no = button("leaves-no", l.t("leaves.no"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| {
-                this.telling = None;
+            let tid = t.thread.0.clone();
+            let no = button("leaves-no", l.t("leaves.no"), c).border_color(c.border).on_click(cx.listener(move |this, _, window, cx| {
+                if this.telling.as_ref().is_some_and(|x| x.thread.0 == tid) {
+                    this.telling = None;
+                } else {
+                    this.background_consents.remove(&tid);
+                }
                 this.focus_main(window, cx);
                 cx.notify();
             }));

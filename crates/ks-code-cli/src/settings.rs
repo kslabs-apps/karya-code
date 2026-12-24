@@ -4,6 +4,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use ks_code_core::fallback::{self, FallbackConfigError, FallbackEntry};
 use ks_code_core::ledger::ModelRef;
 use ks_code_core::memory;
 use ks_code_core::provider::{Connectors, Source};
@@ -48,6 +49,9 @@ struct File {
     own: Vec<Source>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pinned: Vec<String>,
+    /// Ordered opt-in list of fallback models tried automatically on `LimitReached` (empty = off).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fallback: Vec<FallbackEntry>,
     journal_off: bool,
 }
 
@@ -79,6 +83,8 @@ pub struct Settings {
     pub own: Vec<Source>,
     /// The ids of the notes that every model is told at the start (`specs/context.md`, "Memory").
     pub pinned: Vec<String>,
+    /// Ordered opt-in list of fallback models tried automatically on `LimitReached` (empty = off).
+    pub fallback: Vec<FallbackEntry>,
     /// When true, the local problem journal does not record new entries.
     pub journal_off: bool,
 }
@@ -120,6 +126,7 @@ impl Settings {
                 connectors: f.connectors,
                 own: f.own,
                 pinned: f.pinned,
+                fallback: f.fallback,
                 journal_off: f.journal_off,
             },
             Err(_) => {
@@ -130,6 +137,7 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        self.validate_fallback().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         let file = File {
             language: self.language.word().into(),
             theme: self.theme.stored_value().into(),
@@ -147,10 +155,21 @@ impl Settings {
             connectors: self.connectors,
             own: self.own.clone(),
             pinned: self.pinned.clone(),
+            fallback: self.fallback.clone(),
             journal_off: self.journal_off,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         write_atomic(path, text.as_bytes())
+    }
+
+    /// True when `model` belongs to a user-added remote (non-loopback) pay-as-you-go API.
+    pub fn is_paid_api(&self, model: &ModelRef) -> bool {
+        self.own.iter().any(|s| s.id == model.provider && s.is_paid_api())
+    }
+
+    /// Checks that every fallback entry is valid (notably, paid-by-use API models require a token limit).
+    pub fn validate_fallback(&self) -> Result<(), FallbackConfigError> {
+        fallback::validate_list(&self.fallback, |m| self.is_paid_api(m))
     }
 }
 
@@ -222,6 +241,7 @@ mod tests {
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],
+            fallback: vec![FallbackEntry::new(ModelRef::new("own-1", "model"), Some(25_000))],
             journal_off: true,
         };
         s.save(&path).unwrap();
@@ -250,6 +270,45 @@ mod tests {
     fn the_dev_variant_has_its_own_folder() {
         assert_eq!(APP_ID.ends_with(".dev"), cfg!(feature = "dev"));
         assert_eq!(APP_NAME.ends_with(" DEV"), cfg!(feature = "dev"));
+    }
+
+    #[test]
+    fn saving_uncapped_paid_fallback_entry_is_refused() {
+        let dir = std::env::temp_dir().join(format!("ks-code-settings-fb-{}", std::process::id()));
+        make_private(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let paid = Source::new("own-paid", ks_code_core::provider::Kind::OpenAi, "https://api.example.org/v1", "gpt-x", "32000", true).unwrap();
+        let local = Source::new("own-local", ks_code_core::provider::Kind::OpenAi, "http://127.0.0.1:11434/v1", "llama", "32000", false).unwrap();
+
+        // Uncapped paid pay-as-you-go entry MUST be rejected on save.
+        let bad = Settings {
+            own: vec![paid.clone()],
+            fallback: vec![FallbackEntry::new(ModelRef::new("own-paid", "model"), None)],
+            ..Settings::default()
+        };
+        assert!(bad.save(&path).is_err());
+        assert!(!path.exists(), "refused save must not write settings.toml");
+
+        // Zero cap is also rejected.
+        let zero = Settings {
+            own: vec![paid.clone()],
+            fallback: vec![FallbackEntry::new(ModelRef::new("own-paid", "model"), Some(0))],
+            ..Settings::default()
+        };
+        assert!(zero.save(&path).is_err());
+
+        // Capped paid + uncapped local saves cleanly and round-trips.
+        let good = Settings {
+            own: vec![paid, local],
+            fallback: vec![
+                FallbackEntry::new(ModelRef::new("own-paid", "model"), Some(50_000)),
+                FallbackEntry::new(ModelRef::new("own-local", "model"), None),
+            ],
+            ..Settings::default()
+        };
+        good.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).fallback, good.fallback);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -295,6 +354,7 @@ mod tests {
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],
+            fallback: Vec::new(),
             journal_off: false,
         };
         s.save(&path).unwrap();

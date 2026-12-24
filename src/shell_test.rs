@@ -1996,6 +1996,8 @@ fn single_helper_store_and_fresh_consent_across_turn_and_handover(cx: &mut TestA
                 may_change: false,
                 applied: false,
             }],
+            fallback_override: None,
+            fallback_usage: std::collections::BTreeMap::new(),
         },
     )
     .unwrap();
@@ -2040,6 +2042,438 @@ fn single_helper_store_and_fresh_consent_across_turn_and_handover(cx: &mut TestA
     });
     let err = shell.read_with(cx, |s, _| s.error.as_ref().map(|e| e.to_string()));
     assert!(!err.as_deref().unwrap_or_default().contains("has not been allowed"), "stale agreed list refused newly allowed provider: {err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn background_fallback_consent_stays_on_project_a_when_project_b_is_open(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-bg-consent-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let proj_a_dir = dir.join("proj-a");
+    let proj_b_dir = dir.join("proj-b");
+    std::fs::create_dir_all(&proj_a_dir).unwrap();
+    std::fs::create_dir_all(&proj_b_dir).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj_a = ledger.add_project("A", proj_a_dir.to_str()).unwrap();
+    let proj_b = ledger.add_project("B", proj_b_dir.to_str()).unwrap();
+    let thread_a = ledger.start_thread(&proj_a, Some(ModelRef::new("fake", "wide"))).unwrap();
+    let thread_b = ledger.start_thread(&proj_b, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    let ext = ks_code_core::provider::Web::new(
+        ks_code_core::provider::Source::new("own-2", ks_code_core::provider::Kind::OpenAi, "https://models.example/v1", "m", "32000", false).unwrap(),
+        None,
+    );
+    let ext_known = ks_code_core::provider::Adapter::provider(&ext).known_as();
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_own([ext]);
+    let settings = Settings {
+        fallback: vec![FallbackEntry::new(ModelRef::new("own-2", "model"), Some(50_000))],
+        ..Settings::default()
+    };
+
+    let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+    // Start a turn on thread A (project A), then switch the open view to thread B (project B).
+    shell.update_in(cx, |s, window, cx| {
+        s.show(&thread_a, window, cx);
+        let helpers = s.settings.helpers(&data);
+        let p = s.providers.clone().with_helpers(helpers);
+        let (turn, _) = Turn::start(&mut s.ledger, &p, &thread_a, "work in A", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
+        let dummy = cx.spawn(async move |_, _| {});
+        s.running.insert(thread_a.0.clone(), Running { turn, stopper: None, decided: None, _task: dummy });
+        s.show(&thread_b, window, cx);
+    });
+
+    // Fail thread A in the background with LimitReached while project B is open.
+    let limit_err = ProviderError {
+        problem: ks_code_core::provider::Problem::LimitReached,
+        detail: "rate limited".into(),
+        reset_at: None,
+        scope: ks_code_core::provider::LimitScope::Provider,
+    };
+    shell.update(cx, |s, cx| {
+        s.failed(&thread_a, &limit_err, None, 0, None, cx);
+    });
+
+    // Project B must NOT have consent written or pending; consent MUST be keyed to thread A / project A.
+    shell.read_with(cx, |s, _| {
+        assert!(s.telling.is_none(), "background consent must not hijack active telling slot");
+        assert!(!s.background_consents.contains_key(thread_b.as_str()), "project B must not get thread A's consent");
+        let pending = s.background_consents.get(thread_a.as_str()).expect("thread A must hold pending consent");
+        assert_eq!(pending.project, proj_a);
+        assert_eq!(pending.provider.0, ext_known);
+        assert!(!s.ledger.agreed(&proj_b).unwrap().contains(&ext_known));
+        assert!(!s.ledger.agreed(&proj_a).unwrap().contains(&ext_known));
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn begin_refuses_sending_when_persisted_paid_token_cap_is_reached(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-begin-cap-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("P", proj_dir.to_str()).unwrap();
+    let thread = ledger.start_thread(&proj, Some(ModelRef::new("own-paid", "model"))).unwrap();
+
+    let paid_src = ks_code_core::provider::Source::new("own-paid", ks_code_core::provider::Kind::OpenAi, "https://api.example.org/v1", "gpt-x", "32000", false).unwrap();
+    let paid = ks_code_core::provider::Web::new(paid_src.clone(), None);
+    let known_as = ks_code_core::provider::Adapter::provider(&paid).known_as();
+    ledger.agree(&proj, &known_as).unwrap();
+
+    // Persist usage at the cap in <data>/helpers/<thread> BEFORE opening the app (simulates restart).
+    {
+        let mut store = ks_code_core::helpers_store::HelperStore::open(data.clone(), thread.as_str().into(), ledger.helpers_seal(thread.as_str()));
+        store.add_fallback_usage(&ModelRef::new("own-paid", "model"), 500).unwrap();
+    }
+
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_own([paid]);
+    let settings = Settings {
+        own: vec![paid_src],
+        fallback: vec![FallbackEntry::new(ModelRef::new("own-paid", "model"), Some(500))],
+        ..Settings::default()
+    };
+
+    let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+    let started = shell.update_in(cx, |s, window, cx| {
+        s.show(&thread, window, cx);
+        s.begin("should not send", &ModelRef::new("own-paid", "model"), Mode::Quick, window, cx)
+    });
+    assert!(!started, "Shell::begin must refuse sending when persisted paid token cap is reached");
+    shell.read_with(cx, |s, _| {
+        assert!(s.running.is_empty());
+        assert!(matches!(
+            s.fallback_notices.get(thread.as_str()),
+            Some(FallbackNotice::TokenLimitReached { model, used: 500, limit: 500 }) if model == &ModelRef::new("own-paid", "model")
+        ));
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn mid_stream_token_cap_keeps_final_text_and_sends_no_next_request(cx: &mut TestAppContext) {
+    use ks_code_core::provider::{Adapter, Answer, Provider, Usage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CappedStream {
+        provider: Provider,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Adapter for CappedStream {
+        fn provider(&self) -> &Provider {
+            &self.provider
+        }
+        fn ask(&self, _req: &ks_code_core::context::Request) -> Result<Box<dyn Answer>, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            struct Stream {
+                step: usize,
+                usage: Usage,
+            }
+            impl Answer for Stream {
+                fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+                    self.step += 1;
+                    match self.step {
+                        1 => {
+                            self.usage = Usage { input_tokens: Some(50), ..Usage::default() };
+                            Ok(Some(Delta::Text("First part. ".into())))
+                        }
+                        2 => {
+                            // Usage crosses the 100-token cap BEFORE the final text piece arrives.
+                            self.usage = Usage { input_tokens: Some(150), ..Usage::default() };
+                            Ok(Some(Delta::Text("Middle part. ".into())))
+                        }
+                        3 => Ok(Some(Delta::Text("Final paid part.".into()))),
+                        // Tool call triggers a second Next::Ask round if complete() doesn't stop it.
+                        4 => Ok(Some(Delta::ToolCall { name: "next_tool".into(), input: "{}".into() })),
+                        _ => Ok(None),
+                    }
+                }
+                fn usage(&self) -> Option<Usage> {
+                    (!self.usage.is_empty()).then_some(self.usage)
+                }
+            }
+            Ok(Box::new(Stream { step: 0, usage: Usage::default() }))
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("ks-code-midstream-cap-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("P", proj_dir.to_str()).unwrap();
+    let model = ModelRef::new("capped", "m");
+    let thread = ledger.start_thread(&proj, Some(model.clone())).unwrap();
+
+    let prov = Provider::parse(
+        "format = 1\nid = \"capped\"\nname = \"Capped\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let providers = Providers::new(vec![Arc::new(CappedStream { provider: prov, calls: calls.clone() })]);
+    let settings = Settings {
+        fallback: vec![FallbackEntry::new(model.clone(), Some(100))],
+        ..Settings::default()
+    };
+
+    let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+    let started = shell.update_in(cx, |s, window, cx| {
+        s.show(&thread, window, cx);
+        s.begin("go", &model, Mode::Quick, window, cx)
+    });
+    assert!(started);
+    until(&shell, cx, "mid-stream capped turn finishes", |s| s.running.is_empty());
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "must NOT send a follow-up request after crossing cap");
+    shell.read_with(cx, |s, _| {
+        let assistant_text: String = s
+            .ledger
+            .entries(&thread)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Message { role: Writer::Assistant, text, .. } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(assistant_text, "First part. Middle part. Final paid part.", "all already-paid text must be kept");
+        assert!(matches!(
+            s.fallback_notices.get(thread.as_str()),
+            Some(FallbackNotice::TokenLimitReached { model: m, used: 150, limit: 100 }) if m == &model
+        ));
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn web_round_above_token_cap_keeps_text_skips_tool_and_sends_one_request(cx: &mut TestAppContext) {
+    use ks_code_core::provider::{Kind, Source, Web};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sse_events = |all: &[serde_json::Value]| -> String {
+        all.iter().map(|e| format!("event: x\ndata: {e}\n\n")).collect()
+    };
+    let start_server = |responses: Vec<String>| -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}/v1", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_bg = count.clone();
+        std::thread::spawn(move || {
+            for body_out in responses {
+                let Ok((stream, _)) = listener.accept() else { return };
+                count_bg.fetch_add(1, Ordering::SeqCst);
+                let mut read = BufReader::new(stream);
+                let (mut len, mut line) = (0usize, String::new());
+                while read.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut req_body = vec![0; len];
+                let _ = read.read_exact(&mut req_body);
+                let _ = write!(
+                    read.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body_out}"
+                );
+            }
+        });
+        (addr, count)
+    };
+
+    // Case 1: OpenAI-style stream where usage arrives in the final chunk alongside a tool call.
+    let openai_round1 = sse_events(&[
+        serde_json::json!({ "choices": [{ "delta": { "content": "Paid round one text." }, "finish_reason": null }] }),
+        serde_json::json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": "read_lines", "arguments": "{\"path\":\"a.txt\"}" } }] }, "finish_reason": "tool_calls" }] }),
+        serde_json::json!({ "choices": [], "usage": { "prompt_tokens": 150, "completion_tokens": 10 } }),
+    ]) + "data: [DONE]\n\n";
+    let openai_round2 = sse_events(&[
+        serde_json::json!({ "choices": [{ "delta": { "content": "MUST NOT BE SENT" }, "finish_reason": "stop" }] }),
+    ]) + "data: [DONE]\n\n";
+    let (openai_addr, openai_reqs) = start_server(vec![openai_round1, openai_round2]);
+
+    // Case 2: Anthropic-style stream where message_start crosses the cap BEFORE trailing text and tool_use.
+    let anthropic_round1 = sse_events(&[
+        serde_json::json!({ "type": "message_start", "message": { "usage": { "input_tokens": 140, "output_tokens": 0 } } }),
+        serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+        serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Part one. " } }),
+        serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Part two." } }),
+        serde_json::json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "t1", "name": "read_lines", "input": {} } }),
+        serde_json::json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"a.txt\"}" } }),
+        serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" }, "usage": { "output_tokens": 20 } }),
+        serde_json::json!({ "type": "message_stop" }),
+    ]);
+    let anthropic_round2 = sse_events(&[
+        serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+        serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "MUST NOT BE SENT" } }),
+        serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" } }),
+        serde_json::json!({ "type": "message_stop" }),
+    ]);
+    let (anthropic_addr, anthropic_reqs) = start_server(vec![anthropic_round1, anthropic_round2]);
+
+    for (label, kind, addr, reqs, expected_text, expected_used) in [
+        ("openai", Kind::OpenAi, openai_addr, openai_reqs, "Paid round one text.", 160u64),
+        ("anthropic", Kind::Anthropic, anthropic_addr, anthropic_reqs, "Part one. Part two.", 160u64),
+    ] {
+        let dir = std::env::temp_dir().join(format!("ks-code-web-cap-{label}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let proj_dir = dir.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(proj_dir.join("a.txt"), "secret\n").unwrap();
+
+        let key = ks_code_core::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("P", proj_dir.to_str()).unwrap();
+        let model = ModelRef::new("own-1", "model");
+        let thread = ledger.start_thread(&proj, Some(model.clone())).unwrap();
+
+        let source = Source::new("own-1", kind, &addr, "test-model", "32000", false).unwrap();
+        let providers = Providers::default().with_own([Web::new(source, None)]);
+        let settings = Settings {
+            fallback: vec![FallbackEntry::new(model.clone(), Some(100))],
+            ..Settings::default()
+        };
+
+        let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+        let started = shell.update_in(cx, |s, window, cx| {
+            s.show(&thread, window, cx);
+            s.begin("go", &model, Mode::Quick, window, cx)
+        });
+        assert!(started, "{label}: turn must start");
+        until(&shell, cx, "web capped turn finishes", |s| s.running.is_empty());
+
+        assert_eq!(reqs.load(Ordering::SeqCst), 1, "{label}: must send exactly 1 HTTP request");
+        shell.read_with(cx, |s, _| {
+            let entries = s.ledger.entries(&thread).unwrap();
+            let assistant_text: String = entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Message { role: Writer::Assistant, text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("");
+            assert_eq!(assistant_text, expected_text, "{label}: all round-1 text must be kept");
+            assert!(
+                entries.iter().all(|e| !matches!(e.body, Body::Tool { .. })),
+                "{label}: tool must NOT be run after crossing cap: {entries:?}"
+            );
+            assert!(
+                matches!(
+                    s.fallback_notices.get(thread.as_str()),
+                    Some(FallbackNotice::TokenLimitReached { model: m, used, limit: 100 }) if m == &model && *used == expected_used
+                ),
+                "{label}: expected TokenLimitReached({expected_used}/100), got {:?}",
+                s.fallback_notices.get(thread.as_str())
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[gpui::test]
+fn error_after_token_cap_still_shows_token_limit_notice(cx: &mut TestAppContext) {
+    use ks_code_core::provider::{Adapter, Answer, Provider, Usage};
+
+    struct CapThenErr {
+        provider: Provider,
+    }
+    impl Adapter for CapThenErr {
+        fn provider(&self) -> &Provider {
+            &self.provider
+        }
+        fn ask(&self, _req: &ks_code_core::context::Request) -> Result<Box<dyn Answer>, ProviderError> {
+            struct Stream {
+                step: usize,
+                usage: Usage,
+            }
+            impl Answer for Stream {
+                fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+                    self.step += 1;
+                    match self.step {
+                        1 => {
+                            self.usage = Usage { input_tokens: Some(150), ..Usage::default() };
+                            Ok(Some(Delta::Text("Paid before error.".into())))
+                        }
+                        _ => Err(ProviderError {
+                            problem: ks_code_core::provider::Problem::Unreachable,
+                            detail: "stream dropped".into(),
+                            reset_at: None,
+                            scope: ks_code_core::provider::LimitScope::Provider,
+                        }),
+                    }
+                }
+                fn usage(&self) -> Option<Usage> {
+                    (!self.usage.is_empty()).then_some(self.usage)
+                }
+            }
+            Ok(Box::new(Stream { step: 0, usage: Usage::default() }))
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("ks-code-err-after-cap-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("P", proj_dir.to_str()).unwrap();
+    let model = ModelRef::new("capped", "m");
+    let thread = ledger.start_thread(&proj, Some(model.clone())).unwrap();
+
+    let prov = Provider::parse(
+        "format = 1\nid = \"capped\"\nname = \"Capped\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let providers = Providers::new(vec![Arc::new(CapThenErr { provider: prov })]);
+    let settings = Settings {
+        fallback: vec![FallbackEntry::new(model.clone(), Some(100))],
+        ..Settings::default()
+    };
+
+    let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+    let started = shell.update_in(cx, |s, window, cx| {
+        s.show(&thread, window, cx);
+        s.begin("go", &model, Mode::Quick, window, cx)
+    });
+    assert!(started);
+    until(&shell, cx, "error after cap turn finishes", |s| s.running.is_empty());
+
+    shell.read_with(cx, |s, _| {
+        assert!(
+            matches!(
+                s.fallback_notices.get(thread.as_str()),
+                Some(FallbackNotice::TokenLimitReached { model: m, used: 150, limit: 100 }) if m == &model
+            ),
+            "expected TokenLimitReached after mid-stream error, got {:?}",
+            s.fallback_notices.get(thread.as_str())
+        );
+    });
 
     let _ = std::fs::remove_dir_all(&dir);
 }

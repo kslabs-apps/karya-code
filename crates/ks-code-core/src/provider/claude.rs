@@ -62,7 +62,7 @@ fn has_servers(file: &Path) -> bool {
 }
 
 fn error(problem: Problem, detail: impl Into<String>) -> ProviderError {
-    ProviderError { problem, detail: detail.into(), reset_at: None }
+    ProviderError { problem, detail: detail.into(), reset_at: None, scope: super::LimitScope::Provider }
 }
 
 impl Adapter for Claude {
@@ -238,6 +238,8 @@ struct Script {
     usage: Option<super::Usage>,
     /// Exhausted window reset time from the most recent `rate_limit_event`.
     reset_at: Option<String>,
+    /// True when the latest `rate_limit_event` reported an exhausted account/plan window.
+    rate_limit_window_exhausted: bool,
 }
 
 impl Script {
@@ -256,10 +258,16 @@ impl Script {
                 if let Some(word) = said["error"].as_str() {
                     let detail = blocks().find_map(|b| b["text"].as_str()).unwrap_or(word);
                     let err = problem(word, detail);
-                    let reset = (err.problem == Problem::LimitReached)
+                    let is_limit = err.problem == Problem::LimitReached;
+                    let reset = is_limit
                         .then(|| reset_from_claude(&said).or_else(|| self.reset_at.clone()))
                         .flatten();
-                    return Err(err.with_reset(reset));
+                    let scope = if is_limit && !self.rate_limit_window_exhausted {
+                        super::limit_scope_from_text(detail)
+                    } else {
+                        super::LimitScope::Provider
+                    };
+                    return Err(err.with_reset(reset).with_scope(scope));
                 }
                 for block in blocks() {
                     match block["type"].as_str() {
@@ -293,6 +301,7 @@ impl Script {
             Some("control_cancel_request") => out.push_back(Delta::AskGone(said["request_id"].as_str().unwrap_or_default().into())),
             Some("rate_limit_event") => {
                 self.reset_at = reset_from_rate_limit_event(&said);
+                self.rate_limit_window_exhausted = self.reset_at.is_some();
             }
             Some("result") => {
                 let u = &said["usage"];
@@ -310,10 +319,16 @@ impl Script {
                 if said["is_error"].as_bool() == Some(true) {
                     let detail = said["result"].as_str().or_else(|| said["subtype"].as_str()).unwrap_or_default();
                     let err = problem("", detail);
-                    let reset = (err.problem == Problem::LimitReached)
+                    let is_limit = err.problem == Problem::LimitReached;
+                    let reset = is_limit
                         .then(|| reset_from_claude(&said).or_else(|| self.reset_at.clone()))
                         .flatten();
-                    return Err(err.with_reset(reset));
+                    let scope = if is_limit && !self.rate_limit_window_exhausted {
+                        super::limit_scope_from_text(detail)
+                    } else {
+                        super::LimitScope::Provider
+                    };
+                    return Err(err.with_reset(reset).with_scope(scope));
                 }
                 return Ok(true);
             }
@@ -556,6 +571,25 @@ mod tests {
             assert_eq!(script.read(&line, &mut out), Ok(false));
         }
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn reads_usage_from_result() {
+        let (mut script, mut out) = (Script::default(), VecDeque::new());
+        let line = json!({
+            "type": "result",
+            "is_error": false,
+            "usage": {
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 200,
+                "cache_read_input_tokens": 300,
+                "output_tokens": 40
+            }
+        });
+        assert_eq!(script.read(&line.to_string(), &mut out), Ok(true));
+        // Billable tokens exclude cache_read_input_tokens: 10 + 200 + 40 = 250.
+        assert_eq!(script.usage.map(|u| u.billable_tokens()), Some(250));
+        assert_eq!(script.usage.and_then(|u| u.cache_read_input_tokens), Some(300));
     }
 
     /// As version 2.1.332 says it when the sign-in has ended (2026-12-19).

@@ -7,6 +7,7 @@ pub mod connected;
 pub mod context;
 pub mod diff;
 pub mod edit;
+pub mod fallback;
 pub mod files;
 mod git;
 pub mod helpers_store;
