@@ -18,6 +18,7 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ### Fixed
 - In-app updates preserve chats, models, keys, and settings (covered by automated update test).
+- Checking for updates works more reliably.
 
 ## [1.3.1] - 2026-12-22
 
