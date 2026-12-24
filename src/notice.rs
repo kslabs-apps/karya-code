@@ -212,6 +212,33 @@ pub fn build_command(platform: Platform, title: &str, body: &str) -> Option<Noti
     }
 }
 
+/// Total items needing the user's attention for the Dock/taskbar badge.
+pub fn needs_you_count(pending_asks: usize, waiting_helpers: usize, finished_unread: usize) -> usize {
+    pending_asks.saturating_add(waiting_helpers).saturating_add(finished_unread)
+}
+
+/// Formats the Dock/taskbar badge label (`None` clears the badge, caps at `"99+"`).
+pub fn format_badge_label(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1..=99 => Some(count.to_string()),
+        _ => Some("99+".to_owned()),
+    }
+}
+
+/// Formats a window/taskbar title with the unread/needs-you count prefix when non-zero.
+pub fn format_title_with_badge(base: &str, count: usize) -> String {
+    match format_badge_label(count) {
+        Some(label) => format!("({label}) {base}"),
+        None => base.to_owned(),
+    }
+}
+
+/// Safe placeholder for OS Dock/taskbar badge APIs while `src/lib.rs` keeps
+/// `#![forbid(unsafe_code)]` and `gpui 0.3.0` does not yet expose a safe `set_dock_badge` API.
+/// `Shell` pairs this with [`format_title_with_badge`] for cross-platform macOS/Windows visibility.
+pub fn set_dock_badge(_count: usize) {}
+
 /// Sends a notification via `sender` only when `enabled && !window_focused`.
 /// Returns `true` if the sender accepted the notification.
 pub fn notify_with<S: NoticeSender>(
@@ -359,5 +386,15 @@ mod tests {
         let long = "a".repeat(300);
         assert_eq!(sanitize_text(&long, MAX_BODY_CHARS).chars().count(), MAX_BODY_CHARS);
         assert_eq!(sanitize_text("  Karya\t\tCode\n\nneeds  you  ", MAX_BODY_CHARS), NEEDS_YOU_BODY);
+    }
+
+    #[test]
+    fn badge_count_and_label_format_cleanly() {
+        assert_eq!(needs_you_count(0, 0, 0), 0);
+        assert_eq!(needs_you_count(1, 2, 3), 6);
+        assert_eq!(format_badge_label(0), None);
+        assert_eq!(format_badge_label(1), Some("1".into()));
+        assert_eq!(format_badge_label(99), Some("99".into()));
+        assert_eq!(format_badge_label(140), Some("99+".into()));
     }
 }

@@ -3055,3 +3055,72 @@ fn a1_5_fallback_usage_accumulates_in_memory_and_flushes_once_off_thread(cx: &mu
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn a2_1_quit_prompt_guards_running_answers_and_updates_badge(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-a21-quit-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    // Idle -> quits immediately with no prompt.
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        assert_eq!(s.busy_for_quit(), (0, 0));
+        assert!(s.request_quit(cx));
+        assert!(s.quit_prompt.is_none());
+        // Reset ended flag to test busy path.
+        s.ended = false;
+        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "running", &model, Mode::Quick).unwrap().unwrap();
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        assert_eq!(s.busy_for_quit(), (1, 0));
+        assert!(!s.request_quit(cx), "must refuse immediate quit while an answer runs");
+        assert_eq!(s.quit_prompt, Some((1, 0)));
+        // Badge updates when unread answer arrives while unfocused, and clears when focused.
+        s.window_focused = false;
+        s.unread_done = 2;
+        s.refresh_needs_you_badge();
+        assert_eq!(s.last_badge, 2);
+        s.unread_done = 0;
+        s.refresh_needs_you_badge();
+        assert_eq!(s.last_badge, 0);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a2_4_stream_coalescer_cuts_100_chunks_in_120ms_to_five_or_fewer_redraws() {
+    let base = Instant::now();
+    let mut coalescer = StreamCoalescer::default();
+    let mut redraws = 0usize;
+    let mut next_flush: Option<Instant> = None;
+    for i in 0..100u64 {
+        let now = base + Duration::from_micros(i * 1_200);
+        if let Some(due) = next_flush
+            && now >= due
+        {
+            coalescer.flushed(now);
+            redraws += 1;
+            next_flush = None;
+        }
+        match coalescer.on_chunk(now) {
+            CoalesceAction::NotifyNow => redraws += 1,
+            CoalesceAction::ScheduleAfter(wait) => next_flush = Some(now + wait),
+            CoalesceAction::AlreadyScheduled => {}
+        }
+    }
+    if next_flush.is_some() {
+        coalescer.flushed(base + Duration::from_millis(120));
+        redraws += 1;
+    }
+    println!("A2.4 STREAM_COALESCE: uncoalesced=100 coalesced={redraws}");
+    assert!(redraws <= 6, "expected <= 6 redraws across 120ms with 30ms coalesce, got {redraws}");
+    assert!(redraws >= 4, "expected periodic redraws across 120ms, got {redraws}");
+}

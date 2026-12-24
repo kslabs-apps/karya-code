@@ -291,12 +291,22 @@ impl Turn {
             notices.push(rules::format_subfolder_rules(&self.pending_subfolder_rules));
         }
         let filtered_entries: Vec<Entry>;
+        let compact_summary: Option<&str>;
         let visible_entries: &[Entry] = match &self.clear_cutoff {
             Some(rec) if rec.is_clear() => {
                 filtered_entries = compact::entries_after_cutoff(&entries, rec).into_iter().cloned().collect();
+                compact_summary = None;
                 &filtered_entries
             }
-            _ => &entries,
+            Some(rec) if !rec.summary.is_empty() => {
+                filtered_entries = compact::entries_after_cutoff(&entries, rec).into_iter().cloned().collect();
+                compact_summary = Some(rec.summary.as_str());
+                &filtered_entries
+            }
+            _ => {
+                compact_summary = None;
+                &entries
+            }
         };
         let (compile_entries, continuation) = if self.needs_continuation
             && matches!(visible_entries.last().map(|e| &e.body), Some(Body::Message { role: Role::Assistant, .. } | Body::ModelSwitched { .. }))
@@ -330,6 +340,15 @@ impl Turn {
         self.needs_continuation = false;
         match context::compile(compile_entries, &self.description, &self.model, &system, spec.as_deref()) {
             Ok(mut compiled) => {
+                if let Some(summary) = compact_summary {
+                    compiled.request.messages.insert(
+                        0,
+                        Message {
+                            role: Role::User,
+                            parts: vec![Part::Text(format!("Previous conversation summary:\n{summary}"))],
+                        },
+                    );
+                }
                 if let Some(partial) = continuation {
                     compiled.request.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text(partial)] });
                     compiled.request.messages.push(Message { role: Role::User, parts: vec![Part::Text("Continue from where the previous model stopped.".into())] });
@@ -747,7 +766,7 @@ impl Turn {
 fn resolve_clear_cutoff(ledger: &Ledger, thread: &Thread) -> Option<CompactRecord> {
     let data = ledger.data_folder()?;
     if let Some(rec) = compact::read_for_branch(ledger, data, &thread.id, None)
-        && rec.is_clear()
+        && (rec.is_clear() || !rec.summary.is_empty())
     {
         return Some(rec);
     }
@@ -761,7 +780,7 @@ fn resolve_clear_cutoff(ledger: &Ledger, thread: &Thread) -> Option<CompactRecor
         let bound = effective_at.map_or(at_seq, |prev| prev.min(at_seq));
         effective_at = Some(bound);
         if let Some(rec) = compact::read_for_branch(ledger, data, &parent_id, Some(bound))
-            && rec.is_clear()
+            && (rec.is_clear() || !rec.summary.is_empty())
         {
             return Some(rec);
         }
@@ -1774,7 +1793,7 @@ mod tests {
         let asked_grandchild = run(&mut ledger, &providers, &grandchild, "CHECK_GRANDCHILD", &wide, usize::MAX);
         assert!(dump_messages(&asked_grandchild[0]).contains("BEFORE_CLEAR_FACT"), "grandchild must keep pre-clear history");
 
-        // Non-clear /compact summary record must be ignored in 1.5.0.
+        // Non-clear /compact summary record replaces pre-compact entries with its summary in 1.6.0.
         let t_compact = ledger.start_thread(&project, None).unwrap();
         run(&mut ledger, &providers, &t_compact, "KEEP_ME_IN_150", &wide, usize::MAX);
         let up_to = ledger.entries(&t_compact).unwrap().last().unwrap().seq;
@@ -1792,7 +1811,9 @@ mod tests {
         };
         crate::compact::save(&ledger, &data, &t_compact, &non_clear).unwrap();
         let asked_compact = run(&mut ledger, &providers, &t_compact, "STILL_HERE", &wide, usize::MAX);
-        assert!(dump_messages(&asked_compact[0]).contains("KEEP_ME_IN_150"), "non-clear /compact must not hide entries in 1.5.0");
+        let compact_dump = dump_messages(&asked_compact[0]);
+        assert!(!compact_dump.contains("KEEP_ME_IN_150"), "real /compact must drop pre-compact entries: {compact_dump}");
+        assert!(compact_dump.contains("OLD_SUMMARY"), "real /compact must include summary: {compact_dump}");
 
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -2060,5 +2081,47 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[test]
+    fn a2_2_compact_cutoff_removes_pre_compact_entries_from_request() {
+        let data = std::env::temp_dir().join(format!("ks-code-a22-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let key = crate::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("p", None).unwrap();
+        let thread = ledger.start_thread(&proj, None).unwrap();
+        let model = fake("wide");
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+
+        let (mut t1, _) = Turn::start(&mut ledger, &providers, &thread, "PRE_COMPACT_SECRET_123", &model, Mode::Quick).unwrap().unwrap();
+        t1.add(&mut ledger, Delta::Text("PRE_COMPACT_ANSWER_456".into())).unwrap();
+        t1.finish(&mut ledger).unwrap();
+        let up_to = ledger.entries(&thread).unwrap().last().unwrap().seq;
+
+        let rec = crate::compact::CompactRecord {
+            up_to_seq: up_to,
+            summary: "Decided option B cleanly.".into(),
+            is_clear: false,
+            original_tokens: 120,
+            summary_tokens: 12,
+            focus_note: Some("keep decision".into()),
+            threshold_override: None,
+            suppressed_after_undo: false,
+            retried_too_long: false,
+            previous: None,
+        };
+        crate::compact::save(&ledger, &data, &thread, &rec).unwrap();
+
+        let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger, &providers, &thread, "POST_COMPACT_QUESTION", &model, Mode::Quick).unwrap().unwrap() else { panic!() };
+        let dump = format!("{:?}", req2.messages);
+        assert!(!dump.contains("PRE_COMPACT_SECRET_123"), "pre-compact question must be cut from Request: {dump}");
+        assert!(!dump.contains("PRE_COMPACT_ANSWER_456"), "pre-compact answer must be cut from Request: {dump}");
+        assert!(dump.contains("Decided option B cleanly."), "compact summary must be present in Request: {dump}");
+        assert!(dump.contains("POST_COMPACT_QUESTION"), "post-compact question must be present in Request: {dump}");
+        t2.finish(&mut ledger).unwrap();
+
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

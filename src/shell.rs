@@ -280,6 +280,14 @@ pub struct Shell {
     swarm_tell: Entity<Field>,
     expanded_tools: HashSet<Seq>,
     window_focused: bool,
+    /// Unread answers finished while the window was unfocused (cleared on activation).
+    unread_done: usize,
+    /// Last badge count sent to the OS Dock/taskbar (avoids redundant updates).
+    last_badge: usize,
+    /// Active quit confirmation dialog `(running_answers, running_helpers)` when closing with work in flight.
+    quit_prompt: Option<(usize, usize)>,
+    /// 30 ms streaming text delta coalescer to avoid redrawing on every token chunk.
+    stream_coalescer: StreamCoalescer,
     compact_ui: crate::compact_view::CompactViewState,
     compact_record: Option<ks_code_core::compact::CompactRecord>,
     compact_override: HashMap<String, ks_code_core::compact::CompactThreshold>,
@@ -434,6 +442,10 @@ impl Shell {
             swarm_tell,
             expanded_tools: HashSet::new(),
             window_focused: true,
+            unread_done: 0,
+            last_badge: 0,
+            quit_prompt: None,
+            stream_coalescer: StreamCoalescer::default(),
             compact_ui: crate::compact_view::CompactViewState::default(),
             compact_record: None,
             compact_override: HashMap::new(),
@@ -446,10 +458,19 @@ impl Shell {
             _subscriptions: subscriptions,
         };
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            this.window_focused = window.is_window_active();
+            if this.window_focused {
                 this.skipped = 0;
+                this.unread_done = 0;
+                this.refresh_needs_you_badge();
                 this.look_at_ledger(cx);
             }
+        });
+        let entity_for_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            entity_for_close
+                .update(cx, |this, cx| this.request_quit(cx))
+                .unwrap_or(true)
         });
         shell._subscriptions.push(activation);
         shell.apply_look(window, cx);
@@ -1085,6 +1106,7 @@ impl Shell {
             }
             Err(_) => Vec::new(),
         };
+        let _ = self.try_auto_compact(&thread, cx);
         let started = Turn::start_full(&mut self.ledger, &providers, &thread, question, model, mode, shared_store, swarm_cfg, approved_rules);
         let Some(Some((mut turn, next))) = self.ok(started) else {
             cx.notify();
@@ -1359,6 +1381,7 @@ impl Shell {
             self.allow_trusted(thread);
             if is_ask && self.running.get(thread.as_str()).is_some_and(|r| r.turn.asked().is_some()) {
                 crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
+                self.refresh_needs_you_badge();
             }
         } else {
             self.running.remove(thread.as_str());
@@ -1368,13 +1391,34 @@ impl Shell {
         }
         if self.is_open(thread) {
             if good && is_text {
-                self.list.remeasure_items(self.entries.len()..self.rows());
-                if self.swarm_ui.open && !self.swarm_ui.should_redraw(Instant::now()) {
-                    return good;
+                match self.stream_coalescer.on_chunk(Instant::now()) {
+                    CoalesceAction::NotifyNow => {
+                        self.list.remeasure_items(self.entries.len()..self.rows());
+                        if self.swarm_ui.open && !self.swarm_ui.should_redraw(Instant::now()) {
+                            return good;
+                        }
+                        cx.notify();
+                    }
+                    CoalesceAction::ScheduleAfter(wait) => {
+                        let open_id = thread.clone();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(wait).await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.stream_coalescer.flushed(Instant::now());
+                                if this.is_open(&open_id) {
+                                    this.list.remeasure_items(this.entries.len()..this.rows());
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                    CoalesceAction::AlreadyScheduled => {}
                 }
-            } else {
-                self.reload_thread();
+                return good;
             }
+            self.stream_coalescer.reset();
+            self.reload_thread();
             cx.notify();
         }
         good
@@ -1463,11 +1507,16 @@ impl Shell {
             }
         }
         if next.is_none() {
+            self.stream_coalescer.reset();
             self.flush_fallback_usage(thread);
             if let Some(fb) = self.fallback_states.get_mut(thread.as_str()) {
                 fb.finish_answer();
             }
             self.running.remove(thread.as_str());
+            if !self.window_focused {
+                self.unread_done = self.unread_done.saturating_add(1);
+            }
+            self.refresh_needs_you_badge();
             crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
         }
         self.after_turn(thread, cx);
@@ -1562,12 +1611,28 @@ impl Shell {
         {
             self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
         }
+        self.stream_coalescer.reset();
+        let is_too_long = error.detail.contains(ks_code_core::turn::TOO_LONG)
+            || (error.problem == ks_code_core::provider::Problem::Rejected && error.detail.to_ascii_lowercase().contains("too long"));
+        if is_too_long
+            && !self.compact_record.as_ref().is_some_and(|r| r.retried_too_long)
+        {
+            let compacted = self.try_auto_compact(thread, cx);
+            if compacted
+                && let Some(mut rec) = self.compact_record.clone()
+            {
+                rec.retried_too_long = true;
+                self.save_compact_for(thread, &rec);
+                self.error = Some(self.language().t("compact.divider.show"));
+            }
+        }
         self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.fail(&mut self.ledger, error);
             self.ok(written);
             self.after_turn(thread, cx);
         }
+        self.refresh_needs_you_badge();
         None
     }
 
@@ -1596,7 +1661,102 @@ impl Shell {
             self.reload_thread();
             self.refresh_files(cx);
         }
+        self.refresh_needs_you_badge();
         cx.notify();
+    }
+
+    /// Counts `(running_answers, running_helpers)` across all threads for the quit prompt (`4e.4`).
+    pub(in crate::shell) fn busy_for_quit(&self) -> (usize, usize) {
+        let answers = self.running.len();
+        let turn_helpers: usize = self
+            .running
+            .values()
+            .map(|r| r.turn.helpers().into_iter().filter(|h| h.state == HelperState::Running).count())
+            .sum();
+        let standalone_helpers: usize = self
+            .standalone_workers
+            .values()
+            .map(|w| w.all().into_iter().filter(|h| h.state == HelperState::Running).count())
+            .sum();
+        (answers, turn_helpers.saturating_add(standalone_helpers))
+    }
+
+    /// Returns `true` when it is safe to quit immediately; otherwise opens the confirmation prompt.
+    pub(in crate::shell) fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        let busy = self.busy_for_quit();
+        if busy == (0, 0) {
+            self.quit_prompt = None;
+            self.end();
+            return true;
+        }
+        self.quit_prompt = Some(busy);
+        cx.notify();
+        false
+    }
+
+    /// Recomputes and updates the OS Dock/taskbar "needs you" badge (`4e.1`) only when changed.
+    pub(in crate::shell) fn refresh_needs_you_badge(&mut self) {
+        let pending_asks = self.running.values().filter(|r| r.turn.asked().is_some()).count();
+        let waiting_helpers = self.thread_helpers.iter().filter(|h| h.state == HelperState::Waiting).count();
+        let count = crate::notice::needs_you_count(pending_asks, waiting_helpers, self.unread_done);
+        if count != self.last_badge {
+            self.last_badge = count;
+            crate::notice::set_dock_badge(count);
+        }
+    }
+
+    fn quit_prompt_panel(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
+        let (answers, helpers) = self.quit_prompt?;
+        let title = l.t("quit.title");
+        let body = l
+            .with("quit.body", "answers", &answers.to_string())
+            .replace("{helpers}", &helpers.to_string());
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::hsla(0., 0., 0., 0.35))
+                    .occlude()
+                    .child(
+                        div()
+                            .id("quit-prompt")
+                            .role(Role::Alert)
+                            .aria_label(title.clone())
+                            .w(px(380.))
+                            .p_5()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(c.border)
+                            .bg(c.raised)
+                            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                            .child(div().text_size(px(13.)).text_color(c.subtle).child(body))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(button("quit-keep", l.t("quit.keep"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
+                                        this.quit_prompt = None;
+                                        cx.notify();
+                                    })))
+                                    .child(primary("quit-stop", l.t("quit.stop"), c).on_click(cx.listener(|this, _, _, cx| {
+                                        this.quit_prompt = None;
+                                        this.end();
+                                        cx.quit();
+                                    }))),
+                            ),
+                    ),
+            )
+            .with_priority(4)
+            .into_any_element(),
+        )
     }
 
     /// The window closes: what is still being answered is kept as far as it came. Runs once.
@@ -3085,6 +3245,11 @@ impl Render for Shell {
             .font(ui_font())
             .text_size(px(14.))
             .line_height(relative(BODY_LINE))
+            .on_action(cx.listener(|this, _: &crate::app::Quit, _, cx| {
+                if this.request_quit(cx) {
+                    cx.quit();
+                }
+            }))
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::show_settings))
@@ -3100,6 +3265,7 @@ impl Render for Shell {
             .child(self.sidebar(l, c, cx))
             .child(div().flex().flex_col().flex_1().min_w_0().h_full().children(error).child(div().flex_1().min_h_0().child(main)))
             .children(self.agents_pane(viewport_w, l, c, cx))
+            .children(self.quit_prompt_panel(l, c, cx))
             .children(self.summary_modal_element(l, c, cx).map(|m| deferred(div().absolute().inset_0().flex().items_center().justify_center().occlude().child(m)).with_priority(3)))
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
             // Under an open list: a click beside it only closes it.
@@ -3107,6 +3273,57 @@ impl Render for Shell {
                 let close = cx.listener(|this: &mut Self, _: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| this.close_popup(window, cx));
                 d.child(deferred(div().absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, close)).with_priority(1))
             })
+    }
+}
+
+pub(in crate::shell) const STREAM_COALESCE: Duration = Duration::from_millis(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::shell) enum CoalesceAction {
+    NotifyNow,
+    ScheduleAfter(Duration),
+    AlreadyScheduled,
+}
+
+/// Coalesces rapid streaming text chunks into at most one redraw every [`STREAM_COALESCE`] (30 ms).
+#[derive(Debug, Default)]
+pub(in crate::shell) struct StreamCoalescer {
+    last_notify: Option<Instant>,
+    scheduled: bool,
+}
+
+impl StreamCoalescer {
+    pub fn on_chunk(&mut self, now: Instant) -> CoalesceAction {
+        match self.last_notify {
+            None => {
+                self.last_notify = Some(now);
+                self.scheduled = false;
+                CoalesceAction::NotifyNow
+            }
+            Some(prev) => {
+                let elapsed = now.saturating_duration_since(prev);
+                if elapsed >= STREAM_COALESCE {
+                    self.last_notify = Some(now);
+                    self.scheduled = false;
+                    CoalesceAction::NotifyNow
+                } else if !self.scheduled {
+                    self.scheduled = true;
+                    CoalesceAction::ScheduleAfter(STREAM_COALESCE - elapsed)
+                } else {
+                    CoalesceAction::AlreadyScheduled
+                }
+            }
+        }
+    }
+
+    pub fn flushed(&mut self, now: Instant) {
+        self.scheduled = false;
+        self.last_notify = Some(now);
+    }
+
+    pub fn reset(&mut self) {
+        self.scheduled = false;
+        self.last_notify = None;
     }
 }
 

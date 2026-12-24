@@ -30,7 +30,7 @@ impl Shell {
         let (model_window, max_output) = model_desc.map_or((128_000, 4_000), |d| (d.context_window, d.max_output));
         let mut messages = 0u32;
         let mut files_and_tools = Vec::new();
-        let visible_entries: Vec<&Entry> = match self.compact_record.as_ref().filter(|r| r.is_clear()) {
+        let visible_entries: Vec<&Entry> = match self.compact_record.as_ref().filter(|r| r.is_clear() || !r.summary.is_empty()) {
             Some(rec) => compact::entries_after_cutoff(&self.entries, rec),
             None => self.entries.iter().collect(),
         };
@@ -49,7 +49,11 @@ impl Shell {
                 _ => {}
             }
         }
-        let summary = 0;
+        let summary = self
+            .compact_record
+            .as_ref()
+            .filter(|r| !r.is_clear() && !r.summary.is_empty())
+            .map_or(0, |r| r.summary_tokens);
         let override_t = self
             .open
             .as_ref()
@@ -78,7 +82,7 @@ impl Shell {
                 self.compact_ui.slash_popup.dismiss();
                 match kind {
                     CommandKind::Clear => self.apply_clear_now(cx),
-                    CommandKind::Compact => {}
+                    CommandKind::Compact => self.apply_compact_now(None, cx),
                     CommandKind::Swarm => {
                         self.composer.update(cx, |f, cx| f.set("/swarm", cx));
                         self.send(window, cx);
@@ -96,7 +100,7 @@ impl Shell {
                 self.compact_ui.slash_popup.dismiss();
                 match cmd {
                     SlashCommand::Clear => self.apply_clear_now(cx),
-                    SlashCommand::Compact { .. } => {}
+                    SlashCommand::Compact { focus } => self.apply_compact_now(focus.as_deref(), cx),
                     SlashCommand::Problem { note } => {
                         if let Some(n) = note {
                             self.journal_note.update(cx, |f, cx| f.set(&n, cx));
@@ -135,7 +139,18 @@ impl Shell {
             CompactViewAction::CloseContextPanel => {
                 self.compact_ui.context_open = false;
             }
-            CompactViewAction::SetCompactThreshold(_) | CompactViewAction::CompactNow => {}
+            CompactViewAction::SetCompactThreshold(threshold) => {
+                if let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) {
+                    self.compact_override.insert(thread.0.clone(), threshold);
+                    if let Some(mut rec) = self.compact_record.clone() {
+                        rec.threshold_override = Some(threshold);
+                        self.save_compact_for(&thread, &rec);
+                    }
+                }
+            }
+            CompactViewAction::CompactNow => {
+                self.apply_compact_now(None, cx);
+            }
         }
         cx.notify();
     }
@@ -151,12 +166,88 @@ impl Shell {
         cx.notify();
     }
 
+    pub(in crate::shell) fn apply_compact_now(&mut self, focus: Option<&str>, cx: &mut Context<Self>) {
+        let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        let split = compact::split_for_compaction(&self.entries, compact::KEPT_TAIL_TOKENS);
+        let Some(up_to_seq) = split.up_to_seq else {
+            return;
+        };
+        let deduped = compact::dedup_file_reads(&split.to_summarize);
+        let before_tokens: u32 = split
+            .to_summarize
+            .iter()
+            .map(|e| match &e.body {
+                Body::Message { text, .. } => ks_code_core::context::estimate(text),
+                Body::Tool { input, result, .. } => {
+                    ks_code_core::context::estimate(input)
+                        .saturating_add(result.as_ref().map_or(0, |(_, o)| ks_code_core::context::estimate(o)))
+                }
+                _ => 0,
+            })
+            .fold(0, u32::saturating_add);
+        let mut lines = Vec::new();
+        if let Some(note) = focus.map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("Focus: {note}"));
+        }
+        for e in &deduped {
+            match &e.body {
+                Body::Message { role, text, .. } => {
+                    let who = if *role == Writer::User { "User" } else { "Assistant" };
+                    let snippet: String = text.lines().next().unwrap_or("").chars().take(160).collect();
+                    if !snippet.is_empty() {
+                        lines.push(format!("- {who}: {snippet}"));
+                    }
+                }
+                Body::Tool { name, .. } => {
+                    lines.push(format!("- Tool: {name}"));
+                }
+                _ => {}
+            }
+        }
+        let summary = compact::cap_summary(&lines.join("\n"), compact::MAX_SUMMARY_TOKENS);
+        let summary_tokens = ks_code_core::context::estimate(&summary);
+        let rec = CompactRecord {
+            up_to_seq,
+            summary,
+            is_clear: false,
+            original_tokens: before_tokens,
+            summary_tokens,
+            focus_note: focus.map(str::to_owned),
+            threshold_override: self.compact_override.get(thread.as_str()).copied(),
+            suppressed_after_undo: false,
+            retried_too_long: false,
+            previous: self.compact_record.as_ref().map(|p| Box::new(p.snapshot())),
+        };
+        if summary_tokens < before_tokens {
+            self.save_compact_for(&thread, &rec);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn try_auto_compact(&mut self, thread: &ThreadId, cx: &mut Context<Self>) -> bool {
+        if self.compact_record.as_ref().is_some_and(|r| r.suppressed_after_undo) {
+            return false;
+        }
+        let view = self.current_context_view();
+        let Some(limit) = view.threshold_tokens else {
+            return false;
+        };
+        if view.used < limit {
+            return false;
+        }
+        let before = self.compact_record.as_ref().map(|r| r.up_to_seq);
+        self.apply_compact_now(None, cx);
+        let after = self.compact_record.as_ref().map(|r| r.up_to_seq);
+        let _ = thread;
+        after != before
+    }
+
     pub(in crate::shell) fn try_intercept_slash(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(Ok(cmd)) = slash::parse(text) else {
             return false;
         };
         match cmd {
-            SlashCommand::Clear | SlashCommand::Problem { .. } => {
+            SlashCommand::Clear | SlashCommand::Compact { .. } | SlashCommand::Problem { .. } => {
                 self.handle_compact_action(CompactViewAction::RunSlash(cmd), window, cx);
                 true
             }
@@ -189,9 +280,6 @@ impl Shell {
     pub(in crate::shell) fn compact_divider_element(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
         let rec = self.compact_record.as_ref()?;
         let divider = DividerState::from_record(rec)?;
-        if !matches!(divider, DividerState::Clear { .. }) {
-            return None;
-        }
         let shell_weak = cx.entity().downgrade();
         let on_action = move |action: CompactViewAction, window: &mut Window, app: &mut App| {
             let _ = shell_weak.update(app, |this, cx| this.handle_compact_action(action, window, cx));
