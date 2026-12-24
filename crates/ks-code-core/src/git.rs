@@ -148,14 +148,13 @@ impl Repository {
             .to_owned();
         if let Some(expected) = expected_head
             && head != expected
+            && !self.is_recovery_child(&head, expected)
         {
-            if !self.is_recovery_child(&head, expected) {
-                return Err(io::Error::other(format!(
-                    "the branch {branch} was changed outside Karya Code (expected {}, found {})",
-                    short_sha(expected),
-                    short_sha(&head)
-                )));
-            }
+            return Err(io::Error::other(format!(
+                "the branch {branch} was changed outside Karya Code (expected {}, found {})",
+                short_sha(expected),
+                short_sha(&head)
+            )));
         }
         Ok(head)
     }
