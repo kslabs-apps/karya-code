@@ -4,6 +4,25 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-24
+
+### Added
+- **Agents pane:** see active and finished helpers side by side with elapsed time and token counts.
+- **Stop & redirect helpers:** stop any running helper or send it updated instructions without restarting the conversation.
+- **`/swarm`:** coordinate multiple helpers on a task together as one run.
+- **Automatic switching at a limit:** when you set up an ordered fallback list in Settings, Karya Code moves on to the next model at a limit (counting new tokens only, and never looping back to a limited model without a reset time).
+- **`/clear` with Undo and context view:** start fresh in a conversation with one click to undo, and inspect what is sent to the model.
+- **Project rules with consent:** reads project `AGENTS.md` rules only after you approve them, with the question tied strictly to each conversation.
+- **`"Select all"` for models of a key:** pick all chat models offered by an API key at once while leaving likely non-chat models unchecked.
+- **Readable one-line tool calls:** tool activity is shown cleanly on a single line.
+- **Window alerts:** optional system notice when Karya Code finishes or needs you while the window is in the background.
+
+### Fixed
+- Rules consent prompt now sends the current text in the input field for both Allow and Skip, and never leaks or overwrites prompts across conversations or projects.
+- `/clear` `"New start"` divider now sits right where you cleared, above newer messages.
+- Settings -> General -> `"Window alerts"` now wraps cleanly with the Agents pane open so its switch stays reachable.
+- Waiting-notice fixes and flushing pending fallback token counts on quit.
+
 ## [1.4.0] - 2026-12-24
 
 ### Added

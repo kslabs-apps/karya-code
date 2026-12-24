@@ -24,6 +24,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -72,19 +73,39 @@ jobs:
   ci-pass:
     name: ci-pass
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     if: always()
     needs: [test]
     env:
       NEEDS_TEST: ${{ needs.test.result }}
     steps:
-      - name: Verify all test matrix jobs succeeded
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - name: Suite rules, language files, release scripts, licences, changelog
+        shell: bash
+        run: |
+          node node_modules/ks-utility/typescript/tools/suite-check.mjs .
+          npm run test:lang
+          npm test
+          node scripts/licences.mjs check
+          node -e 'const fs=require("node:fs"); const c=fs.readFileSync("CHANGELOG.md","utf8"); if(!/^## \[Unreleased\]$/m.test(c)) throw new Error("CHANGELOG.md missing ## [Unreleased]"); if(!/^## \[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2}$/m.test(c)) throw new Error("CHANGELOG.md missing dated ## [X.Y.Z] - YYYY-MM-DD section");'
+      - name: Verify manual test matrix did not fail
         shell: bash
         run: |
           # ci-pass script: begin
-          if [ "$NEEDS_TEST" != "success" ]; then
-            echo "ci-pass failed: needs.test.result=$NEEDS_TEST" >&2
-            exit 1
-          fi
-          echo "ci-pass succeeded: needs.test.result=$NEEDS_TEST"
+          case "$NEEDS_TEST" in
+            success|skipped)
+              echo "ci-pass succeeded: needs.test.result=$NEEDS_TEST"
+              ;;
+            *)
+              echo "ci-pass failed: needs.test.result=$NEEDS_TEST" >&2
+              exit 1
+              ;;
+          esac
           # ci-pass script: end

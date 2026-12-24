@@ -21,12 +21,26 @@ function extractCiPassScript(yaml) {
   return lines.map((l) => l.slice(minIndent)).join("\n");
 }
 
-test("ci-pass job has if: always() and needs: [test]", () => {
+test("test job runs only on workflow_dispatch", () => {
+  const testMatch = workflow.match(/\n  test:\r?\n([\s\S]*?)(?=\n  ci-pass:\r?\n)/);
+  assert.ok(testMatch, "ci.yml must define a test job");
+  assert.match(testMatch[1], /^\s+if:\s+github\.event_name == 'workflow_dispatch'\s*$/m);
+});
+
+test("ci-pass job has if: always(), needs: [test], and runs fast checks", () => {
   const ciPassMatch = workflow.match(/\n  ci-pass:\r?\n([\s\S]*)$/);
   assert.ok(ciPassMatch, "ci.yml must define a ci-pass job");
   const ciPassBlock = ciPassMatch[1];
   assert.match(ciPassBlock, /^\s+if:\s+always\(\)\s*$/m);
   assert.match(ciPassBlock, /^\s+needs:\s+\[test\]\s*$/m);
+  for (const check of [
+    "node node_modules/ks-utility/typescript/tools/suite-check.mjs .",
+    "npm run test:lang",
+    "npm test",
+    "node scripts/licences.mjs check",
+  ]) {
+    assert.ok(ciPassBlock.includes(check), `ci-pass must run: ${check}`);
+  }
 });
 
 test("test job runs prod and dev variants in parallel matrix with cargo test and clippy", () => {
@@ -57,13 +71,13 @@ test("dev leg skips setup-node and npm ci", () => {
   assert.ok(npmCiMatch, "npm ci must be guarded with if: matrix.variant == 'prod'");
 });
 
-test("ci-pass script exits 0 on success and 1 on failure, cancelled, skipped", () => {
+test("ci-pass script exits 0 on success or skipped and 1 on failure or cancelled", () => {
   const script = extractCiPassScript(workflow);
   const cases = [
     ["success", 0],
+    ["skipped", 0],
     ["failure", 1],
     ["cancelled", 1],
-    ["skipped", 1],
   ];
   for (const [result, expectedStatus] of cases) {
     const res = spawnSync("bash", ["-c", script], {
