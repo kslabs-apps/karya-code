@@ -262,6 +262,36 @@ pub(crate) fn folder_is_there(request: &Request) -> Result<(), ProviderError> {
     }
 }
 
+/// Token counts reported by a provider for one answer or helper run (numbers only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+impl Usage {
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.cache_creation_input_tokens.is_none()
+            && self.cache_read_input_tokens.is_none()
+            && self.output_tokens.is_none()
+    }
+
+    pub fn add_assign(&mut self, other: Usage) {
+        let sum = |a: &mut Option<u64>, b: Option<u64>| {
+            if let Some(n) = b {
+                *a = Some(a.unwrap_or(0).saturating_add(n));
+            }
+        };
+        sum(&mut self.input_tokens, other.input_tokens);
+        sum(&mut self.cache_creation_input_tokens, other.cache_creation_input_tokens);
+        sum(&mut self.cache_read_input_tokens, other.cache_read_input_tokens);
+        sum(&mut self.output_tokens, other.output_tokens);
+    }
+}
+
 /// An answer that is arriving. [`next`](Answer::next) waits for the next piece, so it is called away
 /// from the window's thread; `None` is the end. Dropping it stops the answer.
 pub trait Answer: Send {
@@ -272,6 +302,10 @@ pub trait Answer: Send {
     }
     /// What takes replies to [`Delta::Asks`] while `next` waits.
     fn replier(&self) -> Option<Replier> {
+        None
+    }
+    /// Token usage reported by the provider, when available.
+    fn usage(&self) -> Option<Usage> {
         None
     }
 }

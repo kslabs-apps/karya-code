@@ -417,6 +417,16 @@ impl Ledger {
         self.seal.open_computers(record)
     }
 
+    /// Encrypts a user-written problem report note for the local journal with this ledger's key.
+    pub fn close_note(&self, note: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_note(note)
+    }
+
+    /// None when it was changed, or belongs to another ledger.
+    pub fn open_note(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_note(record)
+    }
+
     /// Whether a plain ledger is still beside this one, because it has something in it that this one has
     /// not, or because it could not be read or removed.
     pub fn plain_left(&self) -> bool {

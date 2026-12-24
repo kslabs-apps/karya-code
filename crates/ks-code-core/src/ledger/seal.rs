@@ -195,6 +195,19 @@ impl Seal {
         self.open(record, &self.computers_bound())
     }
 
+    /// A user-written problem report note in the local journal, bound to this ledger and to being that.
+    fn note_bound(&self) -> Vec<u8> {
+        [b"ks-code journal note 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_note(&self, note: &[u8]) -> Result<Vec<u8>> {
+        self.close(note, &self.note_bound())
+    }
+
+    pub fn open_note(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.note_bound())
+    }
+
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
         self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
     }

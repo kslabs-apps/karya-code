@@ -46,6 +46,7 @@ struct File {
     own: Vec<Source>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pinned: Vec<String>,
+    journal_off: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -74,6 +75,8 @@ pub struct Settings {
     pub own: Vec<Source>,
     /// The ids of the notes that every model is told at the start (`specs/context.md`, "Memory").
     pub pinned: Vec<String>,
+    /// When true, the local problem journal does not record new entries.
+    pub journal_off: bool,
 }
 
 /// The one word of Connected Computers in `settings.toml`, which the app reads anyway. Whether its program is
@@ -112,6 +115,7 @@ impl Settings {
                 connectors: f.connectors,
                 own: f.own,
                 pinned: f.pinned,
+                journal_off: f.journal_off,
             },
             Err(_) => {
                 let _ = std::fs::rename(path, path.with_file_name("settings-unreadable.toml"));
@@ -137,6 +141,7 @@ impl Settings {
             connectors: self.connectors,
             own: self.own.clone(),
             pinned: self.pinned.clone(),
+            journal_off: self.journal_off,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         write_atomic(path, text.as_bytes())
@@ -210,6 +215,7 @@ mod tests {
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],
+            journal_off: true,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);

@@ -12,7 +12,7 @@ use crate::ledger::{CallId, Ledger, LedgerError, Mode, ModelRef, ProjectId, Resu
 use crate::lookup;
 use crate::memory;
 use crate::spec_file;
-use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply};
+use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply, Usage};
 use crate::tools::{Tool, Use};
 use crate::workers::{self, Helper, Wants, Workers};
 
@@ -78,6 +78,8 @@ pub struct Turn {
     uses: HashMap<String, Use>,
     /// The name of the browser helper, when this turn has it.
     helper: Option<String>,
+    started: std::time::Instant,
+    usage: Option<Usage>,
     over: Over,
 }
 
@@ -133,6 +135,8 @@ impl Turn {
             workers: None,
             uses: HashMap::new(),
             helper,
+            started: std::time::Instant::now(),
+            usage: None,
             over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
@@ -153,6 +157,7 @@ impl Turn {
         self.rounds += 1;
         self.called = false;
         if self.rounds > MOST_ROUNDS {
+            crate::journal::record_turn_failure_word(&self.model.provider, &self.model.model, TOO_MANY_ROUNDS, Some(self.started.elapsed().as_secs_f64()));
             self.end(ledger, TurnOutcome::Failed, TOO_MANY_ROUNDS)?;
             return Ok(Next::Ended);
         }
@@ -174,6 +179,7 @@ impl Turn {
                     CompileError::TooLong { .. } => TOO_LONG,
                     CompileError::NoQuestion => Problem::Rejected.word(),
                 };
+                crate::journal::record_turn_failure_word(&self.model.provider, &self.model.model, word, Some(self.started.elapsed().as_secs_f64()));
                 self.end(ledger, TurnOutcome::Failed, &format!("{word}: {e}"))?;
                 Ok(Next::Ended)
             }
@@ -326,17 +332,26 @@ impl Turn {
         true
     }
 
+    /// Records provider-reported token usage for this turn.
+    pub fn record_usage(&mut self, usage: Option<Usage>) {
+        if let Some(u) = usage.filter(|u| !u.is_empty()) {
+            self.usage.get_or_insert_default().add_assign(u);
+        }
+    }
+
     /// The answer is at its end: the turn is too, unless the model waits for a tool's result.
     pub fn finish(&mut self, ledger: &mut Ledger) -> Result<Next> {
         // A model that wrote something after its call has gone on without the result.
         if self.called && self.text.is_empty() {
             return self.ask(ledger);
         }
+        crate::journal::record_usage(&self.model.provider, &self.model.model, self.usage.unwrap_or_default(), Some(self.started.elapsed().as_secs_f64()), false);
         self.end(ledger, TurnOutcome::Done, "")?;
         Ok(Next::Ended)
     }
 
     pub fn fail(&mut self, ledger: &mut Ledger, error: &ProviderError) -> Result<()> {
+        crate::journal::record_turn_failure(&self.model.provider, &self.model.model, error.problem, Some(self.started.elapsed().as_secs_f64()));
         self.end(ledger, TurnOutcome::Failed, &error.to_string())
     }
 

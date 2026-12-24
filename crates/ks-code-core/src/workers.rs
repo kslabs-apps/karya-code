@@ -12,7 +12,7 @@ use crate::context::{Message, Part, Request};
 use crate::git::{Change, Repository};
 use crate::ledger::{ModelRef, Role, lock};
 use crate::lookup;
-use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Providers, Replier, Reply, Stopper, Tier, plainly};
+use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Providers, Replier, Reply, Stopper, Tier, Usage, plainly};
 use crate::tools::{Tool, Use};
 
 /// How many may run at the same time: what the person chooses from, and what it is until then.
@@ -392,9 +392,16 @@ struct Job {
 
 impl Job {
     fn run(mut self) {
+        let started = std::time::Instant::now();
         let (state, report, change) = match self.work() {
-            Ok((report, change)) => (HelperState::Done, report, change),
-            Err(reason) => (HelperState::Failed, reason, None),
+            Ok((report, change, usage)) => {
+                crate::journal::record_usage(&self.request.model.provider, &self.request.model.model, usage.unwrap_or_default(), Some(started.elapsed().as_secs_f64()), true);
+                (HelperState::Done, report, change)
+            }
+            Err(reason) => {
+                crate::journal::record_worker_failure(&self.request.model.provider, &self.request.model.model, Some(started.elapsed().as_secs_f64()));
+                (HelperState::Failed, reason, None)
+            }
         };
         let mut all = look(&self.shared);
         let worker = &mut all.workers[self.at];
@@ -407,7 +414,7 @@ impl Job {
         drop(stopper);
     }
 
-    fn work(&mut self) -> Result<(String, Option<Change>), String> {
+    fn work(&mut self) -> Result<(String, Option<Change>, Option<Usage>), String> {
         let mut copy = match self.copy.take() {
             Some((repository, to, branch)) => Some(repository.copy(&to, &branch).map_err(|e| format!("There is no copy of the project to work in: {e}"))?),
             None => None,
@@ -415,16 +422,16 @@ impl Job {
         if let Some(copy) = &copy {
             self.request.folder = Some(copy.folder.clone());
         }
-        let report = self.answer().map_err(|e| e.to_string())?;
+        let (report, usage) = self.answer().map_err(|e| e.to_string())?;
         let change = match &mut copy {
             Some(copy) if !look(&self.shared).stopped => copy.keep(&self.title).map_err(|e| format!("{report}\n\nIts changes could not be kept: {e}"))?,
             _ => None,
         };
-        Ok((report, change))
+        Ok((report, change, usage))
     }
 
     /// The last thing it wrote.
-    fn answer(&self) -> Result<String, String> {
+    fn answer(&self) -> Result<(String, Option<Usage>), String> {
         let stopped = || "It was stopped.".to_owned();
         if look(&self.shared).stopped {
             return Err(stopped());
@@ -461,7 +468,7 @@ impl Job {
                     }
                 }
                 Some(_) => {}
-                None => return Ok(text),
+                None => return Ok((text, answer.usage())),
             }
         }
     }

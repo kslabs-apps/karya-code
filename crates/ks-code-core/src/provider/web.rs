@@ -793,6 +793,10 @@ impl Answer for Talk {
             });
         }))
     }
+
+    fn usage(&self) -> Option<super::Usage> {
+        self.heard.usage
+    }
 }
 
 /// What has arrived of one round.
@@ -808,11 +812,13 @@ struct Heard {
     /// Why it stopped before it was done.
     stopped: Option<String>,
     rest: String,
+    usage: Option<super::Usage>,
 }
 
 impl Heard {
     /// Takes one event and gives the text that is new in it.
     fn take(&mut self, kind: Kind, said: &Value) -> Option<String> {
+        self.record_usage(kind, said);
         match kind {
             Kind::OpenAi => {
                 let choice = &said["choices"][0];
@@ -892,6 +898,57 @@ impl Heard {
                 }
                 self.stop(candidate["finishReason"].as_str(), &["STOP"]);
                 Some(text)
+            }
+        }
+    }
+
+    fn record_usage(&mut self, kind: Kind, said: &Value) {
+        let parsed = match kind {
+            Kind::OpenAi => {
+                let u = &said["usage"];
+                u.is_object().then(|| super::Usage {
+                    input_tokens: u["prompt_tokens"].as_u64(),
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: u["prompt_tokens_details"]["cached_tokens"].as_u64(),
+                    output_tokens: u["completion_tokens"].as_u64(),
+                })
+            }
+            Kind::Anthropic => {
+                let u = match said["type"].as_str() {
+                    Some("message_start") => &said["message"]["usage"],
+                    Some("message_delta") => &said["usage"],
+                    _ => return,
+                };
+                u.is_object().then(|| super::Usage {
+                    input_tokens: u["input_tokens"].as_u64(),
+                    cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(),
+                    cache_read_input_tokens: u["cache_read_input_tokens"].as_u64(),
+                    output_tokens: u["output_tokens"].as_u64(),
+                })
+            }
+            Kind::Google => {
+                let u = &said["usageMetadata"];
+                u.is_object().then(|| super::Usage {
+                    input_tokens: u["promptTokenCount"].as_u64(),
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: u["cachedContentTokenCount"].as_u64(),
+                    output_tokens: u["candidatesTokenCount"].as_u64(),
+                })
+            }
+        };
+        if let Some(u) = parsed.filter(|u| !u.is_empty()) {
+            let cur = self.usage.get_or_insert_default();
+            if u.input_tokens.is_some() {
+                cur.input_tokens = u.input_tokens;
+            }
+            if u.cache_creation_input_tokens.is_some() {
+                cur.cache_creation_input_tokens = u.cache_creation_input_tokens;
+            }
+            if u.cache_read_input_tokens.is_some() {
+                cur.cache_read_input_tokens = u.cache_read_input_tokens;
+            }
+            if u.output_tokens.is_some() {
+                cur.output_tokens = u.output_tokens;
             }
         }
     }

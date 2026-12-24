@@ -9,6 +9,7 @@ pub mod diff;
 pub mod edit;
 pub mod files;
 mod git;
+pub mod journal;
 pub mod ledger;
 pub mod lookup;
 pub mod mcp;
