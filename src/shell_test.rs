@@ -2043,3 +2043,289 @@ fn single_helper_store_and_fresh_consent_across_turn_and_handover(cx: &mut TestA
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn handover_popup_renders_for_all_three_triggers_and_handles_mouse_keyboard_and_escape(cx: &mut TestAppContext) {
+    use ks_code_core::helpers_store::{self, HelperFile, HelperRecord, HelperRecordState};
+    use serde_json::Value;
+
+    fn collect_nodes(root: &Value, out: &mut Vec<Value>) {
+        if let Some(nodes) = root.get("nodes").and_then(Value::as_object) {
+            for v in nodes.values() {
+                out.push(v.clone());
+            }
+            return;
+        }
+        out.push(root.clone());
+    }
+
+    fn node_aria(node: &Value) -> Option<&Value> {
+        node.get("aria")
+    }
+
+    fn listboxes_and_options(cx: &mut VisualTestContext) -> (usize, Vec<String>) {
+        let json: Value = serde_json::from_str(&spoken(cx)).unwrap();
+        let mut nodes = Vec::new();
+        collect_nodes(&json, &mut nodes);
+        let listboxes = nodes
+            .iter()
+            .filter(|n| node_aria(n).and_then(|a| a.get("role")).and_then(Value::as_str) == Some("ListBox"))
+            .count();
+        let options = nodes
+            .iter()
+            .filter(|n| node_aria(n).and_then(|a| a.get("role")).and_then(Value::as_str) == Some("ListBoxOption"))
+            .filter_map(|n| node_aria(n).and_then(|a| a.get("label")).and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        (listboxes, options)
+    }
+
+    fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing rendered debug_selector {selector:?}"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    let dir = std::env::temp_dir().join(format!("ks-code-handover-popup-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let project_dir = dir.join("project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", project_dir.to_str()).unwrap();
+    let wide = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(wide.clone())).unwrap();
+
+    // Seed a LimitReached leader turn end + TWO waiting helpers so all 3 triggers render at once.
+    let tid = ledger.begin_turn(&thread, "hi", &wide, Mode::Plan).unwrap();
+    ledger.end_turn(&thread, &tid, &wide, "", TurnOutcome::Failed, "limit-reached: 429").unwrap();
+    helpers_store::save(
+        &ledger,
+        &data,
+        thread.as_str(),
+        &HelperFile {
+            next_id: 3,
+            records: vec![
+                HelperRecord {
+                    id: "w1".into(),
+                    title: "first waiting".into(),
+                    task: "task one".into(),
+                    model: wide.clone(),
+                    steps: Vec::new(),
+                    last_report: String::new(),
+                    base: None,
+                    branch: None,
+                    head_sha: None,
+                    state: HelperRecordState::Waiting { reset_at: None },
+                    may_change: false,
+                    applied: false,
+                },
+                HelperRecord {
+                    id: "w2".into(),
+                    title: "second waiting".into(),
+                    task: "task two".into(),
+                    model: wide.clone(),
+                    steps: Vec::new(),
+                    last_report: String::new(),
+                    base: None,
+                    branch: None,
+                    head_sha: None,
+                    state: HelperRecordState::Waiting { reset_at: None },
+                    may_change: false,
+                    applied: false,
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+    });
+    cx.run_until_parked();
+
+    // 1. Click real rendered "limit-go-on" (Leader trigger) -> must render 1 popup ListBox with options.
+    click_selector(cx, "limit-go-on");
+    let (lbs, opts) = listboxes_and_options(cx);
+    assert_eq!(lbs, 1, "Leader handover button must render exactly one ListBox popup");
+    assert!(opts.iter().any(|o| o.contains("Test Narrow")), "expected ready models in popup, got {opts:?}");
+    // 1b. Click outside the open popup (backdrop click) -> must close popup, clear target, and leave next click working.
+    cx.simulate_click(gpui::point(px(20.), px(20.)), gpui::Modifiers::none());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.popup.is_none(), "backdrop click must clear popup");
+        assert!(s.handover_target.is_none(), "backdrop click must clear handover_target");
+    });
+    assert_eq!(listboxes_and_options(cx).0, 0, "popup must disappear after backdrop click");
+    // Next click on a real button must NOT be swallowed.
+    click_selector(cx, "limit-go-on");
+    assert_eq!(listboxes_and_options(cx).0, 1, "next click after backdrop close must reopen popup");
+    // Escape must close popup and clear handover_target.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.popup.is_none(), "Escape must clear popup");
+        assert!(s.handover_target.is_none(), "Escape must clear handover_target");
+    });
+    assert_eq!(listboxes_and_options(cx).0, 0, "popup must disappear after Escape");
+
+    // 2. Click real rendered "helpers-hand-all" (AllWaiting trigger) -> exactly ONE popup even with 2 waiting helpers.
+    click_selector(cx, "helpers-hand-all");
+    let (lbs, opts) = listboxes_and_options(cx);
+    assert_eq!(lbs, 1, "AllWaiting button must render exactly one ListBox popup");
+    assert!(opts.iter().any(|o| o.contains("Test Narrow")), "expected Test Narrow option, got {opts:?}");
+    // Choose by keyboard (down -> enter) with popup_focus.
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.popup.is_none(), "choosing by keyboard must close popup");
+        assert!(s.handover_target.is_none(), "choosing by keyboard must clear handover_target");
+    });
+    until(&shell, cx, "handover spawned w3 and w4 and persisted final state", |s| {
+        s.standalone_workers.get(thread.as_str()).is_some_and(|w| {
+            let all = w.all();
+            let persisted = w.persisted();
+            all.len() >= 2
+                && all.iter().all(|h| h.state != HelperState::Running)
+                && all.iter().all(|h| persisted.iter().any(|r| r.id == h.id && r.state != HelperRecordState::Running))
+        })
+    });
+
+    // 3. Re-seed a waiting helper and test clicking "helper-go-on-w9" and choosing by MOUSE.
+    // Hold the thread's HelperStore mutex (if present) so no finishing worker thread races write_atomic on Windows.
+    shell.update_in(cx, |s, window, cx| {
+        let store_lock = s.helper_stores.remove(thread.as_str());
+        let _guard = store_lock.as_ref().map(|st| st.lock().unwrap());
+        s.standalone_workers.remove(thread.as_str());
+        helpers_store::save(
+            &s.ledger,
+            &data,
+            thread.as_str(),
+            &HelperFile {
+                next_id: 10,
+                records: vec![HelperRecord {
+                    id: "w9".into(),
+                    title: "mouse target".into(),
+                    task: "task mouse".into(),
+                    model: wide.clone(),
+                    steps: Vec::new(),
+                    last_report: String::new(),
+                    base: None,
+                    branch: None,
+                    head_sha: None,
+                    state: HelperRecordState::Waiting { reset_at: None },
+                    may_change: false,
+                    applied: false,
+                }],
+            },
+        )
+        .unwrap();
+        drop(_guard);
+        s.show(&thread, window, cx);
+    });
+    cx.run_until_parked();
+
+    click_selector(cx, "helper-go-on-w9");
+    let (lbs, opts) = listboxes_and_options(cx);
+    assert_eq!(lbs, 1, "Helper handover button must render exactly one ListBox popup");
+    assert!(opts.iter().any(|o| o.contains("Test Narrow")), "expected Test Narrow option, got {opts:?}");
+    click_selector(cx, "option-1");
+    shell.read_with(cx, |s, _| {
+        assert!(s.popup.is_none(), "choosing by mouse must close popup");
+        assert!(s.handover_target.is_none(), "choosing by mouse must clear handover_target");
+    });
+    until(&shell, cx, "mouse handover spawned w10", |s| {
+        s.standalone_workers.get(thread.as_str()).is_some_and(|w| w.all().iter().any(|h| h.id == "w10"))
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn popup_with_35_models_is_bounded_scrollable_and_reachable(cx: &mut TestAppContext) {
+    use ks_code_core::provider::{Kind, More, Source, Web};
+    use serde_json::Value;
+
+    let dir = std::env::temp_dir().join(format!("ks-code-popup-35-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let project_dir = dir.join("project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", project_dir.to_str()).unwrap();
+    let first_model = ModelRef::new("own-1", "model");
+    let thread = ledger.start_thread(&project, Some(first_model.clone())).unwrap();
+    let tid = ledger.begin_turn(&thread, "hi", &first_model, Mode::Plan).unwrap();
+    ledger.end_turn(&thread, &tid, &first_model, "", TurnOutcome::Failed, "limit-reached: 429").unwrap();
+
+    // 1 base model + 34 extra models = 35 total models.
+    let mut src = Source::new("own-1", Kind::OpenAi, "http://127.0.0.1:9/v1", "m00", "32000", false).unwrap();
+    for i in 1..35 {
+        src = src.with(More { model: format!("m{i:02}"), name: format!("Model {i:02}"), window: 32_000 }).unwrap();
+    }
+    let providers = Providers::default().with_own([Web::new(src, None)]);
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let btn_bounds = cx.debug_bounds("limit-go-on").expect("limit-go-on button rendered");
+    cx.simulate_click(btn_bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+
+    // Bounded height (max_h(px(280.))), never overflowing off-screen.
+    let popup_bounds = cx.debug_bounds("popup").expect("popup rendered");
+    assert!(f32::from(popup_bounds.size.height) <= 282.0, "popup height must be bounded by max_h(280), got {:?}", popup_bounds.size.height);
+
+    // All 35 options present in the rendered tree.
+    let raw = spoken(cx);
+    let json: Value = serde_json::from_str(&raw).unwrap();
+    let option_count = json["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|n| n.get("aria").and_then(|a| a.get("role")).and_then(Value::as_str) == Some("ListBoxOption"))
+        .count();
+    assert_eq!(option_count, 35, "all 35 models must be present in the scrollable popup");
+
+    // Keyboard down across all 35 items reaches index 34, then up returns to 0.
+    for _ in 0..34 {
+        cx.simulate_keystrokes("down");
+    }
+    cx.run_until_parked();
+    assert_eq!(shell.read_with(cx, |s, _| s.popup), Some((Popup::HandOver, 34)));
+    for _ in 0..34 {
+        cx.simulate_keystrokes("up");
+    }
+    cx.run_until_parked();
+    assert_eq!(shell.read_with(cx, |s, _| s.popup), Some((Popup::HandOver, 0)));
+
+    // Mouse click on option-0 works inside overflow_y_scroll popup.
+    let opt0 = cx.debug_bounds("option-0").expect("option-0 rendered");
+    cx.simulate_click(opt0.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.popup.is_none(), "clicking option-0 inside scrollable popup must close popup");
+        assert!(s.handover_target.is_none(), "clicking option-0 must clear handover_target");
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

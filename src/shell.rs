@@ -1232,6 +1232,9 @@ impl Shell {
     }
 
     fn open_popup(&mut self, popup: Popup, window: &mut Window, cx: &mut Context<Self>) {
+        if popup != Popup::HandOver {
+            self.handover_target = None;
+        }
         let at = self.choices(popup).iter().position(|(_, chosen)| *chosen).unwrap_or(0);
         self.before_popup = window.focused(cx);
         self.popup = Some((popup, at));
@@ -1241,6 +1244,7 @@ impl Shell {
 
     fn close_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.popup = None;
+        self.handover_target = None;
         match self.before_popup.take() {
             Some(before) => window.focus(&before, cx),
             None => self.focus_main(window, cx),
@@ -1337,6 +1341,93 @@ impl Shell {
 
     // ---- Drawing ----
 
+    /// Shared floating option list panel for `drop_down` and `handover_button`.
+    /// Uses `deferred(anchored()...)` so the popup escapes `overflow_y_scroll` clipping.
+    fn popup_panel(&self, popup: Popup, label: SharedString, above: bool, at: usize, cx: &Context<Self>) -> Div {
+        let Look { language: l, colors: c } = *cx.global::<Look>();
+        let options = self.choices(popup).into_iter().enumerate().map(|(n, (name, chosen))| {
+            let about = (popup == Popup::Mode).then(|| l.t(&format!("mode.{}.about", MODES[n].word())));
+            let spoken = about.as_ref().map_or_else(|| name.clone(), |a| format!("{name}. {a}").into());
+            div()
+                .id(("option", n))
+                .debug_selector(move || format!("option-{n}"))
+                .role(Role::ListBoxOption)
+                .aria_label(spoken)
+                .aria_selected(chosen)
+                .when(n == at, |d| d.aria_active_descendant().bg(c.accent).text_color(c.on_accent))
+                .px_3()
+                .py_1()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(n != at, |d| d.hover(|s| s.bg(c.hairline)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.popup = Some((popup, n));
+                    this.choose(window, cx);
+                }))
+                .child(
+                    div().flex().gap_2().child(div().flex_none().w(px(12.)).child(if chosen { "\u{2022}" } else { "" })).child(
+                        div()
+                            .min_w_0()
+                            .child(name)
+                            .children(about.map(|a| div().text_size(px(12.)).line_height(relative(COMPACT_LINE)).when(n != at, |d| d.text_color(c.subtle)).child(a))),
+                    ),
+                )
+        });
+        let panel = div()
+            .id("popup")
+            .debug_selector(|| "popup".into())
+            .key_context("Popup")
+            .track_focus(&self.popup_focus)
+            .role(Role::ListBox)
+            .aria_label(label)
+            .occlude()
+            .min_w(px(180.))
+            .max_w(px(420.))
+            .max_h(px(280.))
+            .overflow_y_scroll()
+            .p_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c.border)
+            .bg(c.raised)
+            .shadow_md()
+            .on_action(cx.listener(|this, _: &MenuUp, _, cx| this.move_in_popup(-1, cx)))
+            .on_action(cx.listener(|this, _: &MenuDown, _, cx| this.move_in_popup(1, cx)))
+            .on_action(cx.listener(|this, _: &MenuChoose, window, cx| this.choose(window, cx)))
+            .children(options);
+        let corner = if above { gpui::Anchor::BottomLeft } else { gpui::Anchor::TopLeft };
+        let place = div().absolute().left_0().map(|d| if above { d.top(px(-4.)) } else { d.bottom(px(-4.)) });
+        place.child(deferred(anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(2))
+    }
+
+    /// Hand-over trigger button that attaches `Popup::HandOver` only when its own target is open.
+    fn handover_button(&self, id: impl Into<ElementId>, label: SharedString, target: HandOverTarget, cx: &Context<Self>) -> Div {
+        let Look { colors: c, .. } = *cx.global::<Look>();
+        let open = self
+            .popup
+            .filter(|(p, _)| *p == Popup::HandOver && self.handover_target.as_ref() == Some(&target))
+            .map(|(_, at)| at);
+        let debug_name = match &target {
+            HandOverTarget::Leader => "limit-go-on".to_owned(),
+            HandOverTarget::AllWaiting => "helpers-hand-all".to_owned(),
+            HandOverTarget::Helper(hid) => format!("helper-go-on-{hid}"),
+        };
+        let trigger = button(id, label.clone(), c)
+            .debug_selector(move || debug_name.clone())
+            .aria_label(label.clone())
+            .aria_expanded(open.is_some())
+            .border_color(c.border)
+            .flex()
+            .gap_2()
+            .child(div().text_color(c.subtle).child("\u{25BE}"))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_handover_picker(target.clone(), window, cx)));
+        let el = div().relative().flex().child(trigger);
+        match open {
+            Some(at) => el.child(self.popup_panel(Popup::HandOver, label, true, at, cx)),
+            None => el,
+        }
+    }
+
     /// A button that opens a list, with the list when it is open.
     fn drop_down(&self, popup: Popup, shown: SharedString, cx: &Context<Self>) -> Div {
         let Look { language: l, colors: c } = *cx.global::<Look>();
@@ -1366,55 +1457,7 @@ impl Shell {
             .on_click(cx.listener(move |this, _, window, cx| this.open_popup(popup, window, cx)));
         let el = div().relative().flex().child(trigger);
         let Some(at) = open else { return el };
-        let options = self.choices(popup).into_iter().enumerate().map(|(n, (name, chosen))| {
-            let about = (popup == Popup::Mode).then(|| l.t(&format!("mode.{}.about", MODES[n].word())));
-            let spoken = about.as_ref().map_or_else(|| name.clone(), |a| format!("{name}. {a}").into());
-            div()
-                .id(("option", n))
-                .role(Role::ListBoxOption)
-                .aria_label(spoken)
-                .aria_selected(chosen)
-                .when(n == at, |d| d.aria_active_descendant().bg(c.accent).text_color(c.on_accent))
-                .px_3()
-                .py_1()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(n != at, |d| d.hover(|s| s.bg(c.hairline)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.popup = Some((popup, n));
-                    this.choose(window, cx);
-                }))
-                .child(
-                    div().flex().gap_2().child(div().flex_none().w(px(12.)).child(if chosen { "\u{2022}" } else { "" })).child(
-                        div()
-                            .min_w_0()
-                            .child(name)
-                            .children(about.map(|a| div().text_size(px(12.)).line_height(relative(COMPACT_LINE)).when(n != at, |d| d.text_color(c.subtle)).child(a))),
-                    ),
-                )
-        });
-        let panel = div()
-            .id("popup")
-            .key_context("Popup")
-            .track_focus(&self.popup_focus)
-            .role(Role::ListBox)
-            .aria_label(label)
-            .occlude()
-            .min_w(px(180.))
-            .max_w(px(420.))
-            .p_1()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(c.border)
-            .bg(c.raised)
-            .shadow_md()
-            .on_action(cx.listener(|this, _: &MenuUp, _, cx| this.move_in_popup(-1, cx)))
-            .on_action(cx.listener(|this, _: &MenuDown, _, cx| this.move_in_popup(1, cx)))
-            .on_action(cx.listener(|this, _: &MenuChoose, window, cx| this.choose(window, cx)))
-            .children(options);
-        let corner = if above { gpui::Anchor::BottomLeft } else { gpui::Anchor::TopLeft };
-        let place = div().absolute().left_0().map(|d| if above { d.top(px(-4.)) } else { d.bottom(px(-4.)) });
-        el.child(place.child(deferred(anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(2)))
+        el.child(self.popup_panel(popup, label, above, at, cx))
     }
 
     fn sidebar(&self, l: Language, c: Colors, cx: &Context<Self>) -> impl IntoElement {
@@ -1714,14 +1757,9 @@ impl Shell {
                 .items_center()
                 .gap_2()
                 .child(div().flex_none().truncate().child(text!(id = ("helper", n), line)))
-                .children(reset_note.map(|r| div().flex_none().text_color(c.subtle).child(text!(r))))
+                .children(reset_note.map(|r| div().flex_none().text_color(c.subtle).child(text!(id = ("helper-reset", n), r))))
                 .when(h.state == HelperState::Waiting, |d| {
-                    let hid = h.id.clone();
-                    d.child(
-                        button(("helper-go-on", n), l.t("handover.go_on"), c)
-                            .border_color(c.border)
-                            .on_click(cx.listener(move |this, _, window, cx| this.open_handover_picker(HandOverTarget::Helper(hid.clone()), window, cx))),
-                    )
+                    d.child(self.handover_button(("helper-go-on", n), l.t("handover.go_on"), HandOverTarget::Helper(h.id.clone()), cx))
                 });
             lines.push(row.into_any_element());
         }
@@ -1729,11 +1767,7 @@ impl Shell {
             lines.push(
                 div()
                     .pt_1()
-                    .child(
-                        button("helpers-hand-all", l.t("handover.all_waiting"), c)
-                            .border_color(c.border)
-                            .on_click(cx.listener(|this, _, window, cx| this.open_handover_picker(HandOverTarget::AllWaiting, window, cx))),
-                    )
+                    .child(self.handover_button("helpers-hand-all", l.t("handover.all_waiting"), HandOverTarget::AllWaiting, cx))
                     .into_any_element(),
             );
         }
@@ -1824,12 +1858,8 @@ impl Shell {
                                     .pl_2()
                                     .text_size(px(13.))
                                     .text_color(c.subtle)
-                                    .child(text!(reset_msg))
-                                    .child(
-                                        button("limit-go-on", l.t("handover.go_on"), c)
-                                            .border_color(c.border)
-                                            .on_click(cx.listener(|this, _, window, cx| this.open_handover_picker(HandOverTarget::Leader, window, cx))),
-                                    ),
+                                    .child(text!(id = ("limit-reset", n), reset_msg))
+                                    .child(self.handover_button("limit-go-on", l.t("handover.go_on"), HandOverTarget::Leader, cx)),
                             )
                     } else {
                         line

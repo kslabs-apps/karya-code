@@ -20,7 +20,7 @@ zeroize = "1.9"
 # What two connected computers say to each other; only words, no network (specs/connected-computers.md).
 ks-code-connected-wire = { path = "../ks-code-connected-wire" }
 # SHA-256 over a shared thread. The same first-party crate at the same tag as the app.
-ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.33.2" }
+ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.35.0" }
 
 [features]
 default = []
