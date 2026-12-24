@@ -683,6 +683,49 @@ pub fn read_for_branch_checked(
     Ok(read_checked(ledger, data, thread)?.and_then(|r| r.if_applicable(branch_at_seq)))
 }
 
+/// Resolves the newest applicable `/clear` or non-empty summary cutoff for `thread` or any
+/// ancestor branch (failing closed on corrupt records or parent thread read errors).
+pub fn resolve_cutoff_for_thread(
+    ledger: &Ledger,
+    data: &Path,
+    thread: &Thread,
+) -> Result<Option<CompactRecord>, String> {
+    resolve_cutoff_with(ledger, data, thread, |id| ledger.thread(id))
+}
+
+/// Like [`resolve_cutoff_for_thread`], with injectable parent-thread lookup for tests.
+pub fn resolve_cutoff_with(
+    ledger: &Ledger,
+    data: &Path,
+    thread: &Thread,
+    mut read_thread: impl FnMut(&ThreadId) -> crate::ledger::Result<Option<Thread>>,
+) -> Result<Option<CompactRecord>, String> {
+    if let Some(rec) = read_for_branch_checked(ledger, data, &thread.id, None)?
+        && (rec.is_clear() || !rec.summary.is_empty())
+    {
+        return Ok(Some(rec));
+    }
+    let mut next = thread.branch.clone();
+    let mut effective_at: Option<Seq> = None;
+    let mut seen = std::collections::HashSet::new();
+    while let Some((parent_id, at_seq)) = next {
+        if !seen.insert(parent_id.clone()) || seen.len() > 32 {
+            break;
+        }
+        let bound = effective_at.map_or(at_seq, |prev| prev.min(at_seq));
+        effective_at = Some(bound);
+        if let Some(rec) = read_for_branch_checked(ledger, data, &parent_id, Some(bound))?
+            && (rec.is_clear() || !rec.summary.is_empty())
+        {
+            return Ok(Some(rec));
+        }
+        next = read_thread(&parent_id)
+            .map_err(|e| format!("could not read parent thread {}: {e}", parent_id.as_str()))?
+            .and_then(|t| t.branch);
+    }
+    Ok(None)
+}
+
 /// Reads and unseals `<data>/compact/<thread>`.
 ///
 /// Missing, unreadable, tampered, or wrong-key/wrong-thread files return `None` without

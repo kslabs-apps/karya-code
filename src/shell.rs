@@ -286,6 +286,8 @@ pub struct Shell {
     unread_done: usize,
     /// Last badge count sent to the OS Dock/taskbar (avoids redundant updates).
     last_badge: usize,
+    /// Last badge count reflected in the window title (updated in `set_title` / `render`).
+    last_titled_badge: usize,
     /// Active quit confirmation dialog `(running_answers, running_helpers)` when closing with work in flight.
     quit_prompt: Option<(usize, usize)>,
     /// 30 ms streaming text delta coalescer to avoid redrawing on every token chunk.
@@ -293,6 +295,7 @@ pub struct Shell {
     compact_ui: crate::compact_view::CompactViewState,
     compact_record: Option<ks_code_core::compact::CompactRecord>,
     compact_override: HashMap<String, ks_code_core::compact::CompactThreshold>,
+    compact_running: HashMap<String, CompactJob>,
     rules_pending: HashMap<String, (ProjectId, ks_code_core::rules::ProjectRules, Telling)>,
     rules_skipped: HashSet<String>,
     focus: FocusHandle,
@@ -447,11 +450,13 @@ impl Shell {
             window_focused: true,
             unread_done: 0,
             last_badge: 0,
+            last_titled_badge: 0,
             quit_prompt: None,
             stream_coalescer: StreamCoalescer::default(),
             compact_ui: crate::compact_view::CompactViewState::default(),
             compact_record: None,
             compact_override: HashMap::new(),
+            compact_running: HashMap::new(),
             rules_pending: HashMap::new(),
             rules_skipped: HashSet::new(),
             focus: cx.focus_handle(),
@@ -528,11 +533,18 @@ impl Shell {
         if title.is_empty() { self.language().t("thread.untitled") } else { SharedString::from(title.to_owned()) }
     }
 
-    fn set_title(&self, window: &mut Window) {
-        match self.open.as_ref().or(self.connected.viewing.as_ref().map(|v| &v.thread)) {
-            Some(t) => window.set_window_title(&format!("{} - {APP_NAME}", self.title_of(&t.title))),
-            None => window.set_window_title(APP_NAME),
-        }
+    fn formatted_window_title(&self) -> String {
+        let base = match self.open.as_ref().or(self.connected.viewing.as_ref().map(|v| &v.thread)) {
+            Some(t) => format!("{} - {APP_NAME}", self.title_of(&t.title)),
+            None => APP_NAME.to_owned(),
+        };
+        crate::notice::format_title_with_badge(&base, self.last_badge)
+    }
+
+    fn set_title(&mut self, window: &mut Window) {
+        let title = self.formatted_window_title();
+        self.last_titled_badge = self.last_badge;
+        window.set_window_title(&title);
     }
 
     /// Shows why something did not work. The result is none then.
@@ -713,9 +725,12 @@ impl Shell {
         let read = self.ledger.projects().and_then(|projects| projects.into_iter().map(|p| self.ledger.threads(&p.id, false).map(|t| (p, t))).collect());
         if let Some(projects) = self.ok(read) {
             self.projects = projects;
-            self.rules_pending.retain(|tid, _| {
-                self.projects.iter().any(|(_, threads)| threads.iter().any(|t| t.id.0 == *tid))
-            });
+            let listed = |tid: &str| self.projects.iter().any(|(_, threads)| threads.iter().any(|t| t.id.0 == tid));
+            if self.telling.as_ref().is_some_and(|t| !listed(&t.thread.0)) {
+                self.telling = None;
+            }
+            self.background_consents.retain(|tid, _| listed(tid));
+            self.rules_pending.retain(|tid, _| listed(tid));
         }
         self.read_elsewhere();
     }
@@ -1044,18 +1059,37 @@ impl Shell {
         }
     }
 
+    /// Stores a pending provider consent for `new.thread` without overwriting another thread's consent.
+    fn set_telling(&mut self, new: Telling) {
+        let new_thread = new.thread.clone();
+        if let Some(prev) = self.telling.replace(new)
+            && prev.thread != new_thread
+        {
+            self.background_consents.insert(prev.thread.0.clone(), prev);
+        }
+    }
+
     /// Starts a turn of the open thread; false when it could not be written down.
     fn begin(&mut self, question: &str, model: &ModelRef, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return false };
+        let ok = self.begin_on(&thread, question, model, mode, cx);
+        if ok {
+            self.set_title(window);
+        }
+        ok
+    }
+
+    /// Starts a turn strictly on `thread` (usable from background retries without touching `self.open`).
+    fn begin_on(&mut self, thread: &ThreadId, question: &str, model: &ModelRef, mode: Mode, cx: &mut Context<Self>) -> bool {
         if !self.may_write() {
             cx.notify();
             return false;
         }
-        let untold = Turn::untold(&self.ledger, &self.providers, &thread, model).map(|u| u.map(|(project, p)| (project, (p.known_as(), p.name.clone()))));
+        let untold = Turn::untold(&self.ledger, &self.providers, thread, model).map(|u| u.map(|(project, p)| (project, (p.known_as(), p.name.clone()))));
         match self.ok(untold) {
             None => return false,
             Some(Some((project, provider))) => {
-                self.telling = Some(Telling { thread, project, provider, question: question.into(), model: model.clone(), mode, handover: None });
+                self.set_telling(Telling { thread: thread.clone(), project, provider, question: question.into(), model: model.clone(), mode, handover: None });
                 cx.notify();
                 return false;
             }
@@ -1067,12 +1101,12 @@ impl Shell {
             Some(data) => providers.with_kept(&data, self.settings.memory(&data)).with_approver(approver(data)),
             None => providers,
         };
-        let shared_store = self.helper_store(&thread);
+        let shared_store = self.helper_store(thread);
         if let Some(store) = &shared_store {
             let guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.fallback_states.entry(thread.0.clone()).or_default().load_usage(guard.fallback_usage());
         }
-        let fb_list = self.effective_fallback(&thread).to_vec();
+        let fb_list = self.effective_fallback(thread).to_vec();
         if !fb_list.is_empty()
             && let Some((used, limit)) = self.fallback_states.get(thread.as_str()).and_then(|fb| fb.token_limit_reached(model, &fb_list))
         {
@@ -1098,7 +1132,7 @@ impl Shell {
         } else {
             None
         };
-        let approved_rules = match self.check_project_rules(&thread) {
+        let approved_rules = match self.check_project_rules(thread) {
             Ok(docs) => docs,
             Err(pending) if !self.rules_skipped.contains(pending.0.as_str()) => {
                 let (proj_id, found) = *pending;
@@ -1107,7 +1141,7 @@ impl Shell {
                     (
                         proj_id.clone(),
                         found,
-                        Telling { thread, project: proj_id, provider: (String::new(), String::new()), question: question.into(), model: model.clone(), mode, handover: None },
+                        Telling { thread: thread.clone(), project: proj_id, provider: (String::new(), String::new()), question: question.into(), model: model.clone(), mode, handover: None },
                     ),
                 );
                 cx.notify();
@@ -1115,8 +1149,8 @@ impl Shell {
             }
             Err(_) => Vec::new(),
         };
-        let _ = self.try_auto_compact(&thread, cx);
-        let started = Turn::start_full(&mut self.ledger, &providers, &thread, question, model, mode, shared_store, swarm_cfg, approved_rules);
+        let _ = self.try_auto_compact(thread, None, cx);
+        let started = Turn::start_full(&mut self.ledger, &providers, thread, question, model, mode, shared_store, swarm_cfg, approved_rules);
         let Some(Some((mut turn, next))) = self.ok(started) else {
             cx.notify();
             return false;
@@ -1127,25 +1161,33 @@ impl Shell {
         self.learn_words(question, cx);
         if let Next::Ask(..) = next {
             let task = self.ask(thread.clone(), next, cx);
-            self.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: task });
+            self.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: task });
         }
         self.reload_sidebar();
-        self.reload_thread();
-        self.list.set_follow_mode(FollowMode::Tail);
-        self.list.scroll_to_end();
-        self.set_title(window);
+        if self.is_open(thread) {
+            self.reload_thread();
+            self.list.set_follow_mode(FollowMode::Tail);
+            self.list.scroll_to_end();
+        }
         cx.notify();
         true
     }
 
-    /// The person knows where the question goes: it is sent.
+    /// The person knows where the question goes: it is sent (strictly for the open conversation).
     fn told(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.may_write() {
             return cx.notify();
         }
-        let open_id = self.open.as_ref().map(|t| t.id.0.clone());
-        let taken = self.telling.take().or_else(|| open_id.and_then(|id| self.background_consents.remove(&id)));
+        let Some(open_id) = self.open.as_ref().map(|t| t.id.0.clone()) else { return };
+        let taken = if self.telling.as_ref().is_some_and(|t| t.thread.0 == open_id) {
+            self.telling.take()
+        } else {
+            self.background_consents.remove(&open_id)
+        };
         let Some(t) = taken else { return };
+        if t.thread.0 != open_id {
+            return;
+        }
         let agreed = self.ledger.agree(&t.project, &t.provider.0);
         if self.ok(agreed).is_some() {
             self.refresh_agreed_for(&t.thread, &t.project);
@@ -1646,17 +1688,17 @@ impl Shell {
         self.stream_coalescer.reset();
         let is_too_long = error.detail.contains(ks_code_core::turn::TOO_LONG)
             || (error.problem == ks_code_core::provider::Problem::Rejected && error.detail.to_ascii_lowercase().contains("too long"));
-        if is_too_long
-            && !self.compact_record.as_ref().is_some_and(|r| r.retried_too_long)
-        {
-            let compacted = self.try_auto_compact(thread, cx);
-            if compacted
-                && let Some(mut rec) = self.compact_record.clone()
-            {
-                rec.retried_too_long = true;
-                self.save_compact_for(thread, &rec);
-                self.error = Some(self.language().t("compact.divider.show"));
-            }
+        if is_too_long {
+            let retry_after = self.running.get(thread.as_str()).and_then(|r| {
+                let model = r.turn.model.clone();
+                let mode = r.turn.mode;
+                let last_q = self.ledger.entries(thread).ok()?.into_iter().rev().find_map(|e| match e.body {
+                    Body::Message { role: Writer::User, text, .. } => Some(text),
+                    _ => None,
+                })?;
+                Some((last_q, model, mode))
+            });
+            let _ = self.try_auto_compact(thread, retry_after, cx);
         }
         self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
@@ -1812,6 +1854,10 @@ impl Shell {
                 break;
             }
             let _ = rx.recv_timeout(left);
+        }
+        for (_, mut job) in self.compact_running.drain() {
+            job.stopped.store(true, std::sync::atomic::Ordering::Release);
+            drop(job.stopper.take());
         }
         for (_, mut running) in self.running.drain() {
             // If this cannot be written, the next start marks the turn as interrupted.
@@ -2366,7 +2412,7 @@ impl Shell {
         match self.ok(untold) {
             None => return,
             Some(Some((project, provider))) => {
-                self.telling = Some(Telling {
+                self.set_telling(Telling {
                     thread,
                     project,
                     provider,
@@ -2912,7 +2958,7 @@ impl Shell {
         });
         let (ctx_pill, ctx_panel) = self.context_pill_and_panel(l, c, cx);
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -3233,6 +3279,9 @@ impl Focusable for Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_focused = window.is_window_active();
+        if self.last_titled_badge != self.last_badge {
+            self.set_title(window);
+        }
         let viewport_w = f32::from(window.viewport_size().width);
         let Look { language: l, colors: c } = *cx.global::<Look>();
         let main = if self.settings_shown {
@@ -3383,6 +3432,11 @@ impl StreamCoalescer {
         self.scheduled = false;
         self.last_notify = None;
     }
+}
+
+pub(in crate::shell) struct CompactJob {
+    pub stopper: Option<Stopper>,
+    pub stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Returns the entry index after which the `/clear` `"New start"` or `/compact` divider belongs (`entry.seq <= up_to_seq`).

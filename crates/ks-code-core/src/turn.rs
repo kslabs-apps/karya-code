@@ -342,17 +342,8 @@ impl Turn {
             (visible_entries, None)
         };
         self.needs_continuation = false;
-        match context::compile(compile_entries, &self.description, &self.model, &system, spec.as_deref()) {
+        match context::compile_with_summary(compile_entries, &self.description, &self.model, &system, spec.as_deref(), compact_summary) {
             Ok(mut compiled) => {
-                if let Some(summary) = compact_summary {
-                    compiled.request.messages.insert(
-                        0,
-                        Message {
-                            role: Role::User,
-                            parts: vec![Part::Text(format!("Previous conversation summary:\n{summary}"))],
-                        },
-                    );
-                }
                 if let Some(partial) = continuation {
                     compiled.request.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text(partial)] });
                     compiled.request.messages.push(Message { role: Role::User, parts: vec![Part::Text("Continue from where the previous model stopped.".into())] });
@@ -768,41 +759,22 @@ impl Turn {
 }
 
 fn resolve_clear_cutoff(ledger: &Ledger, thread: &Thread) -> std::result::Result<Option<CompactRecord>, String> {
-    resolve_clear_cutoff_with(ledger, thread, |id| ledger.thread(id))
+    let Some(data) = ledger.data_folder() else {
+        return Ok(None);
+    };
+    compact::resolve_cutoff_for_thread(ledger, data, thread)
 }
 
+#[cfg(test)]
 fn resolve_clear_cutoff_with(
     ledger: &Ledger,
     thread: &Thread,
-    mut read_thread: impl FnMut(&ThreadId) -> Result<Option<Thread>>,
+    read_thread: impl FnMut(&ThreadId) -> Result<Option<Thread>>,
 ) -> std::result::Result<Option<CompactRecord>, String> {
     let Some(data) = ledger.data_folder() else {
         return Ok(None);
     };
-    if let Some(rec) = compact::read_for_branch_checked(ledger, data, &thread.id, None)?
-        && (rec.is_clear() || !rec.summary.is_empty())
-    {
-        return Ok(Some(rec));
-    }
-    let mut next = thread.branch.clone();
-    let mut effective_at: Option<crate::ledger::Seq> = None;
-    let mut seen = HashSet::new();
-    while let Some((parent_id, at_seq)) = next {
-        if !seen.insert(parent_id.clone()) || seen.len() > 32 {
-            break;
-        }
-        let bound = effective_at.map_or(at_seq, |prev| prev.min(at_seq));
-        effective_at = Some(bound);
-        if let Some(rec) = compact::read_for_branch_checked(ledger, data, &parent_id, Some(bound))?
-            && (rec.is_clear() || !rec.summary.is_empty())
-        {
-            return Ok(Some(rec));
-        }
-        next = read_thread(&parent_id)
-            .map_err(|e| format!("could not read parent thread {}: {e}", parent_id.as_str()))?
-            .and_then(|t| t.branch);
-    }
-    Ok(None)
+    compact::resolve_cutoff_with(ledger, data, thread, read_thread)
 }
 
 fn append_to_last_user_message(messages: &mut Vec<Message>, text: &str) {

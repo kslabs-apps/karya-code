@@ -180,6 +180,28 @@ fn the_question_is_never_cut() {
 }
 
 #[test]
+fn compile_with_summary_counts_summary_inside_budget() {
+    // 1. Small summary fits and is placed at the start of the request inside the budget.
+    let all = talk(vec![user("earlier"), says(other(), "reply"), user("latest question")]);
+    let small = compile_with_summary(&all, &model(2_000, true), &target(), "", None, Some("Short aim: ship cleanly.")).unwrap();
+    assert!(small.request.estimate() <= 1_500);
+    assert!(text_of(&small.request).contains("Short aim: ship cleanly."));
+
+    // 2. Summary pushes the request over budget -> earlier exchange is trimmed so total stays <= budget.
+    let medium_summary = "s".repeat(2_400); // ~800 tokens
+    let trimmed = compile_with_summary(&all, &model(2_000, true), &target(), "", None, Some(&medium_summary)).unwrap();
+    assert!(trimmed.request.estimate() <= 1_500, "compiled request {} exceeded budget 1500", trimmed.request.estimate());
+    assert!(text_of(&trimmed.request).contains(&medium_summary));
+
+    // 3. Summary + last question exceeding budget returns TooLong instead of overflowing silently.
+    let huge_summary = "x".repeat(4_800); // ~1,600 tokens > 1,500 budget
+    match compile_with_summary(&all, &model(2_000, true), &target(), "", None, Some(&huge_summary)) {
+        Err(CompileError::TooLong { needed, budget }) => assert!(needed > budget && budget == 1_500),
+        r => panic!("expected TooLong when summary exceeds budget, got {r:?}"),
+    }
+}
+
+#[test]
 fn a_shortened_text_has_whole_akshars_and_is_shorter() {
     use unicode_segmentation::UnicodeSegmentation;
     for text in ["क्षत्रिय ".repeat(300), "x".repeat(901), "👩‍👩‍👧".repeat(300), "हि".repeat(451)] {

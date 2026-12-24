@@ -12,27 +12,74 @@ use super::*;
 
 impl Shell {
     pub(in crate::shell) fn load_compact_for(&mut self, thread: &ThreadId) {
-        let branch_at = self.ledger.thread(thread).ok().flatten().and_then(|t| t.branch.map(|(_, seq)| seq));
-        self.compact_record = self
-            .data_folder()
-            .and_then(|data| compact::read_for_branch(&self.ledger, &data, thread, branch_at));
+        let Some(data) = self.data_folder() else {
+            self.compact_record = None;
+            return;
+        };
+        let Ok(Some(meta)) = self.ledger.thread(thread) else {
+            self.compact_record = None;
+            return;
+        };
+        match compact::resolve_cutoff_for_thread(&self.ledger, &data, &meta) {
+            Ok(rec) => self.compact_record = rec,
+            Err(msg) => {
+                self.compact_record = None;
+                self.error = Some(self.language().with("compact.error.corrupt", "reason", &msg));
+            }
+        }
     }
 
     pub(in crate::shell) fn save_compact_for(&mut self, thread: &ThreadId, record: &CompactRecord) {
         if let Some(data) = self.data_folder() {
             let _ = compact::save(&self.ledger, &data, thread, record);
         }
-        self.compact_record = Some(record.clone());
+        if self.is_open(thread) {
+            self.compact_record = Some(record.clone());
+        }
     }
 
     pub(in crate::shell) fn current_context_view(&self) -> ContextView {
-        let model_desc = self.model().and_then(|m| self.providers.find(&m).map(|(_, d)| d.clone()));
+        match self.open.as_ref() {
+            Some(t) => self.context_view_for_thread(&t.id, &self.entries, self.compact_record.as_ref()),
+            None => context_view::compute(&ContextInput {
+                model_window: 128_000,
+                max_output: 4_000,
+                messages: 0,
+                files_and_tools: Vec::new(),
+                summary: 0,
+                helper_reports: 0,
+                locked_spec: 0,
+                project_rules: 0,
+                memory: 0,
+                karya_instructions_and_tools: 1_000,
+                provider_reported_total: None,
+                last_question: None,
+                global_threshold: CompactThreshold::Auto80,
+                thread_threshold_override: None,
+            }),
+        }
+    }
+
+    pub(in crate::shell) fn context_view_for_thread(
+        &self,
+        thread: &ThreadId,
+        entries: &[Entry],
+        record: Option<&CompactRecord>,
+    ) -> ContextView {
+        let model_ref = self
+            .ledger
+            .thread(thread)
+            .ok()
+            .flatten()
+            .and_then(|t| t.model)
+            .or_else(|| self.model());
+        let model_desc = model_ref.and_then(|m| self.providers.find(&m).map(|(_, d)| d.clone()));
         let (model_window, max_output) = model_desc.map_or((128_000, 4_000), |d| (d.context_window, d.max_output));
         let mut messages = 0u32;
         let mut files_and_tools = Vec::new();
-        let visible_entries: Vec<&Entry> = match self.compact_record.as_ref().filter(|r| r.is_clear() || !r.summary.is_empty()) {
-            Some(rec) => compact::entries_after_cutoff(&self.entries, rec),
-            None => self.entries.iter().collect(),
+        let visible_entries: Vec<&Entry> = match record.filter(|r| r.is_clear() || !r.summary.is_empty()) {
+            Some(rec) => compact::entries_after_cutoff(entries, rec),
+            None => entries.iter().collect(),
         };
         for entry in visible_entries {
             match &entry.body {
@@ -49,15 +96,12 @@ impl Shell {
                 _ => {}
             }
         }
-        let summary = self
-            .compact_record
-            .as_ref()
+        let summary = record
             .filter(|r| !r.is_clear() && !r.summary.is_empty())
             .map_or(0, |r| r.summary_tokens);
-        let override_t = self
-            .open
-            .as_ref()
-            .and_then(|t| self.compact_record.as_ref().and_then(|r| r.threshold_override).or_else(|| self.compact_override.get(t.id.as_str()).copied()));
+        let override_t = record
+            .and_then(|r| r.threshold_override)
+            .or_else(|| self.compact_override.get(thread.as_str()).copied());
         context_view::compute(&ContextInput {
             model_window,
             max_output,
@@ -168,78 +212,302 @@ impl Shell {
 
     pub(in crate::shell) fn apply_compact_now(&mut self, focus: Option<&str>, cx: &mut Context<Self>) {
         let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
-        let split = compact::split_for_compaction(&self.entries, compact::KEPT_TAIL_TOKENS);
-        let Some(up_to_seq) = split.up_to_seq else {
-            return;
-        };
-        let deduped = compact::dedup_file_reads(&split.to_summarize);
-        let before_tokens: u32 = split
-            .to_summarize
-            .iter()
-            .map(|e| match &e.body {
-                Body::Message { text, .. } => ks_code_core::context::estimate(text),
-                Body::Tool { input, result, .. } => {
-                    ks_code_core::context::estimate(input)
-                        .saturating_add(result.as_ref().map_or(0, |(_, o)| ks_code_core::context::estimate(o)))
-                }
-                _ => 0,
-            })
-            .fold(0, u32::saturating_add);
-        let mut lines = Vec::new();
-        if let Some(note) = focus.map(str::trim).filter(|s| !s.is_empty()) {
-            lines.push(format!("Focus: {note}"));
-        }
-        for e in &deduped {
-            match &e.body {
-                Body::Message { role, text, .. } => {
-                    let who = if *role == Writer::User { "User" } else { "Assistant" };
-                    let snippet: String = text.lines().next().unwrap_or("").chars().take(160).collect();
-                    if !snippet.is_empty() {
-                        lines.push(format!("- {who}: {snippet}"));
-                    }
-                }
-                Body::Tool { name, .. } => {
-                    lines.push(format!("- Tool: {name}"));
-                }
-                _ => {}
-            }
-        }
-        let summary = compact::cap_summary(&lines.join("\n"), compact::MAX_SUMMARY_TOKENS);
-        let summary_tokens = ks_code_core::context::estimate(&summary);
-        let rec = CompactRecord {
-            up_to_seq,
-            summary,
-            is_clear: false,
-            original_tokens: before_tokens,
-            summary_tokens,
-            focus_note: focus.map(str::to_owned),
-            threshold_override: self.compact_override.get(thread.as_str()).copied(),
-            suppressed_after_undo: false,
-            retried_too_long: false,
-            previous: self.compact_record.as_ref().map(|p| Box::new(p.snapshot())),
-        };
-        if summary_tokens < before_tokens {
-            self.save_compact_for(&thread, &rec);
-        }
-        cx.notify();
+        let _ = self.start_compact_for(&thread, focus, false, None, cx);
     }
 
-    pub(in crate::shell) fn try_auto_compact(&mut self, thread: &ThreadId, cx: &mut Context<Self>) -> bool {
-        if self.compact_record.as_ref().is_some_and(|r| r.suppressed_after_undo) {
+    pub(in crate::shell) fn stop_compact(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        if let Some(mut job) = self.compact_running.remove(thread.as_str()) {
+            job.stopped.store(true, std::sync::atomic::Ordering::Release);
+            drop(job.stopper.take());
+            cx.notify();
+        }
+    }
+
+    pub(in crate::shell) fn start_compact_for(
+        &mut self,
+        thread: &ThreadId,
+        focus: Option<&str>,
+        retried_too_long: bool,
+        retry_after: Option<(String, ModelRef, Mode)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.compact_running.contains_key(thread.as_str()) {
             return false;
         }
-        let view = self.current_context_view();
-        let Some(limit) = view.threshold_tokens else {
+        let thread_meta = match self.ledger.thread(thread) {
+            Ok(Some(meta)) => meta,
+            _ => return false,
+        };
+        let entries = match self.ledger.entries(thread) {
+            Ok(e) => e,
+            Err(e) => {
+                if self.is_open(thread) {
+                    self.error = Some(self.language().with("compact.error.failed", "reason", &e.to_string()));
+                }
+                cx.notify();
+                return false;
+            }
+        };
+        let prior = match self.data_folder() {
+            Some(data) => match compact::resolve_cutoff_for_thread(&self.ledger, &data, &thread_meta) {
+                Ok(rec) => rec,
+                Err(msg) => {
+                    if self.is_open(thread) {
+                        self.error = Some(self.language().with("compact.error.corrupt", "reason", &msg));
+                    }
+                    cx.notify();
+                    return false;
+                }
+            },
+            None => None,
+        };
+        // Only entries strictly after the last `/clear` or summary cutoff ever go into `/compact`.
+        let visible_entries: Vec<Entry> = match prior.as_ref() {
+            Some(rec) => compact::entries_after_cutoff(&entries, rec).into_iter().cloned().collect(),
+            None => entries,
+        };
+        // Never carry a previous summary across a `/clear` line.
+        let existing_summary = prior
+            .as_ref()
+            .filter(|p| !p.is_clear() && !p.summary.trim().is_empty())
+            .map(|p| p.summary.clone());
+        let split = compact::split_for_compaction(&visible_entries, compact::KEPT_TAIL_TOKENS);
+        let Some(up_to_seq) = split.up_to_seq else {
             return false;
         };
-        if view.used < limit {
+        let deduped = compact::dedup_file_reads(&split.to_summarize);
+        let transcript = format_entries_for_summary(&deduped);
+        if transcript.trim().is_empty() {
             return false;
         }
-        let before = self.compact_record.as_ref().map(|r| r.up_to_seq);
-        self.apply_compact_now(None, cx);
-        let after = self.compact_record.as_ref().map(|r| r.up_to_seq);
-        let _ = thread;
-        after != before
+        let mut before_tokens = compact::token_stats(&split.to_summarize, "").0;
+        if let Some(prev) = &existing_summary {
+            before_tokens = before_tokens.saturating_add(ks_code_core::context::estimate(prev));
+        }
+        let model = thread_meta.model.clone().or_else(|| self.model());
+        let Some(model) = model else {
+            if self.is_open(thread) {
+                self.error = Some(self.language().t("compact.error.no_model"));
+            }
+            cx.notify();
+            return false;
+        };
+        let Some((adapter, desc)) = self.providers.find(&model).map(|(a, d)| (a.clone(), d.clone())) else {
+            if self.is_open(thread) {
+                self.error = Some(self.language().t("compact.error.no_model"));
+            }
+            cx.notify();
+            return false;
+        };
+        let system = compact::build_incremental_summary_prompt(existing_summary.as_deref(), focus);
+        let request = ks_code_core::context::Request {
+            model: model.clone(),
+            max_output: compact::summary_budget(desc.max_output),
+            system,
+            messages: vec![ks_code_core::context::Message {
+                role: Writer::User,
+                parts: vec![ks_code_core::context::Part::Text(transcript)],
+            }],
+            folder: None,
+            may_change: false,
+            connectors: false,
+            tools: Vec::new(),
+        };
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.compact_running.insert(
+            thread.0.clone(),
+            CompactJob { stopper: None, stopped: Arc::clone(&stopped) },
+        );
+        let thread = thread.clone();
+        let focus_owned = focus.map(str::to_owned);
+        let threshold_override = prior
+            .as_ref()
+            .and_then(|p| p.threshold_override)
+            .or_else(|| self.compact_override.get(thread.as_str()).copied());
+        let previous = prior.as_ref().map(|p| Box::new(p.snapshot()));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let background = cx.background_executor().clone();
+            let asked = background.spawn(async move { adapter.ask(&request) }).await;
+            let mut answer = match asked {
+                Ok(answer) => answer,
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.compact_running.remove(thread.as_str());
+                        if !this.ended && !stopped.load(std::sync::atomic::Ordering::Acquire) && this.is_open(&thread) {
+                            this.error = Some(this.language().with("compact.error.failed", "reason", &e.detail));
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let stopper = answer.stopper();
+            let keep_going = this.update(cx, |this, _| {
+                if this.ended || stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return false;
+                }
+                if let Some(job) = this.compact_running.get_mut(thread.as_str()) {
+                    job.stopper = stopper;
+                    true
+                } else {
+                    false
+                }
+            });
+            if !matches!(keep_going, Ok(true)) {
+                return;
+            }
+            let mut summary_raw = String::new();
+            let mut err_detail: Option<String> = None;
+            loop {
+                if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let (same, piece) = background
+                    .spawn(async move {
+                        let piece = answer.next();
+                        (answer, piece)
+                    })
+                    .await;
+                answer = same;
+                match piece {
+                    Ok(Some(Delta::Text(chunk))) => summary_raw.push_str(&chunk),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) => {
+                        err_detail = Some(e.detail);
+                        break;
+                    }
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                let job_removed = this.compact_running.remove(thread.as_str());
+                if job_removed.is_none() || this.ended || stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    cx.notify();
+                    return;
+                }
+                if let Some(reason) = err_detail {
+                    if this.is_open(&thread) {
+                        this.error = Some(this.language().with("compact.error.failed", "reason", &reason));
+                    }
+                    cx.notify();
+                    return;
+                }
+                let capped = compact::cap_summary(summary_raw.trim(), compact::MAX_SUMMARY_TOKENS);
+                if capped.is_empty() {
+                    if this.is_open(&thread) {
+                        this.error = Some(this.language().t("compact.error.empty"));
+                    }
+                    cx.notify();
+                    return;
+                }
+                let summary_tokens = ks_code_core::context::estimate(&capped);
+                let candidate = CompactRecord {
+                    up_to_seq,
+                    summary: capped,
+                    is_clear: false,
+                    original_tokens: before_tokens,
+                    summary_tokens,
+                    focus_note: focus_owned,
+                    threshold_override,
+                    suppressed_after_undo: false,
+                    retried_too_long,
+                    previous,
+                };
+                match compact::guard_apply(Some(candidate), false, before_tokens, summary_tokens) {
+                    compact::ApplyOutcome::Applied(rec) => {
+                        this.save_compact_for(&thread, &rec);
+                        if let Some((q, m, mode)) = retry_after {
+                            this.begin_on(&thread, &q, &m, mode, cx);
+                        }
+                    }
+                    compact::ApplyOutcome::KeptPrevious { reason: compact::KeepReason::NotSmaller } => {
+                        if this.is_open(&thread) {
+                            this.error = Some(this.language().t("compact.error.not_smaller"));
+                        }
+                    }
+                    compact::ApplyOutcome::KeptPrevious { .. } => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    pub(in crate::shell) fn try_auto_compact(
+        &mut self,
+        thread: &ThreadId,
+        retry_after: Option<(String, ModelRef, Mode)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Ok(Some(meta)) = self.ledger.thread(thread) else {
+            return false;
+        };
+        let Ok(entries) = self.ledger.entries(thread) else {
+            return false;
+        };
+        let record = match self.data_folder() {
+            Some(data) => match compact::resolve_cutoff_for_thread(&self.ledger, &data, &meta) {
+                Ok(rec) => rec,
+                Err(msg) => {
+                    if self.is_open(thread) {
+                        self.error = Some(self.language().with("compact.error.corrupt", "reason", &msg));
+                    }
+                    return false;
+                }
+            },
+            None => None,
+        };
+        let is_too_long_retry = retry_after.is_some();
+        if record.as_ref().is_some_and(|r| r.suppressed_after_undo) && !is_too_long_retry {
+            return false;
+        }
+        if is_too_long_retry && record.as_ref().is_some_and(|r| r.retried_too_long) {
+            return false;
+        }
+        let view = self.context_view_for_thread(thread, &entries, record.as_ref());
+        let Some(limit) = view.threshold_tokens else {
+            // `CompactThreshold::Never` never auto-compacts.
+            return false;
+        };
+        if !is_too_long_retry && view.used < limit {
+            return false;
+        }
+        self.start_compact_for(thread, None, is_too_long_retry, retry_after, cx)
+    }
+
+    pub(in crate::shell) fn compact_running_banner(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let open_id = self.open.as_ref().map(|t| t.id.clone())?;
+        if !self.compact_running.contains_key(open_id.as_str()) {
+            return None;
+        }
+        let msg = l.t("compact.running");
+        Some(
+            div()
+                .id("compact-running")
+                .role(Role::Status)
+                .aria_label(msg.clone())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.border)
+                .bg(c.raised)
+                .child(div().text_size(px(13.)).child(text!(msg)))
+                .child(
+                    button("compact-stop", l.t("compact.stop"), c)
+                        .border_color(c.border)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.stop_compact(&open_id, cx);
+                        })),
+                ),
+        )
     }
 
     pub(in crate::shell) fn try_intercept_slash(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -382,4 +650,29 @@ impl Shell {
         }
         cx.notify();
     }
+}
+
+fn format_entries_for_summary(entries: &[Entry]) -> String {
+    let mut lines = Vec::new();
+    for e in entries {
+        match &e.body {
+            Body::Message { role, text, .. } => {
+                let who = if *role == Writer::User { "User" } else { "Assistant" };
+                lines.push(format!("{who}: {text}"));
+            }
+            Body::Tool { name, input, result, .. } => {
+                let out = result.as_ref().map_or("", |(_, o)| o.as_str());
+                if out.is_empty() {
+                    lines.push(format!("Tool {name}({input})"));
+                } else {
+                    lines.push(format!("Tool {name}({input}) -> {out}"));
+                }
+            }
+            Body::Spec { text, .. } => {
+                lines.push(format!("Locked spec: {text}"));
+            }
+            _ => {}
+        }
+    }
+    lines.join("\n\n")
 }

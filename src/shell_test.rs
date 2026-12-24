@@ -102,7 +102,8 @@ fn a_first_start_opens_a_folder_and_gets_an_answer(cx: &mut TestAppContext) {
     assert_eq!(said[0], "Hello there");
     assert!(said[1].ends_with("You asked:\nHello there"));
     assert_eq!(draft(&shell, cx), "");
-    assert_eq!(cx.window_title().unwrap(), format!("Hello there - {APP_NAME}"));
+    // Headless TestWindow is unfocused, so the finished answer raises the "(1)" badge in the title.
+    assert_eq!(cx.window_title().unwrap(), format!("(1) Hello there - {APP_NAME}"));
     shell.read_with(cx, |s, _| {
         assert!(s.running.is_empty() && s.error.is_none());
         assert_eq!(s.open.as_ref().unwrap().model, Some(ModelRef::new("fake", "wide")), "the thread keeps its model");
@@ -3522,4 +3523,409 @@ fn rules_consent_pruned_when_thread_removed_from_sidebar(cx: &mut gpui::TestAppC
         assert!(s.rules_pending.contains_key(thread_a.as_str()), "live thread's pending rules prompt must remain");
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+type SpyReply = dyn Fn(&ks_code_core::context::Request) -> Result<Box<dyn ks_code_core::provider::Answer>, ProviderError> + Send + Sync;
+
+struct SpyCompactAdapter {
+    provider: ks_code_core::provider::Provider,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<ks_code_core::context::Request>>>,
+    reply: std::sync::Arc<SpyReply>,
+}
+
+struct OneShotAnswer {
+    text: Option<String>,
+    gate: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ks_code_core::provider::Answer for OneShotAnswer {
+    fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+        if let Some(gate) = self.gate.take() {
+            let (lock, cv) = &*gate;
+            let mut ready = lock.lock().unwrap();
+            while !*ready && !self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                ready = cv.wait_timeout(ready, Duration::from_millis(20)).unwrap().0;
+            }
+        }
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(None);
+        }
+        Ok(self.text.take().map(Delta::Text))
+    }
+}
+
+impl ks_code_core::provider::Adapter for SpyCompactAdapter {
+    fn provider(&self) -> &ks_code_core::provider::Provider {
+        &self.provider
+    }
+
+    fn ask(&self, request: &ks_code_core::context::Request) -> Result<Box<dyn ks_code_core::provider::Answer>, ProviderError> {
+        self.seen.lock().unwrap().push(request.clone());
+        (self.reply)(request)
+    }
+}
+
+fn spy_providers(
+    seen: std::sync::Arc<std::sync::Mutex<Vec<ks_code_core::context::Request>>>,
+    reply: impl Fn(&ks_code_core::context::Request) -> Result<Box<dyn ks_code_core::provider::Answer>, ProviderError> + Send + Sync + 'static,
+) -> Providers {
+    use ks_code_core::provider::Adapter as _;
+    let provider = ks_code_core::provider::Fake::instant().provider().clone();
+    Providers::new(vec![std::sync::Arc::new(SpyCompactAdapter {
+        provider,
+        seen,
+        reply: std::sync::Arc::new(reply),
+    })])
+}
+
+#[gpui::test]
+fn compact_after_clear_excludes_cleared_secret_from_summary_and_request(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-cmp-clear-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+
+    // 1. Direct thread: secret before /clear, long messages after /clear, then /compact.
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let t0 = ledger.begin_turn(&thread, "TOP_SECRET_BEFORE_CLEAR_XYZ", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t0, &model, "SECRET_REPLY_BEFORE_CLEAR_ZYX", TurnOutcome::Done, "").unwrap();
+    let clear_seq = ledger.entries(&thread).unwrap().last().unwrap().seq;
+    // Also place a pre-clear summary to prove it is NOT forwarded across `/clear`!
+    let old_summary = ks_code_core::compact::CompactRecord {
+        up_to_seq: clear_seq.saturating_sub(1),
+        summary: "STALE_PRE_CLEAR_SUMMARY_TOKEN".into(),
+        is_clear: false,
+        original_tokens: 500,
+        summary_tokens: 20,
+        focus_note: None,
+        threshold_override: None,
+        suppressed_after_undo: false,
+        retried_too_long: false,
+        previous: None,
+    };
+    let clear_rec = ks_code_core::compact::CompactRecord::new_clear(clear_seq, Some(&old_summary));
+    ks_code_core::compact::save(&ledger, &data, &thread, &clear_rec).unwrap();
+
+    let big = "post-clear work detail. ".repeat(600);
+    for i in 0..3 {
+        let ti = ledger.begin_turn(&thread, &format!("POST_CLEAR_Q{i} {big}"), &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &ti, &model, &format!("POST_CLEAR_A{i} {big}"), TurnOutcome::Done, "").unwrap();
+    }
+    let last_t = ledger.begin_turn(&thread, "FINAL_QUESTION", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &last_t, &model, "FINAL_ANSWER", TurnOutcome::Done, "").unwrap();
+
+    // 2. Branched child thread inheriting parent's /clear line.
+    let branch_at = ledger.entries(&thread).unwrap().last().unwrap().seq;
+    let child = ledger.branch(&thread, branch_at).unwrap();
+    let ct = ledger.begin_turn(&child, &format!("CHILD_Q {big}"), &model, Mode::Quick).unwrap();
+    ledger.end_turn(&child, &ct, &model, &format!("CHILD_A {big}"), TurnOutcome::Done, "").unwrap();
+    let clast = ledger.begin_turn(&child, "CHILD_FINAL_Q", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&child, &clast, &model, "CHILD_FINAL_A", TurnOutcome::Done, "").unwrap();
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let providers = spy_providers(std::sync::Arc::clone(&seen), |_| {
+        Ok(Box::new(OneShotAnswer {
+            text: Some("Short summary: post-clear work done.".into()),
+            gate: None,
+            stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }))
+    });
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+
+    // Compact parent thread.
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        s.apply_compact_now(Some("keep post-clear"), cx);
+    });
+    until(&shell, cx, "parent compact done", |s| s.compact_running.is_empty());
+
+    // Compact branched child thread.
+    shell.update_in(cx, |s, window, cx| {
+        s.show(&child, window, cx);
+        s.apply_compact_now(Some("child focus"), cx);
+    });
+    until(&shell, cx, "child compact done", |s| s.compact_running.is_empty());
+
+    let reqs = seen.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2, "expected one summary request per thread");
+    for (idx, req) in reqs.iter().enumerate() {
+        let dump = format!("{}\n{:?}", req.system, req.messages);
+        assert!(!dump.contains("TOP_SECRET_BEFORE_CLEAR_XYZ"), "req {idx} leaked cleared secret: {dump}");
+        assert!(!dump.contains("SECRET_REPLY_BEFORE_CLEAR_ZYX"), "req {idx} leaked cleared reply: {dump}");
+        assert!(!dump.contains("STALE_PRE_CLEAR_SUMMARY_TOKEN"), "req {idx} leaked pre-clear summary: {dump}");
+    }
+    shell.read_with(cx, |s, _| {
+        let parent_saved = ks_code_core::compact::read(&s.ledger, &data, &thread).unwrap();
+        assert!(!parent_saved.summary.contains("TOP_SECRET_BEFORE_CLEAR_XYZ"));
+        assert_eq!(parent_saved.summary, "Short summary: post-clear work done.");
+        assert!(parent_saved.previous.as_ref().is_some_and(|p| p.is_clear), "Undo must restore /clear");
+
+        let child_saved = ks_code_core::compact::read(&s.ledger, &data, &child).unwrap();
+        assert!(!child_saved.summary.contains("TOP_SECRET_BEFORE_CLEAR_XYZ"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn background_too_long_compact_in_thread_a_never_touches_open_thread_b(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-cmp-bg-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread_a = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let thread_b = ledger.start_thread(&project, Some(model.clone())).unwrap();
+
+    let big = "alpha background detail. ".repeat(600);
+    for i in 0..3 {
+        let ti = ledger.begin_turn(&thread_a, &format!("A_Q{i} {big}"), &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread_a, &ti, &model, &format!("A_A{i} {big}"), TurnOutcome::Done, "").unwrap();
+    }
+    let alast = ledger.begin_turn(&thread_a, "A_FINAL", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread_a, &alast, &model, "A_FINAL_REPLY", TurnOutcome::Done, "").unwrap();
+
+    let b1 = ledger.begin_turn(&thread_b, "B_OPEN_QUESTION", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread_b, &b1, &model, "B_OPEN_REPLY", TurnOutcome::Done, "").unwrap();
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let providers = spy_providers(std::sync::Arc::clone(&seen), |_| {
+        Ok(Box::new(OneShotAnswer {
+            text: Some("Compact summary for A.".into()),
+            gate: None,
+            stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }))
+    });
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+
+    // Open thread B, trigger TooLong compaction on thread A.
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread_b, window, cx);
+        let started = s.try_auto_compact(&thread_a, Some(("A_FINAL".into(), model.clone(), Mode::Quick)), cx);
+        assert!(started, "expected background compaction to start for thread A");
+    });
+    until(&shell, cx, "background compact A done", |s| s.compact_running.is_empty());
+
+    shell.read_with(cx, |s, _| {
+        assert!(s.compact_record.is_none(), "open thread B's compact_record must stay untouched");
+        assert!(ks_code_core::compact::read(&s.ledger, &data, &thread_b).is_none(), "thread B must have no compact file");
+        let a_rec = ks_code_core::compact::read(&s.ledger, &data, &thread_a).expect("thread A must be compacted");
+        assert_eq!(a_rec.summary, "Compact summary for A.");
+        assert!(a_rec.retried_too_long);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn compact_model_failure_and_empty_summary_keep_previous_record_and_show_error(cx: &mut gpui::TestAppContext) {
+    for mode in ["fail", "empty"] {
+        let dir = std::env::temp_dir().join(format!("ks-code-cmp-{mode}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let key = ks_code_core::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let project = ledger.add_project("p", None).unwrap();
+        let model = ModelRef::new("fake", "wide");
+        let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+        let big = "compact failure test body. ".repeat(500);
+        let t0 = ledger.begin_turn(&thread, "Q0 old", &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &t0, &model, "A0 old", TurnOutcome::Done, "").unwrap();
+        let prev_up_to = ledger.entries(&thread).unwrap().last().unwrap().seq;
+        let t1 = ledger.begin_turn(&thread, &format!("Q1 {big}"), &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &t1, &model, &format!("A1 {big}"), TurnOutcome::Done, "").unwrap();
+        let t1b = ledger.begin_turn(&thread, &format!("Q1b {big}"), &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &t1b, &model, &format!("A1b {big}"), TurnOutcome::Done, "").unwrap();
+        let t2 = ledger.begin_turn(&thread, "Q2", &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &t2, &model, "A2", TurnOutcome::Done, "").unwrap();
+        let prev_rec = ks_code_core::compact::CompactRecord {
+            up_to_seq: prev_up_to,
+            summary: "KEEP_ME_PREVIOUS_SUMMARY".into(),
+            is_clear: false,
+            original_tokens: 400,
+            summary_tokens: 10,
+            focus_note: None,
+            threshold_override: None,
+            suppressed_after_undo: false,
+            retried_too_long: false,
+            previous: None,
+        };
+        ks_code_core::compact::save(&ledger, &data, &thread, &prev_rec).unwrap();
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mode_copy = mode.to_owned();
+        let providers = spy_providers(seen, move |_| {
+            if mode_copy == "fail" {
+                Err(ProviderError {
+                    problem: ks_code_core::provider::Problem::Unreachable,
+                    detail: "offline boom".into(),
+                    reset_at: None,
+                    scope: ks_code_core::provider::LimitScope::Provider,
+                })
+            } else {
+                Ok(Box::new(OneShotAnswer {
+                    text: Some("   ".into()),
+                    gate: None,
+                    stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                }))
+            }
+        });
+        let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+        shell.update_in(cx, |s, window, cx| {
+            s.reload_sidebar();
+            s.show(&thread, window, cx);
+            s.apply_compact_now(None, cx);
+            assert!(s.compact_running.contains_key(thread.as_str()), "compact job must actually start for mode={mode}");
+        });
+        until(&shell, cx, "compact finished", |s| s.compact_running.is_empty());
+
+        shell.read_with(cx, |s, _| {
+            let err = s.error.as_deref().expect("real error message must be shown");
+            assert_ne!(err, "Show", "must never show a button label as an error");
+            assert_eq!(s.compact_record.as_ref().map(|r| r.summary.as_str()), Some("KEEP_ME_PREVIOUS_SUMMARY"));
+            let on_disk = ks_code_core::compact::read(&s.ledger, &data, &thread).unwrap();
+            assert_eq!(on_disk.summary, "KEEP_ME_PREVIOUS_SUMMARY");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[gpui::test]
+fn compact_stopped_or_closed_mid_flight_saves_nothing(cx: &mut gpui::TestAppContext) {
+    for close_window in [false, true] {
+        let dir = std::env::temp_dir().join(format!("ks-code-cmp-stop-{close_window}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let key = ks_code_core::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let project = ledger.add_project("p", None).unwrap();
+        let model = ModelRef::new("fake", "wide");
+        let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+        let big = "stop mid-flight test content. ".repeat(500);
+        let t1 = ledger.begin_turn(&thread, &format!("Q1 {big}"), &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &t1, &model, &format!("A1 {big}"), TurnOutcome::Done, "").unwrap();
+        let t1b = ledger.begin_turn(&thread, &format!("Q1b {big}"), &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &t1b, &model, &format!("A1b {big}"), TurnOutcome::Done, "").unwrap();
+        let t2 = ledger.begin_turn(&thread, "Q2", &model, Mode::Quick).unwrap();
+        ledger.end_turn(&thread, &t2, &model, "A2", TurnOutcome::Done, "").unwrap();
+
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let gate_srv = std::sync::Arc::clone(&gate);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let providers = spy_providers(seen, move |_| {
+            Ok(Box::new(OneShotAnswer {
+                text: Some("SHOULD_NEVER_BE_SAVED".into()),
+                gate: Some(std::sync::Arc::clone(&gate_srv)),
+                stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }))
+        });
+        let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+        shell.update_in(cx, |s, window, cx| {
+            s.reload_sidebar();
+            s.show(&thread, window, cx);
+            s.apply_compact_now(None, cx);
+            assert!(s.compact_running.contains_key(thread.as_str()));
+            if close_window {
+                s.end();
+            } else {
+                s.stop_compact(&thread, cx);
+            }
+            assert!(s.compact_running.is_empty());
+        });
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            assert!(s.compact_record.is_none(), "stopped/closed compact must not alter in-memory compact_record");
+            assert!(ks_code_core::compact::read(&s.ledger, &data, &thread).is_none(), "stopped/closed compact must save nothing to disk");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[gpui::test]
+fn window_title_includes_needs_you_badge_and_clears_at_zero(cx: &mut gpui::TestAppContext) {
+    let mut ledger = Ledger::in_memory().unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), None);
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        let base = s.formatted_window_title();
+        assert!(!base.starts_with('('), "title should have no badge when count is 0: {base}");
+        s.unread_done = 2;
+        s.refresh_needs_you_badge();
+        assert_eq!(s.last_badge, 2);
+        assert_eq!(s.formatted_window_title(), format!("(2) {base}"));
+        s.set_title(window);
+        assert_eq!(s.last_titled_badge, 2);
+        s.unread_done = 0;
+        s.refresh_needs_you_badge();
+        assert_eq!(s.formatted_window_title(), base);
+    });
+}
+
+#[gpui::test]
+fn told_provider_consent_stays_isolated_to_open_conversation(cx: &mut gpui::TestAppContext) {
+    let providers = Providers::new(vec![std::sync::Arc::new(ks_code_core::provider::Fake::elsewhere())]);
+    let mut ledger = Ledger::in_memory().unwrap();
+    let proj_a = ledger.add_project("proj-a", None).unwrap();
+    let proj_b = ledger.add_project("proj-b", None).unwrap();
+    let thread_a = ledger.start_thread(&proj_a, None).unwrap();
+    let thread_b = ledger.start_thread(&proj_b, None).unwrap();
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), None);
+
+    // 1. Trigger provider consent in thread A, then switch to thread B and click told() while B has no consent.
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread_a, window, cx);
+        s.composer.update(cx, |f, cx| f.set("MESSAGE_FOR_A", cx));
+        s.send(window, cx);
+        assert!(s.telling.as_ref().is_some_and(|t| t.thread == thread_a));
+        s.show(&thread_b, window, cx);
+        s.told(window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.ledger.entries(&thread_a).unwrap().is_empty(), "A must NOT be sent when told() is called on B");
+        assert!(s.ledger.entries(&thread_b).unwrap().is_empty(), "B must NOT receive A's message");
+        assert!(s.telling.as_ref().is_some_and(|t| t.thread == thread_a), "A's pending consent must stay intact");
+    });
+
+    // 2. Now trigger provider consent in thread B (moves A to background_consents) and approve B.
+    shell.update_in(cx, |s, window, cx| {
+        s.composer.update(cx, |f, cx| f.set("MESSAGE_FOR_B", cx));
+        s.send(window, cx);
+        assert!(s.telling.as_ref().is_some_and(|t| t.thread == thread_b));
+        assert!(s.background_consents.contains_key(thread_a.as_str()), "A's consent must be preserved, not overwritten");
+        s.told(window, cx);
+    });
+    until(&shell, cx, "B turn finished", |s| s.running.is_empty());
+    shell.read_with(cx, |s, _| {
+        let b_entries = s.ledger.entries(&thread_b).unwrap();
+        let b_user: Vec<&str> = b_entries
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Message { role: Writer::User, text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(b_user, vec!["MESSAGE_FOR_B"], "B must receive only MESSAGE_FOR_B");
+        assert!(s.ledger.entries(&thread_a).unwrap().is_empty(), "A must stay untouched");
+        assert!(s.background_consents.contains_key(thread_a.as_str()), "A's consent must remain pending");
+    });
 }
