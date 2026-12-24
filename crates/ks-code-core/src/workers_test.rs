@@ -916,6 +916,80 @@ fn external_branch_change_refuses_apply_and_handover() {
     place.clean();
 }
 
+#[test]
+fn helper_group_auto_fallback_hands_over_waiting_helpers_preserving_edits() {
+    use crate::fallback::{FallbackDecision, FallbackEntry, FallbackState};
+
+    let place = Place::new("group-fallback");
+    // Provider 1: each helper writes its own file (commit 1), then hits 429 LimitReached.
+    let addr1 = scripted_server(|_, body| {
+        let msgs = body["messages"].as_array().unwrap();
+        let done = msgs.iter().filter(|m| m["role"] == "tool").count();
+        let task = msgs[1]["content"].as_str().unwrap_or_default();
+        let fname = if task.contains("alpha") { "alpha.txt" } else { "beta.txt" };
+        if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": fname, "content": format!("from {fname}\n") })))
+        } else {
+            (429, "Retry-After: 120\r\n".into(), r#"{"error":{"message":"limit reached"}}"#.into())
+        }
+    });
+    // Provider 2 (fallback): finishes both handed-over helpers.
+    let addr2 = scripted_server(|_, body| {
+        let msgs = body["messages"].as_array().unwrap();
+        let done = msgs.iter().filter(|m| m["role"] == "tool").count();
+        let task = msgs[1]["content"].as_str().unwrap_or_default();
+        let fname = if task.contains("alpha") { "alpha2.txt" } else { "beta2.txt" };
+        if done == 0 {
+            (200, String::new(), sse_tool("Write", json!({ "path": fname, "content": format!("done {fname}\n") })))
+        } else {
+            (200, String::new(), sse_text("continued and finished"))
+        }
+    });
+
+    let p1 = by_api("own-1", &addr1);
+    let p2 = by_api("own-2", &addr2);
+    let agreed = vec![crate::provider::Adapter::provider(&p2).known_as()];
+    let providers = Providers::default().with_own([p1, p2]).with_helpers(Some(place.helpers()));
+    let mut w = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "gf-turn", agreed);
+
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "alpha", "task": "write alpha", "may_change": true })), &providers, None), Wants::Said(true, _)));
+    assert!(matches!(w.call(&call("spawn_worker", json!({ "title": "beta", "task": "write beta", "may_change": true })), &providers, None), Wants::Said(true, _)));
+    wait_until_idle(&w, Duration::from_secs(15));
+
+    let before = w.all();
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|h| h.state == HelperState::Waiting));
+    let bases: Vec<String> = before.iter().map(|h| h.base.clone().unwrap()).collect();
+
+    // Auto-fallback hands BOTH waiting helpers of own-1 to own-2 as one group.
+    let list = vec![FallbackEntry::new(ModelRef::new("own-2", "model"), None)];
+    let mut fb = FallbackState::new();
+    let outcomes = w.apply_fallback(&mut fb, &list, &providers, 1_000);
+    assert_eq!(outcomes.len(), 1, "both helpers of own-1 must switch in ONE group call");
+    assert!(matches!(outcomes[0].decision, FallbackDecision::Switch { ref next, .. } if next == &ModelRef::new("own-2", "model")));
+    assert_eq!(outcomes[0].started.len(), 2);
+    assert!(outcomes[0].error.is_none());
+    wait_until_idle(&w, Duration::from_secs(15));
+
+    let after = w.all();
+    assert_eq!(after.len(), 4);
+    for old_id in ["w1", "w2"] {
+        let old = after.iter().find(|h| h.id == old_id).unwrap();
+        assert_eq!(old.state, HelperState::HandedOver);
+    }
+    for (idx, new_id) in outcomes[0].started.iter().enumerate() {
+        let h = after.iter().find(|h| h.id == *new_id).unwrap();
+        assert_eq!(h.state, HelperState::Done);
+        assert_eq!(h.model, ModelRef::new("own-2", "model"));
+        assert_eq!(h.base.as_deref(), Some(bases[idx].as_str()), "original base must be preserved");
+        assert!(h.head_sha.is_some());
+        let branch = h.branch.as_deref().unwrap();
+        assert_eq!(place.git(&["rev-list", "--count", &format!("{}..{branch}", bases[idx])]).trim(), "2");
+    }
+    drop(w);
+    place.clean();
+}
+
 /// Measures; it has nothing to fail at. `cargo test --release -p ks-code-core light_helper -- --ignored --nocapture`
 #[cfg(unix)]
 #[test]

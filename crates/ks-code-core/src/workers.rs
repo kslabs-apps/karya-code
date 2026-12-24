@@ -11,11 +11,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use serde_json::Value;
 
 use crate::context::{Message, Part, Request};
+use crate::fallback::{FallbackDecision, FallbackEntry, FallbackState};
 use crate::git::{Change, Copy as WorkCopy, Repository};
 use crate::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
 use crate::ledger::{ModelRef, Role, lock};
 use crate::lookup;
-use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Providers, Replier, Reply, Stopper, Tier, plainly};
+use crate::provider::{Adapter, Ask, AskKind, Delta, LimitScope, Model, Problem, ProviderError, Providers, Replier, Reply, Stopper, Tier, plainly};
 use crate::tools::{Tool, Use};
 
 /// How many may run at the same time: what the person chooses from, and what it is until then.
@@ -164,8 +165,21 @@ struct State {
     open: usize,
     /// Providers that hit `LimitReached` during this turn.
     limited_providers: HashSet<String>,
+    /// Detailed `LimitReached` events from helpers, awaiting fallback evaluation.
+    limit_events: Vec<(ModelRef, ProviderError)>,
     /// Leftover crash folders whose recovery commit failed and were kept intact.
     recovery_warnings: Vec<(PathBuf, String)>,
+}
+
+/// Outcome of automatically handling a helper's `LimitReached` event along a fallback list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperFallbackOutcome {
+    pub failed_model: ModelRef,
+    pub decision: FallbackDecision,
+    /// IDs of the newly started replacement helpers (empty unless `decision` is `Switch`).
+    pub started: Vec<String>,
+    /// Error message if handing over failed after deciding to switch.
+    pub error: Option<String>,
 }
 
 type Shared = Arc<(Mutex<State>, Condvar)>;
@@ -235,6 +249,58 @@ impl Workers {
 
     pub fn is_limited(&self, provider: &str) -> bool {
         look(&self.shared).limited_providers.contains(provider)
+    }
+
+    /// Updates the parent model tracked by this worker pool (used when the leader auto-switches).
+    pub fn set_parent(&mut self, parent: ModelRef) {
+        self.parent = parent;
+    }
+
+    /// Drains `LimitReached` events recorded by helpers since the last check.
+    pub fn take_limit_events(&self) -> Vec<(ModelRef, ProviderError)> {
+        std::mem::take(&mut look(&self.shared).limit_events)
+    }
+
+    /// Evaluates queued helper `LimitReached` events against `list`, handing waiting helpers of
+    /// each limited provider over as one group (preserving original `base` and `head_sha`).
+    pub fn apply_fallback(
+        &mut self,
+        fallback: &mut FallbackState,
+        list: &[FallbackEntry],
+        providers: &Providers,
+        now: u64,
+    ) -> Vec<HelperFallbackOutcome> {
+        let events = self.take_limit_events();
+        if events.is_empty() || list.is_empty() {
+            return Vec::new();
+        }
+        let mut outcomes = Vec::new();
+        for (failed_model, error) in events {
+            let group_ids = self.waiting_ids_of(&failed_model.provider);
+            if group_ids.is_empty() {
+                // Already handed over with an earlier helper from the same provider.
+                fallback.record_limit(&failed_model, &error, now);
+                continue;
+            }
+            let decision = fallback.decide_after_error(&failed_model, &error, list, providers, &self.agreed, now);
+            let (started, hand_err) = match &decision {
+                FallbackDecision::Switch { next, .. } => {
+                    let all_waiting = self.waiting_ids();
+                    let res = if group_ids.len() == all_waiting.len() && group_ids.iter().all(|id| all_waiting.contains(id)) {
+                        self.hand_over_all_waiting(next, providers)
+                    } else {
+                        self.hand_over_ids(group_ids, next, providers)
+                    };
+                    match res {
+                        Ok(ids) => (ids, None),
+                        Err(e) => (Vec::new(), Some(e)),
+                    }
+                }
+                _ => (Vec::new(), None),
+            };
+            outcomes.push(HelperFallbackOutcome { failed_model, decision, started, error: hand_err });
+        }
+        outcomes
     }
 
     pub fn recovery_warnings(&self) -> Vec<(PathBuf, String)> {
@@ -407,11 +473,21 @@ impl Workers {
 
     /// Hands every `Waiting` helper (from the current turn or persisted task list) over to `target_model`.
     pub fn hand_over_all_waiting(&mut self, target_model: &ModelRef, providers: &Providers) -> Result<Vec<String>, String> {
+        let ids = self.waiting_ids();
+        self.hand_over_ids(ids, target_model, providers)
+    }
+
+    /// Hands all `Waiting` helpers belonging to `provider` over to `target_model` as one group.
+    pub fn hand_over_waiting_of(&mut self, provider: &str, target_model: &ModelRef, providers: &Providers) -> Result<Vec<String>, String> {
+        let ids = self.waiting_ids_of(provider);
+        self.hand_over_ids(ids, target_model, providers)
+    }
+
+    fn hand_over_ids(&mut self, ids: Vec<String>, target_model: &ModelRef, providers: &Providers) -> Result<Vec<String>, String> {
         let _ = providers.find(target_model).ok_or("There is no such model.")?;
         if !self.model_agreed(target_model, providers) {
             return Err(format!("This project has not been allowed to use provider {}.", target_model.provider));
         }
-        let ids = self.waiting_ids();
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -432,6 +508,22 @@ impl Workers {
         }
         for r in &lock_store(&self.store).file.records {
             if matches!(r.state, HelperRecordState::Waiting { .. }) && !ids.contains(&r.id) {
+                ids.push(r.id.clone());
+            }
+        }
+        ids
+    }
+
+    /// IDs of all `Waiting` helpers whose model belongs to `provider`.
+    pub fn waiting_ids_of(&self, provider: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        for w in &look(&self.shared).workers {
+            if w.helper.state == HelperState::Waiting && w.helper.model.provider == provider && !ids.contains(&w.helper.id) {
+                ids.push(w.helper.id.clone());
+            }
+        }
+        for r in &lock_store(&self.store).file.records {
+            if matches!(r.state, HelperRecordState::Waiting { .. }) && r.model.provider == provider && !ids.contains(&r.id) {
                 ids.push(r.id.clone());
             }
         }
@@ -846,7 +938,10 @@ impl Job {
             match answer_result {
                 Ok(text) => (HelperState::Done, text, None),
                 Err(err) if err.problem == Problem::LimitReached => {
-                    look(&self.shared).limited_providers.insert(self.request.model.provider.clone());
+                    let mut st = look(&self.shared);
+                    st.limited_providers.insert(self.request.model.provider.clone());
+                    st.limit_events.push((self.request.model.clone(), err.clone()));
+                    drop(st);
                     (HelperState::Waiting, err.to_string(), err.reset_at)
                 }
                 Err(err) => (HelperState::Failed, err.to_string(), None),
@@ -956,7 +1051,7 @@ impl Job {
 
     /// The last thing it wrote. Commits checkpoints after app-allowed `AskKind::Change` tool calls end.
     fn answer(&self, copy: &mut Option<WorkCopy>) -> Result<String, crate::provider::ProviderError> {
-        let stopped_err = || crate::provider::ProviderError { problem: Problem::Unreachable, detail: "It was stopped.".into(), reset_at: None };
+        let stopped_err = || crate::provider::ProviderError { problem: Problem::Unreachable, detail: "It was stopped.".into(), reset_at: None, scope: LimitScope::Provider };
         if look(&self.shared).stopped {
             return Err(stopped_err());
         }

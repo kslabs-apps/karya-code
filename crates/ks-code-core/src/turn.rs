@@ -7,15 +7,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::context::{self, CompileError, Request};
+use crate::context::{self, CompileError, Message, Part, Request};
+use crate::fallback::{FallbackDecision, FallbackEntry, FallbackState};
 use crate::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
-use crate::ledger::{CallId, Ledger, LedgerError, Mode, ModelRef, ProjectId, Result, Standing, ThreadId, ToolStatus, TurnId, TurnOutcome};
+use crate::ledger::{Body, CallId, Ledger, LedgerError, Mode, ModelRef, ProjectId, Result, Role, Standing, ThreadId, ToolStatus, TurnId, TurnOutcome};
 use crate::lookup;
 use crate::memory;
 use crate::spec_file;
 use crate::provider::{Adapter, Ask, AskKind, Delta, Model, Problem, Provider, ProviderError, Providers, Replier, Reply};
 use crate::tools::{Tool, Use};
-use crate::workers::{self, Helper, Wants, Workers};
+use crate::workers::{self, Helper, HelperFallbackOutcome, Wants, Workers};
 use std::sync::Mutex;
 
 /// The app's own system text. It names no person, folder or machine.
@@ -80,6 +81,14 @@ pub struct Turn {
     uses: HashMap<String, Use>,
     /// The name of the browser helper, when this turn has it.
     helper: Option<String>,
+    /// External providers agreed for this project when the turn began.
+    agreed: Vec<String>,
+    /// Partial text segments flushed to the ledger during mid-answer fallback switches (not stored
+    /// in `conversations.db` as extra user turns; used only to compile the continuation request).
+    partial_before_switch: Vec<(ModelRef, String)>,
+    /// Approximate character length of the last compiled request (used for conservative token
+    /// estimation when a provider omits usage).
+    last_request_chars: usize,
     over: Over,
 }
 
@@ -135,6 +144,9 @@ impl Turn {
             workers: None,
             uses: HashMap::new(),
             helper,
+            agreed: agreed.clone(),
+            partial_before_switch: Vec::new(),
+            last_request_chars: 0,
             over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
@@ -177,8 +189,44 @@ impl Turn {
                 system = format!("{system}\n\n{summary}");
             }
         }
-        match context::compile(&ledger.entries(&self.thread)?, &self.description, &self.model, &system, spec.as_deref()) {
-            Ok(compiled) => Ok(Next::Ask(self.adapter.clone(), Request { folder: self.folder.clone(), may_change: self.mode.may_change(), connectors: self.providers.connectors().of(&self.model.provider), tools: self.tools(), ..compiled.request })),
+        let entries = ledger.entries(&self.thread)?;
+        let (compile_entries, continuation) = if !self.partial_before_switch.is_empty()
+            && matches!(entries.last().map(|e| &e.body), Some(Body::Message { role: Role::Assistant, .. } | Body::ModelSwitched { .. }))
+        {
+            // Keep the ledger pure (no fake user message) while compiling a valid continuation request.
+            let mut trimmed = entries.len();
+            while trimmed > 0 && matches!(entries[trimmed - 1].body, Body::Message { role: Role::Assistant, .. } | Body::ModelSwitched { .. }) {
+                trimmed -= 1;
+            }
+            let joined = self
+                .partial_before_switch
+                .iter()
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            (&entries[..trimmed], Some(joined))
+        } else {
+            (&entries[..], None)
+        };
+        match context::compile(compile_entries, &self.description, &self.model, &system, spec.as_deref()) {
+            Ok(mut compiled) => {
+                if let Some(partial) = continuation {
+                    compiled.request.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text(partial)] });
+                    compiled.request.messages.push(Message { role: Role::User, parts: vec![Part::Text("Continue from where the previous model stopped.".into())] });
+                }
+                self.last_request_chars = compiled.request.system.len()
+                    + compiled
+                        .request
+                        .messages
+                        .iter()
+                        .map(|m| m.parts.iter().map(|p| match p {
+                            Part::Text(t) => t.len(),
+                            Part::ToolCall { name, input, .. } => name.len() + input.len(),
+                            Part::ToolResult { output, .. } => output.len(),
+                        }).sum::<usize>())
+                        .sum::<usize>();
+                Ok(Next::Ask(self.adapter.clone(), Request { folder: self.folder.clone(), may_change: self.mode.may_change(), connectors: self.providers.connectors().of(&self.model.provider), tools: self.tools(), ..compiled.request }))
+            }
             Err(e) => {
                 let word = match e {
                     CompileError::TooLong { .. } => TOO_LONG,
@@ -239,6 +287,78 @@ impl Turn {
     /// IDs of waiting helpers in this turn or persisted from earlier turns.
     pub fn waiting_helper_ids(&self) -> Vec<String> {
         self.workers.as_ref().map(Workers::waiting_ids).unwrap_or_default()
+    }
+
+    /// Character count of the last compiled request (used for conservative token estimation when
+    /// a provider omits usage).
+    pub fn last_request_chars(&self) -> usize {
+        self.last_request_chars
+    }
+
+    /// External providers agreed for this project when this turn started.
+    pub fn agreed(&self) -> &[String] {
+        &self.agreed
+    }
+
+    /// Evaluates queued helper `LimitReached` events against `list`, handing waiting helpers of
+    /// each limited provider over as one group.
+    pub fn apply_helper_fallback(&mut self, fallback: &mut FallbackState, list: &[FallbackEntry], now: u64) -> Vec<HelperFallbackOutcome> {
+        match &mut self.workers {
+            Some(w) => w.apply_fallback(fallback, list, &self.providers, now),
+            None => Vec::new(),
+        }
+    }
+
+    /// Switches this running turn cleanly to `target` after `LimitReached`, keeping any partial
+    /// text attributed to the old model in the ledger without inserting a fake user message.
+    pub fn switch_on_limit(&mut self, ledger: &mut Ledger, target: &ModelRef) -> Result<Option<Next>> {
+        let Some((adapter, description)) = self.providers.find(target) else { return Ok(None) };
+        let (adapter, description) = (adapter.clone(), description.clone());
+        for (_, call) in self.runs.drain() {
+            ledger.finish_tool(&self.thread, &call, ToolStatus::Failed, "")?;
+        }
+        if !self.text.is_empty() {
+            let partial = std::mem::take(&mut self.text);
+            ledger.save_model_text(&self.thread, &self.model, &partial)?;
+            self.partial_before_switch.push((self.model.clone(), partial));
+        }
+        ledger.switch_model(&self.thread, target)?;
+        let (with_servers, helper) = self.providers.for_turn(&adapter, self.id.as_str());
+        self.model = target.clone();
+        self.adapter = with_servers;
+        self.description = description;
+        self.helper = helper;
+        self.asks.clear();
+        self.uses.clear();
+        self.replier = None;
+        self.called = false;
+        if let Some(w) = &mut self.workers {
+            w.set_parent(target.clone());
+        }
+        // Switching due to a limit does not consume a tool round.
+        self.rounds = self.rounds.saturating_sub(1);
+        let next = self.ask(ledger)?;
+        Ok(Some(next))
+    }
+
+    /// Evaluates `error` against `list` and automatically switches this turn mid-answer when
+    /// `FallbackDecision::Switch` is returned. Returns the decision and (when switched) the next
+    /// request to send.
+    pub fn switch_with_fallback(
+        &mut self,
+        ledger: &mut Ledger,
+        fallback: &mut FallbackState,
+        list: &[FallbackEntry],
+        error: &ProviderError,
+        now: u64,
+    ) -> Result<(FallbackDecision, Option<Next>)> {
+        let failed = self.model.clone();
+        let decision = fallback.decide_after_error(&failed, error, list, &self.providers, &self.agreed, now);
+        let next = match &decision {
+            FallbackDecision::Switch { next, .. } => self.switch_on_limit(ledger, next)?,
+            _ => None,
+        };
+        Ok((decision, next))
     }
 
     fn use_tool(&mut self, ledger: &mut Ledger, call: Use) -> Result<()> {
@@ -943,5 +1063,169 @@ mod tests {
         let at = l.entries(&t).unwrap().iter().find(|e| matches!(e.body, Body::Spec { .. })).unwrap().seq;
         let branch = l.branch(&t, at).unwrap();
         assert_eq!(l.standing(&branch).unwrap().spec, Some(plan));
+    }
+
+    #[test]
+    fn mid_answer_limit_switches_cleanly_to_fallback_and_finishes_without_fake_user_turn() {
+        struct Scripted {
+            provider: Provider,
+            seen: Arc<Mutex<Vec<Request>>>,
+            reply: std::result::Result<Vec<Delta>, ProviderError>,
+            partial_before_err: Vec<Delta>,
+        }
+        impl Adapter for Scripted {
+            fn provider(&self) -> &Provider {
+                &self.provider
+            }
+            fn ask(&self, request: &Request) -> std::result::Result<Box<dyn Answer>, ProviderError> {
+                self.seen.lock().unwrap().push(request.clone());
+                let mut pieces = std::collections::VecDeque::from(self.partial_before_err.clone());
+                let end = match &self.reply {
+                    Ok(more) => {
+                        pieces.extend(more.clone());
+                        None
+                    }
+                    Err(e) => Some(e.clone()),
+                };
+                struct Seq {
+                    pieces: std::collections::VecDeque<Delta>,
+                    end: Option<ProviderError>,
+                }
+                impl Answer for Seq {
+                    fn next(&mut self) -> std::result::Result<Option<Delta>, ProviderError> {
+                        match self.pieces.pop_front() {
+                            Some(d) => Ok(Some(d)),
+                            None => match self.end.take() {
+                                Some(e) => Err(e),
+                                None => Ok(None),
+                            },
+                        }
+                    }
+                }
+                Ok(Box::new(Seq { pieces, end }))
+            }
+        }
+        let mk_provider = |id: &str, name: &str| {
+            Provider::parse(&format!(
+                "format = 1\nid = \"{id}\"\nname = \"{name}\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"{name}\"\ncontext_window = 16000\nmax_output = 2000\ntools = false\n"
+            ))
+            .unwrap()
+        };
+        let seen_b = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::new(Mutex::new(Vec::new()));
+        let limit_err = |reset: Option<&str>| ProviderError {
+            problem: Problem::LimitReached,
+            detail: "rate limited".into(),
+            reset_at: reset.map(str::to_owned),
+            scope: crate::provider::LimitScope::Provider,
+        };
+        let a = Arc::new(Scripted {
+            provider: mk_provider("pa", "Model A"),
+            seen: Arc::new(Mutex::new(Vec::new())),
+            partial_before_err: vec![Delta::Text("Part 1 from A. ".into())],
+            reply: Err(limit_err(None)),
+        });
+        let b = Arc::new(Scripted {
+            provider: mk_provider("pb", "Model B"),
+            seen: seen_b.clone(),
+            partial_before_err: vec![Delta::Text("Part 2 from B. ".into())],
+            reply: Err(limit_err(Some("in 60s"))),
+        });
+        let c = Arc::new(Scripted {
+            provider: mk_provider("pc", "Model C"),
+            seen: seen_c.clone(),
+            partial_before_err: Vec::new(),
+            reply: Ok(vec![Delta::Text("Finished by C.".into())]),
+        });
+        let mut ledger = Ledger::in_memory().unwrap();
+        let project = ledger.add_project("p", None).unwrap();
+        let thread = ledger.start_thread(&project, None).unwrap();
+        let providers = Providers::new(vec![a, b, c]);
+        let list = vec![
+            FallbackEntry::new(ModelRef::new("pb", "m"), None),
+            FallbackEntry::new(ModelRef::new("pc", "m"), None),
+        ];
+        let mut fb = FallbackState::new();
+        fb.begin_answer();
+
+        let (mut turn, Next::Ask(ad, req)) = Turn::start(&mut ledger, &providers, &thread, "Write answer", &ModelRef::new("pa", "m"), Mode::Quick).unwrap().unwrap() else {
+            panic!("expected ask");
+        };
+        let mut ans = ad.ask(&req).unwrap();
+        let err_a = loop {
+            match ans.next() {
+                Ok(Some(d)) => turn.add(&mut ledger, d).unwrap(),
+                Err(e) => break e,
+                Ok(None) => panic!("expected limit error from A"),
+            }
+        };
+        // Non-limit error would NOT switch.
+        let rejected = ProviderError { problem: Problem::Rejected, detail: "bad".into(), reset_at: None, scope: crate::provider::LimitScope::Provider };
+        let (dec_rej, next_rej) = turn.switch_with_fallback(&mut ledger, &mut fb, &list, &rejected, 1_000).unwrap();
+        assert_eq!(dec_rej, FallbackDecision::NotLimit);
+        assert!(next_rej.is_none());
+
+        // Limit #1 switches A -> B cleanly.
+        let (dec1, Some(Next::Ask(ad_b, req_b))) = turn.switch_with_fallback(&mut ledger, &mut fb, &list, &err_a, 1_000).unwrap() else {
+            panic!("expected switch to B");
+        };
+        assert_eq!(dec1, FallbackDecision::Switch { next: ModelRef::new("pb", "m"), index: 0, original: ModelRef::new("pa", "m") });
+        let mut ans_b = ad_b.ask(&req_b).unwrap();
+        let err_b = loop {
+            match ans_b.next() {
+                Ok(Some(d)) => turn.add(&mut ledger, d).unwrap(),
+                Err(e) => break e,
+                Ok(None) => panic!("expected limit error from B"),
+            }
+        };
+
+        // Limit #2 switches B -> C cleanly (no looping back to A or B!).
+        let (dec2, Some(Next::Ask(ad_c, req_c))) = turn.switch_with_fallback(&mut ledger, &mut fb, &list, &err_b, 1_001).unwrap() else {
+            panic!("expected switch to C");
+        };
+        assert_eq!(dec2, FallbackDecision::Switch { next: ModelRef::new("pc", "m"), index: 1, original: ModelRef::new("pa", "m") });
+        let mut ans_c = ad_c.ask(&req_c).unwrap();
+        while let Some(d) = ans_c.next().unwrap() {
+            turn.add(&mut ledger, d).unwrap();
+        }
+        assert!(matches!(turn.finish(&mut ledger).unwrap(), Next::Ended));
+
+        // C received both partial texts from A and B in its transient continuation request.
+        let c_reqs = seen_c.lock().unwrap();
+        let c_dump = format!("{:?}", c_reqs[0].messages);
+        assert!(c_dump.contains("Part 1 from A.") && c_dump.contains("Part 2 from B."), "{c_dump}");
+        assert!(!seen_b.lock().unwrap().is_empty());
+
+        // Ledger has EXACTLY ONE User message (no fake "Continue..." user message inserted!).
+        let entries = ledger.entries(&thread).unwrap();
+        let user_msgs: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Message { role: Role::User, text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_msgs, vec!["Write answer"]);
+        let assistant_msgs: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Message { role: Role::Assistant, text, model, .. } => Some((model.as_ref().unwrap().provider.as_str(), text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant_msgs,
+            vec![("pa", "Part 1 from A. "), ("pb", "Part 2 from B. "), ("pc", "Finished by C.")]
+        );
+        assert!(!entries.iter().any(|e| matches!(e.body, Body::TurnEnded { .. })), "done turn has no failure entry: {entries:?}");
+        let switches: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::ModelSwitched { to } => Some(to.provider.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(switches, vec!["pa", "pb", "pc"]);
+        assert_eq!(ledger.thread(&thread).unwrap().unwrap().model, Some(ModelRef::new("pc", "m")));
     }
 }
