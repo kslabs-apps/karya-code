@@ -3,7 +3,8 @@
 //!
 //! Summaries and `/clear` lines live outside the append-only ledger at `<data>/compact/<thread>`,
 //! encrypted with the ledger's key and bound to the thread id. Missing or corrupt files always
-//! fall back to `None` without overwriting or deleting the file on disk.
+//! fall back to `None` without overwriting or deleting the file on disk. All user-visible UI
+//! strings live in `lang/{en,hi}.json` and are referenced via translation keys.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -21,7 +22,6 @@ use crate::text;
 
 /// Maximum nesting steps shown in the thread list for child sessions.
 pub const MAX_DISPLAY_DEPTH: usize = 2;
-
 /// Subfolder inside the app's data directory holding per-thread sealed summaries.
 pub const FOLDER: &str = "compact";
 /// Effective window cap matching the context compiler (400,000 tokens).
@@ -32,8 +32,6 @@ pub const AUTO_WINDOW_PERCENT: u32 = 80;
 pub const MAX_SUMMARY_TOKENS: u32 = 4_000;
 /// Target number of newest tokens preserved word for word when compacting.
 pub const KEPT_TAIL_TOKENS: u32 = 15_000;
-/// Label drawn at the dividing line for a `/clear` record (empty summary).
-pub const NEW_START_LABEL: &str = "New start";
 /// Marker replacing superseded earlier reads of the same file path inside a compacted range.
 pub const EARLIER_READ_MARKER: &str = "[earlier read omitted; newer copy kept]";
 
@@ -46,16 +44,17 @@ pub enum CompactPolicy {
     Auto,
     /// Prompt the user before compacting.
     AskMe,
-    /// Never compact automatically or offer compaction.
+    /// Never compact automatically (offers instead when the window/budget is full).
     Never,
 }
 
 impl CompactPolicy {
-    pub fn label(self) -> &'static str {
+    /// Translation key in `lang/{en,hi}.json`.
+    pub fn label_key(self) -> &'static str {
         match self {
-            CompactPolicy::Auto => "By itself",
-            CompactPolicy::AskMe => "Ask me",
-            CompactPolicy::Never => "Never",
+            CompactPolicy::Auto => "compact.policy.auto",
+            CompactPolicy::AskMe => "compact.policy.ask_me",
+            CompactPolicy::Never => "compact.policy.never",
         }
     }
 }
@@ -75,6 +74,17 @@ pub enum CompactThreshold {
 }
 
 impl CompactThreshold {
+    /// Translation key in `lang/{en,hi}.json`.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            CompactThreshold::Auto80 => "compact.threshold.auto80",
+            CompactThreshold::At50k => "compact.threshold.at_50k",
+            CompactThreshold::At100k => "compact.threshold.at_100k",
+            CompactThreshold::At200k => "compact.threshold.at_200k",
+            CompactThreshold::Never => "compact.threshold.never",
+        }
+    }
+
     /// Concrete token threshold for `model_window`, or `None` for [`CompactThreshold::Never`].
     pub fn tokens(self, model_window: u32) -> Option<u32> {
         match self {
@@ -113,6 +123,8 @@ pub enum CompactAction {
 pub struct PreviousCompact {
     pub up_to_seq: Seq,
     pub summary: String,
+    #[serde(default)]
+    pub is_clear: bool,
     pub original_tokens: u32,
     pub summary_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,8 +136,11 @@ pub struct PreviousCompact {
 #[serde(deny_unknown_fields)]
 pub struct CompactRecord {
     pub up_to_seq: Seq,
-    /// Empty string for a T3 Code-style `/clear` ("New start" dividing line).
+    /// Summary text (empty for a `/clear` record or after undoing the very first compact).
     pub summary: String,
+    /// Explicit marker distinguishing a `/clear` ("New start" divider) from Undo of the first compact.
+    #[serde(default)]
+    pub is_clear: bool,
     pub original_tokens: u32,
     pub summary_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,7 +148,7 @@ pub struct CompactRecord {
     /// Optional per-thread override for the "Compact at" threshold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold_override: Option<CompactThreshold>,
-    /// Set after Undo so auto-compact stays quiet until the user asks or the window overflows.
+    /// Set after Undo so auto-compact stays quiet until the user asks or the budget overflows.
     #[serde(default)]
     pub suppressed_after_undo: bool,
     /// Set after retrying once on a provider "too long" error.
@@ -150,6 +165,7 @@ impl CompactRecord {
         Self {
             up_to_seq,
             summary: String::new(),
+            is_clear: true,
             original_tokens: 0,
             summary_tokens: 0,
             focus_note: None,
@@ -160,14 +176,14 @@ impl CompactRecord {
         }
     }
 
-    /// True when this record represents a `/clear` ("New start" dividing line).
+    /// True ONLY when this record represents an explicit `/clear` ("New start" dividing line).
     pub fn is_clear(&self) -> bool {
-        self.summary.is_empty()
+        self.is_clear
     }
 
-    /// Dividing line label for `/clear` records; `None` for non-empty summaries.
-    pub fn divider_label(&self) -> Option<&'static str> {
-        self.is_clear().then_some(NEW_START_LABEL)
+    /// Translation key for the `/clear` dividing line; `None` for summaries and undone records.
+    pub fn divider_label_key(&self) -> Option<&'static str> {
+        self.is_clear.then_some("compact.divider.new_start")
     }
 
     /// Captures the core fields for Undo restoration.
@@ -175,6 +191,7 @@ impl CompactRecord {
         PreviousCompact {
             up_to_seq: self.up_to_seq,
             summary: self.summary.clone(),
+            is_clear: self.is_clear,
             original_tokens: self.original_tokens,
             summary_tokens: self.summary_tokens,
             focus_note: self.focus_note.clone(),
@@ -203,12 +220,13 @@ impl CompactRecord {
     }
 
     /// Undoes the latest `/compact` or `/clear`, restoring `previous` (if any) and suppressing
-    /// auto-compact in this thread until the user asks or the request no longer fits the window.
+    /// auto-compact in this thread until the user asks or the request no longer fits the budget.
     pub fn undo(&self) -> CompactRecord {
         match self.previous.as_deref() {
             Some(prev) => CompactRecord {
                 up_to_seq: prev.up_to_seq,
                 summary: prev.summary.clone(),
+                is_clear: prev.is_clear,
                 original_tokens: prev.original_tokens,
                 summary_tokens: prev.summary_tokens,
                 focus_note: prev.focus_note.clone(),
@@ -220,6 +238,7 @@ impl CompactRecord {
             None => CompactRecord {
                 up_to_seq: 0,
                 summary: String::new(),
+                is_clear: false,
                 original_tokens: 0,
                 summary_tokens: 0,
                 focus_note: None,
@@ -239,13 +258,18 @@ pub enum ClearError {
     AnswerRunning,
 }
 
+impl ClearError {
+    /// Translation key in `lang/{en,hi}.json`.
+    pub fn message_key(self) -> &'static str {
+        match self {
+            ClearError::AnswerRunning => "compact.error.answer_running",
+        }
+    }
+}
+
 impl fmt::Display for ClearError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ClearError::AnswerRunning => {
-                f.write_str("Wait for the current answer to finish before clearing")
-            }
-        }
+        f.write_str(self.message_key())
     }
 }
 
@@ -268,54 +292,92 @@ pub fn entries_after_cutoff<'a>(entries: &'a [Entry], record: &CompactRecord) ->
     entries.iter().filter(|e| e.seq > record.up_to_seq).collect()
 }
 
-/// Token threshold at which compaction triggers for the given `model_window` and `threshold`.
-pub fn trigger_threshold(model_window: u32, threshold: CompactThreshold) -> Option<u32> {
-    threshold.tokens(model_window)
+/// Effective compaction trigger limit clamped to `min(threshold, input_budget, 400_000)`
+/// so room for the model's answer is always reserved.
+pub fn effective_trigger_limit(
+    model_window: u32,
+    input_budget: u32,
+    threshold: CompactThreshold,
+) -> Option<u32> {
+    let budget = input_budget.min(model_window.min(MAX_EFFECTIVE_WINDOW));
+    threshold.tokens(model_window).map(|t| t.min(budget))
 }
 
-/// Returns `true` when `next_tokens` exceeds the configured threshold.
-pub fn should_offer(next_tokens: u32, model_window: u32, threshold: CompactThreshold) -> bool {
-    threshold
-        .tokens(model_window)
+/// Token threshold at which compaction triggers for the given `model_window`, `input_budget`, and `threshold`.
+pub fn trigger_threshold(
+    model_window: u32,
+    input_budget: u32,
+    threshold: CompactThreshold,
+) -> Option<u32> {
+    effective_trigger_limit(model_window, input_budget, threshold)
+}
+
+/// Returns `true` when `next_tokens` exceeds `min(threshold, input_budget)`.
+pub fn should_offer(
+    next_tokens: u32,
+    model_window: u32,
+    input_budget: u32,
+    threshold: CompactThreshold,
+) -> bool {
+    effective_trigger_limit(model_window, input_budget, threshold)
         .is_some_and(|limit| next_tokens > limit)
 }
 
-/// Combines policy, threshold, Undo suppression, and explicit user intent.
+/// Combines policy, threshold (clamped to `input_budget`), Undo suppression, and explicit user intent.
+///
+/// `Never` (`CompactThreshold::Never` or `CompactPolicy::Never`) NEVER auto-compacts even when the
+/// window or input budget is full — it shows [`CompactAction::Offer`] instead.
 pub fn decide(
     policy: CompactPolicy,
     threshold: CompactThreshold,
     next_tokens: u32,
     model_window: u32,
+    input_budget: u32,
     suppressed_after_undo: bool,
     user_requested: bool,
 ) -> CompactAction {
     if user_requested {
         return CompactAction::AutoCompact;
     }
-    let effective_window = model_window.min(MAX_EFFECTIVE_WINDOW);
-    let overflows_window = next_tokens > effective_window;
-    if suppressed_after_undo && !overflows_window {
+    let effective_budget = input_budget.min(model_window.min(MAX_EFFECTIVE_WINDOW));
+    let overflows_budget = next_tokens > effective_budget;
+
+    if threshold == CompactThreshold::Never || policy == CompactPolicy::Never {
+        return if overflows_budget {
+            CompactAction::Offer
+        } else {
+            CompactAction::None
+        };
+    }
+
+    if suppressed_after_undo && !overflows_budget {
         return CompactAction::None;
     }
-    if !overflows_window && !should_offer(next_tokens, model_window, threshold) {
+    if !overflows_budget && !should_offer(next_tokens, model_window, input_budget, threshold) {
         return CompactAction::None;
     }
     match policy {
         CompactPolicy::Auto => CompactAction::AutoCompact,
         CompactPolicy::AskMe => CompactAction::Offer,
-        CompactPolicy::Never => CompactAction::None,
+        CompactPolicy::Never => CompactAction::Offer,
     }
 }
 
-/// Handles a provider "too long" error: `Auto` compacts and retries once only; `AskMe` offers.
-pub fn on_too_long_error(policy: CompactPolicy, retried_too_long: bool) -> CompactAction {
+/// Handles a provider "too long" error: `Auto` compacts and retries once only; `AskMe` and `Never` offer.
+pub fn on_too_long_error(
+    policy: CompactPolicy,
+    threshold: CompactThreshold,
+    retried_too_long: bool,
+) -> CompactAction {
     if retried_too_long {
         return CompactAction::None;
     }
+    if threshold == CompactThreshold::Never {
+        return CompactAction::Offer;
+    }
     match policy {
         CompactPolicy::Auto => CompactAction::AutoCompact,
-        CompactPolicy::AskMe => CompactAction::Offer,
-        CompactPolicy::Never => CompactAction::None,
+        CompactPolicy::AskMe | CompactPolicy::Never => CompactAction::Offer,
     }
 }
 
@@ -649,6 +711,7 @@ pub fn prepare_child_compact(
     let record = CompactRecord {
         up_to_seq: branch_at_seq,
         summary,
+        is_clear: false,
         original_tokens: parent_summary.original_tokens,
         summary_tokens,
         focus_note: parent_summary.focus_note.clone(),
@@ -663,11 +726,22 @@ pub fn prepare_child_compact(
     }
 }
 
-/// Formats draft text for `"Send result to parent"` (placed in the message box; never sent automatically).
-pub fn format_parent_result_draft(child_title: &str, result_summary: &str) -> String {
-    let title = child_title.trim();
-    let heading = if title.is_empty() { "Child session" } else { title };
-    format!("Result from child session \"{heading}\":\n\n{}", result_summary.trim())
+/// Structured draft for `"Send result to parent"` (placed in the message box; never sent automatically).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentReportDraft {
+    /// Translation key for the heading template (`"compact.child.report_heading"`).
+    pub heading_key: &'static str,
+    pub child_title: String,
+    pub result_summary: String,
+}
+
+/// Builds a structured draft for `"Send result to parent"` using `lang/{en,hi}.json` keys.
+pub fn parent_result_draft(child_title: &str, result_summary: &str) -> ParentReportDraft {
+    ParentReportDraft {
+        heading_key: "compact.child.report_heading",
+        child_title: child_title.trim().to_owned(),
+        result_summary: result_summary.trim().to_owned(),
+    }
 }
 
 /// Computes display nesting depth for a thread, clamped to [`MAX_DISPLAY_DEPTH`] (2 steps).
@@ -791,6 +865,7 @@ mod tests {
         CompactRecord {
             up_to_seq,
             summary: summary.into(),
+            is_clear: false,
             original_tokens: 120_000,
             summary_tokens: 400,
             focus_note: Some("keep branch safety".into()),
@@ -802,10 +877,11 @@ mod tests {
     }
 
     #[test]
-    fn default_policy_is_auto_and_thresholds_follow_spec() {
+    fn default_policy_is_auto_and_thresholds_clamp_to_input_budget() {
         assert_eq!(CompactPolicy::default(), CompactPolicy::Auto);
-        assert_eq!(CompactPolicy::Auto.label(), "By itself");
+        assert_eq!(CompactPolicy::Auto.label_key(), "compact.policy.auto");
         assert_eq!(CompactThreshold::default(), CompactThreshold::Auto80);
+        assert_eq!(CompactThreshold::Auto80.label_key(), "compact.threshold.auto80");
 
         // Auto80: 80% of min(model_window, 400_000).
         assert_eq!(CompactThreshold::Auto80.tokens(128_000), Some(102_400));
@@ -813,11 +889,11 @@ mod tests {
         assert_eq!(CompactThreshold::Auto80.tokens(400_000), Some(320_000));
         assert_eq!(CompactThreshold::Auto80.tokens(1_000_000), Some(320_000));
 
-        // Explicit thresholds & Never.
-        assert_eq!(CompactThreshold::At50k.tokens(200_000), Some(50_000));
-        assert_eq!(CompactThreshold::At100k.tokens(200_000), Some(100_000));
-        assert_eq!(CompactThreshold::At200k.tokens(400_000), Some(200_000));
-        assert_eq!(CompactThreshold::Never.tokens(400_000), None);
+        // Clamped to input_budget so answer room is always reserved.
+        assert_eq!(trigger_threshold(200_000, 158_000, CompactThreshold::Auto80), Some(158_000));
+        assert_eq!(trigger_threshold(200_000, 158_000, CompactThreshold::At200k), Some(158_000));
+        assert_eq!(trigger_threshold(200_000, 158_000, CompactThreshold::At50k), Some(50_000));
+        assert_eq!(trigger_threshold(400_000, 350_000, CompactThreshold::Never), None);
 
         // Per-thread override wins over global default.
         assert_eq!(
@@ -829,63 +905,83 @@ mod tests {
             CompactThreshold::At100k
         );
 
-        assert!(!should_offer(160_000, 200_000, CompactThreshold::Auto80));
-        assert!(should_offer(160_001, 200_000, CompactThreshold::Auto80));
-        assert!(!should_offer(500_000, 400_000, CompactThreshold::Never));
+        assert!(!should_offer(158_000, 200_000, 158_000, CompactThreshold::Auto80));
+        assert!(should_offer(158_001, 200_000, 158_000, CompactThreshold::Auto80));
+        assert!(!should_offer(500_000, 400_000, 350_000, CompactThreshold::Never));
 
         assert_eq!(
-            decide(CompactPolicy::Auto, CompactThreshold::Auto80, 160_001, 200_000, false, false),
+            decide(CompactPolicy::Auto, CompactThreshold::Auto80, 158_001, 200_000, 158_000, false, false),
             CompactAction::AutoCompact
         );
         assert_eq!(
-            decide(CompactPolicy::AskMe, CompactThreshold::Auto80, 160_001, 200_000, false, false),
+            decide(CompactPolicy::AskMe, CompactThreshold::Auto80, 158_001, 200_000, 158_000, false, false),
             CompactAction::Offer
-        );
-        assert_eq!(
-            decide(CompactPolicy::Never, CompactThreshold::Auto80, 160_001, 200_000, false, false),
-            CompactAction::None
         );
     }
 
     #[test]
-    fn undo_suppression_blocks_auto_until_user_asks_or_window_overflows() {
-        // Suppressed and still fits 200k window -> stays quiet.
+    fn never_threshold_and_policy_never_auto_compact_even_when_full() {
+        // Fits budget -> None.
         assert_eq!(
-            decide(CompactPolicy::Auto, CompactThreshold::Auto80, 180_000, 200_000, true, false),
+            decide(CompactPolicy::Auto, CompactThreshold::Never, 150_000, 200_000, 158_000, false, false),
+            CompactAction::None
+        );
+        // Full / overflowing window with Never threshold -> Offer (NEVER AutoCompact!).
+        assert_eq!(
+            decide(CompactPolicy::Auto, CompactThreshold::Never, 210_000, 200_000, 158_000, false, false),
+            CompactAction::Offer
+        );
+        // Full / overflowing window with Never policy -> Offer (NEVER AutoCompact!).
+        assert_eq!(
+            decide(CompactPolicy::Never, CompactThreshold::Auto80, 210_000, 200_000, 158_000, false, false),
+            CompactAction::Offer
+        );
+        // Too-long error with Never threshold/policy -> Offer once, then None.
+        assert_eq!(on_too_long_error(CompactPolicy::Auto, CompactThreshold::Never, false), CompactAction::Offer);
+        assert_eq!(on_too_long_error(CompactPolicy::Never, CompactThreshold::Auto80, false), CompactAction::Offer);
+        assert_eq!(on_too_long_error(CompactPolicy::Auto, CompactThreshold::Never, true), CompactAction::None);
+    }
+
+    #[test]
+    fn undo_suppression_blocks_auto_until_user_asks_or_budget_overflows() {
+        // Suppressed and still fits 158k budget -> stays quiet.
+        assert_eq!(
+            decide(CompactPolicy::Auto, CompactThreshold::Auto80, 155_000, 200_000, 158_000, true, false),
             CompactAction::None
         );
         // User explicitly asks -> runs even when suppressed.
         assert_eq!(
-            decide(CompactPolicy::Never, CompactThreshold::Never, 5_000, 200_000, true, true),
+            decide(CompactPolicy::Never, CompactThreshold::Never, 5_000, 200_000, 158_000, true, true),
             CompactAction::AutoCompact
         );
-        // Request no longer fits capped window -> auto-compact wakes up again.
+        // Request no longer fits input_budget -> auto-compact wakes up again.
         assert_eq!(
-            decide(CompactPolicy::Auto, CompactThreshold::Auto80, 200_001, 200_000, true, false),
+            decide(CompactPolicy::Auto, CompactThreshold::Auto80, 158_001, 200_000, 158_000, true, false),
             CompactAction::AutoCompact
         );
         // Capped window at 400k: 400_001 overflows even for 1M model.
         assert_eq!(
-            decide(CompactPolicy::Auto, CompactThreshold::Auto80, 400_001, 1_000_000, true, false),
+            decide(CompactPolicy::Auto, CompactThreshold::Auto80, 400_001, 1_000_000, 400_000, true, false),
             CompactAction::AutoCompact
         );
     }
 
     #[test]
-    fn clear_stores_empty_summary_supports_undo_and_waits_for_running_answer() {
+    fn clear_uses_explicit_flag_distinct_from_undo_of_first_compact() {
         let dir = TempDir::new("clear");
         let ledger = Ledger::in_memory().unwrap();
         let thread = ThreadId("thread-clear".into());
 
         // Refuses while answer is running.
         assert_eq!(prepare_clear(10, None, true), Err(ClearError::AnswerRunning));
+        assert_eq!(ClearError::AnswerRunning.message_key(), "compact.error.answer_running");
 
         // Prior summary preserved for Undo.
         let mut prior = record(5, "Existing summary");
         prior.threshold_override = Some(CompactThreshold::At100k);
         let cleared = prepare_clear(12, Some(&prior), false).unwrap();
         assert!(cleared.is_clear());
-        assert_eq!(cleared.divider_label(), Some("New start"));
+        assert_eq!(cleared.divider_label_key(), Some("compact.divider.new_start"));
         assert_eq!(cleared.up_to_seq, 12);
 
         save(&ledger, &dir.0, &thread, &cleared).unwrap();
@@ -901,19 +997,22 @@ mod tests {
         let after = entries_after_cutoff(&entries, &loaded);
         assert_eq!(after.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![13]);
 
-        // Undo restores prior summary, keeps threshold override, and sets suppression.
+        // Undo restores prior summary (is_clear = false), keeps threshold override, sets suppression.
         let undone = loaded.undo();
         assert_eq!(undone.up_to_seq, 5);
         assert_eq!(undone.summary, "Existing summary");
+        assert!(!undone.is_clear());
         assert_eq!(undone.threshold_override, Some(CompactThreshold::At100k));
         assert!(undone.suppressed_after_undo);
 
-        // Undo with no prior record drops back to seq 0 empty with suppression.
-        let fresh_clear = prepare_clear(8, None, false).unwrap();
-        let fresh_undone = fresh_clear.undo();
-        assert_eq!(fresh_undone.up_to_seq, 0);
-        assert!(fresh_undone.is_clear());
-        assert!(fresh_undone.suppressed_after_undo);
+        // Undo of the FIRST compact (no prior record) has empty summary AND is_clear == false!
+        let first_compact = record(8, "first summary");
+        let undone_first = first_compact.undo();
+        assert_eq!(undone_first.up_to_seq, 0);
+        assert!(undone_first.summary.is_empty());
+        assert!(!undone_first.is_clear());
+        assert_eq!(undone_first.divider_label_key(), None);
+        assert!(undone_first.suppressed_after_undo);
     }
 
     #[test]
@@ -958,16 +1057,14 @@ mod tests {
         ));
 
         // Too-long retry: once only.
-        assert_eq!(on_too_long_error(CompactPolicy::Auto, false), CompactAction::AutoCompact);
-        assert_eq!(on_too_long_error(CompactPolicy::Auto, true), CompactAction::None);
-        assert_eq!(on_too_long_error(CompactPolicy::AskMe, false), CompactAction::Offer);
-        assert_eq!(on_too_long_error(CompactPolicy::AskMe, true), CompactAction::None);
-        assert_eq!(on_too_long_error(CompactPolicy::Never, false), CompactAction::None);
+        assert_eq!(on_too_long_error(CompactPolicy::Auto, CompactThreshold::Auto80, false), CompactAction::AutoCompact);
+        assert_eq!(on_too_long_error(CompactPolicy::Auto, CompactThreshold::Auto80, true), CompactAction::None);
+        assert_eq!(on_too_long_error(CompactPolicy::AskMe, CompactThreshold::Auto80, false), CompactAction::Offer);
+        assert_eq!(on_too_long_error(CompactPolicy::AskMe, CompactThreshold::Auto80, true), CompactAction::None);
     }
 
     #[test]
     fn split_keeps_about_15k_tokens_at_least_last_question_and_locked_spec() {
-        // Each ASCII message of 18,000 chars is ~6,000 tokens.
         let six_k = "a".repeat(18_000);
         let entries = vec![
             msg(1, Role::User, &six_k),
@@ -1000,8 +1097,6 @@ mod tests {
             },
         ];
 
-        // Turns: [1,2,3] (~6k), [4,5,6] (~6k), [7,8] (~6k), [9,10] (~6k).
-        // Under 15k token budget, last 2 turns (12k) fit; adding a 3rd (18k) exceeds 15k.
         let split = split_for_compaction(&entries, KEPT_TAIL_TOKENS);
         assert_eq!(split.up_to_seq, Some(6));
         assert_eq!(
@@ -1010,7 +1105,6 @@ mod tests {
         );
         assert_eq!(split.locked_spec.unwrap().seq, 2);
 
-        // Even if the last question alone exceeds 15k tokens, it stays verbatim.
         let twenty_k = "b".repeat(60_000);
         let giant_last = vec![
             msg(1, Role::User, "early"),
@@ -1036,7 +1130,6 @@ mod tests {
         let thread = ThreadId("thread-abc".into());
         let other_thread = ThreadId("thread-xyz".into());
 
-        // Missing file -> None.
         assert_eq!(read(&ledger, &dir.0, &thread), None);
 
         let rec = record(42, "Aim: add /compact. Decided: sealed files.");
@@ -1055,12 +1148,10 @@ mod tests {
         assert_eq!(read(&ledger, &dir.0, &thread), Some(rec));
         assert_eq!(read(&other_ledger, &dir.0, &thread), None);
 
-        // Cross-thread swap -> None.
         let other_path = file_path(&dir.0, &other_thread).unwrap();
         fs::write(&other_path, &raw).unwrap();
         assert_eq!(read(&ledger, &dir.0, &other_thread), None);
 
-        // Corrupt file must NOT be overwritten or deleted.
         let corrupt = b"not-sealed-corrupt-bytes";
         fs::write(&path, corrupt).unwrap();
         assert_eq!(read(&ledger, &dir.0, &thread), None);
@@ -1072,15 +1163,14 @@ mod tests {
         fs::write(&path, &sealed_minimal).unwrap();
         let loaded = read(&ledger, &dir.0, &thread).unwrap();
         assert_eq!(loaded.up_to_seq, 7);
+        assert!(!loaded.is_clear());
         assert!(!loaded.suppressed_after_undo);
         assert!(!loaded.retried_too_long);
         assert!(loaded.threshold_override.is_none());
 
-        // Domain separation: deleted seal does not open as compact.
         let cross = ledger.close_deleted(b"{}").unwrap();
         assert!(ledger.open_compact(&thread, &cross).is_none());
 
-        // Path traversal rejected.
         assert!(file_path(&dir.0, &ThreadId("../escape".into())).is_err());
         assert!(file_path(&dir.0, &ThreadId("a/b".into())).is_err());
     }
@@ -1126,12 +1216,10 @@ mod tests {
         let parent = ThreadId("parent-1".into());
         let child = ThreadId("child-1".into());
 
-        // Existing ThreadBranched event with EVENT_VERSION = 1.
         let ev = child_branch_event(&child, &parent, 15, "Child task");
         assert!(matches!(ev, Event::ThreadBranched { at: 15, .. }));
         assert_eq!(EVENT_VERSION, 1);
 
-        // Oversized parent summary is capped to <= 4,000 tokens while locked spec stays verbatim.
         let parent_rec = record(15, &"x".repeat(20_000));
         let seed = prepare_child_compact(&parent_rec, Some("Keep exact spec line"), 15);
         assert!(context::estimate(&seed.record.summary) <= MAX_SUMMARY_TOKENS);
@@ -1140,11 +1228,11 @@ mod tests {
         save(&ledger, &dir.0, &child, &seed.record).unwrap();
         assert_eq!(read(&ledger, &dir.0, &child), Some(seed.record));
 
-        let draft = format_parent_result_draft("Fix login", "Updated auth check; tests pass.");
-        assert!(draft.contains("Fix login"));
-        assert!(draft.contains("Updated auth check; tests pass."));
+        let draft = parent_result_draft("Fix login", "Updated auth check; tests pass.");
+        assert_eq!(draft.heading_key, "compact.child.report_heading");
+        assert_eq!(draft.child_title, "Fix login");
+        assert_eq!(draft.result_summary, "Updated auth check; tests pass.");
 
-        // Display depth clamped to 2 steps.
         let mk = |id: &str, parent: Option<&str>| Thread {
             id: ThreadId(id.into()),
             project: crate::ledger::ProjectId("p".into()),
@@ -1186,13 +1274,11 @@ mod tests {
             read_entry(4, "read_file", r#"{"path":"src/app.rs"}"#, "v2 older"),
             read_entry(5, "read_file", r#"{"path":"src/app.rs"}"#, "v3 newest in prefix"),
             msg(6, Role::Assistant, "done"),
-            // Uncompacted tail (last question turn): must stay completely untouched.
             msg(7, Role::User, "follow up"),
             read_entry(8, "read_file", r#"{"path":"src/app.rs"}"#, "v4 in tail"),
             read_entry(9, "read_file", r#"{"path":"src/app.rs"}"#, "v5 in tail"),
         ];
 
-        // Budget of 1 token forces only the last question turn (seq 7..=9) into kept_tail.
         let split = split_for_compaction(&entries, 1);
         assert_eq!(split.to_summarize.len(), 6);
         assert_eq!(split.kept_tail.len(), 3);
@@ -1209,7 +1295,6 @@ mod tests {
         assert_eq!(output_of(&deduped[3]), EARLIER_READ_MARKER);
         assert_eq!(output_of(&deduped[4]), "v3 newest in prefix");
 
-        // Original uncompacted entries and kept tail remain untouched for prompt cache integrity.
         assert_eq!(output_of(&entries[1]), "v1 old");
         assert_eq!(output_of(&entries[3]), "v2 older");
         assert_eq!(output_of(split.kept_tail[1]), "v4 in tail");

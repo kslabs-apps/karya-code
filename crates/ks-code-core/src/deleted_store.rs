@@ -7,6 +7,7 @@
 //! one notice; permanent deletion ("Delete for good") is intentionally out of scope for 1.5.0.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -154,10 +155,40 @@ pub fn file_path(data: &Path) -> PathBuf {
     data.join(FILE)
 }
 
+/// Error returned when saving `<data>/deleted.sealed` is refused or fails.
+#[derive(Debug)]
+pub enum SaveError {
+    /// Existing file is corrupt, unreadable, or sealed with another key — never overwritten.
+    LockedOrCorrupt,
+    Io(io::Error),
+}
+
+impl SaveError {
+    /// Translation key in `lang/{en,hi}.json`.
+    pub fn message_key(&self) -> &'static str {
+        match self {
+            SaveError::LockedOrCorrupt => "deleted.error.locked_or_corrupt",
+            SaveError::Io(_) => "deleted.error.io",
+        }
+    }
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SaveError::LockedOrCorrupt => f.write_str(self.message_key()),
+            SaveError::Io(e) => write!(f, "{}: {e}", self.message_key()),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {}
+
 /// Reads and unseals `<data>/deleted.sealed`.
 ///
 /// Missing file returns `Some(DeletedStore::default())`. Corrupt, unreadable, or wrong-key files
-/// return `None` without overwriting or deleting the file on disk.
+/// return `None` without overwriting or deleting the file on disk. Callers MUST NOT overwrite
+/// the file after receiving `None`.
 pub fn load_checked(ledger: &Ledger, data: &Path) -> Option<DeletedStore> {
     let sealed = match fs::read(file_path(data)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(DeletedStore::default()),
@@ -168,17 +199,29 @@ pub fn load_checked(ledger: &Ledger, data: &Path) -> Option<DeletedStore> {
     serde_json::from_slice(&text).ok()
 }
 
-/// Reads `<data>/deleted.sealed`, falling back to an empty store when missing or corrupt
-/// without overwriting or deleting a corrupt file.
-pub fn load(ledger: &Ledger, data: &Path) -> DeletedStore {
-    load_checked(ledger, data).unwrap_or_default()
+/// Writes `store` sealed with `ledger`'s key atomically to `<data>/deleted.sealed` (`0600` on Unix).
+///
+/// Refuses to overwrite if the existing file is corrupt, unreadable, or belongs to another key.
+pub fn save(ledger: &Ledger, data: &Path, store: &DeletedStore) -> Result<(), SaveError> {
+    if load_checked(ledger, data).is_none() {
+        return Err(SaveError::LockedOrCorrupt);
+    }
+    let text = Zeroizing::new(serde_json::to_vec(store).map_err(|e| SaveError::Io(io::Error::other(e)))?);
+    let sealed = ledger.close_deleted(&text).map_err(|e| SaveError::Io(io::Error::other(e)))?;
+    write_atomic_0600(&file_path(data), &sealed).map_err(SaveError::Io)
 }
 
-/// Writes `store` sealed with `ledger`'s key atomically to `<data>/deleted.sealed` (`0600` on Unix).
-pub fn save(ledger: &Ledger, data: &Path, store: &DeletedStore) -> io::Result<()> {
-    let text = Zeroizing::new(serde_json::to_vec(store).map_err(io::Error::other)?);
-    let sealed = ledger.close_deleted(&text).map_err(io::Error::other)?;
-    write_atomic_0600(&file_path(data), &sealed)
+/// Saves `updated` only when the prior [`load_checked`] call succeeded (`Some`).
+pub fn save_after_load(
+    ledger: &Ledger,
+    data: &Path,
+    loaded: Option<&DeletedStore>,
+    updated: &DeletedStore,
+) -> Result<(), SaveError> {
+    if loaded.is_none() {
+        return Err(SaveError::LockedOrCorrupt);
+    }
+    save(ledger, data, updated)
 }
 
 /// Warnings about branches hanging off a thread being deleted.
@@ -337,7 +380,6 @@ mod tests {
 
         // Missing file -> empty default.
         assert_eq!(load_checked(&ledger, &dir.0), Some(DeletedStore::default()));
-        assert_eq!(load(&ledger, &dir.0), DeletedStore::default());
 
         let mut store = DeletedStore::default();
         store.mark_deleted(ThreadId("thread-1".into()), 1_700_000_123);
@@ -353,19 +395,25 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        assert_eq!(load(&ledger, &dir.0), store);
+        assert_eq!(load_checked(&ledger, &dir.0), Some(store.clone()));
         assert_eq!(load_checked(&other, &dir.0), None);
-        assert_eq!(load(&other, &dir.0), DeletedStore::default());
+        // Wrong key refuses to overwrite.
+        assert!(matches!(save(&other, &dir.0, &store), Err(SaveError::LockedOrCorrupt)));
 
         // Domain separation: compact seal cannot open as deleted.
         let cross = ledger.close_compact(&ThreadId("thread-1".into()), b"{}").unwrap();
         assert!(ledger.open_deleted(&cross).is_none());
 
-        // Corrupt file falls back cleanly without overwriting or deleting.
+        // Corrupt file returns None and refuses save/overwrite cleanly.
         let corrupt = b"corrupt-deleted-sealed";
         fs::write(&path, corrupt).unwrap();
-        assert_eq!(load_checked(&ledger, &dir.0), None);
-        assert_eq!(load(&ledger, &dir.0), DeletedStore::default());
+        let loaded = load_checked(&ledger, &dir.0);
+        assert_eq!(loaded, None);
+        assert!(matches!(
+            save_after_load(&ledger, &dir.0, loaded.as_ref(), &store),
+            Err(SaveError::LockedOrCorrupt)
+        ));
+        assert!(matches!(save(&ledger, &dir.0, &store), Err(SaveError::LockedOrCorrupt)));
         assert_eq!(fs::read(&path).unwrap(), corrupt);
     }
 

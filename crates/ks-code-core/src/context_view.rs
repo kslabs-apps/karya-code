@@ -1,6 +1,9 @@
 //! Headless context usage and 11-part breakdown calculator (`Spec 09 §7a`).
 //!
-//! Pure local calculation: makes zero model calls and costs nothing.
+//! Pure local calculation: makes zero model calls and costs nothing. All user-visible labels
+//! live in `lang/{en,hi}.json` and are referenced via translation keys.
+
+use std::cmp::Reverse;
 
 use crate::compact::{self, CompactThreshold, MAX_EFFECTIVE_WINDOW};
 
@@ -28,6 +31,25 @@ pub enum PartKind {
     AddedByProvider,
     ReservedForAnswer,
     Free,
+}
+
+impl PartKind {
+    /// Translation key in `lang/{en,hi}.json`.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            PartKind::Messages => "context.part.messages",
+            PartKind::FilesAndTools => "context.part.files_and_tools",
+            PartKind::Summary => "context.part.summary",
+            PartKind::HelperReports => "context.part.helper_reports",
+            PartKind::LockedSpec => "context.part.locked_spec",
+            PartKind::ProjectRules => "context.part.project_rules",
+            PartKind::Memory => "context.part.memory",
+            PartKind::KaryaInstructionsAndTools => "context.part.karya_instructions",
+            PartKind::AddedByProvider => "context.part.added_by_provider",
+            PartKind::ReservedForAnswer => "context.part.reserved_for_answer",
+            PartKind::Free => "context.part.free",
+        }
+    }
 }
 
 /// One non-zero row in the breakdown, sorted largest first.
@@ -85,9 +107,9 @@ pub struct ContextView {
 }
 
 impl ContextView {
-    /// Returns `"about"` when `used` is estimate-only, or `""` when provider-reported.
-    pub fn prefix(&self) -> &'static str {
-        if self.is_estimate { "about" } else { "" }
+    /// Translation key for the estimate prefix (`"context.prefix.about"`), or `None` when provider-reported.
+    pub fn prefix_key(&self) -> Option<&'static str> {
+        self.is_estimate.then_some("context.prefix.about")
     }
 }
 
@@ -159,7 +181,7 @@ pub fn compute(input: &ContextInput) -> ContextView {
             percent: pct(tokens, limit),
         })
         .collect();
-    parts.sort_by(|a, b| b.tokens.cmp(&a.tokens));
+    parts.sort_by_key(|p| Reverse(p.tokens));
 
     let threshold = compact::effective_threshold(
         input.global_threshold,
@@ -222,7 +244,8 @@ mod tests {
         // added_by_provider = 60_000 - 53_000 = 7_000
         assert_eq!(view.used, 60_000);
         assert!(!view.is_estimate);
-        assert_eq!(view.prefix(), "");
+        assert_eq!(view.prefix_key(), None);
+        assert_eq!(PartKind::Messages.label_key(), "context.part.messages");
         assert!((view.percent - 15.0).abs() < 0.01);
 
         // All 11 parts present and non-zero, strictly non-increasing order.
@@ -273,7 +296,7 @@ mod tests {
 
         let view = compute(&input);
         assert!(view.is_estimate);
-        assert_eq!(view.prefix(), "about");
+        assert_eq!(view.prefix_key(), Some("context.prefix.about"));
         assert_eq!(view.used, 3_000);
         assert_eq!(view.limit, 128_000);
         assert_eq!(view.threshold_tokens, Some(102_400));

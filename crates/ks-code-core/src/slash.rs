@@ -2,7 +2,7 @@
 //!
 //! Strictly distinguishes known `/` commands from absolute file paths (`/Users/foo/bar`,
 //! `/etc/hosts`), bare `/`, `//comment`, and unknown `/words` — all of those return `None`
-//! so they are sent as normal message text.
+//! so they are sent as normal message text. All user-visible strings live in `lang/{en,hi}.json`.
 
 use std::fmt;
 
@@ -43,10 +43,10 @@ pub struct MenuItem {
     pub kind: CommandKind,
     /// Command word without leading `/`.
     pub name: &'static str,
-    /// Full display label including optional argument hint.
-    pub label: &'static str,
-    /// Short explanation shown beside the command.
-    pub description: &'static str,
+    /// Translation key for optional argument hint (e.g. `"slash.compact.hint"`).
+    pub hint_key: Option<&'static str>,
+    /// Translation key for the description shown beside the command.
+    pub description_key: &'static str,
     pub args: ArgRule,
     pub status: CommandStatus,
 }
@@ -62,17 +62,33 @@ pub enum NewChoice {
     Child { title: String },
 }
 
+/// Structured option kind shown in the `/new` choice menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewOptionKind {
+    Session,
+    Child,
+}
+
 /// One option shown in the `/new` choice menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewOption {
-    pub label: &'static str,
+    pub kind: NewOptionKind,
+    pub label_key: &'static str,
     pub default_selected: bool,
 }
 
 /// Options shown by bare `/new` (**New session** selected by default).
 pub const NEW_OPTIONS: &[NewOption] = &[
-    NewOption { label: "New session", default_selected: true },
-    NewOption { label: "Child session", default_selected: false },
+    NewOption {
+        kind: NewOptionKind::Session,
+        label_key: "slash.new.session",
+        default_selected: true,
+    },
+    NewOption {
+        kind: NewOptionKind::Child,
+        label_key: "slash.new.child",
+        default_selected: false,
+    },
 ];
 
 /// Autocomplete menu items in display order.
@@ -80,64 +96,64 @@ pub const MENU: &[MenuItem] = &[
     MenuItem {
         kind: CommandKind::Clear,
         name: "clear",
-        label: "/clear",
-        description: "Start fresh in this conversation (adds a New start line)",
+        hint_key: None,
+        description_key: "slash.clear.desc",
         args: ArgRule::None,
         status: CommandStatus::Available,
     },
     MenuItem {
         kind: CommandKind::New,
         name: "new",
-        label: "/new",
-        description: "Start a new session or child session in this project",
+        hint_key: None,
+        description_key: "slash.new.desc",
         args: ArgRule::Optional,
         status: CommandStatus::Available,
     },
     MenuItem {
         kind: CommandKind::Compact,
         name: "compact",
-        label: "/compact [what to keep]",
-        description: "Summarize older messages to free up room",
+        hint_key: Some("slash.compact.hint"),
+        description_key: "slash.compact.desc",
         args: ArgRule::Optional,
         status: CommandStatus::Available,
     },
     MenuItem {
         kind: CommandKind::Archive,
         name: "archive",
-        label: "/archive",
-        description: "Archive this thread",
+        hint_key: None,
+        description_key: "slash.archive.desc",
         args: ArgRule::None,
         status: CommandStatus::Available,
     },
     MenuItem {
         kind: CommandKind::Delete,
         name: "delete",
-        label: "/delete",
-        description: "Move this thread to Recently deleted for 5 days",
+        hint_key: None,
+        description_key: "slash.delete.desc",
         args: ArgRule::None,
         status: CommandStatus::Available,
     },
     MenuItem {
         kind: CommandKind::Problem,
         name: "problem",
-        label: "/problem",
-        description: "Report a problem with Karya Code",
+        hint_key: None,
+        description_key: "slash.problem.desc",
         args: ArgRule::Optional,
         status: CommandStatus::Available,
     },
     MenuItem {
         kind: CommandKind::Swarm,
         name: "swarm",
-        label: "/swarm",
-        description: "Split work across helper agents",
+        hint_key: None,
+        description_key: "slash.swarm.desc",
         args: ArgRule::Optional,
         status: CommandStatus::Available,
     },
     MenuItem {
         kind: CommandKind::Btw,
         name: "btw",
-        label: "/btw",
-        description: "Quick side question (planned)",
+        hint_key: None,
+        description_key: "slash.btw.desc",
         args: ArgRule::Optional,
         status: CommandStatus::Planned,
     },
@@ -157,28 +173,53 @@ pub enum SlashCommand {
     Swarm { task: Option<String> },
 }
 
+/// Which required argument is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingField {
+    Title,
+}
+
+impl MissingField {
+    pub fn key(self) -> &'static str {
+        match self {
+            MissingField::Title => "slash.field.title",
+        }
+    }
+}
+
 /// Why a recognized slash command could not be run as typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashError {
     /// Arguments were given to a command that takes none or did not match its syntax.
     UnexpectedArgs { command: &'static str, args: String },
     /// A required argument was omitted (e.g. `/new child` without a title).
-    MissingArg { command: &'static str, missing: &'static str },
+    MissingArg { command: &'static str, missing: MissingField },
     /// The command slot is reserved for a later release.
     Planned { command: &'static str },
+}
+
+impl SlashError {
+    /// Translation key in `lang/{en,hi}.json`.
+    pub fn message_key(&self) -> &'static str {
+        match self {
+            SlashError::UnexpectedArgs { .. } => "slash.error.unexpected_args",
+            SlashError::MissingArg { .. } => "slash.error.missing_arg",
+            SlashError::Planned { .. } => "slash.error.planned",
+        }
+    }
 }
 
 impl fmt::Display for SlashError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SlashError::UnexpectedArgs { command, .. } => {
-                write!(f, "/{command} does not take those arguments")
+                write!(f, "slash.error.unexpected_args:/{command}")
             }
             SlashError::MissingArg { command, missing } => {
-                write!(f, "/{command} needs a {missing}")
+                write!(f, "slash.error.missing_arg:/{command}:{}", missing.key())
             }
             SlashError::Planned { command } => {
-                write!(f, "/{command} is planned for a later release")
+                write!(f, "slash.error.planned:/{command}")
             }
         }
     }
@@ -212,12 +253,18 @@ fn parse_new(arg: Option<String>) -> Result<NewChoice, SlashError> {
         return Ok(NewChoice::Session);
     }
     if text == "child" {
-        return Err(SlashError::MissingArg { command: "new child", missing: "title" });
+        return Err(SlashError::MissingArg {
+            command: "new child",
+            missing: MissingField::Title,
+        });
     }
     if let Some(rest) = text.strip_prefix("child").and_then(|s| s.strip_prefix(char::is_whitespace)) {
         let title = rest.trim();
         if title.is_empty() {
-            return Err(SlashError::MissingArg { command: "new child", missing: "title" });
+            return Err(SlashError::MissingArg {
+                command: "new child",
+                missing: MissingField::Title,
+            });
         }
         return Ok(NewChoice::Child { title: title.to_owned() });
     }
@@ -307,9 +354,11 @@ mod tests {
                 title: "Refactor parser".into()
             })))
         );
-        assert_eq!(NEW_OPTIONS[0].label, "New session");
+        assert_eq!(NEW_OPTIONS[0].kind, NewOptionKind::Session);
+        assert_eq!(NEW_OPTIONS[0].label_key, "slash.new.session");
         assert!(NEW_OPTIONS[0].default_selected);
-        assert_eq!(NEW_OPTIONS[1].label, "Child session");
+        assert_eq!(NEW_OPTIONS[1].kind, NewOptionKind::Child);
+        assert_eq!(NEW_OPTIONS[1].label_key, "slash.new.child");
         assert!(!NEW_OPTIONS[1].default_selected);
 
         assert_eq!(parse("/compact"), Some(Ok(SlashCommand::Compact { focus: None })));
@@ -339,6 +388,10 @@ mod tests {
         assert_eq!(
             parse("/btw quick question"),
             Some(Err(SlashError::Planned { command: "btw" }))
+        );
+        assert_eq!(
+            SlashError::Planned { command: "btw" }.message_key(),
+            "slash.error.planned"
         );
     }
 
@@ -399,7 +452,7 @@ mod tests {
             parse("/new child"),
             Some(Err(SlashError::MissingArg {
                 command: "new child",
-                missing: "title"
+                missing: MissingField::Title
             }))
         );
         assert_eq!(
@@ -431,6 +484,10 @@ mod tests {
         assert_eq!(
             all.iter().find(|i| i.name == "btw").unwrap().status,
             CommandStatus::Planned
+        );
+        assert_eq!(
+            all.iter().find(|i| i.name == "compact").unwrap().hint_key,
+            Some("slash.compact.hint")
         );
         assert_eq!(
             autocomplete("/c").iter().map(|i| i.name).collect::<Vec<_>>(),
