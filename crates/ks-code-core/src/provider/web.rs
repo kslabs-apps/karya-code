@@ -400,9 +400,9 @@ impl Adapter for Web {
             round_done: false,
             over: false,
         };
-        if let (Kind::Anthropic, Some(last)) = (self.source.kind, talk.messages.last_mut()) {
+        if self.source.kind == Kind::Anthropic {
             // What was sent so far costs a tenth when the next round of this answer sends it again.
-            last["content"][0]["cache_control"] = json!({ "type": "ephemeral" });
+            mark_anthropic_cache(&mut talk.messages);
         }
         // Servers take a while to start: that is done with the first piece, when Stop already counts.
         if talk.to_start.is_empty() {
@@ -417,6 +417,40 @@ fn message(kind: Kind, person: bool, text: &str) -> Value {
         Kind::OpenAi => json!({ "role": if person { "user" } else { "assistant" }, "content": text }),
         Kind::Anthropic => json!({ "role": if person { "user" } else { "assistant" }, "content": [{ "type": "text", "text": text }] }),
         Kind::Google => json!({ "role": if person { "user" } else { "model" }, "parts": [{ "text": text }] }),
+    }
+}
+
+/// Anthropic allows at most 4 `cache_control` breakpoints per request.
+const ANTHROPIC_CACHE_LIMIT: usize = 4;
+
+/// Marks the newest content block of the last Anthropic message with `cache_control`
+/// while keeping earlier marks up to [`ANTHROPIC_CACHE_LIMIT`] (evicting the oldest).
+fn mark_anthropic_cache(messages: &mut [Value]) {
+    if let Some(last_block) = messages
+        .last_mut()
+        .and_then(|m| m["content"].as_array_mut())
+        .and_then(|blocks| blocks.last_mut())
+        .and_then(Value::as_object_mut)
+    {
+        last_block.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+    }
+    let mut positions = Vec::new();
+    for (mi, msg) in messages.iter().enumerate() {
+        if let Some(blocks) = msg["content"].as_array() {
+            for (bi, block) in blocks.iter().enumerate() {
+                if block.get("cache_control").is_some() {
+                    positions.push((mi, bi));
+                }
+            }
+        }
+    }
+    if positions.len() > ANTHROPIC_CACHE_LIMIT {
+        let drop_count = positions.len() - ANTHROPIC_CACHE_LIMIT;
+        for (mi, bi) in positions.into_iter().take(drop_count) {
+            if let Some(obj) = messages[mi]["content"][bi].as_object_mut() {
+                obj.remove("cache_control");
+            }
+        }
     }
 }
 
@@ -639,6 +673,9 @@ impl Talk {
             if !clean.trim().is_empty() {
                 self.messages.push(message(self.source.kind, true, &format!("Message from the person: {clean}")));
             }
+        }
+        if self.source.kind == Kind::Anthropic {
+            mark_anthropic_cache(&mut self.messages);
         }
         self.send_round()
     }
