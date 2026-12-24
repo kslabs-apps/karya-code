@@ -288,6 +288,40 @@ pub(crate) fn folder_is_there(request: &Request) -> Result<(), ProviderError> {
     }
 }
 
+/// Determines `LimitScope` from a provider's `LimitReached` detail text.
+/// Returns `LimitScope::Model` ONLY when the message explicitly indicates a model- or
+/// deployment-specific limit (and not an account/plan/org/billing-wide limit). Safe default: `Provider`.
+pub(crate) fn limit_scope_from_text(detail: &str) -> LimitScope {
+    let lower = detail.to_ascii_lowercase();
+    const PROVIDER_WIDE: [&str; 9] = [
+        "account",
+        "organization",
+        "org ",
+        "plan",
+        "billing",
+        "credit",
+        "subscription",
+        "five_hour",
+        "seven_day",
+    ];
+    if PROVIDER_WIDE.iter().any(|w| lower.contains(w)) || lower.contains("session limit") || lower.contains("usage limit") {
+        return LimitScope::Provider;
+    }
+    const MODEL_SPECIFIC: [&str; 6] = [
+        "model_rate_limit",
+        "model rate limit",
+        "model quota",
+        "for this model",
+        "per-model",
+        "deployment",
+    ];
+    if MODEL_SPECIFIC.iter().any(|w| lower.contains(w)) {
+        LimitScope::Model
+    } else {
+        LimitScope::Provider
+    }
+}
+
 /// Converts a raw reset-time value from an allowlisted header or rate-limit field into a short,
 /// safe display string. Never returns control characters or arbitrarily long text.
 pub(crate) fn format_reset_value(raw: &str) -> Option<String> {

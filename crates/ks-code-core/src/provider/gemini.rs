@@ -383,6 +383,7 @@ impl Adapter for Gemini {
             open: HashSet::new(),
             questions: Questions::default(),
             over: false,
+            usage_tokens: None,
             profile,
         }))
     }
@@ -412,6 +413,8 @@ struct Talk {
     open: HashSet<String>,
     questions: Questions,
     over: bool,
+    /// Cumulative tokens reported by Antigravity `usage_update` or `session/prompt` result.
+    usage_tokens: Option<u64>,
     /// After `running`, which ends the program that uses it.
     profile: Profile,
 }
@@ -429,6 +432,9 @@ impl Answer for Talk {
                 return Ok(None);
             }
             if let Some(result) = self.read()? {
+                if let Some(total) = usage_from_gemini(&result["usage"]) {
+                    self.usage_tokens = Some(total);
+                }
                 match result["stopReason"].as_str() {
                     Some("end_turn") => self.over = true,
                     Some(why) => return Err(error(Problem::Rejected, why)),
@@ -452,6 +458,10 @@ impl Answer for Talk {
                 let _ = input.send(reply_line(&number, &options, reply != Reply::Deny));
             }
         }))
+    }
+
+    fn usage_tokens(&self) -> Option<u64> {
+        self.usage_tokens
     }
 }
 
@@ -538,6 +548,11 @@ impl Talk {
             Some("agent_message_chunk") => {
                 if let Some(text) = update["content"]["text"].as_str().filter(|t| !t.is_empty()) {
                     self.ready.push_back(Delta::Text(text.into()));
+                }
+            }
+            Some("usage_update") => {
+                if let Some(total) = usage_from_gemini(&update["usage"]).or_else(|| update["used"].as_u64()) {
+                    self.usage_tokens = Some(total);
                 }
             }
             Some("tool_call" | "tool_call_update") => self.tool(update),
@@ -660,6 +675,21 @@ fn is_older(version: &str) -> bool {
     !numbers.is_empty() && numbers.as_slice() < &OLDEST[..]
 }
 
+fn usage_from_gemini(usage: &Value) -> Option<u64> {
+    if !usage.is_object() {
+        return None;
+    }
+    usage["totalTokens"].as_u64().or_else(|| {
+        let parts = [
+            usage["inputTokens"].as_u64(),
+            usage["outputTokens"].as_u64(),
+            usage["cachedReadTokens"].as_u64(),
+            usage["cachedWriteTokens"].as_u64(),
+        ];
+        parts.iter().any(Option::is_some).then(|| parts.into_iter().flatten().sum())
+    })
+}
+
 fn problem(said: &Value) -> ProviderError {
     let detail = said["message"].as_str().unwrap_or_default();
     let problem = match said["code"].as_i64() {
@@ -667,7 +697,8 @@ fn problem(said: &Value) -> ProviderError {
         _ if detail.contains("RESOURCE_EXHAUSTED") || detail.contains("429") => Problem::LimitReached,
         _ => Problem::Rejected,
     };
-    error(problem, detail)
+    let scope = if problem == Problem::LimitReached { super::limit_scope_from_text(detail) } else { super::LimitScope::Provider };
+    error(problem, detail).with_scope(scope)
 }
 
 #[cfg(test)]

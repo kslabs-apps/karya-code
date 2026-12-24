@@ -524,7 +524,8 @@ impl Talk {
             (None, _) if why.is_object() => Problem::Unreachable,
             _ => Problem::Rejected,
         };
-        error(problem, detail)
+        let scope = if problem == Problem::LimitReached { super::limit_scope_from_text(detail) } else { super::LimitScope::Provider };
+        error(problem, detail).with_scope(scope)
     }
 }
 

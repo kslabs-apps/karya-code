@@ -702,13 +702,14 @@ impl Talk {
                     return Err(self.refusal(0, why.trim_start_matches("curl: ")));
                 }
                 let err = self.refusal(status, &said);
-                let reset_at = if err.problem == Problem::LimitReached {
-                    self.headers.take().and_then(|h| h.read_reset())
+                let (reset_at, scope) = if err.problem == Problem::LimitReached {
+                    let (r, hdr_scope) = self.headers.take().map(HeaderFile::read_limit_info).unwrap_or((None, None));
+                    (r, hdr_scope.unwrap_or_else(|| super::limit_scope_from_text(&said)))
                 } else {
                     self.headers = None;
-                    None
+                    (None, super::LimitScope::Provider)
                 };
-                return Err(err.with_reset(reset_at));
+                return Err(err.with_reset(reset_at).with_scope(scope));
             }
             if let Some(why) = self.heard.stopped.take() {
                 return Err(error(Problem::Rejected, why));
@@ -738,12 +739,14 @@ impl Talk {
                 _ => 400,
             };
             let p = self.refusal(problem, "").problem;
-            let reset_at = if p == Problem::LimitReached {
-                self.headers.take().and_then(|h| h.read_reset())
+            let detail = complaint_in(&said);
+            let (reset_at, scope) = if p == Problem::LimitReached {
+                let (r, hdr_scope) = self.headers.take().map(HeaderFile::read_limit_info).unwrap_or((None, None));
+                (r, hdr_scope.unwrap_or_else(|| super::limit_scope_from_text(&detail)))
             } else {
-                None
+                (None, super::LimitScope::Provider)
             };
-            return Err(ProviderError { problem: p, reset_at, ..self.refusal(400, &complaint_in(&said)) });
+            return Err(ProviderError { problem: p, reset_at, scope, ..self.refusal(400, &detail) });
         }
         if let Some(text) = self.heard.take(self.source.kind, &said).filter(|t| !t.is_empty()) {
             self.ready.push_back(Delta::Text(text));
@@ -819,6 +822,10 @@ impl Answer for Talk {
             });
         }))
     }
+
+    fn usage_tokens(&self) -> Option<u64> {
+        self.heard.usage_tokens
+    }
 }
 
 /// What has arrived of one round.
@@ -834,6 +841,10 @@ struct Heard {
     /// Why it stopped before it was done.
     stopped: Option<String>,
     rest: String,
+    /// Total tokens reported by the provider (OpenAI / Anthropic / Google).
+    usage_tokens: Option<u64>,
+    /// Input tokens cached from Anthropic's `message_start` until `message_delta` adds output tokens.
+    anthropic_input_tokens: Option<u64>,
 }
 
 impl Heard {
@@ -841,6 +852,16 @@ impl Heard {
     fn take(&mut self, kind: Kind, said: &Value) -> Option<String> {
         match kind {
             Kind::OpenAi => {
+                if let Some(u) = said.get("usage").filter(|u| u.is_object()) {
+                    let total = u["total_tokens"].as_u64().or_else(|| {
+                        let p = u["prompt_tokens"].as_u64();
+                        let c = u["completion_tokens"].as_u64();
+                        (p.is_some() || c.is_some()).then(|| p.unwrap_or(0).saturating_add(c.unwrap_or(0)))
+                    });
+                    if let Some(n) = total {
+                        self.usage_tokens = Some(n);
+                    }
+                }
                 let choice = &said["choices"][0];
                 let delta = &choice["delta"];
                 self.thoughts.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
@@ -872,6 +893,20 @@ impl Heard {
             }
             Kind::Anthropic => {
                 match said["type"].as_str()? {
+                    "message_start" => {
+                        let u = &said["message"]["usage"];
+                        let parts = [
+                            u["input_tokens"].as_u64(),
+                            u["cache_creation_input_tokens"].as_u64(),
+                            u["cache_read_input_tokens"].as_u64(),
+                        ];
+                        if parts.iter().any(Option::is_some) {
+                            let input = parts.into_iter().flatten().sum();
+                            self.anthropic_input_tokens = Some(input);
+                            self.usage_tokens = Some(input);
+                        }
+                        return None;
+                    }
                     "content_block_start" => {
                         let mut block = said["content_block"].clone();
                         if block["type"] == "tool_use" {
@@ -898,13 +933,29 @@ impl Heard {
                         }
                         return (to == "text").then(|| piece.into());
                     }
-                    "message_delta" => self.stop(said["delta"]["stop_reason"].as_str(), &["end_turn", "tool_use", "stop_sequence"]),
+                    "message_delta" => {
+                        if let Some(out) = said["usage"]["output_tokens"].as_u64() {
+                            let input = self.anthropic_input_tokens.unwrap_or(0);
+                            self.usage_tokens = Some(input.saturating_add(out));
+                        }
+                        self.stop(said["delta"]["stop_reason"].as_str(), &["end_turn", "tool_use", "stop_sequence"]);
+                    }
                     "message_stop" => self.ended = true,
                     _ => {}
                 }
                 None
             }
             Kind::Google => {
+                if let Some(u) = said.get("usageMetadata").filter(|u| u.is_object()) {
+                    let total = u["totalTokenCount"].as_u64().or_else(|| {
+                        let p = u["promptTokenCount"].as_u64();
+                        let c = u["candidatesTokenCount"].as_u64();
+                        (p.is_some() || c.is_some()).then(|| p.unwrap_or(0).saturating_add(c.unwrap_or(0)))
+                    });
+                    if let Some(n) = total {
+                        self.usage_tokens = Some(n);
+                    }
+                }
                 if let Some(why) = said["promptFeedback"]["blockReason"].as_str() {
                     self.stopped = Some(why.into());
                 }
@@ -1087,11 +1138,11 @@ impl HeaderFile {
         Err(std::io::Error::other("could not create header file"))
     }
 
-    fn read_reset(self) -> Option<String> {
-        let bytes = std::fs::read(&self.0).ok()?;
+    fn read_limit_info(self) -> (Option<String>, Option<super::LimitScope>) {
+        let Ok(bytes) = std::fs::read(&self.0) else { return (None, None) };
         let _ = std::fs::remove_file(&self.0);
         let text = String::from_utf8_lossy(&bytes);
-        parse_reset_headers(&text)
+        (parse_reset_headers(&text), parse_scope_header(&text))
     }
 }
 
@@ -1099,6 +1150,28 @@ impl Drop for HeaderFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Reads an explicit `x-ratelimit-scope: model` header from the final response header block.
+fn parse_scope_header(raw: &str) -> Option<super::LimitScope> {
+    let mut found = None;
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("HTTP/") {
+            found = None;
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else { continue };
+        if name.trim().eq_ignore_ascii_case("x-ratelimit-scope") {
+            let v = val.trim().to_ascii_lowercase();
+            found = match v.as_str() {
+                "model" => Some(super::LimitScope::Model),
+                "account" | "org" | "organization" | "provider" => Some(super::LimitScope::Provider),
+                _ => None,
+            };
+        }
+    }
+    found
 }
 
 /// Parses ONLY allowlisted rate-limit reset headers from the final HTTP response header block.

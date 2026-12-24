@@ -217,6 +217,10 @@ impl Answer for Reading {
             }
         }))
     }
+
+    fn usage_tokens(&self) -> Option<u64> {
+        self.script.usage_tokens
+    }
 }
 
 /// What the program has said so far.
@@ -231,6 +235,10 @@ struct Script {
     asked: Option<Value>,
     /// Exhausted window reset time from the most recent `rate_limit_event`.
     reset_at: Option<String>,
+    /// True when the latest `rate_limit_event` reported an exhausted account/plan window.
+    rate_limit_window_exhausted: bool,
+    /// Cumulative tokens reported by Claude's `result.usage`.
+    usage_tokens: Option<u64>,
 }
 
 impl Script {
@@ -249,10 +257,16 @@ impl Script {
                 if let Some(word) = said["error"].as_str() {
                     let detail = blocks().find_map(|b| b["text"].as_str()).unwrap_or(word);
                     let err = problem(word, detail);
-                    let reset = (err.problem == Problem::LimitReached)
+                    let is_limit = err.problem == Problem::LimitReached;
+                    let reset = is_limit
                         .then(|| reset_from_claude(&said).or_else(|| self.reset_at.clone()))
                         .flatten();
-                    return Err(err.with_reset(reset));
+                    let scope = if is_limit && !self.rate_limit_window_exhausted {
+                        super::limit_scope_from_text(detail)
+                    } else {
+                        super::LimitScope::Provider
+                    };
+                    return Err(err.with_reset(reset).with_scope(scope));
                 }
                 for block in blocks() {
                     match block["type"].as_str() {
@@ -286,15 +300,25 @@ impl Script {
             Some("control_cancel_request") => out.push_back(Delta::AskGone(said["request_id"].as_str().unwrap_or_default().into())),
             Some("rate_limit_event") => {
                 self.reset_at = reset_from_rate_limit_event(&said);
+                self.rate_limit_window_exhausted = self.reset_at.is_some();
             }
             Some("result") => {
+                if let Some(total) = usage_from_claude(&said["usage"]) {
+                    self.usage_tokens = Some(self.usage_tokens.unwrap_or(0).saturating_add(total));
+                }
                 if said["is_error"].as_bool() == Some(true) {
                     let detail = said["result"].as_str().or_else(|| said["subtype"].as_str()).unwrap_or_default();
                     let err = problem("", detail);
-                    let reset = (err.problem == Problem::LimitReached)
+                    let is_limit = err.problem == Problem::LimitReached;
+                    let reset = is_limit
                         .then(|| reset_from_claude(&said).or_else(|| self.reset_at.clone()))
                         .flatten();
-                    return Err(err.with_reset(reset));
+                    let scope = if is_limit && !self.rate_limit_window_exhausted {
+                        super::limit_scope_from_text(detail)
+                    } else {
+                        super::LimitScope::Provider
+                    };
+                    return Err(err.with_reset(reset).with_scope(scope));
                 }
                 return Ok(true);
             }
@@ -420,6 +444,23 @@ fn format_json_reset(value: &Value) -> Option<String> {
     None
 }
 
+/// Reads total token usage from Claude Code's `result.usage` object.
+fn usage_from_claude(usage: &Value) -> Option<u64> {
+    if !usage.is_object() {
+        return None;
+    }
+    let parts = [
+        usage["input_tokens"].as_u64(),
+        usage["cache_creation_input_tokens"].as_u64(),
+        usage["cache_read_input_tokens"].as_u64(),
+        usage["output_tokens"].as_u64(),
+    ];
+    if parts.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(parts.into_iter().flatten().sum())
+}
+
 /// Reads reset time ONLY from known rate-limit fields in Claude's stream; never logs values.
 fn reset_from_claude(said: &Value) -> Option<String> {
     let candidates = [
@@ -516,6 +557,23 @@ mod tests {
             assert_eq!(script.read(&line, &mut out), Ok(false));
         }
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn reads_usage_tokens_from_result() {
+        let (mut script, mut out) = (Script::default(), VecDeque::new());
+        let line = json!({
+            "type": "result",
+            "is_error": false,
+            "usage": {
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 200,
+                "cache_read_input_tokens": 300,
+                "output_tokens": 40
+            }
+        });
+        assert_eq!(script.read(&line.to_string(), &mut out), Ok(true));
+        assert_eq!(script.usage_tokens, Some(550));
     }
 
     /// As version 2.1.332 says it when the sign-in has ended (2026-12-19).
