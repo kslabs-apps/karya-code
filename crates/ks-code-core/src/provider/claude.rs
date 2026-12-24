@@ -544,6 +544,49 @@ mod tests {
         assert_eq!(parsed["message"]["content"].as_array().unwrap().len(), 3);
     }
 
+    #[test]
+    fn content_blocks_stay_byte_identical_when_old_results_are_shortened() {
+        use crate::context;
+        use crate::ledger::{Body, CallId, Entry, MessageId, ToolStatus};
+        use crate::provider::Model;
+
+        let big_output = "old log line ".repeat(6_000);
+        let entry = |seq, body| Entry { seq, at_ms: 0, inherited: false, body };
+        let user = |text: &str| Body::Message { id: MessageId(String::new()), role: Role::User, text: text.into(), model: None };
+        let says = |text: &str| Body::Message { id: MessageId(String::new()), role: Role::Assistant, text: text.into(), model: Some(ModelRef::new("claude", "haiku")) };
+        let tool = Body::Tool { id: CallId("c1".into()), name: "Read".into(), input: "{\"path\":\"a.rs\"}".into(), result: Some((ToolStatus::Done, big_output)) };
+
+        // Model window fits everything above LEAN once the old tool result is shortened.
+        let model = Model { id: "haiku".into(), name: "Haiku".into(), context_window: 20_000, max_output: 4_000, tools: false, tier: Default::default() };
+        let target = ModelRef::new("claude", "haiku");
+
+        let entries_n = vec![
+            entry(1, user("first question")),
+            entry(2, tool.clone()),
+            entry(3, says("first answer")),
+            entry(4, user("second question")),
+        ];
+        let mut entries_n1 = entries_n.clone();
+        entries_n1.push(entry(5, says("second answer")));
+        entries_n1.push(entry(6, user("third question")));
+
+        let compiled_n = context::compile(&entries_n, &model, &target, "Help.", None).expect("compile n");
+        let compiled_n1 = context::compile(&entries_n1, &model, &target, "Help.", None).expect("compile n+1");
+        assert!(compiled_n.shortened > 0, "turn n should shorten the old tool result");
+        assert!(compiled_n1.shortened > 0, "turn n+1 should shorten the old tool result");
+
+        let blocks_n = content_blocks(&compiled_n.request);
+        let blocks_n1 = content_blocks(&compiled_n1.request);
+        assert!(blocks_n1.len() > blocks_n.len(), "follow-up turn must append blocks");
+        for (i, earlier) in blocks_n.iter().enumerate() {
+            assert_eq!(
+                blocks_n1[i].to_string().as_bytes(),
+                earlier.to_string().as_bytes(),
+                "earlier block {i} must remain byte-for-byte identical after shortening old results and adding a question"
+            );
+        }
+    }
+
     /// Programs of our own that stand for the real one.
     #[cfg(unix)]
     mod started {
