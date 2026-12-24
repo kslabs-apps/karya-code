@@ -1655,6 +1655,7 @@ fn handed_over_helper_is_announced_once_and_wait_workers_returns_report() {
     let (mut t1, Next::Ask(_, req1)) = Turn::start(&mut ledger, &providers, &thread, "status?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
     assert!(req1.system.contains("w2") && req1.system.contains("audit auth") && req1.system.contains("done"), "missing once-only notice: {}", req1.system);
     assert!(!req1.system.contains("SECRET_REPORT_BODY_12345"), "full report must NOT be pasted into system prompt: {}", req1.system);
+    t1.listen(None);
     t1.finish(&mut ledger).unwrap();
 
     // 2. wait_workers returns w2's report cleanly (even though w2 ran outside this turn!).
@@ -1858,4 +1859,46 @@ fn handed_over_helper_with_file_changes_can_be_applied_via_apply_worker() {
         Wants::Person(_) => panic!("unexpected ask"),
     }
     assert!(place.project().join("helper.txt").exists(), "helper.txt must be applied to project");
+}
+
+#[test]
+fn handed_over_helper_not_marked_announced_if_send_fails() {
+    let place = Place::new("ho-send-fail");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("p", place.project().to_str()).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(place.helpers()));
+
+    crate::helpers_store::save(
+        &ledger,
+        &data,
+        thread.as_str(),
+        &crate::helpers_store::HelperFile {
+            next_id: 3,
+            records: vec![make_record("w2", "audit fail-send", model.clone(), HelperRecordState::Done, "HIDDEN_REPORT")],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Start t1 (compiles request mentioning w2), then fail BEFORE request is sent (no listen() call).
+    let (mut t1, Next::Ask(_, req1)) = Turn::start(&mut ledger, &providers, &thread, "first?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
+    assert!(req1.system.contains("w2") && req1.system.contains("audit fail-send"), "t1 must include w2: {}", req1.system);
+    t1.fail(&mut ledger, &ProviderError { problem: Problem::Unreachable, detail: "offline".into(), reset_at: None, scope: crate::provider::LimitScope::Provider }).unwrap();
+
+    // 2. Because t1 was never sent, t2 must STILL announce w2 once.
+    let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger, &providers, &thread, "second?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
+    assert!(req2.system.contains("w2") && req2.system.contains("audit fail-send"), "t2 must still announce w2 after unsent t1: {}", req2.system);
+    // Simulate request actually being sent (adapter.ask succeeded -> listen called).
+    t2.listen(None);
+    t2.finish(&mut ledger).unwrap();
+
+    // 3. Now t3 must NOT repeat w2.
+    let (mut t3, Next::Ask(_, req3)) = Turn::start(&mut ledger, &providers, &thread, "third?", &model, Mode::Plan).unwrap().unwrap() else { panic!() };
+    assert!(!req3.system.contains("audit fail-send"), "t3 must NOT repeat w2 after sent t2: {}", req3.system);
+    t3.finish(&mut ledger).unwrap();
 }

@@ -372,6 +372,7 @@
   "cli.hello": "Karya Code. Write a question, or /help. Ctrl+C stops and ends.",
   "cli.commands": "/quick, /plan, /build   how the next question is worked on\n/spec               make a spec, also from the plan\n/lock               lock the spec and write its file\n/update-spec        put the new spec into the locked spec's file\n/approve            approve the plan, or lock the spec, and build it\n/review             let another model review the work\n/model [name]       show or choose the model\n/private            other threads can read this one, or not\n/notes              list what models noted for this folder\n/new                start a new thread\n/threads            list the threads of this folder\n/open               show this thread in the app\n/exit               end",
   "cli.busy": "Karya Code is answering in its window right now. Wait until it is done, or stop it there.",
+  "cli.busy_terminal": "Another karya command is answering right now. Wait until it is done, or stop it with Ctrl+C there.",
   "cli.no_thread": "There is no such thread.",
   "cli.no_model": "There is no model {model}. These are there:",
   "cli.no_window": "The app could not be started: {reason}",

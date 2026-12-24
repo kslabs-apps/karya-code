@@ -101,6 +101,9 @@ pub struct Turn {
     started: std::time::Instant,
     usage: Option<Usage>,
     swarm: Option<SwarmConfig>,
+    /// Handed-over / finished helpers included in the current compiled request, committed to
+    /// `ANNOUNCED` only once the request is actually sent (via [`Turn::listen`]).
+    pending_announced: Vec<(String, &'static str)>,
     over: Over,
 }
 
@@ -212,6 +215,7 @@ impl Turn {
             started: std::time::Instant::now(),
             usage: None,
             swarm: swarm.clone(),
+            pending_announced: Vec::new(),
             over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
@@ -264,7 +268,9 @@ impl Turn {
             system = format!("{system}\n\n{}", workers.limits());
             let persisted = workers.persisted();
             let entries = ledger.entries(&self.thread)?;
-            if let Some(summary) = persisted_helpers_summary(&self.thread, &persisted, &entries) {
+            let (summary, pending) = persisted_helpers_summary(&self.thread, &persisted, &entries);
+            self.pending_announced = pending;
+            if let Some(summary) = summary {
                 system = format!("{system}\n\n{summary}");
             }
         }
@@ -337,7 +343,21 @@ impl Turn {
     }
 
     pub fn listen(&mut self, replier: Option<Replier>) {
+        self.confirm_announced();
         self.replier = replier;
+    }
+
+    /// Commits any finished-helper notices included in the last compiled request to the
+    /// in-process `ANNOUNCED` map once the request has actually been sent.
+    pub fn confirm_announced(&mut self) {
+        if self.pending_announced.is_empty() {
+            return;
+        }
+        let mut announced = announced_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = announced.entry(self.thread.as_str().to_owned()).or_default();
+        for pair in self.pending_announced.drain(..) {
+            seen.insert(pair);
+        }
     }
 
     /// The helpers of this turn, the first one first.
@@ -706,12 +726,13 @@ fn waited_helper_ids(records: &[HelperRecord], entries: &[Entry]) -> HashSet<Str
     waited
 }
 
-fn persisted_helpers_summary(thread: &ThreadId, records: &[HelperRecord], entries: &[Entry]) -> Option<String> {
+fn persisted_helpers_summary(thread: &ThreadId, records: &[HelperRecord], entries: &[Entry]) -> (Option<String>, Vec<(String, &'static str)>) {
     let waited = waited_helper_ids(records, entries);
     let mut active_or_unapplied = Vec::new();
     let mut newly_finished = Vec::new();
-    let mut announced = announced_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let seen = announced.entry(thread.as_str().to_owned()).or_default();
+    let mut pending = Vec::new();
+    let announced = announced_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seen = announced.get(thread.as_str());
     for r in records {
         match &r.state {
             HelperRecordState::Running | HelperRecordState::Waiting { .. } => active_or_unapplied.push(r),
@@ -729,15 +750,17 @@ fn persisted_helpers_summary(thread: &ThreadId, records: &[HelperRecord], entrie
                     HelperRecordState::Failed => "failed",
                     _ => unreachable!(),
                 };
-                if seen.insert((r.id.clone(), state_word)) {
+                let pair = (r.id.clone(), state_word);
+                if !seen.is_some_and(|s| s.contains(&pair)) {
                     newly_finished.push((r, state_word));
+                    pending.push(pair);
                 }
             }
         }
     }
     drop(announced);
     if active_or_unapplied.is_empty() && newly_finished.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
     let mut sections = Vec::new();
     if !active_or_unapplied.is_empty() {
@@ -764,7 +787,7 @@ fn persisted_helpers_summary(thread: &ThreadId, records: &[HelperRecord], entrie
         }
         sections.push(out);
     }
-    Some(sections.join("\n\n"))
+    (Some(sections.join("\n\n")), pending)
 }
 
 #[cfg(test)]

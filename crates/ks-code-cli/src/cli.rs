@@ -1,8 +1,98 @@
 //! `karya`: the same threads, models and rules in a terminal (`specs/cli.md`). It has no process of its own in
 //! the background: it opens the ledger, talks, and ends.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const CLI_LOCK: &str = "karya-cli.lock";
+const WAIT_PROGRESS_STEP: Duration = Duration::from_secs(3);
+const WAIT_POLL: Duration = Duration::from_millis(100);
+
+fn format_waiting(model: &str, secs: u64) -> String {
+    format!("waiting for {model}, {secs} s")
+}
+
+/// Acquires an OS-released lock marking that a `karya` terminal command is answering right now.
+fn acquire_cli_lock(data: &Path) -> Option<File> {
+    std::fs::create_dir_all(data).ok()?;
+    let file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(data.join(CLI_LOCK)).ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(_) => None,
+    }
+}
+
+/// True when another `karya` terminal command currently holds `karya-cli.lock`.
+fn other_cli_running(data: &Path) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(data.join(CLI_LOCK)) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(_) => false,
+    }
+}
+
+/// Prints periodic `waiting for <model>, <N> s` notices on stderr until output arrives or dropped.
+struct WaitingNotice {
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WaitingNotice {
+    fn start(model: String, interval: Duration, is_tty: bool, mut sink: impl Write + Send + 'static) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let mut next_tick = interval;
+            let mut shown_len = 0usize;
+            while !flag.load(Ordering::Relaxed) {
+                let elapsed = started.elapsed();
+                if elapsed >= next_tick {
+                    let line = format_waiting(&model, elapsed.as_secs().max(1));
+                    if is_tty {
+                        let _ = write!(sink, "\r{line}");
+                        let _ = sink.flush();
+                        shown_len = line.len();
+                    } else {
+                        let _ = writeln!(sink, "{line}");
+                        let _ = sink.flush();
+                    }
+                    next_tick += interval;
+                }
+                std::thread::sleep(WAIT_POLL.min(interval));
+            }
+            if is_tty && shown_len > 0 {
+                let spaces = " ".repeat(shown_len);
+                let _ = write!(sink, "\r{spaces}\r");
+                let _ = sink.flush();
+            }
+        });
+        Self { done, handle: Some(handle) }
+    }
+
+    fn stop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for WaitingNotice {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 use ks_code_core::ledger::{Body, Key, Ledger, LedgerError, Locked, Mode, ModelRef, Project, Role, Standing, Thread, ThreadId, ToolStatus, TurnOutcome};
 use ks_code_core::provider::{AskKind, Delta, Providers, Reply, Web, plainly, share_terminal};
@@ -183,6 +273,7 @@ pub fn talk(opened: Opened, wish: Wish, l: Language) -> i32 {
     }
 }
 
+#[derive(Debug)]
 enum Trouble {
     Io(io::Error),
     Ledger(ks_code_core::ledger::LedgerError),
@@ -233,11 +324,12 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         Ok(self.ledger.projects()?.into_iter().find(|p| p.folder.as_deref() == self.here.to_str()))
     }
 
-    /// Whether the command may write now; it says so when the window is in the middle of an answer.
+    /// Whether the command may write now; distinguishes another terminal `karya` command from the window.
     fn may_write(&mut self) -> Done<bool> {
         let may = self.ledger.take_over_if_idle()?;
         if !may {
-            self.say(&self.l.text("cli.busy"))?;
+            let key = if other_cli_running(&self.data) { "cli.busy_terminal" } else { "cli.busy" };
+            self.say(&self.l.text(key))?;
         }
         Ok(may)
     }
@@ -528,11 +620,15 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             }
             self.ledger.agree(&project, &id)?;
         }
+        let _cli_lock = acquire_cli_lock(&self.data);
         let Some((mut turn, mut next)) = Turn::start(&mut self.ledger, &self.providers, thread, question, model, mode)? else { return Ok(false) };
+        let model_label = format!("{}/{}", model.provider, model.model);
         while let Next::Ask(adapter, request) = next {
+            let mut waiting = Some(WaitingNotice::start(model_label.clone(), WAIT_PROGRESS_STEP, io::stderr().is_terminal(), io::stderr()));
             let mut answer = match adapter.ask(&request) {
                 Ok(answer) => answer,
                 Err(e) => {
+                    drop(waiting.take());
                     turn.fail(&mut self.ledger, &e)?;
                     break;
                 }
@@ -542,12 +638,16 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             next = loop {
                 match answer.next() {
                     Ok(Some(piece)) => {
+                        if matches!(piece, Delta::Text(_) | Delta::ToolStarted { .. } | Delta::Asks(_)) {
+                            drop(waiting.take());
+                        }
                         // Who said no knows it.
                         if !(std::mem::take(&mut denied) && matches!(piece, Delta::ToolEnded { .. })) {
                             self.show_piece(&piece)?;
                         }
                         turn.add(&mut self.ledger, piece)?;
                         while let Some(ask) = turn.asked().cloned() {
+                            drop(waiting.take());
                             // The helper would refuse it: it believes only the window.
                             let reply = if turn.is_for_window(&ask) {
                                 self.say(&format!("\n{}\n\n    {}", self.l.text("cli.window"), ask.what))?;
@@ -559,8 +659,12 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                             turn.decide(&ask.id, reply);
                         }
                     }
-                    Ok(None) => break turn.finish(&mut self.ledger)?,
+                    Ok(None) => {
+                        drop(waiting.take());
+                        break turn.finish(&mut self.ledger)?;
+                    }
                     Err(e) => {
+                        drop(waiting.take());
                         turn.fail(&mut self.ledger, &e)?;
                         break Next::Ended;
                     }
@@ -814,5 +918,84 @@ mod tests {
     fn what_a_model_writes_cannot_steer_the_terminal() {
         let (_, said, _) = talk(Ledger::in_memory().unwrap(), false, "", wish("a\u{1b}]0;x\u{7}b"));
         assert!(!said.contains('\u{1b}') && said.contains("\\u{1b}"), "{said:?}");
+    }
+
+    #[test]
+    fn waiting_notice_formats_and_stops_on_clear() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(format_waiting("claude/sonnet", 12), "waiting for claude/sonnet, 12 s");
+
+        let buf = Buf::default();
+        let mut notice = WaitingNotice::start("fake/wide".into(), Duration::from_millis(60), true, buf.clone());
+        std::thread::sleep(Duration::from_millis(160));
+        notice.stop();
+        let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("waiting for fake/wide,"), "expected progress text, got {output:?}");
+        assert!(output.ends_with('\r'), "expected TTY clear carriage return, got {output:?}");
+        let len_after_stop = buf.0.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(buf.0.lock().unwrap().len(), len_after_stop, "notice must emit nothing after stop");
+    }
+
+    #[test]
+    fn busy_distinguishes_another_karya_command_from_window() {
+        let dir = std::env::temp_dir().join(format!("ks-code-cli-busy-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = Key::generate().unwrap();
+        let mut owner = Ledger::open(&dir, &key).unwrap();
+        let proj = owner.add_project("demo", Some("/work/demo")).unwrap();
+        let thread = owner.start_thread(&proj, None).unwrap();
+        let _turn = owner.begin_turn(&thread, "running", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap();
+
+        // 1. Open turn with NO karya-cli.lock held -> reports the GUI window message.
+        let other = Ledger::open(&dir, &key).unwrap();
+        let mut t_win = Talk {
+            ledger: other,
+            providers: Providers::new(vec![Arc::new(Fake::instant())]),
+            l: Language::English,
+            data: dir.clone(),
+            here: "/work/demo".into(),
+            model: None,
+            person: false,
+            input: Cursor::new(String::new()),
+            out: Vec::new(),
+        };
+        assert!(!t_win.may_write().unwrap());
+        let win_msg = String::from_utf8(t_win.out).unwrap();
+        assert!(win_msg.contains("in its window"), "expected window busy message, got {win_msg:?}");
+
+        // 2. Same open turn WITH karya-cli.lock held by another karya command -> distinguishes terminal command!
+        let _held = acquire_cli_lock(&dir).expect("acquire cli lock");
+        let other2 = Ledger::open(&dir, &key).unwrap();
+        let mut t_cli = Talk {
+            ledger: other2,
+            providers: Providers::new(vec![Arc::new(Fake::instant())]),
+            l: Language::English,
+            data: dir.clone(),
+            here: "/work/demo".into(),
+            model: None,
+            person: false,
+            input: Cursor::new(String::new()),
+            out: Vec::new(),
+        };
+        assert!(!t_cli.may_write().unwrap());
+        let cli_msg = String::from_utf8(t_cli.out).unwrap();
+        assert!(cli_msg.contains("Another karya command"), "expected terminal busy message, got {cli_msg:?}");
+        assert!(!cli_msg.contains("window"), "must not blame the GUI window when another karya holds lock: {cli_msg:?}");
+
+        drop(_held);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

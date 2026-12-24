@@ -198,6 +198,16 @@ impl Settings {
 
 /// The folder of the app's data, made when it is not there. Only this user can open it (macOS).
 pub fn data_folder() -> io::Result<PathBuf> {
+    if cfg!(feature = "dev")
+        && let Some(dir) = std::env::var_os("KS_CODE_DATA_DIR")
+    {
+        let folder = PathBuf::from(dir);
+        if !folder.is_absolute() {
+            return Err(io::Error::other("KS_CODE_DATA_DIR must be an absolute path"));
+        }
+        make_private(&folder)?;
+        return Ok(folder);
+    }
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
