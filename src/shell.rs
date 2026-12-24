@@ -208,6 +208,9 @@ pub struct Shell {
     elsewhere: bool,
     /// A question that waits until the person knows where it goes.
     telling: Option<Telling>,
+    /// Per-thread pending consent requests queued by background fallback failures (keyed by thread id
+    /// so a limit on project A never shows on or writes consent for an open project B).
+    background_consents: HashMap<String, Telling>,
     list: ListState,
     /// What is written but not sent, for each thread but the open one. Not stored.
     drafts: HashMap<String, String>,
@@ -344,6 +347,7 @@ impl Shell {
             trusts: HashMap::new(),
             elsewhere: false,
             telling: None,
+            background_consents: HashMap::new(),
             composer,
             search,
             hits: None,
@@ -519,41 +523,43 @@ impl Shell {
         }
         self.connected_look(cx);
         // Helpers come to an end without a word to the window.
-        if let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) {
+        let running_threads: Vec<ThreadId> = self.running.keys().map(|id| ThreadId(id.clone())).collect();
+        for thread in running_threads {
             let list = self.effective_fallback(&thread).to_vec();
-            if !list.is_empty()
-                && let Some(running) = self.running.get_mut(thread.as_str())
-            {
-                let fb = self.fallback_states.entry(thread.0.clone()).or_default();
-                let outcomes = running.turn.apply_helper_fallback(fb, &list, fallback::now_unix());
-                for outcome in outcomes {
-                    match outcome.decision {
-                        FallbackDecision::Switch { next, .. } if outcome.error.is_none() => {
-                            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::HelpersSwitched { to: next });
-                            cx.notify();
-                        }
-                        FallbackDecision::Exhausted { .. } => {
-                            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::Exhausted);
-                            cx.notify();
-                        }
-                        FallbackDecision::TokenLimitReached { next, used, limit } => {
-                            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model: next, used, limit });
-                            cx.notify();
-                        }
-                        FallbackDecision::NeedsConsent { next, provider_name, provider_known_as, .. } => {
-                            self.telling = Some(Telling {
-                                thread: thread.clone(),
-                                project: self.open.as_ref().map(|t| t.project.clone()).unwrap_or_else(|| ProjectId(String::new())),
-                                provider: (provider_known_as, provider_name),
-                                question: String::new(),
-                                model: next,
-                                mode: self.mode(),
-                                handover: Some(HandOverTarget::AllWaiting),
-                            });
-                            cx.notify();
-                        }
-                        _ => {}
+            if list.is_empty() {
+                continue;
+            }
+            let Some(running) = self.running.get_mut(thread.as_str()) else { continue };
+            let turn_project = running.turn.project().clone();
+            let turn_mode = running.turn.mode;
+            let fb = self.fallback_states.entry(thread.0.clone()).or_default();
+            let outcomes = running.turn.apply_helper_fallback(fb, &list, fallback::now_unix());
+            for outcome in outcomes {
+                match outcome.decision {
+                    FallbackDecision::Switch { next, .. } if outcome.error.is_none() => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::HelpersSwitched { to: next });
+                        cx.notify();
                     }
+                    FallbackDecision::Exhausted { .. } => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::Exhausted);
+                        cx.notify();
+                    }
+                    FallbackDecision::TokenLimitReached { next, used, limit } => {
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model: next, used, limit });
+                        cx.notify();
+                    }
+                    FallbackDecision::NeedsConsent { next, provider_name, provider_known_as, .. } => {
+                        self.queue_fallback_consent(
+                            thread.clone(),
+                            turn_project.clone(),
+                            (provider_known_as, provider_name),
+                            next,
+                            turn_mode,
+                            HandOverTarget::AllWaiting,
+                        );
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             }
         }
@@ -926,7 +932,9 @@ impl Shell {
         if !self.may_write() {
             return cx.notify();
         }
-        let Some(t) = self.telling.take() else { return };
+        let open_id = self.open.as_ref().map(|t| t.id.0.clone());
+        let taken = self.telling.take().or_else(|| open_id.and_then(|id| self.background_consents.remove(&id)));
+        let Some(t) = taken else { return };
         let agreed = self.ledger.agree(&t.project, &t.provider.0);
         if self.ok(agreed).is_some() {
             self.refresh_agreed_for(&t.thread, &t.project);
@@ -1162,7 +1170,7 @@ impl Shell {
         let list = self.effective_fallback(thread).to_vec();
         if let Some(running) = self.running.get(thread.as_str()) {
             let model = running.turn.model.clone();
-            let est = usage.unwrap_or_else(|| fallback::estimate_tokens(running.turn.last_request_chars() + running.turn.text.len()));
+            let est = usage.unwrap_or_else(|| running.turn.last_request_tokens().saturating_add(fallback::estimate_text_tokens(&running.turn.text)));
             self.fallback_states.entry(thread.0.clone()).or_default().record_usage(&model, est);
         }
         let finished = self.running.get_mut(thread.as_str())?.turn.finish(&mut self.ledger);
@@ -1201,20 +1209,22 @@ impl Shell {
         if is_limit && !list.is_empty() {
             if let Some(running) = self.running.get(thread.as_str()) {
                 let model = running.turn.model.clone();
-                let est = usage.unwrap_or_else(|| fallback::estimate_tokens(running.turn.last_request_chars() + running.turn.text.len()));
+                let est = usage.unwrap_or_else(|| running.turn.last_request_tokens().saturating_add(fallback::estimate_text_tokens(&running.turn.text)));
                 self.fallback_states.entry(thread.0.clone()).or_default().record_usage(&model, est);
             }
             let fb = self.fallback_states.entry(thread.0.clone()).or_default();
             let result = if let Some(running) = self.running.get_mut(thread.as_str()) {
                 let failed_model = running.turn.model.clone();
+                let turn_project = running.turn.project().clone();
+                let turn_mode = running.turn.mode;
                 running
                     .turn
                     .switch_with_fallback(&mut self.ledger, fb, &list, error, fallback::now_unix())
-                    .map(|(d, n)| (failed_model, d, n))
+                    .map(|(d, n)| (failed_model, turn_project, turn_mode, d, n))
             } else {
                 return None;
             };
-            if let Some((failed_model, decision, next)) = self.ok(result) {
+            if let Some((failed_model, turn_project, turn_mode, decision, next)) = self.ok(result) {
                 match decision {
                     FallbackDecision::Switch { next: to, original, .. } => {
                         if let Some(next_step) = next {
@@ -1225,22 +1235,18 @@ impl Shell {
                         }
                     }
                     FallbackDecision::NeedsConsent { next: target, provider_name, provider_known_as, .. } => {
-                        let project = self.open.as_ref().map(|t| t.project.clone());
                         if let Some(mut running) = self.running.remove(thread.as_str()) {
                             let written = running.turn.fail(&mut self.ledger, error);
                             self.ok(written);
                         }
-                        if let Some(project) = project {
-                            self.telling = Some(Telling {
-                                thread: thread.clone(),
-                                project,
-                                provider: (provider_known_as, provider_name),
-                                question: String::new(),
-                                model: target,
-                                mode: self.mode(),
-                                handover: Some(HandOverTarget::Leader),
-                            });
-                        }
+                        self.queue_fallback_consent(
+                            thread.clone(),
+                            turn_project,
+                            (provider_known_as, provider_name),
+                            target,
+                            turn_mode,
+                            HandOverTarget::Leader,
+                        );
                         self.after_turn(thread, cx);
                         return None;
                     }
@@ -1985,6 +1991,29 @@ impl Shell {
         div().w_full().flex().justify_center().px_4().py_2().child(content.w_full().min_w_0().max_w(px(760.))).into_any_element()
     }
 
+    fn queue_fallback_consent(
+        &mut self,
+        thread: ThreadId,
+        project: ProjectId,
+        provider: (String, String),
+        model: ModelRef,
+        mode: Mode,
+        handover: HandOverTarget,
+    ) {
+        self.background_consents.insert(
+            thread.0.clone(),
+            Telling {
+                thread,
+                project,
+                provider,
+                question: String::new(),
+                model,
+                mode,
+                handover: Some(handover),
+            },
+        );
+    }
+
     fn effective_fallback(&self, thread: &ThreadId) -> &[FallbackEntry] {
         fallback::effective_list(&self.settings.fallback, self.fallback_overrides.get(thread.as_str()).map(Vec::as_slice))
     }
@@ -2248,10 +2277,20 @@ impl Shell {
                     ),
             );
         }
-        if let Some(t) = self.telling.as_ref().filter(|t| self.open.as_ref().is_some_and(|o| o.id == t.thread)) {
+        let pending = self
+            .telling
+            .as_ref()
+            .filter(|t| self.open.as_ref().is_some_and(|o| o.id == t.thread))
+            .or_else(|| self.open.as_ref().and_then(|o| self.background_consents.get(o.id.as_str())));
+        if let Some(t) = pending {
             let text = l.with("leaves.text", "provider", &t.provider.1);
-            let no = button("leaves-no", l.t("leaves.no"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| {
-                this.telling = None;
+            let tid = t.thread.0.clone();
+            let no = button("leaves-no", l.t("leaves.no"), c).border_color(c.border).on_click(cx.listener(move |this, _, window, cx| {
+                if this.telling.as_ref().is_some_and(|x| x.thread.0 == tid) {
+                    this.telling = None;
+                } else {
+                    this.background_consents.remove(&tid);
+                }
                 this.focus_main(window, cx);
                 cx.notify();
             }));

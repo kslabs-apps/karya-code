@@ -2044,3 +2044,69 @@ fn single_helper_store_and_fresh_consent_across_turn_and_handover(cx: &mut TestA
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn background_fallback_consent_stays_on_project_a_when_project_b_is_open(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-bg-consent-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let proj_a_dir = dir.join("proj-a");
+    let proj_b_dir = dir.join("proj-b");
+    std::fs::create_dir_all(&proj_a_dir).unwrap();
+    std::fs::create_dir_all(&proj_b_dir).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj_a = ledger.add_project("A", proj_a_dir.to_str()).unwrap();
+    let proj_b = ledger.add_project("B", proj_b_dir.to_str()).unwrap();
+    let thread_a = ledger.start_thread(&proj_a, Some(ModelRef::new("fake", "wide"))).unwrap();
+    let thread_b = ledger.start_thread(&proj_b, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    let ext = ks_code_core::provider::Web::new(
+        ks_code_core::provider::Source::new("own-2", ks_code_core::provider::Kind::OpenAi, "https://models.example/v1", "m", "32000", false).unwrap(),
+        None,
+    );
+    let ext_known = ks_code_core::provider::Adapter::provider(&ext).known_as();
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_own([ext]);
+    let settings = Settings {
+        fallback: vec![FallbackEntry::new(ModelRef::new("own-2", "model"), Some(50_000))],
+        ..Settings::default()
+    };
+
+    let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+    // Start a turn on thread A (project A), then switch the open view to thread B (project B).
+    shell.update_in(cx, |s, window, cx| {
+        s.show(&thread_a, window, cx);
+        let helpers = s.settings.helpers(&data);
+        let p = s.providers.clone().with_helpers(helpers);
+        let (turn, _) = Turn::start(&mut s.ledger, &p, &thread_a, "work in A", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
+        let dummy = cx.spawn(async move |_, _| {});
+        s.running.insert(thread_a.0.clone(), Running { turn, stopper: None, decided: None, _task: dummy });
+        s.show(&thread_b, window, cx);
+    });
+
+    // Fail thread A in the background with LimitReached while project B is open.
+    let limit_err = ProviderError {
+        problem: ks_code_core::provider::Problem::LimitReached,
+        detail: "rate limited".into(),
+        reset_at: None,
+        scope: ks_code_core::provider::LimitScope::Provider,
+    };
+    shell.update(cx, |s, cx| {
+        s.failed(&thread_a, &limit_err, None, cx);
+    });
+
+    // Project B must NOT have consent written or pending; consent MUST be keyed to thread A / project A.
+    shell.read_with(cx, |s, _| {
+        assert!(s.telling.is_none(), "background consent must not hijack active telling slot");
+        assert!(s.background_consents.get(thread_b.as_str()).is_none(), "project B must not get thread A's consent");
+        let pending = s.background_consents.get(thread_a.as_str()).expect("thread A must hold pending consent");
+        assert_eq!(pending.project, proj_a);
+        assert_eq!(pending.provider.0, ext_known);
+        assert!(!s.ledger.agreed(&proj_b).unwrap().contains(&ext_known));
+        assert!(!s.ledger.agreed(&proj_a).unwrap().contains(&ext_known));
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
