@@ -295,6 +295,7 @@ mod tests {
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],
+            journal_off: false,
         };
         s.save(&path).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();

@@ -517,7 +517,7 @@
   "connected.thread.bad": "This thread is not synced any further: {reason}",
   "connected.thread.overtaken": "{name} continued this thread after a backup was put back here. What you write here now does not reach it; continue a copy to keep both.",
   "journal.title": "Problem journal",
-  "journal.text": "Keeps a small record of crashes, freezes, failed turns, and token counts on this computer for 30 days (up to 5 MB). Nothing is ever sent, and no prompts, answers, file names, paths, addresses, or keys are kept.",
+  "journal.text": "Keeps a small record of crashes, failed turns, and token counts on this computer for 30 days (up to 5 MB). Nothing is ever sent, and no prompts, answers, file names, paths, addresses, or keys are kept.",
   "journal.toggle": "Keep problem journal",
   "journal.show": "Show the journal",
   "journal.delete": "Delete",
@@ -537,5 +537,7 @@
   "journal.report.secret": "Not saved: remove any API key or password first.",
   "journal.report.empty": "Write one sentence first.",
   "journal.report.off": "Turn on the problem journal first to save a note.",
-  "journal.report.failed": "Could not save the note."
+  "journal.report.failed": "Could not save the note.",
+  "journal.saved_reports.title": "Your saved reports",
+  "journal.saved_reports.empty": "No saved reports yet."
 }

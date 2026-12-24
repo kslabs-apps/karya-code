@@ -96,7 +96,7 @@ impl Shell {
         )
     }
 
-    /// Local-only problem journal: on/off toggle, show folder, and delete.
+    /// Local-only problem journal: on/off toggle, show folder, delete, and decrypted saved reports.
     fn journal_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         let on = !self.settings.journal_off;
         let toggle = switch("journal-on", l.t("journal.toggle"), on, c).on_click(cx.listener(|this, _, _, cx| {
@@ -118,6 +118,26 @@ impl Shell {
             }
             cx.notify();
         }));
+        let saved = self.data_folder().map(|d| journal::saved_reports_in(&d, &self.ledger, 5)).unwrap_or_default();
+        let saved_list = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_2()
+            .child(div().text_size(px(13.)).child(l.t("journal.saved_reports.title")))
+            .when(saved.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("journal.saved_reports.empty")))))
+            .children(saved.into_iter().rev().enumerate().map(|(i, r)| {
+                let meta = format!("{} · {}", r.severity.as_deref().unwrap_or("-"), r.model.as_deref().or(r.provider.as_deref()).unwrap_or("-"));
+                div()
+                    .flex()
+                    .flex_col()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(c.hairline)
+                    .child(div().text_size(px(13.)).child(text!(id = ("saved-report-note", i), SharedString::from(r.note))))
+                    .child(div().text_size(px(12.)).text_color(c.subtle).child(text!(id = ("saved-report-meta", i), SharedString::from(meta))))
+            }));
         div()
             .flex()
             .flex_col()
@@ -127,6 +147,7 @@ impl Shell {
             .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("journal.text"))))
             .child(setting_line(l.t("journal.toggle"), toggle))
             .child(div().flex().flex_wrap().gap_2().child(show).child(delete))
+            .child(saved_list)
     }
 
     pub(in crate::shell) fn save_journal_note(&mut self, cx: &mut Context<Self>) {

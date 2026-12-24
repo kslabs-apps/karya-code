@@ -13,7 +13,7 @@
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ks_utility::atomic::write_atomic;
@@ -478,8 +478,52 @@ pub fn record_in(data_dir: &Path, place: Place, kind: Kind, provider: Option<&st
     let _ = write_entry(data_dir, &entry, now);
 }
 
+/// A decrypted `"from you"` report ready to show in Settings (kept in memory only, never written to disk).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedReport {
+    pub time: u64,
+    pub severity: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub note: String,
+}
+
+/// Process-wide lock serializing journal append, prune, and delete so concurrent helpers never lose lines.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_io() -> std::sync::MutexGuard<'static, ()> {
+    WRITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Returns up to `limit` most recent `"from you"` reports decrypted in memory using `ledger`.
+/// Undecryptable, corrupt, or non-report entries are safely skipped.
+pub fn saved_reports_in(data_dir: &Path, ledger: &Ledger, limit: usize) -> Vec<SavedReport> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(content) = fs::read_to_string(file_of(data_dir)) else { return Vec::new() };
+    let mut reports: Vec<SavedReport> = content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Entry>(line.trim()).ok())
+        .filter(|e| e.from_you == Some(true))
+        .filter_map(|e| {
+            let note = open_report_note(ledger, &e)?;
+            Some(SavedReport {
+                time: e.time,
+                severity: e.severity,
+                provider: e.provider,
+                model: e.model,
+                note,
+            })
+        })
+        .collect();
+    let start = reports.len().saturating_sub(limit);
+    reports.split_off(start)
+}
+
 /// Appends `entry` to `<data_dir>/journal/journal.jsonl` and prunes when over age or size limits.
 pub fn write_entry(data_dir: &Path, entry: &Entry, now: u64) -> io::Result<()> {
+    let _guard = lock_io();
     let dir = folder_of(data_dir);
     make_private(&dir)?;
     let path = dir.join(FILE);
@@ -489,13 +533,14 @@ pub fn write_entry(data_dir: &Path, entry: &Entry, now: u64) -> io::Result<()> {
     file.write_all(line.as_bytes())?;
     drop(file);
     if needs_prune(&dir, &path, now) {
-        prune_dir(&dir, now)?;
+        prune_dir_locked(&dir, now)?;
     }
     Ok(())
 }
 
 /// Deletes every file inside `<data_dir>/journal/`.
 pub fn delete_all_in(data_dir: &Path) -> io::Result<()> {
+    let _guard = lock_io();
     let dir = folder_of(data_dir);
     if !dir.exists() {
         return Ok(());
@@ -523,6 +568,11 @@ pub fn delete_all() -> io::Result<()> {
 /// Drops lines older than [`MAX_AGE_SECS`] and trims oldest lines so total size under `dir` stays
 /// at or below [`MAX_BYTES`].
 pub fn prune_dir(dir: &Path, now: u64) -> io::Result<()> {
+    let _guard = lock_io();
+    prune_dir_locked(dir, now)
+}
+
+fn prune_dir_locked(dir: &Path, now: u64) -> io::Result<()> {
     if !dir.exists() {
         return Ok(());
     }
@@ -858,6 +908,49 @@ mod tests {
         assert!(sanitize_id("/nvidia").is_none());
         assert!(sanitize_id("nvidia/sk-ant-api03-TESTSECRET").is_none());
         assert!(sanitize_id("nvidia/..hidden").is_none());
+    }
+
+    #[test]
+    fn saved_reports_decrypts_own_and_skips_other_ledger_and_corrupt() {
+        let dir = temp_dir("saved-reports");
+        let ledger = Ledger::in_memory().unwrap();
+        let other = Ledger::in_memory().unwrap();
+        record_in(&dir, Place::Turn, Kind::Broken, Some("claude"), Some("claude-sonnet-4-5"), Some(1.0), 1_000);
+        record_report_in(&dir, &ledger, "First saved note", Severity::Annoying, ReportContext { place: "settings", provider: Some("claude"), model: Some("claude-sonnet-4-5") }, 1_001).unwrap();
+        record_report_in(&dir, &other, "Encrypted with another ledger", Severity::CannotWork, ReportContext { place: "settings", provider: None, model: None }, 1_002).unwrap();
+        record_report_in(&dir, &ledger, "Second saved note", Severity::Idea, ReportContext { place: "settings", provider: Some("nvidia"), model: Some("nvidia/nemotron-3.5-super-vl-120b") }, 1_003).unwrap();
+
+        let reports = saved_reports_in(&dir, &ledger, 10);
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].note, "First saved note");
+        assert_eq!(reports[0].severity.as_deref(), Some("annoying"));
+        assert_eq!(reports[1].note, "Second saved note");
+        assert_eq!(reports[1].model.as_deref(), Some("nvidia/nemotron-3.5-super-vl-120b"));
+        assert_eq!(saved_reports_in(&dir, &ledger, 1).len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_writes_during_prune_lose_zero_entries() {
+        let dir = temp_dir("concurrent");
+        let now = 2_000_000_000u64;
+        // Seed one expired line so the first writer triggers prune_dir.
+        record_in(&dir, Place::Turn, Kind::Broken, Some("seed"), Some("expired"), None, now - MAX_AGE_SECS - 10);
+        std::thread::scope(|scope| {
+            for t in 0..12 {
+                let d = dir.clone();
+                scope.spawn(move || {
+                    for i in 0..20 {
+                        record_in(&d, Place::Worker, Kind::Usage, Some(&format!("p{t}")), Some(&format!("m{i}")), Some(0.1), now + i as u64);
+                    }
+                });
+            }
+        });
+        let dump = read_all_journal_text(&dir);
+        let kept = dump.lines().filter(|l| !l.trim().is_empty()).count();
+        assert_eq!(kept, 12 * 20, "expected all 240 concurrent entries after pruning expired seed");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

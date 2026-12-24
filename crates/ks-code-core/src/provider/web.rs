@@ -386,6 +386,7 @@ impl Adapter for Web {
             next: None,
             rounds: 0,
             bytes: 0,
+            include_usage: true,
             over: false,
         };
         if let (Kind::Anthropic, Some(last)) = (self.source.kind, talk.messages.last_mut()) {
@@ -481,6 +482,8 @@ struct Talk {
     rounds: usize,
     /// What has arrived in all rounds.
     bytes: usize,
+    /// Request OpenAI-compatible servers to include final-chunk token usage (`stream_options`).
+    include_usage: bool,
     over: bool,
 }
 
@@ -493,7 +496,11 @@ impl Talk {
                 let messages: Vec<Value> = std::iter::once(json!({ "role": "system", "content": system })).chain(self.messages.iter().cloned()).collect();
                 // OpenAI's own newer models refuse the older name, which is the only one that others know.
                 let most = if self.source.host() == "api.openai.com" { "max_completion_tokens" } else { "max_tokens" };
-                json!({ "model": self.source.model, "stream": true, "messages": messages, most: self.max_output })
+                let mut req = json!({ "model": self.source.model, "stream": true, "messages": messages, most: self.max_output });
+                if self.include_usage {
+                    req["stream_options"] = json!({ "include_usage": true });
+                }
+                req
             }
             Kind::Anthropic => json!({
                 "model": self.source.model, "stream": true, "max_tokens": self.max_output,
@@ -675,6 +682,21 @@ impl Talk {
             let status = status.trim().parse().unwrap_or(0);
             if !(200..300).contains(&status) {
                 let said = complaint_of(&self.heard.rest);
+                // Some OpenAI-compatible servers reject `stream_options.include_usage`. Retry once without it.
+                if status == 400
+                    && self.source.kind == Kind::OpenAi
+                    && self.include_usage
+                    && self.rounds == 1
+                    && {
+                        let lower = said.to_lowercase();
+                        lower.contains("stream_options") || lower.contains("include_usage")
+                    }
+                {
+                    self.include_usage = false;
+                    self.rounds = 0;
+                    self.send_round()?;
+                    return Ok(false);
+                }
                 // Some models on this computer know no tools, and their program says so instead of answering.
                 if status == 400 && self.rounds == 1 && !self.tools.is_empty() && said.to_lowercase().contains("tool") {
                     self.tools.clear();

@@ -585,3 +585,40 @@ fn a_stop_counts_while_a_shared_server_starts_or_is_called() {
         assert!(answer.next().is_err() && began.elapsed() < Duration::from_secs(5));
     }
 }
+
+#[test]
+fn openai_requests_stream_usage_and_retry_without_stream_options_on_400() {
+    // (a) `stream_options.include_usage: true` is sent and final-chunk usage is parsed.
+    let stream = events(&[
+        json!({ "choices": [{ "delta": { "content": "hi" }, "finish_reason": "stop" }] }),
+        json!({ "choices": [], "usage": { "prompt_tokens": 11, "prompt_tokens_details": { "cached_tokens": 4 }, "completion_tokens": 3 } }),
+    ]);
+    let (address, heard) = server(vec![(200, stream)]);
+    let mut answer = web(Kind::OpenAi, &address, false).ask(&question("q")).unwrap();
+    while answer.next().unwrap().is_some() {}
+    let (_, body) = heard.recv().unwrap();
+    assert_eq!(body["stream_options"], json!({ "include_usage": true }), "sent: {body}");
+    let usage = answer.usage().expect("expected final-chunk usage");
+    assert_eq!(usage.input_tokens, Some(11));
+    assert_eq!(usage.cache_read_input_tokens, Some(4));
+    assert_eq!(usage.output_tokens, Some(3));
+
+    // (b) HTTP 400 rejecting stream_options triggers a single retry without it.
+    let (address, heard) = server(vec![
+        (400, json!({ "error": { "message": "Unknown parameter: stream_options" } }).to_string()),
+        ends("recovered"),
+    ]);
+    let mut answer = web(Kind::OpenAi, &address, false).ask(&question("q")).unwrap();
+    let mut text = String::new();
+    while let Some(piece) = answer.next().unwrap() {
+        if let Delta::Text(t) = piece {
+            text.push_str(&t);
+        }
+    }
+    assert_eq!(text, "recovered");
+    let (_, first) = heard.recv().unwrap();
+    let (_, second) = heard.recv().unwrap();
+    assert_eq!(first["stream_options"], json!({ "include_usage": true }));
+    assert!(second.get("stream_options").is_none(), "second request must omit stream_options: {second}");
+    assert!(heard.try_recv().is_err(), "expected exactly 2 requests");
+}
