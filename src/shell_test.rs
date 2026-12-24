@@ -2156,6 +2156,17 @@ fn handover_popup_renders_for_all_three_triggers_and_handles_mouse_keyboard_and_
     let (lbs, opts) = listboxes_and_options(cx);
     assert_eq!(lbs, 1, "Leader handover button must render exactly one ListBox popup");
     assert!(opts.iter().any(|o| o.contains("Test Narrow")), "expected ready models in popup, got {opts:?}");
+    // 1b. Click outside the open popup (backdrop click) -> must close popup, clear target, and leave next click working.
+    cx.simulate_click(gpui::point(px(20.), px(20.)), gpui::Modifiers::none());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.popup.is_none(), "backdrop click must clear popup");
+        assert!(s.handover_target.is_none(), "backdrop click must clear handover_target");
+    });
+    assert_eq!(listboxes_and_options(cx).0, 0, "popup must disappear after backdrop click");
+    // Next click on a real button must NOT be swallowed.
+    click_selector(cx, "limit-go-on");
+    assert_eq!(listboxes_and_options(cx).0, 1, "next click after backdrop close must reopen popup");
     // Escape must close popup and clear handover_target.
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -2223,6 +2234,89 @@ fn handover_popup_renders_for_all_three_triggers_and_handles_mouse_keyboard_and_
     });
     until(&shell, cx, "mouse handover spawned w10", |s| {
         s.standalone_workers.get(thread.as_str()).is_some_and(|w| w.all().iter().any(|h| h.id == "w10"))
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn popup_with_35_models_is_bounded_scrollable_and_reachable(cx: &mut TestAppContext) {
+    use ks_code_core::provider::{Kind, More, Source, Web};
+    use serde_json::Value;
+
+    let dir = std::env::temp_dir().join(format!("ks-code-popup-35-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let project_dir = dir.join("project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", project_dir.to_str()).unwrap();
+    let first_model = ModelRef::new("own-1", "model");
+    let thread = ledger.start_thread(&project, Some(first_model.clone())).unwrap();
+    let tid = ledger.begin_turn(&thread, "hi", &first_model, Mode::Plan).unwrap();
+    ledger.end_turn(&thread, &tid, &first_model, "", TurnOutcome::Failed, "limit-reached: 429").unwrap();
+
+    // 1 base model + 34 extra models = 35 total models.
+    let mut src = Source::new("own-1", Kind::OpenAi, "http://127.0.0.1:9/v1", "m00", "32000", false).unwrap();
+    for i in 1..35 {
+        src = src.with(More { model: format!("m{i:02}"), name: format!("Model {i:02}"), window: 32_000 }).unwrap();
+    }
+    let providers = Providers::default().with_own([Web::new(src, None)]);
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        window.resize(gpui::size(px(800.), px(420.)));
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let btn_bounds = cx.debug_bounds("limit-go-on").expect("limit-go-on button rendered");
+    cx.simulate_click(btn_bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+
+    // Bounded height (max_h(px(280.))), never overflowing off-screen.
+    let popup_bounds = cx.debug_bounds("popup").expect("popup rendered");
+    assert!(f32::from(popup_bounds.size.height) <= 282.0, "popup height must be bounded by max_h(280), got {:?}", popup_bounds.size.height);
+
+    // All 35 options present in the rendered tree.
+    let raw = spoken(cx);
+    let json: Value = serde_json::from_str(&raw).unwrap();
+    let option_count = json["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|n| n.get("aria").and_then(|a| a.get("role")).and_then(Value::as_str) == Some("ListBoxOption"))
+        .count();
+    assert_eq!(option_count, 35, "all 35 models must be present in the scrollable popup");
+
+    // Keyboard down across all 35 items reaches index 34, then up returns to 0.
+    for _ in 0..34 {
+        cx.simulate_keystrokes("down");
+    }
+    cx.run_until_parked();
+    assert_eq!(shell.read_with(cx, |s, _| s.popup), Some((Popup::HandOver, 34)));
+    for _ in 0..34 {
+        cx.simulate_keystrokes("up");
+    }
+    cx.run_until_parked();
+    assert_eq!(shell.read_with(cx, |s, _| s.popup), Some((Popup::HandOver, 0)));
+
+    // Mouse click on option-0 works inside overflow_y_scroll popup.
+    let opt0 = cx.debug_bounds("option-0").expect("option-0 rendered");
+    cx.simulate_click(opt0.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.popup.is_none(), "clicking option-0 inside scrollable popup must close popup");
+        assert!(s.handover_target.is_none(), "clicking option-0 must clear handover_target");
     });
 
     let _ = std::fs::remove_dir_all(&dir);

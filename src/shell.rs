@@ -1383,6 +1383,8 @@ impl Shell {
             .occlude()
             .min_w(px(180.))
             .max_w(px(420.))
+            .max_h(px(280.))
+            .overflow_y_scroll()
             .p_1()
             .rounded(px(8.))
             .border_1()
