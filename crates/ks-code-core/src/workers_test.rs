@@ -1040,6 +1040,72 @@ fn crash_before_first_checkpoint_recovers_base_branch_and_head_sha() {
     place.clean();
 }
 
+#[test]
+fn cross_conversation_recovery_allows_apply_and_handover() {
+    let place = Place::new("cross-conv-recover");
+    let data = place.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+
+    // Conversation t1 creates a worktree, checkpoints first.txt, writes second.txt, and crashes.
+    let repo = Repository::of(&place.project()).unwrap();
+    let crash_dir = place.helpers().folder.join("crashed/w1");
+    let mut wt = repo.copy(&crash_dir, "karya/t1-w1").unwrap();
+    std::fs::write(wt.folder.join("first.txt"), "one\n").unwrap();
+    let cp = wt.checkpoint("first").unwrap().unwrap();
+    std::fs::write(wt.folder.join("second.txt"), "two\n").unwrap();
+    std::mem::forget(wt);
+
+    {
+        let mut s1 = crate::helpers_store::HelperStore::open(data.clone(), "t1".into(), ledger.helpers_seal("t1"));
+        let id = s1.allocate_id();
+        assert_eq!(id, "w1");
+        s1.upsert(crate::helpers_store::HelperRecord {
+            id,
+            title: "t1 task".into(),
+            task: "write first and second".into(),
+            model: ModelRef::new("own-1", "model"),
+            steps: Vec::new(),
+            last_report: String::new(),
+            base: Some(cp.base.clone()),
+            branch: Some("karya/t1-w1".into()),
+            head_sha: Some(cp.head_sha.clone()),
+            state: crate::helpers_store::HelperRecordState::Stopped,
+            may_change: true,
+            applied: false,
+        })
+        .unwrap();
+    }
+
+    // Conversation t2 opens FIRST and recovers t1's dirty leftover worktree.
+    // t1's HelperStore still holds the pre-crash cp.head_sha!
+    let s2 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), "t2".into(), ledger.helpers_seal("t2"))));
+    let warnings = recover_leftovers_in(&place.helpers().folder, &place.project(), &s2);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let recovered_sha = place.git(&["rev-parse", "karya/t1-w1"]).trim().to_owned();
+    assert_ne!(recovered_sha, cp.head_sha);
+
+    // Later, t1 opens and calls apply_worker (and hand_over) with its stale head_sha.
+    let s1 = Arc::new(Mutex::new(crate::helpers_store::HelperStore::open(data.clone(), "t1".into(), ledger.helpers_seal("t1"))));
+    let providers = Providers::default().with_own([by_api("own-1", &models(|_| Some(json!({ "content": "ok" }))))]).with_helpers(Some(place.helpers()));
+    let mut w1 = Workers::new(place.helpers(), place.project(), ModelRef::new("own-1", "model"), true, "t1-reopen", Vec::new()).with_store(s1.clone());
+
+    let Wants::Person(ask) = w1.call(&call("apply_worker", json!({ "id": "w1" })), &providers, None) else {
+        panic!("expected TakeOver ask after cross-conversation recovery");
+    };
+    assert!(ask.what.contains("first.txt") && ask.what.contains("second.txt"), "{:?}", ask.what);
+    assert!(ask.detail.contains("+one") && ask.detail.contains("+two"), "{:?}", ask.detail);
+    assert_eq!(lock_store(&s1).record("w1").unwrap().head_sha.as_deref(), Some(recovered_sha.as_str()), "t1 store head_sha must be updated");
+
+    // hand_over must also succeed cleanly.
+    let new_id = w1.hand_over("w1", &ModelRef::new("own-1", "model"), &providers).expect("hand_over after cross-conversation recovery must succeed");
+    assert_eq!(new_id, "w2");
+    wait_until_idle(&w1, Duration::from_secs(10));
+    drop(w1);
+    place.clean();
+}
+
 /// Measures; it has nothing to fail at. `cargo test --release -p ks-code-core light_helper -- --ignored --nocapture`
 #[cfg(unix)]
 #[test]
