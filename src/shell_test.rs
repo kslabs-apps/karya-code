@@ -2258,12 +2258,22 @@ fn handover_popup_renders_for_all_three_triggers_and_handles_mouse_keyboard_and_
         assert!(s.popup.is_none(), "choosing by keyboard must close popup");
         assert!(s.handover_target.is_none(), "choosing by keyboard must clear handover_target");
     });
-    until(&shell, cx, "handover spawned w3 and w4", |s| {
-        s.standalone_workers.get(thread.as_str()).is_some_and(|w| w.all().len() >= 2)
+    until(&shell, cx, "handover spawned w3 and w4 and persisted final state", |s| {
+        s.standalone_workers.get(thread.as_str()).is_some_and(|w| {
+            let all = w.all();
+            let persisted = w.persisted();
+            all.len() >= 2
+                && all.iter().all(|h| h.state != HelperState::Running)
+                && all.iter().all(|h| persisted.iter().any(|r| r.id == h.id && r.state != HelperRecordState::Running))
+        })
     });
 
     // 3. Re-seed a waiting helper and test clicking "helper-go-on-w9" and choosing by MOUSE.
+    // Hold the thread's HelperStore mutex (if present) so no finishing worker thread races write_atomic on Windows.
     shell.update_in(cx, |s, window, cx| {
+        let store_lock = s.helper_stores.remove(thread.as_str());
+        let _guard = store_lock.as_ref().map(|st| st.lock().unwrap());
+        s.standalone_workers.remove(thread.as_str());
         helpers_store::save(
             &s.ledger,
             &data,
@@ -2289,8 +2299,7 @@ fn handover_popup_renders_for_all_three_triggers_and_handles_mouse_keyboard_and_
             },
         )
         .unwrap();
-        s.helper_stores.remove(thread.as_str());
-        s.standalone_workers.remove(thread.as_str());
+        drop(_guard);
         s.show(&thread, window, cx);
     });
     cx.run_until_parked();
