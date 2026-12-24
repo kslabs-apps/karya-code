@@ -2160,3 +2160,104 @@ fn begin_refuses_sending_when_persisted_paid_token_cap_is_reached(cx: &mut TestA
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn mid_stream_token_cap_keeps_final_text_and_sends_no_next_request(cx: &mut TestAppContext) {
+    use ks_code_core::provider::{Adapter, Answer, Provider, Usage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CappedStream {
+        provider: Provider,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Adapter for CappedStream {
+        fn provider(&self) -> &Provider {
+            &self.provider
+        }
+        fn ask(&self, _req: &ks_code_core::context::Request) -> Result<Box<dyn Answer>, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            struct Stream {
+                step: usize,
+                usage: Usage,
+            }
+            impl Answer for Stream {
+                fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+                    self.step += 1;
+                    match self.step {
+                        1 => {
+                            self.usage = Usage { input_tokens: Some(50), ..Usage::default() };
+                            Ok(Some(Delta::Text("First part. ".into())))
+                        }
+                        2 => {
+                            // Usage crosses the 100-token cap BEFORE the final text piece arrives.
+                            self.usage = Usage { input_tokens: Some(150), ..Usage::default() };
+                            Ok(Some(Delta::Text("Middle part. ".into())))
+                        }
+                        3 => Ok(Some(Delta::Text("Final paid part.".into()))),
+                        // Tool call triggers a second Next::Ask round if complete() doesn't stop it.
+                        4 => Ok(Some(Delta::ToolCall { name: "next_tool".into(), input: "{}".into() })),
+                        _ => Ok(None),
+                    }
+                }
+                fn usage(&self) -> Option<Usage> {
+                    (!self.usage.is_empty()).then_some(self.usage)
+                }
+            }
+            Ok(Box::new(Stream { step: 0, usage: Usage::default() }))
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("ks-code-midstream-cap-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("P", proj_dir.to_str()).unwrap();
+    let model = ModelRef::new("capped", "m");
+    let thread = ledger.start_thread(&proj, Some(model.clone())).unwrap();
+
+    let prov = Provider::parse(
+        "format = 1\nid = \"capped\"\nname = \"Capped\"\non_this_computer = true\n[[models]]\nid = \"m\"\nname = \"M\"\ncontext_window = 16000\nmax_output = 2000\ntools = true\n",
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let providers = Providers::new(vec![Arc::new(CappedStream { provider: prov, calls: calls.clone() })]);
+    let settings = Settings {
+        fallback: vec![FallbackEntry::new(model.clone(), Some(100))],
+        ..Settings::default()
+    };
+
+    let (shell, cx) = open_with(cx, ledger, providers, settings, Some(data.join("settings.toml")));
+    let started = shell.update_in(cx, |s, window, cx| {
+        s.show(&thread, window, cx);
+        s.begin("go", &model, Mode::Quick, window, cx)
+    });
+    assert!(started);
+    until(&shell, cx, "mid-stream capped turn finishes", |s| s.running.is_empty());
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "must NOT send a follow-up request after crossing cap");
+    shell.read_with(cx, |s, _| {
+        let assistant_text: String = s
+            .ledger
+            .entries(&thread)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Message { role: Writer::Assistant, text, .. } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(assistant_text, "First part. Middle part. Final paid part.", "all already-paid text must be kept");
+        assert!(matches!(
+            s.fallback_notices.get(thread.as_str()),
+            Some(FallbackNotice::TokenLimitReached { model: m, used: 150, limit: 100 }) if m == &model
+        ));
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

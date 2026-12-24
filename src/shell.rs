@@ -1134,6 +1134,7 @@ impl Shell {
                 };
                 let (stopper, replier) = (answer.stopper(), answer.replier());
                 let mut last_billed: u64 = 0;
+                let mut cap_reached: Option<(u64, u64)> = None;
                 let going_on = this.update(cx, |this, _| {
                     let running = this.running.get_mut(thread.as_str())?;
                     running.stopper = stopper;
@@ -1170,21 +1171,15 @@ impl Shell {
                     let after = this.update(cx, |this, cx| match piece {
                         Ok(Some(piece)) => {
                             if billed_delta > 0
-                                && let Some((used, limit)) = this.record_billable_delta(&thread, billed_delta)
+                                && let Some(hit) = this.record_billable_delta(&thread, billed_delta)
                             {
-                                let model = this.running.get(thread.as_str()).map(|r| r.turn.model.clone());
-                                if let Some(mut running) = this.running.remove(thread.as_str()) {
-                                    let _ = running.turn.cancel(&mut this.ledger);
-                                }
-                                if let Some(model) = model {
-                                    this.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
-                                }
-                                this.after_turn(&thread, cx);
-                                return None;
+                                // Keep the piece in hand and remaining buffered pieces of this
+                                // already-paid response; stop cleanly in `complete()` before any next request.
+                                cap_reached = Some(hit);
                             }
                             this.arrived(&thread, piece, cx).then_some(None)
                         }
-                        Ok(None) => this.complete(&thread, cur_usage, billed_delta, cx).map(Some),
+                        Ok(None) => this.complete(&thread, cur_usage, billed_delta, cap_reached, cx).map(Some),
                         Err(e) => this.failed(&thread, &e, cur_usage, billed_delta, cx).map(Some),
                     });
                     match after {
@@ -1246,7 +1241,14 @@ impl Shell {
     }
 
     /// The model has said everything: what to ask next, or none when the turn is over.
-    fn complete(&mut self, thread: &ThreadId, usage: Option<ks_code_core::provider::Usage>, billed_delta: u64, cx: &mut Context<Self>) -> Option<Next> {
+    fn complete(
+        &mut self,
+        thread: &ThreadId,
+        usage: Option<ks_code_core::provider::Usage>,
+        billed_delta: u64,
+        prior_cap: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) -> Option<Next> {
         let list = self.effective_fallback(thread).to_vec();
         let est_delta = if billed_delta > 0 {
             billed_delta
@@ -1257,23 +1259,25 @@ impl Shell {
         } else {
             0
         };
-        let cap_hit = self.record_billable_delta(thread, est_delta);
+        let cap_hit = self.record_billable_delta(thread, est_delta).or(prior_cap);
+        let model = self.running.get(thread.as_str())?.turn.model.clone();
         if let Some(running) = self.running.get_mut(thread.as_str()) {
             running.turn.record_usage(usage);
         }
         let finished = self.running.get_mut(thread.as_str())?.turn.finish(&mut self.ledger);
         let next = self.ok(finished).filter(|n| matches!(n, Next::Ask(..)));
-        if let Some(Next::Ask(..)) = &next
+        if let Some((used, limit)) = cap_hit
             && !list.is_empty()
-            && let Some((used, limit)) = cap_hit
         {
-            let model = self.running.get(thread.as_str())?.turn.model.clone();
-            if let Some(mut running) = self.running.remove(thread.as_str()) {
-                let _ = running.turn.cancel(&mut self.ledger);
-            }
             self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
-            self.after_turn(thread, cx);
-            return None;
+            if let Some(Next::Ask(..)) = &next {
+                // Paid response finished; refuse sending any follow-up request / tool round.
+                if let Some(mut running) = self.running.remove(thread.as_str()) {
+                    let _ = running.turn.cancel(&mut self.ledger);
+                }
+                self.after_turn(thread, cx);
+                return None;
+            }
         }
         if next.is_none() {
             if let Some(fb) = self.fallback_states.get_mut(thread.as_str()) {
