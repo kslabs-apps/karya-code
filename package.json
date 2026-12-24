@@ -10,6 +10,6 @@
     "test:lang": "node node_modules/ks-utility/typescript/tools/lang.mjs check lang"
   },
   "devDependencies": {
-    "ks-utility": "git+https://github.com/kslabs-apps/ks-utility.git#v0.35.0"
+    "ks-utility": "git+https://github.com/kslabs-apps/ks-utility.git#v0.36.0"
   }
 }

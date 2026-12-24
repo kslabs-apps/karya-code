@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { allowed, notices, TARGETS } from "../licences.mjs";
+import { allowed, metadataArgs, notices, TARGETS } from "../licences.mjs";
 import { notes } from "../release-notes.mjs";
 import { CRATES, setVersion, versionOf } from "../set-version.mjs";
 
@@ -150,7 +150,13 @@ test("release workflow uses release-proofs gate (3e/D88), omits test jobs, and k
   assert.ok(!/needs\.(mac|windows|test-mac|test-windows)\./.test(publish), "publish must not reference old or removed test jobs");
 });
 
-// Spec 23 §4a: KS_BUILD_PLACE defaults to github (identical to 1.5.0); own skips package jobs and publishes the draft.
+test("licences metadataArgs filters by platform for notices and stays unfiltered for check", () => {
+  assert.deepEqual(metadataArgs(), ["metadata", "--locked", "--format-version", "1"]);
+  assert.deepEqual(metadataArgs(TARGETS.windows), ["metadata", "--locked", "--format-version", "1", "--filter-platform", "x86_64-pc-windows-msvc"]);
+  assert.deepEqual(metadataArgs(TARGETS.macos), ["metadata", "--locked", "--format-version", "1", "--filter-platform", "aarch64-apple-darwin"]);
+});
+
+// Spec 23 §4a: KS_BUILD_PLACE defaults to github (identical to 1.5.0); own skips package jobs and uses publish-own.
 test("release workflow supports KS_BUILD_PLACE github (default) and own", () => {
   const wf = read(".github/workflows/release.yml");
   for (const name of ["package-mac", "package-windows"]) {
@@ -158,8 +164,17 @@ test("release workflow supports KS_BUILD_PLACE github (default) and own", () => 
     assert.ok(body.includes("(vars.KS_BUILD_PLACE || 'github') != 'own'"), `${name} must skip when KS_BUILD_PLACE == 'own'`);
   }
   const publish = jobBlock(wf, "publish");
-  assert.ok(publish.includes("(vars.KS_BUILD_PLACE || 'github') == 'own'"), "publish must allow skipped package jobs when KS_BUILD_PLACE == 'own'");
-  assert.ok(publish.includes("build-place: ${{ vars.KS_BUILD_PLACE || 'github' }}"), "publish must pass build-place to shared publish workflow");
+  assert.ok(publish.includes("(vars.KS_BUILD_PLACE || 'github') != 'own'"), "publish must run only for github build place");
+  assert.ok(!/build-place:/m.test(publish), "ks-core v0.36.0 publish workflow does not take build-place input");
+
+  const publishOwn = jobBlock(wf, "publish-own");
+  assert.match(publishOwn, /^    environment: production$/m, "publish-own must run in environment production");
+  assert.ok(publishOwn.includes("(vars.KS_BUILD_PLACE || 'github') == 'own'"), "publish-own must run only when KS_BUILD_PLACE == 'own'");
+  assert.ok(publishOwn.includes("node scripts/release-build.mjs verify-draft"), "publish-own must verify draft files");
+  assert.ok(publishOwn.includes("KS_SITE_DISPATCH_TOKEN"), "publish-own must notify site (D95)");
+  const signStep = publishOwn.slice(publishOwn.indexOf("- name: Sign SHA256SUMS"), publishOwn.indexOf("- name: Attach signature"));
+  assert.ok(signStep.includes("KS_UPDATE_KEY"), "signing step must hold KS_UPDATE_KEY");
+  assert.ok(!/GH_TOKEN|github\.token/.test(signStep), "signing step must not hold GH_TOKEN");
 });
 
 // Spec 12 §3f: retry-dropped.yml caller watches completed non-success Release runs with no secrets.

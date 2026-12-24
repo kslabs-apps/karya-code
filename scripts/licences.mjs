@@ -41,7 +41,8 @@ function crates(edges, target, features = [], of = ["--workspace"]) {
   return new Set(lines.map((l) => /^(\S+) v(\S+)/.exec(l)).filter(Boolean).map((m) => `${m[1]} ${m[2]}`));
 }
 
-const packages = () => new Map(JSON.parse(cargo("metadata", "--locked", "--format-version", "1")).packages.map((p) => [`${p.name} ${p.version}`, p]));
+export const metadataArgs = (target = null) => ["metadata", "--locked", "--format-version", "1", ...(target ? ["--filter-platform", target] : [])];
+const packages = (target = null) => new Map(JSON.parse(cargo(...metadataArgs(target))).packages.map((p) => [`${p.name} ${p.version}`, p]));
 const both = (edges, ...features) => new Set(Object.values(TARGETS).flatMap((t) => [...crates(edges, t, features)]));
 const without = (set, ...others) => [...set].filter((k) => !others.some((o) => o.has(k)));
 
@@ -67,7 +68,7 @@ function check() {
 
 /** The texts to give along with the app: each crate, its licence and its own licence files. */
 export function notices(target, names = []) {
-  const known = packages();
+  const known = packages(target);
   const of = names.length ? names : APP;
   const texts = new Map();
   const list = [];
