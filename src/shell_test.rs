@@ -2927,3 +2927,131 @@ fn handed_over_helper_report_works_with_agents_pane(cx: &mut gpui::TestAppContex
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn a1_1_clear_excludes_pre_clear_entries_from_context_view(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-a1-clear-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let thread = ledger.start_thread(&project, Some(ModelRef::new("fake", "wide"))).unwrap();
+    let t1 = ledger.begin_turn(&thread, &"x".repeat(400), &ModelRef::new("fake", "wide"), Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t1, &ModelRef::new("fake", "wide"), &"y".repeat(400), TurnOutcome::Done, "").unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+    });
+    cx.run_until_parked();
+
+    let before_tokens = shell.read_with(cx, |s, _| s.current_context_view().used);
+    shell.update_in(cx, |s, _, cx| {
+        s.apply_clear_now(cx);
+    });
+    cx.run_until_parked();
+    let after_tokens = shell.read_with(cx, |s, _| s.current_context_view().used);
+    assert!(after_tokens < before_tokens, "expected /clear to exclude pre-clear entries from context view: before={before_tokens} after={after_tokens}");
+
+    // Undo /clear restores pre-clear entries in context view.
+    shell.update_in(cx, |s, window, cx| {
+        s.handle_compact_action(crate::compact_view::CompactViewAction::UndoClear, window, cx);
+    });
+    cx.run_until_parked();
+    let undone_tokens = shell.read_with(cx, |s, _| s.current_context_view().used);
+    assert_eq!(undone_tokens, before_tokens, "Undo /clear must restore pre-clear context count");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a1_4_finished_standalone_workers_pruned_and_stop_redraw(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-a1-redraw-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", proj_dir.to_str()).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let helpers_cfg = ks_code_core::workers::Helpers {
+        folder: dir.join("helpers"),
+        ask_first: false,
+        at_once: 3,
+        helper_model: None,
+    };
+    let providers = Providers::new(vec![Arc::new(Fake::instant())]).with_helpers(Some(helpers_cfg.clone()));
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        let store = s.helper_store(&thread).unwrap();
+        let w = ks_code_core::workers::Workers::new(helpers_cfg, proj_dir, model, false, "idle-check", Vec::new()).with_store(store);
+        s.standalone_workers.insert(thread.0.clone(), w);
+        assert!(s.standalone_workers.contains_key(thread.as_str()));
+        assert!(!s.has_running_helpers(), "idle standalone_workers must not report running helpers");
+        s.prune_finished_standalone_workers();
+        assert!(!s.standalone_workers.contains_key(thread.as_str()), "finished standalone_workers entry must be pruned");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a1_5_fallback_usage_accumulates_in_memory_and_flushes_once_off_thread(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-a1-usage-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+
+    // Case 1: Empty fallback list -> no pending entry, no disk write.
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "hi", &model, Mode::Quick).unwrap().unwrap();
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        assert_eq!(s.record_billable_delta(&thread, 500), None);
+        assert!(s.pending_fallback_usage.is_empty(), "empty fallback list must skip queuing usage");
+        s.flush_fallback_usage(&thread);
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    shell.update_in(cx, |s, _, _| {
+        let store = s.helper_store(&thread).unwrap();
+        assert_eq!(store.lock().unwrap().fallback_usage_for(&model), 0, "empty fallback list must not write disk");
+    });
+
+    // Case 2: Fallback list configured -> accumulates in memory with 0 disk writes until flush_fallback_usage.
+    shell.update_in(cx, |s, _, _| {
+        s.settings.fallback = vec![ks_code_core::fallback::FallbackEntry { model: model.clone(), token_limit: Some(1_000) }];
+        assert_eq!(s.record_billable_delta(&thread, 300), None);
+        assert_eq!(s.record_billable_delta(&thread, 400), None);
+        let store = s.helper_store(&thread).unwrap();
+        assert_eq!(store.lock().unwrap().fallback_usage_for(&model), 0, "usage must NOT hit disk mid-answer");
+        assert_eq!(s.fallback_states.get(thread.as_str()).unwrap().used_tokens(&model), 700);
+        // Reaching cap in memory still triggers immediately.
+        assert_eq!(s.record_billable_delta(&thread, 400), Some((1_100, 1_000)));
+        s.flush_fallback_usage(&thread);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let written = shell.update_in(cx, |s, _, _| {
+            s.helper_store(&thread).unwrap().lock().unwrap().fallback_usage_for(&model)
+        });
+        if written == 1_100 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "expected off-thread flush to persist 1100, got {written}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

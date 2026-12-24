@@ -269,6 +269,8 @@ pub struct Shell {
     fallback_overrides: HashMap<String, Vec<FallbackEntry>>,
     /// Active fallback notice shown above the composer per thread.
     fallback_notices: HashMap<String, FallbackNotice>,
+    /// Accumulated billable fallback token deltas flushed off the window thread once an answer ends.
+    pending_fallback_usage: HashMap<String, HashMap<ModelRef, u64>>,
     /// Providers that failed with `NoProgram` or `NotAllowed` in this session (sorted last).
     unusable_providers: HashSet<String>,
     /// Optional token-limit input in Settings -> Models & Agents -> Automatic switching.
@@ -424,6 +426,7 @@ impl Shell {
             fallback_states: HashMap::new(),
             fallback_overrides: HashMap::new(),
             fallback_notices: HashMap::new(),
+            pending_fallback_usage: HashMap::new(),
             unusable_providers: HashSet::new(),
             fallback_token_field,
             fallback_error: None,
@@ -623,10 +626,43 @@ impl Shell {
                 }
             }
         }
-        let has_active_helpers = self.open_turn().is_some_and(|t| !t.helpers().is_empty())
-            || self.open.as_ref().is_some_and(|t| self.standalone_workers.contains_key(t.id.as_str()));
-        if has_active_helpers {
+        self.prune_finished_standalone_workers();
+        if self.has_running_helpers() {
             cx.notify();
+        }
+    }
+
+    /// True while the open thread has at least one helper still `Running`.
+    fn has_running_helpers(&self) -> bool {
+        self.open_turn().is_some_and(|t| t.helpers().iter().any(|h| h.state == HelperState::Running))
+            || self.open.as_ref().is_some_and(|t| {
+                self.standalone_workers
+                    .get(t.id.as_str())
+                    .is_some_and(|w| w.all().iter().any(|h| h.state == HelperState::Running))
+            })
+    }
+
+    /// Removes finished `standalone_workers` entries once all their helpers have stopped running
+    /// and persisted their final state so the periodic ledger tick stops redrawing forever.
+    fn prune_finished_standalone_workers(&mut self) {
+        let finished: Vec<String> = self
+            .standalone_workers
+            .iter()
+            .filter(|(_, w)| {
+                let all = w.all();
+                let persisted = w.persisted();
+                all.iter().all(|h| h.state != HelperState::Running)
+                    && all.iter().all(|h| persisted.iter().any(|r| r.id == h.id && r.state != ks_code_core::helpers_store::HelperRecordState::Running))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !finished.is_empty() {
+            for k in finished {
+                self.standalone_workers.remove(&k);
+            }
+            if self.open.is_some() {
+                self.reload_thread();
+            }
         }
     }
 
@@ -1049,7 +1085,6 @@ impl Shell {
             }
             Err(_) => Vec::new(),
         };
-        let _ = self.try_auto_compact(&thread, cx);
         let started = Turn::start_full(&mut self.ledger, &providers, &thread, question, model, mode, shared_store, swarm_cfg, approved_rules);
         let Some(Some((mut turn, next))) = self.ok(started) else {
             cx.notify();
@@ -1345,27 +1380,46 @@ impl Shell {
         good
     }
 
-    /// Records a billable token delta into both `fallback_states` and the thread's sealed
-    /// `HelperStore`, returning `Some((used, limit))` if the active model reached its cap.
+    /// Records a billable token delta in memory during an answer (no disk write per round) and
+    /// queues it for a single off-thread write at answer end via [`Shell::flush_fallback_usage`].
+    /// Returns `Some((used, limit))` if the active model reached its cap.
     fn record_billable_delta(&mut self, thread: &ThreadId, delta: u64) -> Option<(u64, u64)> {
         let model = self.running.get(thread.as_str())?.turn.model.clone();
         self.unusable_providers.remove(&model.provider);
         let list = self.effective_fallback(thread).to_vec();
+        if list.is_empty() {
+            return None;
+        }
         if delta > 0 {
-            let store_total = self.helper_store(thread).and_then(|s| {
-                s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add_fallback_usage(&model, delta).ok()
-            });
             let fb = self.fallback_states.entry(thread.0.clone()).or_default();
             fb.record_usage(&model, delta);
-            if let Some(total) = store_total {
-                let mut m = std::collections::BTreeMap::new();
-                m.insert(ks_code_core::helpers_store::model_usage_key(&model), total);
-                fb.load_usage(&m);
-            }
+            let pending = self.pending_fallback_usage.entry(thread.0.clone()).or_default();
+            let entry = pending.entry(model.clone()).or_insert(0);
+            *entry = entry.saturating_add(delta);
         }
-        (!list.is_empty())
-            .then(|| self.fallback_states.get(thread.as_str()).and_then(|fb| fb.token_limit_reached(&model, &list)))
-            .flatten()
+        self.fallback_states.get(thread.as_str()).and_then(|fb| fb.token_limit_reached(&model, &list))
+    }
+
+    /// Flushes accumulated fallback token usage once off the window's thread.
+    /// Does nothing when no fallback list exists or no billable tokens were recorded.
+    fn flush_fallback_usage(&mut self, thread: &ThreadId) {
+        let Some(deltas) = self.pending_fallback_usage.remove(thread.as_str()) else {
+            return;
+        };
+        if deltas.is_empty() || self.effective_fallback(thread).is_empty() {
+            return;
+        }
+        let Some(store) = self.helper_store(thread) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (model, delta) in deltas {
+                if delta > 0 {
+                    let _ = guard.add_fallback_usage(&model, delta);
+                }
+            }
+        });
     }
 
     /// The model has said everything: what to ask next, or none when the turn is over.
@@ -1409,6 +1463,7 @@ impl Shell {
             }
         }
         if next.is_none() {
+            self.flush_fallback_usage(thread);
             if let Some(fb) = self.fallback_states.get_mut(thread.as_str()) {
                 fb.finish_answer();
             }
@@ -1507,20 +1562,7 @@ impl Shell {
         {
             self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
         }
-        let is_too_long = error.detail.contains(ks_code_core::turn::TOO_LONG)
-            || (error.problem == ks_code_core::provider::Problem::Rejected && error.detail.to_ascii_lowercase().contains("too long"));
-        if is_too_long
-            && !self.compact_record.as_ref().is_some_and(|r| r.retried_too_long)
-        {
-            let compacted = self.try_auto_compact(thread, cx);
-            if compacted
-                && let Some(mut rec) = self.compact_record.clone()
-            {
-                rec.retried_too_long = true;
-                self.save_compact_for(thread, &rec);
-                self.error = Some(self.language().t("compact.divider.show"));
-            }
-        }
+        self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.fail(&mut self.ledger, error);
             self.ok(written);
@@ -1565,6 +1607,10 @@ impl Shell {
         self.end_dictation();
         self.end_connected();
         self.standalone_workers.clear();
+        let open_threads: Vec<ThreadId> = self.running.keys().map(|k| ThreadId(k.clone())).collect();
+        for tid in open_threads {
+            self.flush_fallback_usage(&tid);
+        }
         for (_, mut running) in self.running.drain() {
             // If this cannot be written, the next start marks the turn as interrupted.
             let _ = running.turn.cancel(&mut self.ledger);
