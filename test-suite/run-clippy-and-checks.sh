@@ -6,8 +6,9 @@ SHA="$(git rev-parse HEAD)"
 SHORT="${SHA:0:12}"
 
 run_win_ps() {
-  local enc
-  enc="$(printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
+  local enc prefix
+  prefix='$ProgressPreference="SilentlyContinue"; $env:PATH="$env:USERPROFILE\.cargo\bin;C:\Program Files\nodejs;C:\Program Files\Git\cmd;$env:PATH"; '
+  enc="$(printf '%s%s' "$prefix" "$1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
   ssh win-test "powershell -NoProfile -NonInteractive -EncodedCommand $enc"
 }
 

@@ -26,8 +26,9 @@ elif [ "$DEVICE" = "windows" ]; then
   WIN_TEST_JS="${KS_WIN_TEST_SCRIPT:-../../KS-Suite/scripts/win-test.mjs}"
 
   run_win_ps() {
-    local enc
-    enc="$(printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
+    local enc prefix
+    prefix='$ProgressPreference="SilentlyContinue"; $env:PATH="$env:USERPROFILE\.cargo\bin;C:\Program Files\nodejs;C:\Program Files\Git\cmd;$env:PATH"; '
+    enc="$(printf '%s%s' "$prefix" "$1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
     ssh win-test "powershell -NoProfile -NonInteractive -EncodedCommand $enc"
   }
 
