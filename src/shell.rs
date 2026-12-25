@@ -323,6 +323,11 @@ pub struct Shell {
     /// Whether the 3-column wide board view is currently shown (`Step 4c`).
     wide_board_shown: bool,
     wide_board: Option<Entity<crate::wide_view::WideView>>,
+    /// Block 1D (`!command` & `!!command`): ephemeral local output & pending next-message output.
+    pending_own_command: HashMap<String, String>,
+    local_command_output: HashMap<String, crate::own_command::LocalCommandOutput>,
+    own_command_notice: crate::own_command::ShareNoticeState,
+    own_command_show_notice: bool,
     /// 30 ms streaming text delta coalescer to avoid redrawing on every token chunk.
     stream_coalescer: StreamCoalescer,
     compact_ui: crate::compact_view::CompactViewState,
@@ -532,6 +537,10 @@ impl Shell {
             project_form: None,
             wide_board_shown: false,
             wide_board: None,
+            pending_own_command: HashMap::new(),
+            local_command_output: HashMap::new(),
+            own_command_notice: crate::own_command::ShareNoticeState::new(),
+            own_command_show_notice: false,
             stream_coalescer: StreamCoalescer::default(),
             compact_ui: crate::compact_view::CompactViewState::default(),
             compact_record: None,
@@ -1209,6 +1218,12 @@ impl Shell {
         }
         let Some(model) = self.model() else { return };
         let question = self.composer.read(cx).text().to_owned();
+        let strictly_typed = self.composer.read(cx).is_strictly_typed();
+        if let Some(cmd) = crate::own_command::parse_typed_command(&question, strictly_typed) {
+            self.run_own_command(cmd, cx);
+            self.composer.update(cx, |f, cx| f.set("", cx));
+            return;
+        }
         if self.try_intercept_slash(&question, window, cx) {
             self.composer.update(cx, |f, cx| f.set("", cx));
             return;
@@ -1246,9 +1261,82 @@ impl Shell {
         } else {
             model
         };
-        if self.begin(&question, &active_model, self.mode(), window, cx) {
+        let final_question = match self
+            .open
+            .as_ref()
+            .and_then(|t| self.pending_own_command.remove(t.id.as_str()))
+        {
+            Some(attached) => format!("{attached}\n\n{question}"),
+            None => question,
+        };
+        if self.begin(&final_question, &active_model, self.mode(), window, cx) {
+            self.own_command_show_notice = false;
             self.composer.update(cx, |f, cx| f.set("", cx));
         }
+    }
+
+    fn run_own_command(&mut self, cmd: crate::own_command::OwnCommand, cx: &mut Context<Self>) {
+        let Some(thread) = self.open.as_ref().map(|t| (t.id.clone(), t.project.clone())) else {
+            return;
+        };
+        let folder = self
+            .project_folder_of(&thread.1)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let (is_local, raw_cmd) = match cmd {
+            crate::own_command::OwnCommand::LocalOnly(c) => (true, c),
+            crate::own_command::OwnCommand::Share(c) => (false, c),
+        };
+        if !is_local && self.own_command_notice.take_first_notice() {
+            self.own_command_show_notice = true;
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tid = thread.0;
+        let cmd_for_bg = raw_cmd.clone();
+        let bg = cx.background_executor().spawn(async move {
+            ks_code_core::provider::run_user_command(&folder, &cmd_for_bg, Duration::from_secs(60), cancel)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                if is_local {
+                    this.local_command_output.insert(
+                        tid.0,
+                        crate::own_command::LocalCommandOutput { command: raw_cmd, result },
+                    );
+                } else {
+                    let formatted = crate::own_command::format_for_next_message(&raw_cmd, &result);
+                    this.pending_own_command
+                        .entry(tid.0)
+                        .and_modify(|prev| {
+                            prev.push_str("\n\n");
+                            prev.push_str(&formatted);
+                        })
+                        .or_insert(formatted);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn own_command_banner(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
+        let open_id = self.open.as_ref().map(|t| t.id.0.clone())?;
+        if let Some(local) = self.local_command_output.get(&open_id) {
+            let tid_for_dismiss = open_id.clone();
+            let weak = cx.entity().downgrade();
+            return Some(crate::own_command::render_local_command_banner(local, c, l, move |_, cx| {
+                let tid = tid_for_dismiss.clone();
+                let _ = weak.update(cx, |this, cx| {
+                    this.local_command_output.remove(&tid);
+                    cx.notify();
+                });
+            }));
+        }
+        if self.own_command_show_notice {
+            return Some(crate::own_command::render_share_notice(c, l));
+        }
+        None
     }
 
     /// Stores a pending provider consent for `new.thread` without overwriting another thread's consent.
@@ -4398,7 +4486,7 @@ impl Shell {
                 div().id("antigravity-ask-note").text_size(px(11.)).text_color(c.muted).child(text!(note))
             });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
