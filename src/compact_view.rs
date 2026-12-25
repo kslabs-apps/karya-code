@@ -27,6 +27,8 @@ pub enum CompactViewAction {
     RunSlash(SlashCommand),
     /// User clicked Undo on a `/clear` `"New start"` divider.
     UndoClear,
+    /// User toggled `"Show earlier messages"` / `"Hide earlier messages"` on a `/clear` divider.
+    ToggleEarlierCleared,
     /// User clicked Undo on a `/compact` summary divider.
     UndoCompact,
     /// User clicked Show on a `/compact` summary divider.
@@ -183,8 +185,13 @@ impl SlashPopupState {
 /// Dividing line rendered in the transcript for a `/clear` or `/compact` cutoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DividerState {
-    /// T3 Code-style `/clear` (`"New start"` line with Undo).
-    Clear { up_to_seq: Seq },
+    /// T3 Code-style `/clear` (`"New start"` line with timestamp, Show/Hide earlier, and Undo).
+    Clear {
+        up_to_seq: Seq,
+        cleared_at_secs: Option<u64>,
+        show_earlier: bool,
+        is_latest: bool,
+    },
     /// `/compact` summary line (`"Summed up to here · X to Y tokens · Show · Undo"`).
     Compact {
         up_to_seq: Seq,
@@ -201,7 +208,12 @@ impl DividerState {
     /// hides the divider instead of masquerading as `/clear`.
     pub fn from_record(record: &CompactRecord) -> Option<Self> {
         if record.is_clear() {
-            Some(DividerState::Clear { up_to_seq: record.up_to_seq })
+            Some(DividerState::Clear {
+                up_to_seq: record.up_to_seq,
+                cleared_at_secs: record.cleared_at_secs,
+                show_earlier: false,
+                is_latest: true,
+            })
         } else if record.up_to_seq == 0 && record.summary.is_empty() {
             None
         } else {
@@ -213,6 +225,26 @@ impl DividerState {
             })
         }
     }
+
+    pub fn clear_with(
+        up_to_seq: Seq,
+        cleared_at_secs: Option<u64>,
+        show_earlier: bool,
+        is_latest: bool,
+    ) -> Self {
+        DividerState::Clear {
+            up_to_seq,
+            cleared_at_secs,
+            show_earlier,
+            is_latest,
+        }
+    }
+}
+
+/// Formats a UTC unix timestamp as `HH:MM` beside `"New start"`.
+pub fn format_cleared_time(cleared_at_secs: u64) -> String {
+    let (_, _, _, hour, minute, _) = ks_code_core::journal_entry::utc_parts(cleared_at_secs);
+    format!("{hour:02}:{minute:02} UTC")
 }
 
 /// State of the Show/Edit modal opened from a `/compact` divider.
@@ -455,33 +487,70 @@ where
     F: Fn(CompactViewAction, &mut Window, &mut App) + Clone + 'static,
 {
     let line = || div().flex_1().h(px(1.)).bg(c.hairline);
+    let strong_line = || div().flex_1().h(px(2.)).bg(c.accent);
     let mut row = div()
-        .id("compact-divider")
+        .id(match divider {
+            DividerState::Clear { up_to_seq, is_latest: false, .. } => {
+                SharedString::from(format!("compact-clear-old-{up_to_seq}"))
+            }
+            _ => SharedString::from("compact-divider"),
+        })
         .role(Role::Status)
         .flex()
         .items_center()
         .gap_3()
         .w_full()
-        .py_2()
-        .child(line());
+        .py_2();
 
     match divider {
-        DividerState::Clear { .. } => {
+        DividerState::Clear {
+            cleared_at_secs,
+            show_earlier,
+            is_latest,
+            ..
+        } => {
+            let toggle_cb = on_action.clone();
             let undo_cb = on_action;
             row = row
+                .child(strong_line())
                 .child(
                     div()
                         .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::BOLD)
                         .line_height(px(12. * COMPACT_LINE))
-                        .text_color(c.subtle)
+                        .text_color(c.accent)
                         .child(lang.t("compact.divider.new_start")),
-                )
-                .child(
-                    chip_button("compact-clear-undo", lang.t("compact.divider.undo"), false, c)
-                        .on_click(move |_, window, cx| {
-                            undo_cb(CompactViewAction::UndoClear, window, cx)
-                        }),
                 );
+            if let Some(ts) = cleared_at_secs {
+                row = row.child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(11. * COMPACT_LINE))
+                        .text_color(c.subtle)
+                        .child(format_cleared_time(*ts)),
+                );
+            }
+            if *is_latest {
+                let toggle_key = if *show_earlier {
+                    "compact.divider.hide_earlier"
+                } else {
+                    "compact.divider.show_earlier"
+                };
+                row = row
+                    .child(
+                        chip_button("compact-clear-toggle-earlier", lang.t(toggle_key), false, c)
+                            .on_click(move |_, window, cx| {
+                                toggle_cb(CompactViewAction::ToggleEarlierCleared, window, cx)
+                            }),
+                    )
+                    .child(
+                        chip_button("compact-clear-undo", lang.t("compact.divider.undo"), false, c)
+                            .on_click(move |_, window, cx| {
+                                undo_cb(CompactViewAction::UndoClear, window, cx)
+                            }),
+                    );
+            }
+            return row.child(strong_line()).into_any_element();
         }
         DividerState::Compact {
             original_tokens,
@@ -491,6 +560,7 @@ where
             let show_cb = on_action.clone();
             let undo_cb = on_action;
             row = row
+                .child(line())
                 .child(
                     div()
                         .text_size(px(12.))
@@ -913,10 +983,15 @@ mod tests {
 
     #[test]
     fn divider_distinguishes_clear_compact_and_undone_first_compact() {
-        let clear = CompactRecord::new_clear(12, None);
+        let clear = CompactRecord::new_clear_at(12, None, None);
         assert_eq!(
             DividerState::from_record(&clear),
-            Some(DividerState::Clear { up_to_seq: 12 })
+            Some(DividerState::Clear {
+                up_to_seq: 12,
+                cleared_at_secs: None,
+                show_earlier: false,
+                is_latest: true,
+            })
         );
 
         let compact = CompactRecord {
@@ -926,6 +1001,7 @@ mod tests {
             original_tokens: 90_000,
             summary_tokens: 2_000,
             focus_note: None,
+            cleared_at_secs: None,
             threshold_override: None,
             suppressed_after_undo: false,
             retried_too_long: false,

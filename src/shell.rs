@@ -397,6 +397,8 @@ pub struct Shell {
     stream_coalescer: StreamCoalescer,
     compact_ui: crate::compact_view::CompactViewState,
     compact_record: Option<ks_code_core::compact::CompactRecord>,
+    show_earlier_cleared: bool,
+    journal_card: Option<Entity<crate::journal_card_view::JournalCardView>>,
     compact_override: HashMap<String, ks_code_core::compact::CompactThreshold>,
     compact_running: HashMap<String, CompactJob>,
     /// Monotonic per-thread generation bumped on any compact/clear/undo/threshold change so stale
@@ -473,7 +475,39 @@ impl Shell {
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, field, event, window, cx| match event {
-                FieldEvent::Submit => this.send(window, cx),
+                FieldEvent::Submit => {
+                    if this.compact_ui.slash_popup.open {
+                        if let Some(action) = this.compact_ui.slash_popup.accept_selected() {
+                            this.composer.update(cx, |f, cx| {
+                                f.set("", cx);
+                                f.set_intercept_arrows(this.mention_popup.is_some());
+                            });
+                            this.handle_compact_action(action, window, cx);
+                        } else {
+                            this.compact_ui.slash_popup.dismiss();
+                            this.composer.update(cx, |f, _| f.set_intercept_arrows(this.mention_popup.is_some()));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    this.send(window, cx);
+                }
+                FieldEvent::Up => {
+                    if this.compact_ui.slash_popup.open {
+                        this.compact_ui.slash_popup.move_up();
+                    } else if let Some(mention) = this.mention_popup.clone() {
+                        mention.update(cx, |m, _| m.move_up());
+                    }
+                    cx.notify();
+                }
+                FieldEvent::Down => {
+                    if this.compact_ui.slash_popup.open {
+                        this.compact_ui.slash_popup.move_down();
+                    } else if let Some(mention) = this.mention_popup.clone() {
+                        mention.update(cx, |m, _| m.move_down());
+                    }
+                    cx.notify();
+                }
                 FieldEvent::AltSubmit => {
                     if this.open_turn().is_some() {
                         this.send_queued(crate::queue_view::QueueKind::AfterAnswer, cx);
@@ -489,6 +523,8 @@ impl Shell {
                     }
                     this.compact_ui.slash_popup.update_from_input(&current);
                     this.update_mention_popup(&current, window, cx);
+                    let intercept = this.compact_ui.slash_popup.open || this.mention_popup.is_some();
+                    field.update(cx, |f, _| f.set_intercept_arrows(intercept));
                     cx.notify();
                 }
                 FieldEvent::SuggestionAccepted => {
@@ -502,7 +538,7 @@ impl Shell {
                         this.show(&thread, window, cx);
                     }
                 }
-                FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted => {}
+                FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
                 FieldEvent::Cancel => {
                     this.search.update(cx, |f, cx| f.set("", cx));
                     this.find(cx);
@@ -511,29 +547,29 @@ impl Shell {
             }),
             cx.subscribe_in(&logs_filter, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => cx.notify(),
-                FieldEvent::Submit | FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted => {}
+                FieldEvent::Submit | FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&logs_place, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed | FieldEvent::SuggestionAccepted => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
                 FieldEvent::Submit => this.add_log(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&voice_words, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed | FieldEvent::SuggestionAccepted => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
                 FieldEvent::Submit => this.add_voice_words(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&journal_note, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed | FieldEvent::SuggestionAccepted => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
                 FieldEvent::Submit => this.save_journal_note(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&swarm_tell, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed | FieldEvent::SuggestionAccepted => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
                 FieldEvent::Submit | FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
@@ -547,7 +583,7 @@ impl Shell {
         ];
         subscriptions.extend(own.fields().map(|field| {
             cx.subscribe_in(field, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed | FieldEvent::SuggestionAccepted => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
                 FieldEvent::Submit => this.add_own(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
@@ -593,7 +629,7 @@ impl Shell {
                 this.group_rename = None;
                 cx.notify();
             }
-            FieldEvent::Changed | FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted => {}
+            FieldEvent::Changed | FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
         }));
         let mut shell = Shell {
             ledger,
@@ -714,6 +750,8 @@ impl Shell {
             stream_coalescer: StreamCoalescer::default(),
             compact_ui: crate::compact_view::CompactViewState::default(),
             compact_record: None,
+            show_earlier_cleared: false,
+            journal_card: None,
             compact_override: HashMap::new(),
             compact_running: HashMap::new(),
             compact_gen: HashMap::new(),
@@ -773,6 +811,35 @@ impl Shell {
         // Off: nothing of Connected Computers is read or started. On: only after the first frame.
         if shell.settings.connected.on {
             cx.on_next_frame(window, |this, _, cx| this.connected_at_start(cx));
+        }
+        // Retry any pending private-repo journal push once on startup (re-checks remote + 404).
+        if shell.settings.journal_mirror_enabled
+            && shell.settings.journal_mirror_pending_push
+            && let (Some(folder), Some(remote)) = (
+                shell.settings.journal_mirror_folder.clone(),
+                shell.settings.journal_mirror_remote.clone(),
+            )
+        {
+            let cfg = ks_code_core::journal_entry::MirrorConfig {
+                folder: PathBuf::from(folder),
+                confirmed_remote: remote,
+            };
+            cx.spawn_in(window, async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        ks_code_core::journal_entry::try_push_pending_mirror_default(&cfg)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if res.is_ok() {
+                        this.settings.journal_mirror_pending_push = false;
+                        this.save_settings();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -1678,13 +1745,38 @@ impl Shell {
         self.thread_helper_records = records;
         self.sync_open_thread_helpers_to_attention();
         self.refresh_needs_you_badge();
+        let start = self.visible_entry_start();
+        let visible_same = same.saturating_sub(start).min(self.list.item_count());
         let rows = self.rows();
-        self.list.splice(same..self.list.item_count(), rows - same);
+        self.list.splice(visible_same..self.list.item_count(), rows.saturating_sub(visible_same));
+    }
+
+    fn visible_entry_start(&self) -> usize {
+        if self.show_earlier_cleared {
+            return 0;
+        }
+        let Some(rec) = self.compact_record.as_ref().filter(|r| r.is_clear()) else {
+            return 0;
+        };
+        self.entries
+            .iter()
+            .position(|e| e.seq > rec.up_to_seq)
+            .unwrap_or(self.entries.len())
+    }
+
+    fn has_hidden_clear_header(&self) -> bool {
+        !self.show_earlier_cleared && self.compact_record.as_ref().is_some_and(|r| r.is_clear())
+    }
+
+    fn sync_visible_list(&mut self) {
+        self.list.reset(self.rows());
     }
 
     /// Entries, and one more while an answer is arriving.
     fn rows(&self) -> usize {
-        self.entries.len() + usize::from(self.open_turn().is_some() || self.live_there().is_some())
+        let start = self.visible_entry_start();
+        self.entries.len().saturating_sub(start)
+            + usize::from(self.open_turn().is_some() || self.live_there().is_some())
     }
 
     fn open_turn(&self) -> Option<&Turn> {
@@ -1722,6 +1814,10 @@ impl Shell {
         self.entries.clear();
         self.list.reset(0);
         self.reload_thread();
+        let rows = self.rows();
+        if self.list.item_count() != rows {
+            self.list.reset(rows);
+        }
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
         let mut draft = self.drafts.remove(id.as_str()).unwrap_or_default();
@@ -1738,6 +1834,7 @@ impl Shell {
         // Of another project, if it is one.
         self.refresh_files(cx);
         self.load_compact_for(id);
+        self.sync_visible_list();
         self.popup = None;
         true
     }
@@ -2012,6 +2109,51 @@ impl Shell {
             return;
         }
         let question = self.composer.read(cx).text().to_owned();
+        if self.compact_ui.slash_popup.open {
+            if let Some(action) = self.compact_ui.slash_popup.accept_selected() {
+                self.composer.update(cx, |f, cx| {
+                    f.set("", cx);
+                    f.set_intercept_arrows(self.mention_popup.is_some());
+                });
+                self.handle_compact_action(action, window, cx);
+                return;
+            }
+            self.compact_ui.slash_popup.dismiss();
+            self.composer.update(cx, |f, _| f.set_intercept_arrows(self.mention_popup.is_some()));
+        }
+        if let Some(parsed) = ks_code_core::slash::parse(&question) {
+            match parsed {
+                Ok(ks_code_core::slash::SlashCommand::Swarm { .. }) => {
+                    // Handled below (or queued if running).
+                }
+                Ok(cmd) => {
+                    self.composer.update(cx, |f, cx| {
+                        f.set("", cx);
+                        f.set_intercept_arrows(self.mention_popup.is_some());
+                    });
+                    self.handle_compact_action(crate::compact_view::CompactViewAction::RunSlash(cmd), window, cx);
+                    return;
+                }
+                Err(err) => {
+                    let msg = match &err {
+                        ks_code_core::slash::SlashError::UnexpectedArgs { command, .. } => {
+                            self.language().with("slash.error.unexpected_args", "command", command)
+                        }
+                        ks_code_core::slash::SlashError::MissingArg { command, missing } => {
+                            self.language()
+                                .with("slash.error.missing_arg", "command", command)
+                                .replace("{missing}", &self.language().t(missing.key()))
+                                .into()
+                        }
+                    };
+                    self.error = Some(msg);
+                    self.compact_ui.slash_popup.dismiss();
+                    self.composer.update(cx, |f, _| f.set_intercept_arrows(self.mention_popup.is_some()));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let strictly_typed = self.composer.read(cx).is_strictly_typed();
         if let Some(cmd) = crate::own_command::parse_typed_command(&question, strictly_typed) {
             self.run_own_command(cmd, cx);
@@ -2027,10 +2169,6 @@ impl Shell {
         }
         let Some(model) = self.model() else { return };
         if self.try_intercept_suggest_slash(&question, cx) {
-            self.composer.update(cx, |f, cx| f.set("", cx));
-            return;
-        }
-        if self.try_intercept_slash(&question, window, cx) {
             self.composer.update(cx, |f, cx| f.set("", cx));
             return;
         }
@@ -4056,6 +4194,12 @@ impl Shell {
             }
             _ => None,
         };
+        let journal_call_snapshot = match &piece {
+            Delta::Uses(call) if call.name == ks_code_core::journal_entry::ADD_TO_JOURNAL.name => {
+                ks_code_core::journal_entry::parse_add_to_journal(&call.input).ok()
+            }
+            _ => None,
+        };
         let added = running.turn.add(&mut self.ledger, piece);
         let good = self.ok(added).is_some();
         let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
@@ -4189,6 +4333,9 @@ impl Shell {
                 }
                 cx.notify();
             }
+            if let Some(draft) = journal_call_snapshot {
+                self.open_journal_card_draft(draft, cx);
+            }
         } else {
             self.running.remove(thread.as_str());
         }
@@ -4211,7 +4358,12 @@ impl Shell {
             if good && is_text {
                 match self.stream_coalescer.on_chunk(Instant::now()) {
                     CoalesceAction::NotifyNow => {
-                        self.list.remeasure_items(self.entries.len()..self.rows());
+                        let start = self.visible_entry_start();
+                        let vis_len = self.entries.len().saturating_sub(start);
+                        let rows = self.rows();
+                        if vis_len <= rows {
+                            self.list.remeasure_items(vis_len..rows);
+                        }
                         cx.notify();
                     }
                     CoalesceAction::ScheduleAfter(wait) => {
@@ -5162,7 +5314,7 @@ impl Shell {
 
     /// Escape: closes the topmost thing, or stops the answer.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.delete_confirm.take().is_some() {
+        if self.journal_card.take().is_some() || self.delete_confirm.take().is_some() {
             self.focus_main(window, cx);
             cx.notify();
         } else if self.dismiss_focused_suggestion(window, cx) {
@@ -5175,6 +5327,7 @@ impl Shell {
         } else if self.updating.popup {
             self.not_now(window, cx);
         } else if self.compact_ui.handle_escape() {
+            self.composer.update(cx, |f, _| f.set_intercept_arrows(self.mention_popup.is_some()));
             cx.notify();
         } else if self.popup.is_some() {
             self.close_popup(window, cx);
@@ -6935,6 +7088,7 @@ impl Shell {
     }
 
     fn entry(&mut self, n: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let n = self.visible_entry_start() + n;
         let Look { language: l, colors: c } = *cx.global::<Look>();
         let note = |text: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = ("note", n), text));
         let content = match self.entries.get(n) {
@@ -7111,13 +7265,26 @@ impl Shell {
                 }
             },
         };
-        let divider_after = self
-            .compact_record
+        let mut dividers_after: Vec<AnyElement> = Vec::new();
+        if self.show_earlier_cleared
+            && let Some(rec) = self.compact_record.as_ref().filter(|r| r.is_clear())
+        {
+            for (seq, ts) in rec.earlier_clear_cutoffs() {
+                if clear_divider_after_index(&self.entries, seq) == Some(n) {
+                    let st = crate::compact_view::DividerState::clear_with(seq, ts, true, false);
+                    dividers_after.push(self.compact_divider_for_state(&st, l, c, cx));
+                }
+            }
+        }
+        if self.compact_record
             .as_ref()
-            .filter(|r| r.is_clear() || !r.summary.is_empty())
+            .filter(|r| (r.is_clear() && self.show_earlier_cleared) || (!r.is_clear() && !r.summary.is_empty()))
             .and_then(|r| clear_divider_after_index(&self.entries, r.up_to_seq))
-            .filter(|&idx| idx == n)
-            .and_then(|_| self.compact_divider_element(l, c, cx));
+            .is_some_and(|idx| idx == n)
+            && let Some(div_el) = self.compact_divider_element(l, c, cx)
+        {
+            dividers_after.push(div_el);
+        }
         div()
             .w_full()
             .flex()
@@ -7126,7 +7293,7 @@ impl Shell {
             .px_4()
             .py_2()
             .child(content.w_full().min_w_0().max_w(px(760.)))
-            .children(divider_after.map(|d| div().w_full().min_w_0().max_w(px(760.)).pt_2().child(d)))
+            .children(dividers_after.into_iter().map(|d| div().w_full().min_w_0().max_w(px(760.)).pt_2().child(d)))
             .into_any_element()
     }
 
@@ -7361,13 +7528,34 @@ impl Shell {
             })
             // What came of "Continue here" or a copy, with the thread it is about.
             .children(self.connected.note.as_ref().filter(|(t, _)| *t == thread.id).map(|(_, said)| div().id("thread-note").role(Role::Status).aria_label(said.clone()).text_size(px(13.)).text_color(c.subtle).child(text!(said.clone()))));
+        let clear_header = self
+            .has_hidden_clear_header()
+            .then(|| self.compact_divider_element(l, c, cx))
+            .flatten()
+            .map(|d| {
+                div()
+                    .flex_none()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .px_4()
+                    .pt_2()
+                    .child(div().w_full().min_w_0().max_w(px(760.)).child(d))
+            });
         let middle = div().id("conversation").role(Role::Log).aria_label(l.t("thread.conversation")).flex_1().min_h_0();
         let middle = if self.rows() == 0 {
             middle.flex().items_center().justify_center().p_4().text_color(c.subtle).child(text!(l.t("thread.empty")))
         } else {
             middle.child(list(self.list.clone(), cx.processor(|this, n: usize, window, cx| this.entry(n, window, cx))).size_full())
         };
-        div().flex().flex_col().size_full().child(header).child(middle).children(self.codesweep_banner(l, c, cx))
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(header)
+            .children(clear_header)
+            .child(middle)
+            .children(self.codesweep_banner(l, c, cx))
     }
 
     fn composer(&self, l: Language, c: Colors, height: Pixels, cx: &Context<Self>) -> Div {
@@ -7414,7 +7602,7 @@ impl Shell {
                 div().id("antigravity-ask-note").text_size(px(11.)).text_color(c.muted).child(text!(note))
             });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.mail_waiting_card(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.mention_popup.clone()).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.mail_waiting_card(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children((self.entries.is_empty() && !self.has_hidden_clear_header()).then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.mention_popup.clone()).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -8037,6 +8225,10 @@ impl Render for Shell {
                 if this.updating.popup {
                     this.step_update_focus(1, window, cx);
                 } else if let Some(action) = this.compact_ui.slash_popup.accept_selected() {
+                    this.composer.update(cx, |f, cx| {
+                        f.set("", cx);
+                        f.set_intercept_arrows(this.mention_popup.is_some());
+                    });
                     this.handle_compact_action(action, window, cx);
                 } else if let Some(mention) = this.mention_popup.clone() {
                     let _ = mention.update(cx, |m, cx| m.pick_highlighted(cx));
@@ -8070,6 +8262,21 @@ impl Render for Shell {
             .children(self.summary_modal_element(l, c, cx).map(|m| deferred(div().absolute().inset_0().flex().items_center().justify_center().occlude().child(m)).with_priority(3)))
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
             .children(self.agni_popup.as_ref().map(|p| deferred(p.clone()).with_priority(4)))
+            .children(self.journal_card.clone().map(|card| {
+                deferred(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .bg(gpui::black().opacity(0.45))
+                        .occlude()
+                        .child(card),
+                )
+                .with_priority(5)
+            }))
             // Under an open list: a click beside it only closes it.
             .when(self.popup.is_some(), |d| {
                 let close = cx.listener(|this: &mut Self, _: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| this.close_popup(window, cx));

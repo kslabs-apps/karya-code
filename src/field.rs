@@ -102,6 +102,10 @@ pub enum FieldEvent {
     AltSubmit,
     /// Escape.
     Cancel,
+    /// Up arrow while popup interception is enabled.
+    Up,
+    /// Down arrow while popup interception is enabled.
+    Down,
     /// User accepted the grey next-message suggestion (`Tab`, `RightArrow`, or pill click; Spec 31).
     SuggestionAccepted,
 }
@@ -134,6 +138,8 @@ pub struct Field {
     suggestion_pill: SharedString,
     /// Screen-reader announcement (`"Suggestion: … Press Tab to use it."`).
     suggestion_a11y: SharedString,
+    /// When true, bare Up/Down arrows emit `FieldEvent::Up`/`FieldEvent::Down` for popup menus.
+    intercept_vertical_arrows: bool,
 }
 
 impl EventEmitter<FieldEvent> for Field {}
@@ -158,7 +164,13 @@ impl Field {
             suggestion: None,
             suggestion_pill: SharedString::default(),
             suggestion_a11y: SharedString::default(),
+            intercept_vertical_arrows: false,
         }
+    }
+
+    /// Controls whether bare Up/Down arrows emit `FieldEvent::Up`/`Down` instead of moving the cursor.
+    pub fn set_intercept_arrows(&mut self, yes: bool) {
+        self.intercept_vertical_arrows = yes;
     }
 
     /// Shows or clears a grey next-message suggestion (`Spec 31`).
@@ -499,8 +511,20 @@ impl Render for Field {
                     f.go(Move::Right, false, w, cx);
                 }
             },
-            Up => |f, w, cx| f.go_row(-1, false, w, cx),
-            Down => |f, w, cx| f.go_row(1, false, w, cx),
+            Up => |f, w, cx| {
+                if f.intercept_vertical_arrows {
+                    cx.emit(FieldEvent::Up);
+                } else {
+                    f.go_row(-1, false, w, cx);
+                }
+            },
+            Down => |f, w, cx| {
+                if f.intercept_vertical_arrows {
+                    cx.emit(FieldEvent::Down);
+                } else {
+                    f.go_row(1, false, w, cx);
+                }
+            },
             WordLeft => |f, w, cx| f.go(Move::WordLeft, false, w, cx),
             WordRight => |f, w, cx| f.go(Move::WordRight, false, w, cx),
             RowStart => |f, w, cx| f.go_row_side(false, false, w, cx),

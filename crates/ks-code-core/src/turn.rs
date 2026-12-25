@@ -323,7 +323,11 @@ impl Turn {
             system = format!("{system}\n\n{}", workers.limits());
         }
         if self.adapter.takes_tools() {
-            system = format!("{system}\n\n{}", crate::attention::LEAD_ASK_PERSON_INSTRUCTION);
+            system = format!(
+                "{system}\n\n{}\n\n{}",
+                crate::attention::LEAD_ASK_PERSON_INSTRUCTION,
+                crate::journal_entry::LEAD_JOURNAL_INSTRUCTION
+            );
         }
         let entries = ledger.entries(&self.thread)?;
         let mut notices = Vec::new();
@@ -419,12 +423,14 @@ impl Turn {
         let files = if self.folder.is_some() { &lookup::FILES[..] } else { &[] };
         let helpers: &[&Tool] = if self.workers.is_some() { &[&workers::SPAWN, &workers::WAIT, &workers::APPLY] } else { &[] };
         // `08:31` point 9: offer `ask_person` whenever the adapter takes our tools, even without helpers.
+        // `Spec 34 §8`: offer `add_to_journal` (opens a review card only; saves nothing).
         // `Spec 14 pt 2`: offer inter-agent mail tools whenever the adapter takes our tools.
         lookup::CHATS
             .iter()
             .chain(files)
             .chain(helpers.iter().copied())
             .chain(std::iter::once(&crate::attention::ASK_PERSON))
+            .chain(std::iter::once(&crate::journal_entry::ADD_TO_JOURNAL))
             .chain(crate::mail::MAIL_TOOLS.iter().copied())
             .collect()
     }
@@ -675,6 +681,19 @@ impl Turn {
                 Ok(_) => {
                     self.person_uses.insert(call.id.clone(), call);
                 }
+                Err(msg) => self.after(call, Wants::Said(false, msg.into())),
+            }
+            return Ok(());
+        }
+        if call.name == crate::journal_entry::ADD_TO_JOURNAL.name {
+            match crate::journal_entry::parse_add_to_journal(&call.input) {
+                Ok(_) => self.after(
+                    call,
+                    Wants::Said(
+                        true,
+                        "Journal card opened for review. Nothing is saved until the user clicks Save.".into(),
+                    ),
+                ),
                 Err(msg) => self.after(call, Wants::Said(false, msg.into())),
             }
             return Ok(());
@@ -1929,6 +1948,7 @@ mod tests {
             original_tokens: 10,
             summary_tokens: 5,
             focus_note: None,
+            cleared_at_secs: None,
             threshold_override: None,
             suppressed_after_undo: false,
             retried_too_long: false,
@@ -2239,6 +2259,7 @@ mod tests {
             original_tokens: 120,
             summary_tokens: 12,
             focus_note: Some("keep decision".into()),
+            cleared_at_secs: None,
             threshold_override: None,
             suppressed_after_undo: false,
             retried_too_long: false,

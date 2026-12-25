@@ -3640,6 +3640,7 @@ fn compact_after_clear_excludes_cleared_secret_from_summary_and_request(cx: &mut
         original_tokens: 500,
         summary_tokens: 20,
         focus_note: None,
+        cleared_at_secs: None,
         threshold_override: None,
         suppressed_after_undo: false,
         retried_too_long: false,
@@ -3791,6 +3792,7 @@ fn compact_model_failure_and_empty_summary_keep_previous_record_and_show_error(c
             original_tokens: 400,
             summary_tokens: 10,
             focus_note: None,
+            cleared_at_secs: None,
             threshold_override: None,
             suppressed_after_undo: false,
             retried_too_long: false,
@@ -4069,6 +4071,7 @@ fn compact_in_flight_cancelled_and_discarded_on_clear_undo_and_threshold(cx: &mu
                 original_tokens: 400,
                 summary_tokens: 10,
                 focus_note: None,
+                cleared_at_secs: None,
                 threshold_override: None,
                 suppressed_after_undo: false,
                 retried_too_long: false,
@@ -4153,6 +4156,7 @@ fn undo_suppression_and_threshold_survive_reload_and_block_parent_fallback(cx: &
         original_tokens: 10_000,
         summary_tokens: 100,
         focus_note: None,
+        cleared_at_secs: None,
         threshold_override: Some(ks_code_core::compact::CompactThreshold::At50k),
         suppressed_after_undo: false,
         retried_too_long: false,
@@ -5773,6 +5777,151 @@ fn clear_during_active_turn_sets_answer_running_error(cx: &mut TestAppContext) {
     });
     shell.update_in(cx, |s, window, cx| {
         s.dismiss(window, cx);
+        s.stop_thread(&thread, cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn slash_de_enter_runs_delete_and_arrows_tab_escape_work_without_sending(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-slash-de-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&dir, &key).unwrap();
+    let proj = ledger.add_project("pslash", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.open_thread(&thread, cx);
+        let focus = s.composer.focus_handle(cx);
+        window.focus(&focus, cx);
+        // Typing "/de" opens slash popup matching /delete and intercepts vertical arrows.
+        s.composer.update(cx, |f, cx| f.set("/de", cx));
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Changed));
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.compact_ui.slash_popup.open);
+        assert_eq!(s.compact_ui.slash_popup.items.len(), 1);
+        assert_eq!(s.compact_ui.slash_popup.items[0].name, "delete");
+    });
+
+    // Pressing Enter submits FieldEvent::Submit -> opens delete dialog, clears composer, NEVER sends.
+    shell.update_in(cx, |s, _, cx| {
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Submit));
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.delete_confirm.is_some(), "/de + Enter must open delete confirmation");
+        assert!(s.composer.read(cx).text().is_empty(), "composer must be cleared after /delete");
+        assert!(s.ledger.entries(&thread).unwrap().is_empty(), "must NEVER send /de to the model");
+        assert!(s.running.is_empty());
+
+        // Escape closes delete dialog cleanly.
+        s.dismiss(window, cx);
+        assert!(s.delete_confirm.is_none());
+
+        // Typing "/" opens full popup.
+        s.composer.update(cx, |f, cx| f.set("/", cx));
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Changed));
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, _, cx| {
+        assert!(s.compact_ui.slash_popup.open);
+        assert_eq!(s.compact_ui.slash_popup.selected, 0);
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Down));
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, _, cx| {
+        assert_eq!(s.compact_ui.slash_popup.selected, 1);
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Up));
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        assert_eq!(s.compact_ui.slash_popup.selected, 0);
+        // Escape closes popup.
+        s.dismiss(window, cx);
+        assert!(!s.compact_ui.slash_popup.open);
+
+        // Invalid slash args show error and never send to the model.
+        s.composer.update(cx, |f, cx| f.set("/clear extra", cx));
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Changed));
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        s.error = None;
+        s.send(window, cx);
+        assert!(s.error.is_some(), "invalid slash command must surface localized error");
+        assert!(s.ledger.entries(&thread).unwrap().is_empty(), "invalid slash command must never send");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn clear_hides_old_messages_toggles_earlier_tracks_double_clear_and_guards_empty_and_running(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-clear-full-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&dir, &key).unwrap();
+    let proj = ledger.add_project("pclear2", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.open_thread(&thread, cx);
+
+        // Empty chat: /clear shows nothing_to_clear and does nothing.
+        s.error = None;
+        s.apply_clear_now(cx);
+        assert_eq!(s.error, Some(s.language().t("compact.error.nothing_to_clear")));
+        assert!(s.compact_record.is_none());
+
+        // Add first exchange and clear.
+        let t1 = s.ledger.begin_turn(&thread, "first q", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap();
+        s.ledger.end_turn(&thread, &t1, &ModelRef::new("fake", "wide"), "first a", TurnOutcome::Done, "").unwrap();
+        s.reload_thread();
+        let first_end = s.entries.last().unwrap().seq;
+        s.apply_clear_now(cx);
+        assert!(s.compact_record.as_ref().is_some_and(|r| r.is_clear() && r.up_to_seq == first_end && r.cleared_at_secs.is_some()));
+        assert!(!s.show_earlier_cleared);
+        assert_eq!(s.visible_entry_start(), s.entries.len(), "old messages hidden after /clear");
+        assert!(s.has_hidden_clear_header());
+
+        // Clearing again with 0 new messages shows nothing_to_clear.
+        s.error = None;
+        s.apply_clear_now(cx);
+        assert_eq!(s.error, Some(s.language().t("compact.error.nothing_to_clear")));
+
+        // Toggle Show/Hide earlier messages.
+        s.handle_compact_action(crate::compact_view::CompactViewAction::ToggleEarlierCleared, window, cx);
+        assert!(s.show_earlier_cleared);
+        assert_eq!(s.visible_entry_start(), 0);
+        s.handle_compact_action(crate::compact_view::CompactViewAction::ToggleEarlierCleared, window, cx);
+        assert!(!s.show_earlier_cleared);
+
+        // Add second exchange and clear again -> previous chain keeps first clear border.
+        let t2 = s.ledger.begin_turn(&thread, "second q", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap();
+        s.ledger.end_turn(&thread, &t2, &ModelRef::new("fake", "wide"), "second a", TurnOutcome::Done, "").unwrap();
+        s.reload_thread();
+        let second_end = s.entries.last().unwrap().seq;
+        s.apply_clear_now(cx);
+        let rec = s.compact_record.as_ref().unwrap();
+        assert_eq!(rec.up_to_seq, second_end);
+        let earlier = rec.earlier_clear_cutoffs();
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].0, first_end);
+
+        // /clear sent via composer during active turn shows answer_running and does NOT queue.
+        assert!(s.begin_on(&thread, "/ask", &ModelRef::new("fake", "wide"), Mode::Build, cx));
+        assert!(s.open_turn().is_some());
+        s.error = None;
+        s.composer.update(cx, |f, cx| f.set("/clear", cx));
+        s.send(window, cx);
+        assert_eq!(s.error, Some(s.language().t("compact.error.answer_running")));
+        assert!(s.message_queue.for_thread(thread.as_str()).is_empty(), "/clear during active turn must NEVER queue");
         s.stop_thread(&thread, cx);
     });
     let _ = std::fs::remove_dir_all(&dir);

@@ -409,7 +409,7 @@ impl BesideView {
             FieldEvent::Changed => {
                 let _ = field.update(cx, |f, cx| f.clear_suggestion(cx));
             }
-            FieldEvent::AltSubmit | FieldEvent::Cancel | FieldEvent::SuggestionAccepted => {}
+            FieldEvent::AltSubmit | FieldEvent::Cancel | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
         });
         Self {
             thread_id,

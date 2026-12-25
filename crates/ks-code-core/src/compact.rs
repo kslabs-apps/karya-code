@@ -129,6 +129,12 @@ pub struct PreviousCompact {
     pub summary_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_note: Option<String>,
+    /// Unix timestamp (seconds) when a `/clear` cutoff was created, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_at_secs: Option<u64>,
+    /// Earlier cutoffs so multiple `/clear` borders remain visible when revealing history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Box<PreviousCompact>>,
 }
 
 /// Sealed summary or `/clear` cutoff persisted at `<data>/compact/<thread>`.
@@ -145,6 +151,9 @@ pub struct CompactRecord {
     pub summary_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_note: Option<String>,
+    /// Unix timestamp (seconds) when this `/clear` cutoff was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_at_secs: Option<u64>,
     /// Optional per-thread override for the "Compact at" threshold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold_override: Option<CompactThreshold>,
@@ -159,9 +168,25 @@ pub struct CompactRecord {
     pub previous: Option<Box<PreviousCompact>>,
 }
 
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 impl CompactRecord {
     /// Builds a T3 Code-style `/clear` record in the same thread with an empty summary.
     pub fn new_clear(up_to_seq: Seq, prior: Option<&CompactRecord>) -> Self {
+        Self::new_clear_at(up_to_seq, prior, Some(current_unix_secs()))
+    }
+
+    /// Builds a `/clear` record with an explicit timestamp (useful for deterministic tests).
+    pub fn new_clear_at(
+        up_to_seq: Seq,
+        prior: Option<&CompactRecord>,
+        cleared_at_secs: Option<u64>,
+    ) -> Self {
         Self {
             up_to_seq,
             summary: String::new(),
@@ -169,11 +194,27 @@ impl CompactRecord {
             original_tokens: 0,
             summary_tokens: 0,
             focus_note: None,
+            cleared_at_secs,
             threshold_override: prior.and_then(|p| p.threshold_override),
             suppressed_after_undo: false,
             retried_too_long: false,
             previous: prior.map(|p| Box::new(p.snapshot())),
         }
+    }
+
+    /// Collects earlier `/clear` cutoffs `(up_to_seq, cleared_at_secs)` from the `previous`
+    /// chain, ordered oldest to newest (excluding `self`).
+    pub fn earlier_clear_cutoffs(&self) -> Vec<(Seq, Option<u64>)> {
+        let mut out = Vec::new();
+        let mut cursor = self.previous.as_deref();
+        while let Some(prev) = cursor {
+            if prev.is_clear && prev.up_to_seq != self.up_to_seq && !out.iter().any(|(s, _)| *s == prev.up_to_seq) {
+                out.push((prev.up_to_seq, prev.cleared_at_secs));
+            }
+            cursor = prev.previous.as_deref();
+        }
+        out.sort_by_key(|(seq, _)| *seq);
+        out
     }
 
     /// True ONLY when this record represents an explicit `/clear` ("New start" dividing line).
@@ -195,6 +236,8 @@ impl CompactRecord {
             original_tokens: self.original_tokens,
             summary_tokens: self.summary_tokens,
             focus_note: self.focus_note.clone(),
+            cleared_at_secs: self.cleared_at_secs,
+            previous: self.previous.clone(),
         }
     }
 
@@ -230,10 +273,11 @@ impl CompactRecord {
                 original_tokens: prev.original_tokens,
                 summary_tokens: prev.summary_tokens,
                 focus_note: prev.focus_note.clone(),
+                cleared_at_secs: prev.cleared_at_secs,
                 threshold_override: self.threshold_override,
                 suppressed_after_undo: true,
                 retried_too_long: false,
-                previous: None,
+                previous: prev.previous.clone(),
             },
             None => CompactRecord {
                 up_to_seq: 0,
@@ -242,6 +286,7 @@ impl CompactRecord {
                 original_tokens: 0,
                 summary_tokens: 0,
                 focus_note: None,
+                cleared_at_secs: None,
                 threshold_override: self.threshold_override,
                 suppressed_after_undo: true,
                 retried_too_long: false,
@@ -921,6 +966,7 @@ pub fn prepare_child_compact(
         original_tokens: parent_summary.original_tokens,
         summary_tokens,
         focus_note: parent_summary.focus_note.clone(),
+        cleared_at_secs: None,
         threshold_override: None,
         suppressed_after_undo: false,
         retried_too_long: false,
@@ -1075,6 +1121,7 @@ mod tests {
             original_tokens: 120_000,
             summary_tokens: 400,
             focus_note: Some("keep branch safety".into()),
+            cleared_at_secs: None,
             threshold_override: None,
             suppressed_after_undo: false,
             retried_too_long: false,
@@ -1526,6 +1573,7 @@ mod tests {
             original_tokens: 1_000,
             summary_tokens: 50,
             focus_note: None,
+            cleared_at_secs: None,
             threshold_override: Some(CompactThreshold::At50k),
             suppressed_after_undo: false,
             retried_too_long: false,
@@ -1549,6 +1597,7 @@ mod tests {
             original_tokens: 0,
             summary_tokens: 0,
             focus_note: None,
+            cleared_at_secs: None,
             threshold_override: Some(CompactThreshold::At100k),
             suppressed_after_undo: true,
             retried_too_long: false,

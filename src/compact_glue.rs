@@ -4,7 +4,7 @@
 use ks_code_core::compact::{self, CompactRecord, CompactThreshold};
 use ks_code_core::context_view::{self, ContextInput, ContextView, FileOrToolItem};
 use ks_code_core::rules::{self, ConsentStore, ProjectRules};
-use ks_code_core::slash::{self, CommandKind, SlashCommand};
+use ks_code_core::slash::{CommandKind, SlashCommand};
 
 use crate::compact_view::{self, CompactViewAction, DividerState};
 
@@ -12,6 +12,7 @@ use super::*;
 
 impl Shell {
     pub(in crate::shell) fn load_compact_for(&mut self, thread: &ThreadId) {
+        self.show_earlier_cleared = false;
         let Some(data) = self.data_folder() else {
             self.compact_record = None;
             return;
@@ -131,6 +132,10 @@ impl Shell {
         match action {
             CompactViewAction::SelectSlash(kind) => {
                 self.compact_ui.slash_popup.dismiss();
+                self.composer.update(cx, |f, cx| {
+                    f.set("", cx);
+                    f.set_intercept_arrows(self.mention_popup.is_some());
+                });
                 match kind {
                     CommandKind::Clear => self.apply_clear_now(cx),
                     CommandKind::New => self.new_chat_same_project_and_model(window, cx),
@@ -159,6 +164,7 @@ impl Shell {
             }
             CompactViewAction::RunSlash(cmd) => {
                 self.compact_ui.slash_popup.dismiss();
+                self.composer.update(cx, |f, _| f.set_intercept_arrows(self.mention_popup.is_some()));
                 match cmd {
                     SlashCommand::Clear => self.apply_clear_now(cx),
                     SlashCommand::New(_) => self.new_chat_same_project_and_model(window, cx),
@@ -185,11 +191,17 @@ impl Shell {
                     SlashCommand::Swarm { .. } => {}
                 }
             }
+            CompactViewAction::ToggleEarlierCleared => {
+                self.show_earlier_cleared = !self.show_earlier_cleared;
+                self.sync_visible_list();
+            }
             CompactViewAction::UndoClear | CompactViewAction::UndoCompact => {
                 if let (Some(thread), Some(rec)) = (self.open.as_ref().map(|t| t.id.clone()), self.compact_record.clone()) {
                     self.stop_compact(&thread, cx);
+                    self.show_earlier_cleared = false;
                     let undone = rec.undo();
                     self.save_compact_for(&thread, &undone);
+                    self.sync_visible_list();
                 }
             }
             CompactViewAction::OpenSummaryModal => {
@@ -242,19 +254,97 @@ impl Shell {
             return;
         }
         let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
-        self.stop_compact(&thread, cx);
         let last_seq = self.entries.last().map_or(0, |e| e.seq);
+        let already_at_end = self
+            .compact_record
+            .as_ref()
+            .is_some_and(|r| r.is_clear() && r.up_to_seq >= last_seq);
+        if self.entries.is_empty() || already_at_end {
+            self.error = Some(self.language().t("compact.error.nothing_to_clear"));
+            cx.notify();
+            return;
+        }
+        self.stop_compact(&thread, cx);
+        self.show_earlier_cleared = false;
         let rec = CompactRecord::new_clear(last_seq, self.compact_record.as_ref());
         self.save_compact_for(&thread, &rec);
+        self.sync_visible_list();
         cx.notify();
     }
 
-    /// Clean hook for `/journal` (and `add_to_journal` once `feat/161-journal` joins).
+    /// Opens the Spec 34 §8 journal review card from `/journal <sentence>`.
     pub(in crate::shell) fn open_journal_card(&mut self, sentence: Option<String>, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(s) = sentence {
-            self.journal_note.update(cx, |f, cx| f.set(&s, cx));
-        }
-        self.error = Some(self.language().t("chats.journal.coming_soon"));
+        let draft = ks_code_core::journal_entry::draft_from_sentence(sentence.as_deref().unwrap_or(""));
+        self.open_journal_card_draft(draft, cx);
+    }
+
+    /// Opens the Spec 34 §8 journal review card with a pre-filled [`ks_code_core::journal_entry::JournalDraft`].
+    pub(in crate::shell) fn open_journal_card_draft(
+        &mut self,
+        draft: ks_code_core::journal_entry::JournalDraft,
+        cx: &mut Context<Self>,
+    ) {
+        let card = cx.new(|cx| crate::journal_card_view::JournalCardView::new(draft, cx));
+        cx.subscribe(&card, |this, card, event, cx| match event {
+            crate::journal_card_view::JournalCardEvent::Cancelled => {
+                this.journal_card = None;
+                cx.notify();
+            }
+            crate::journal_card_view::JournalCardEvent::SaveRequested(draft) => {
+                let Some(data) = this.data_folder() else {
+                    return;
+                };
+                let now = ks_code_core::journal::now_secs();
+                if let Err(err) = ks_code_core::journal_entry::record_journal_card_in(&data, &this.ledger, draft, now) {
+                    let msg = this.language().t(err.i18n_key());
+                    card.update(cx, |v, cx| v.set_error(msg, cx));
+                    return;
+                }
+                this.journal_card = None;
+                this.reload_journal_cache();
+                if this.settings.journal_mirror_enabled
+                    && let (Some(folder), Some(remote)) = (
+                        this.settings.journal_mirror_folder.clone(),
+                        this.settings.journal_mirror_remote.clone(),
+                    )
+                {
+                    let draft_bg = draft.clone();
+                    let cfg = ks_code_core::journal_entry::MirrorConfig {
+                        folder: PathBuf::from(folder),
+                        confirmed_remote: remote,
+                    };
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                ks_code_core::journal_entry::mirror_journal_draft_default(&draft_bg, &cfg, now)
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            match res {
+                                Ok(ks_code_core::journal_entry::MirrorOutcome::SavedAndPushed { .. }) => {
+                                    this.settings.journal_mirror_pending_push = false;
+                                }
+                                Ok(ks_code_core::journal_entry::MirrorOutcome::SavedNotPushed { reason, .. }) => {
+                                    this.settings.journal_mirror_pending_push = true;
+                                    this.error = Some(this.language().with("journal.mirror.saved_not_pushed", "reason", &reason));
+                                }
+                                Err(err) => {
+                                    this.settings.journal_mirror_pending_push = true;
+                                    this.error = Some(this.language().with("journal.mirror.saved_not_pushed", "reason", &err.to_string()));
+                                }
+                            }
+                            this.save_settings();
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        self.journal_card = Some(card);
         cx.notify();
     }
 
@@ -549,6 +639,7 @@ impl Shell {
                     original_tokens: before_tokens,
                     summary_tokens,
                     focus_note: focus_owned,
+                    cleared_at_secs: None,
                     threshold_override,
                     suppressed_after_undo: false,
                     retried_too_long,
@@ -649,25 +740,6 @@ impl Shell {
         )
     }
 
-    pub(in crate::shell) fn try_intercept_slash(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(Ok(cmd)) = slash::parse(text) else {
-            return false;
-        };
-        match cmd {
-            SlashCommand::Clear
-            | SlashCommand::New(_)
-            | SlashCommand::Compact { .. }
-            | SlashCommand::Archive
-            | SlashCommand::Delete
-            | SlashCommand::Problem { .. }
-            | SlashCommand::Journal { .. } => {
-                self.handle_compact_action(CompactViewAction::RunSlash(cmd), window, cx);
-                true
-            }
-            SlashCommand::Swarm { .. } => false,
-        }
-    }
-
     pub(in crate::shell) fn context_pill_and_panel(&self, l: Language, c: Colors, cx: &Context<Self>) -> (AnyElement, Option<AnyElement>) {
         let view = self.current_context_view();
         let shell_weak = cx.entity().downgrade();
@@ -692,12 +764,20 @@ impl Shell {
 
     pub(in crate::shell) fn compact_divider_element(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
         let rec = self.compact_record.as_ref()?;
-        let divider = DividerState::from_record(rec)?;
+        let divider = if rec.is_clear() {
+            DividerState::clear_with(rec.up_to_seq, rec.cleared_at_secs, self.show_earlier_cleared, true)
+        } else {
+            DividerState::from_record(rec)?
+        };
+        Some(self.compact_divider_for_state(&divider, l, c, cx))
+    }
+
+    pub(in crate::shell) fn compact_divider_for_state(&self, divider: &DividerState, l: Language, c: Colors, cx: &Context<Self>) -> AnyElement {
         let shell_weak = cx.entity().downgrade();
         let on_action = move |action: CompactViewAction, window: &mut Window, app: &mut App| {
             let _ = shell_weak.update(app, |this, cx| this.handle_compact_action(action, window, cx));
         };
-        Some(compact_view::render_divider(&divider, c, l, on_action))
+        compact_view::render_divider(divider, c, l, on_action)
     }
 
     pub(in crate::shell) fn summary_modal_element(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
