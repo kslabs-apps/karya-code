@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{Finding, LineRange, Mode, format};
+use crate::{Finding, FindingAction, LineRange, Mode, format};
 
 const CARGO_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 const RUSTFMT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -177,14 +177,7 @@ pub fn check_rust_project_with_target(
             if let Some(td) = target_dir
                 && std::fs::create_dir_all(td).is_err()
             {
-                return vec![Finding {
-                    file: "Cargo.toml".into(),
-                    line: 1,
-                    rule: "rust_target_dir_error".into(),
-                    name: None,
-                    message: "Could not create the separate Rust check build folder.".into(),
-                    action: "show".into(),
-                }];
+                return vec![Finding::new("Cargo.toml", 1, "rust_target_dir_error", None, "Could not create the separate Rust check build folder.", FindingAction::Show)];
             }
             let mut findings = run_cargo_subcommand(folder, "check", target_dir);
             let timed_out = findings.iter().any(|f| f.rule == "rust_timeout");
@@ -252,14 +245,7 @@ fn run_cargo_subcommand_with_timeout(
                 if let Some(h) = stdout_handle {
                     let _ = h.join();
                 }
-                return vec![Finding {
-                    file: "Cargo.toml".into(),
-                    line: 1,
-                    rule: "rust_timeout".into(),
-                    name: None,
-                    message: format!("`cargo {subcommand}` took too long and was stopped."),
-                    action: "show".into(),
-                }];
+                return vec![Finding::new("Cargo.toml", 1, "rust_timeout", None, format!("`cargo {subcommand}` took too long and was stopped."), FindingAction::Show)];
             }
         }
     }
@@ -327,14 +313,13 @@ fn parse_cargo_messages(stdout: &str) -> Vec<Finding> {
         }
         let line_no = span["line_start"].as_u64().unwrap_or(1) as usize;
         let text_msg = msg["message"].as_str().unwrap_or("").to_owned();
-        findings.push(Finding {
-            file,
-            line: line_no,
-            rule,
-            name: None,
-            message: text_msg,
-            action: action.into(),
-        });
+        let action = match action {
+            "remove" => FindingAction::Remove,
+            "change" => FindingAction::Change,
+            "agent" => FindingAction::Agent,
+            _ => FindingAction::Show,
+        };
+        findings.push(Finding::new(file, line_no, rule, None, text_msg, action));
     }
 
     findings
@@ -438,14 +423,7 @@ pub fn check_rust_whole_project_for_os(folder: &Path, host_os: &str) -> Vec<Find
                     item.name
                 )
             };
-            findings.push(Finding {
-                file: item.file,
-                line: item.line,
-                rule: "rust_unused_pub".into(),
-                name: Some(item.name),
-                message,
-                action: "show".into(),
-            });
+            findings.push(Finding::new(item.file, item.line, "rust_unused_pub", Some(item.name), message, FindingAction::Show));
         }
     }
 
@@ -702,24 +680,10 @@ fn check_dbg_and_todo(file: &str, masked: &str, findings: &mut Vec<Finding>) {
     for (idx, line) in masked.split('\n').enumerate() {
         let line_no = idx + 1;
         if contains_macro_call(line, "dbg") {
-            findings.push(Finding {
-                file: file.into(),
-                line: line_no,
-                rule: "rust_dbg".into(),
-                name: Some("dbg!".into()),
-                message: "`dbg!` was left behind. Remove it before finishing.".into(),
-                action: "agent".into(),
-            });
+            findings.push(Finding::new(file, line_no, "rust_dbg", Some("dbg!".into()), "`dbg!` was left behind. Remove it before finishing.", FindingAction::Agent));
         }
         if contains_macro_call(line, "todo") {
-            findings.push(Finding {
-                file: file.into(),
-                line: line_no,
-                rule: "rust_todo".into(),
-                name: Some("todo!".into()),
-                message: "`todo!` was left behind. Finish or remove it.".into(),
-                action: "agent".into(),
-            });
+            findings.push(Finding::new(file, line_no, "rust_todo", Some("todo!".into()), "`todo!` was left behind. Finish or remove it.", FindingAction::Agent));
         }
     }
 }
@@ -761,28 +725,14 @@ fn check_discarded_results(file: &str, masked: &str, findings: &mut Vec<Finding>
                 if let Some(rhs) = after_under.strip_prefix('=')
                     && rhs.contains('(')
                 {
-                    findings.push(Finding {
-                        file: file.into(),
-                        line: idx + 1,
-                        rule: "rust_discarded_result".into(),
-                        name: None,
-                        message: "A result is thrown away here (`let _ = ...`). Check whether errors should be handled.".into(),
-                        action: "show".into(),
-                    });
+                    findings.push(Finding::new(file, idx + 1, "rust_discarded_result", None, "A result is thrown away here (`let _ = ...`). Check whether errors should be handled.", FindingAction::Show));
                     continue;
                 }
             }
         }
         // `Ok(_name)` pattern binding that discards the value.
         if let Some(binding) = find_discarded_ok_binding(trimmed) {
-            findings.push(Finding {
-                file: file.into(),
-                line: idx + 1,
-                rule: "rust_discarded_result".into(),
-                name: Some(binding.to_owned()),
-                message: format!("The value inside `Ok({binding})` is ignored. Check whether it should be used."),
-                action: "show".into(),
-            });
+            findings.push(Finding::new(file, idx + 1, "rust_discarded_result", Some(binding.to_owned()), format!("The value inside `Ok({binding})` is ignored. Check whether it should be used."), FindingAction::Show));
         }
     }
 }
@@ -1052,8 +1002,8 @@ mod tests {
         };
 
         // dbg! and todo! found on real lines (not comment or string)
-        assert!(mac_findings.iter().any(|f| f.rule == "rust_dbg" && f.line == 9 && f.action == "agent"));
-        assert!(mac_findings.iter().any(|f| f.rule == "rust_todo" && f.line == 10 && f.action == "agent"));
+        assert!(mac_findings.iter().any(|f| f.rule == "rust_dbg" && f.line == 9 && f.action == FindingAction::Agent));
+        assert!(mac_findings.iter().any(|f| f.rule == "rust_todo" && f.line == 10 && f.action == FindingAction::Agent));
         assert!(!mac_findings.iter().any(|f| f.rule == "rust_dbg" && (f.line == 1 || f.line == 3)));
 
         // pub items
@@ -1068,7 +1018,7 @@ mod tests {
         assert!(!has(&mac_findings, "rust_unused_pub", Some("used_in_prod")));
 
         // discarded results
-        assert!(mac_findings.iter().any(|f| f.rule == "rust_discarded_result" && f.line == 5 && f.action == "show"));
+        assert!(mac_findings.iter().any(|f| f.rule == "rust_discarded_result" && f.line == 5 && f.action == FindingAction::Show));
         assert!(has(&mac_findings, "rust_discarded_result", Some("_plan")));
 
         // look-alikes respected

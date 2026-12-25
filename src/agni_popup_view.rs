@@ -4,8 +4,7 @@
 //! "Open in terminal" or an agent's first command needs a terminal, Agni Forge is not
 //! installed, and the person has not chosen yet ([`AgniTerminalChoice::Unset`]).
 //!
-//! Bilingual EN/HI strings live directly inside this module to avoid merge conflicts
-//! with concurrent `lang/*.json` edits.
+//! All user-facing strings live in `lang/en.json` and `lang/hi.json` (`agni.*`).
 
 use std::fmt;
 use std::io;
@@ -17,14 +16,14 @@ use gpui::{
     IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
-use ks_code_core::door::available_terminals;
+use ks_code_core::door::{AGNI_FORGE_MIN_CMD_VERSION, available_terminals, version_at_least};
 use ks_utility::app_update::manifest::{Offer, safe_segment};
 use ks_utility::app_update::signature::{self, Check};
 use ks_utility::app_update::{self, MAX_RESPONSE_BYTES, Platform, Repo};
 
 use crate::settings::APP_NAME;
 pub use crate::settings::AgniTerminalChoice;
-use crate::strings::Language;
+use crate::strings::{Language, Texts};
 use crate::theme::{BODY_LINE, COMPACT_LINE, Colors};
 use crate::updates::{self, Curl, Net, Progress};
 
@@ -36,55 +35,38 @@ pub const AGNI_FORGE_PREFIX: &str = "ks-forge-";
 const MAX_SUMS_BYTES: usize = 64 * 1024;
 const MAX_AGNI_INSTALLER_BYTES: u64 = 200 << 20;
 
-fn bi(lang: Language, en: &'static str, hi: &'static str) -> &'static str {
-    match lang {
-        Language::English => en,
-        Language::Hindi => hi,
-    }
-}
-
 /// Exact prompt headline required by Spec 30 §6.
-pub fn prompt_message(lang: Language) -> &'static str {
-    bi(
-        lang,
-        "Karya Code works best with Agni Forge.",
-        "Karya Code, Agni Forge के साथ सबसे अच्छा काम करता है।",
-    )
+pub fn prompt_message(lang: Language) -> SharedString {
+    lang.t("agni.prompt")
 }
 
-fn install_label(lang: Language) -> &'static str {
-    bi(lang, "Install", "इंस्टॉल करें")
+fn install_label(lang: Language) -> SharedString {
+    lang.t("agni.install")
 }
 
-fn use_default_label(lang: Language) -> &'static str {
-    bi(lang, "Use default terminal", "डिफ़ॉल्ट टर्मिनल इस्तेमाल करें")
+fn use_default_label(lang: Language) -> SharedString {
+    lang.t("agni.use_default")
 }
 
-fn close_label(lang: Language) -> &'static str {
-    bi(lang, "Close", "बंद करें")
+fn close_label(lang: Language) -> SharedString {
+    lang.t("agni.close")
 }
 
-fn installing_label(lang: Language) -> &'static str {
-    bi(lang, "Downloading installer...", "इंस्टॉलर डाउनलोड हो रहा है...")
+fn installing_label(lang: Language) -> SharedString {
+    lang.t("agni.downloading")
 }
 
-fn key_hint(lang: Language) -> &'static str {
-    bi(
-        lang,
-        "Enter: Install · Esc: Use default terminal",
-        "Enter: इंस्टॉल करें · Esc: डिफ़ॉल्ट टर्मिनल इस्तेमाल करें",
-    )
+fn key_hint(lang: Language) -> SharedString {
+    lang.t("agni.key_hint")
 }
 
 fn detail_note(lang: Language, default_terminal: &str) -> SharedString {
-    SharedString::from(match lang {
-        Language::English => format!(
-            "Closing this uses {default_terminal}. You can install Agni Forge later in Settings."
-        ),
-        Language::Hindi => format!(
-            "इसे बंद करने पर {default_terminal} खुलेगा। आप बाद में Settings से Agni Forge इंस्टॉल कर सकते हैं।"
-        ),
-    })
+    lang.with("agni.detail", "terminal", default_terminal)
+}
+
+/// Returns `true` only when `release` is Agni Forge `0.8.0` or later (Spec 30 §6).
+pub fn agni_release_supports_command(release: &AgniRelease) -> bool {
+    version_at_least(&release.version, AGNI_FORGE_MIN_CMD_VERSION)
 }
 
 /// What event triggered checking whether to offer Agni Forge.
@@ -295,7 +277,7 @@ impl Render for AgniPopupView {
                 div()
                     .id("agni-popup-dialog")
                     .role(Role::Dialog)
-                    .aria_label(msg)
+                    .aria_label(msg.clone())
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::handle_key_down))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -331,7 +313,7 @@ impl Render for AgniPopupView {
                                 div()
                                     .id("agni-popup-close-btn")
                                     .role(Role::Button)
-                                    .aria_label(close_txt)
+                                    .aria_label(close_txt.clone())
                                     .flex_none()
                                     .px_2()
                                     .py_0p5()
@@ -389,7 +371,7 @@ impl Render for AgniPopupView {
                                 div()
                                     .id("agni-popup-default-btn")
                                     .role(Role::Button)
-                                    .aria_label(default_txt)
+                                    .aria_label(default_txt.clone())
                                     .px_3p5()
                                     .py_2()
                                     .rounded(px(8.))
@@ -411,7 +393,7 @@ impl Render for AgniPopupView {
                                 div()
                                     .id("agni-popup-install-btn")
                                     .role(Role::Button)
-                                    .aria_label(install_txt)
+                                    .aria_label(install_txt.clone())
                                     .px_4()
                                     .py_2()
                                     .rounded(px(8.))
@@ -467,23 +449,24 @@ pub enum AgniInstallError {
     Open(String),
 }
 
+impl AgniInstallError {
+    /// Localized user-facing message from `lang/en.json` and `lang/hi.json`.
+    pub fn localized(&self, lang: Language) -> SharedString {
+        match self {
+            AgniInstallError::UnsupportedPlatform => lang.t("agni.error.unsupported_platform"),
+            AgniInstallError::NoReleaseFound => lang.t("agni.error.no_release"),
+            AgniInstallError::Stopped => lang.t("agni.error.stopped"),
+            AgniInstallError::Download(msg) => lang.with("agni.error.download", "reason", msg),
+            AgniInstallError::Damaged => lang.t("agni.error.damaged"),
+            AgniInstallError::NotVerified => lang.t("agni.error.not_verified"),
+            AgniInstallError::Open(msg) => lang.with("agni.error.open", "reason", msg),
+        }
+    }
+}
+
 impl fmt::Display for AgniInstallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AgniInstallError::UnsupportedPlatform => {
-                f.write_str("Agni Forge has no installer for this platform.")
-            }
-            AgniInstallError::NoReleaseFound => {
-                f.write_str("No Agni Forge release was found.")
-            }
-            AgniInstallError::Stopped => f.write_str("Download stopped."),
-            AgniInstallError::Download(msg) => write!(f, "Download failed: {msg}"),
-            AgniInstallError::Damaged => f.write_str("Installer checksum did not match."),
-            AgniInstallError::NotVerified => {
-                f.write_str("Installer signature could not be verified.")
-            }
-            AgniInstallError::Open(msg) => write!(f, "Could not open installer: {msg}"),
-        }
+        f.write_str(&self.localized(Language::English))
     }
 }
 

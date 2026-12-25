@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::{Finding, LineRange, format};
+use crate::{Finding, FindingAction, LineRange, format};
 
 /// Returns `true` ONLY for `tsconfig*.json`, `jsconfig.json`, paths containing a `.vscode`
 /// directory segment, and `*.jsonc`. All other `.json` files are checked strictly.
@@ -161,14 +161,7 @@ pub fn check_json(path: &Path, text: &str) -> Vec<Finding> {
 
     if let Err(err) = serde_json::from_str::<serde_json::Value>(&check_text) {
         let line = err.line().max(1);
-        return vec![Finding {
-            file: file_str,
-            line,
-            rule: "syntax_error".into(),
-            name: None,
-            message: format!("This file has a mistake near line {line}."),
-            action: "agent".into(),
-        }];
+        return vec![Finding::new(file_str, line, "syntax_error", None, format!("This file has a mistake near line {line}."), FindingAction::Agent)];
     }
 
     find_duplicate_keys(&file_str, &check_text)
@@ -288,14 +281,7 @@ fn find_duplicate_keys(file: &str, json: &str) -> Vec<Finding> {
                         let key = serde_json::from_str::<String>(raw)
                             .unwrap_or_else(|_| raw.trim_matches('"').to_owned());
                         if !seen.insert(key.clone()) {
-                            findings.push(Finding {
-                                file: file.into(),
-                                line: key_line,
-                                rule: "duplicate_key".into(),
-                                name: Some(key.clone()),
-                                message: format!("The key `{key}` appears more than once."),
-                                action: "agent".into(),
-                            });
+                            findings.push(Finding::new(file, key_line, "duplicate_key", Some(key.clone()), format!("The key `{key}` appears more than once."), FindingAction::Agent));
                         }
                         *expecting_key = false;
                         *pending_colon = true;
@@ -630,7 +616,7 @@ mod tests {
         assert_eq!(dup_findings[0].rule, "duplicate_key");
         assert_eq!(dup_findings[0].name.as_deref(), Some("a"));
         assert_eq!(dup_findings[0].line, 6);
-        assert_eq!(dup_findings[0].action, "agent");
+        assert_eq!(dup_findings[0].action, FindingAction::Agent);
 
         // UTF-16 column preservation check for Hindi + emoji inside comment.
         let masked = mask_jsonc_to_spaces(jsonc);

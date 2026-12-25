@@ -6,8 +6,7 @@ pub mod format;
 pub mod json_support;
 pub mod python_support;
 pub mod remove;
-// TODO(merge-1b): re-enable rust_support/json_support/toml_support/python_support after merging Worker 1b.
-// pub mod rust_support;
+pub mod rust_support;
 pub mod toml_support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -443,7 +442,82 @@ pub fn run(request: Request) -> Response {
             .unwrap_or(original.as_str());
 
         if lang == Lang::Rust {
-            // TODO(merge-1b): re-enable rust_support/json_support/toml_support/python_support after merging Worker 1b.
+            if request.check {
+                response.findings.extend(rust_support::check_rust_file(&file_req.path, current));
+            }
+            if request.format && !response.external_formatter_detected {
+                let ranges = if request.whole_file { None } else { file_req.changed_lines.as_deref() };
+                if let Some(text) = rust_support::format_rust(folder, full_path, current, ranges)
+                    && text != current
+                    && format::only_whitespace_changed(current, &text)
+                {
+                    response.formatted_files.push(FormattedFile {
+                        path: file_req.path.clone(),
+                        text,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let ext_lower = full_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext_lower == "json" || ext_lower == "jsonc" {
+            let mut has_err = false;
+            if request.check {
+                let jf = json_support::check_json(full_path, current);
+                has_err = jf.iter().any(|f| f.rule == "syntax_error");
+                for mut f in jf {
+                    f.file = file_req.path.clone();
+                    f.file_fingerprint = Some(fingerprint_bytes(current.as_bytes()));
+                    if f.rule == "syntax_error" {
+                        response.syntax_errors.push(f.clone());
+                    }
+                    response.findings.push(f);
+                }
+            }
+            if request.format && !has_err && !response.external_formatter_detected {
+                let ranges = if request.whole_file { None } else { file_req.changed_lines.as_deref() };
+                if let Some(text) = json_support::format_json(full_path, current, "  ", ranges)
+                    && text != current
+                    && format::only_whitespace_changed(current, &text)
+                {
+                    response.formatted_files.push(FormattedFile {
+                        path: file_req.path.clone(),
+                        text,
+                    });
+                }
+            }
+            continue;
+        }
+        if ext_lower == "toml" {
+            let mut has_err = false;
+            if request.check {
+                let tf = toml_support::check_toml(&file_req.path, current);
+                has_err = tf.iter().any(|f| f.rule == "syntax_error");
+                for mut f in tf {
+                    f.file_fingerprint = Some(fingerprint_bytes(current.as_bytes()));
+                    if f.rule == "syntax_error" {
+                        response.syntax_errors.push(f.clone());
+                    }
+                    response.findings.push(f);
+                }
+            }
+            if request.format && !has_err && !response.external_formatter_detected {
+                let ranges = if request.whole_file { None } else { file_req.changed_lines.as_deref() };
+                if let Some(text) = toml_support::format_toml(current, ranges)
+                    && text != current
+                    && format::only_whitespace_changed(current, &text)
+                {
+                    response.formatted_files.push(FormattedFile {
+                        path: file_req.path.clone(),
+                        text,
+                    });
+                }
+            }
             continue;
         }
 
@@ -472,7 +546,17 @@ pub fn run(request: Request) -> Response {
         }
 
         if request.check && !has_syntax_error && let Some(ref t) = tree {
-            let file_findings = checks::check_file(&file_req.path, lang, current, t.root_node());
+            let file_findings = if lang == Lang::Python {
+                python_support::check_python_tree(&file_req.path, current, t.root_node())
+                    .into_iter()
+                    .map(|mut f| {
+                        f.file_fingerprint = Some(fp.clone());
+                        f
+                    })
+                    .collect()
+            } else {
+                checks::check_file(&file_req.path, lang, current, t.root_node())
+            };
             response.findings.extend(file_findings);
 
             if request.mode == Mode::WholeProject && lang.is_js_like() {
@@ -550,8 +634,17 @@ pub fn run(request: Request) -> Response {
             }
         }
 
-        // TODO(merge-1b): re-enable rust_support/json_support/toml_support/python_support after merging Worker 1b.
-        // response.rust_warnings = rust_support::check_rust_project(folder);
+        let target_dir = request.rust_target_dir.as_deref().map(Path::new);
+        response.rust_warnings = rust_support::check_rust_project_with_target(folder, target_dir, request.mode);
+        response.rust_warnings.extend(rust_support::check_rust_whole_project(folder));
+    }
+
+    if request.check && request.mode == Mode::Changed {
+        let target_dir = request.rust_target_dir.as_deref().map(Path::new);
+        let has_rust = loaded.iter().any(|(_, _, lang, _)| *lang == Lang::Rust);
+        if has_rust && target_dir.is_some_and(Path::exists) {
+            response.rust_warnings = rust_support::check_rust_project_with_target(folder, target_dir, request.mode);
+        }
     }
 
     response
@@ -647,10 +740,15 @@ fn collect_project_files(folder: &Path) -> Vec<String> {
                 }
             } else if meta.is_file() {
                 let lang = Lang::from_path(&path);
-                if matches!(
+                let ext_ok = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "json" | "jsonc" | "toml"));
+                if (matches!(
                     lang,
                     Lang::Js | Lang::Jsx | Lang::Ts | Lang::Tsx | Lang::Python | Lang::Rust
-                ) && let Ok(rel) = path.strip_prefix(folder)
+                ) || ext_ok)
+                    && let Ok(rel) = path.strip_prefix(folder)
                 {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
                 }

@@ -46,10 +46,20 @@ pub fn open_terminal(data: &Path, project: Option<&str>, thread: &ThreadId) -> i
 pub fn open_in_terminal(data: &Path, project: Option<&str>, thread: &ThreadId, terminal_id: Option<&str>) -> io::Result<()> {
     let program = std::env::current_exe()?;
     let folder = project.map(Path::new).filter(|f| f.is_dir()).unwrap_or(data);
-    let chosen = ks_code_core::door::available_terminals()
+    let terminals: Vec<_> = ks_code_core::door::available_terminals()
         .into_iter()
+        .filter(|t| {
+            t.id != "agni-forge"
+                || t.path
+                    .as_deref()
+                    .is_some_and(ks_code_core::door::agni_forge_supports_command)
+        })
+        .collect();
+    let chosen = terminals
+        .iter()
         .find(|t| terminal_id.is_some_and(|id| t.id == id))
-        .or_else(|| ks_code_core::door::available_terminals().into_iter().next());
+        .or_else(|| terminals.first())
+        .cloned();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

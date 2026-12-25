@@ -135,6 +135,16 @@ impl QueueStore {
         Ok(msg)
     }
 
+    pub fn thread_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for item in &self.lock().file.items {
+            if !ids.contains(&item.thread) {
+                ids.push(item.thread.clone());
+            }
+        }
+        ids
+    }
+
     pub fn for_thread(&self, thread: &str) -> Vec<QueuedMessage> {
         self.lock()
             .file

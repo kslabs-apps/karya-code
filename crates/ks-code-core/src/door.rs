@@ -1210,6 +1210,70 @@ pub fn install_mac_cli_symlink(bin_path: &Path, target_dir: &Path, command_name:
     })
 }
 
+/// Minimum Agni Forge version that supports running commands (`.command` on macOS, `--dir/--cmd` on Windows).
+pub const AGNI_FORGE_MIN_CMD_VERSION: (u64, u64, u64) = (0, 8, 0);
+
+/// Parses a `major.minor.patch` version prefix (allowing optional leading `v` or trailing prerelease).
+pub fn parse_semver(text: &str) -> Option<(u64, u64, u64)> {
+    let clean = text.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+', ' ']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Returns `true` when `found` parses as a version `>= min`.
+pub fn version_at_least(found: &str, min: (u64, u64, u64)) -> bool {
+    parse_semver(found).is_some_and(|v| v >= min)
+}
+
+/// Reads the installed Agni Forge version from `Info.plist` (macOS) or file version (Windows).
+pub fn agni_forge_version(path: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let plist = path.join("Contents/Info.plist");
+        if !plist.is_file() {
+            return None;
+        }
+        let out = std::process::Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Print :CFBundleShortVersionString"])
+            .arg(&plist)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!v.is_empty()).then_some(v)
+    }
+    #[cfg(windows)]
+    {
+        let script = "(Get-Item -LiteralPath $env:KS_AGNI_EXE).VersionInfo.ProductVersion";
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .env("KS_AGNI_EXE", path)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!v.is_empty()).then_some(v)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Returns `true` only when the Agni Forge at `path` is version `0.8.0` or later (Spec 30 §6).
+pub fn agni_forge_supports_command(path: &Path) -> bool {
+    agni_forge_version(path).is_some_and(|v| version_at_least(&v, AGNI_FORGE_MIN_CMD_VERSION))
+}
+
 /// Terminal option shown in the "Open in terminal" picker (`Spec 28 §7`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalApp {
@@ -1267,6 +1331,8 @@ pub fn available_terminals() -> Vec<TerminalApp> {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
         let agni = [
+            local.as_ref().map(|d| d.join(r"Agni Forge\ks-forge.exe")),
+            pf.as_ref().map(|d| d.join(r"Agni Forge\ks-forge.exe")),
             local.as_ref().map(|d| d.join(r"Programs\Agni Forge\Agni Forge.exe")),
             pf.as_ref().map(|d| d.join(r"Agni Forge\Agni Forge.exe")),
         ]

@@ -385,12 +385,22 @@ pub struct Shell {
     queued_late_answers: Vec<(String, AnswerReply, AnswerFrom)>,
     /// Sealed queue of messages written while an answer runs (`Feature A`, `08:27`).
     message_queue: crate::queue_view::QueueStore,
+    /// Threads that still have pre-restart queued messages in `message_queue` waiting to be restored on open.
+    unrestored_queue_threads: HashSet<String>,
     /// Mid-turn `tell` messages not yet followed by any provider delta (restored if the turn ends before reading them).
     in_flight_tells: HashMap<String, Vec<String>>,
     /// Monotonic counter for mid-turn `MessageAdded` ids (no new ledger event).
     next_tell_id: u64,
     /// Project created by the currently open New Project form whose context save failed (safe to retry).
     pending_created_project: Option<(String, ProjectId)>,
+    /// Agni Forge pop-up & Settings install state (`Spec 30 §6`).
+    agni_popup: Option<Entity<crate::agni_popup_view::AgniPopupView>>,
+    agni_check_in_flight: bool,
+    agni_install_status: Option<SharedString>,
+    /// Karya CodeSweep per-thread results, one-shot agent-send guard, and Stop cancel flag (`Spec 30`).
+    codesweep_results: HashMap<String, codesweep_glue::CodeSweepSummary>,
+    codesweep_sent_threads: HashSet<String>,
+    codesweep_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Last time `look_around` ran, used to detect UI stalls >= `FREEZE_SECS` (`journal::record_freeze`).
     last_tick: Instant,
     #[cfg(test)]
@@ -411,19 +421,10 @@ impl Shell {
             Some(dir) => crate::queue_view::QueueStore::open(dir.to_path_buf(), ledger.queue_seal()),
             None => crate::queue_view::QueueStore::in_memory(),
         };
-        let mut initial_drafts: HashMap<String, String> = HashMap::new();
-        if let Ok(all_queued) = message_queue.drain_all() {
-            let mut by_thread: HashMap<String, Vec<crate::queue_view::QueuedMessage>> = HashMap::new();
-            for item in all_queued {
-                by_thread.entry(item.thread.clone()).or_default().push(item);
-            }
-            for (tid, items) in by_thread {
-                let restored = crate::queue_view::restore_to_composer(&items, "");
-                if !restored.is_empty() {
-                    initial_drafts.insert(tid, restored);
-                }
-            }
-        }
+        // Keep persisted queued messages in the sealed file until each conversation is opened,
+        // so closing the app before opening a conversation never loses them (Claude 10:25).
+        let unrestored_queue_threads: HashSet<String> = message_queue.thread_ids().into_iter().collect();
+        let initial_drafts: HashMap<String, String> = HashMap::new();
         let shell_entity = cx.entity().clone();
         let agents_view = cx.new(|cx| swarm_view::AgentsPaneView::new(&shell_entity, cx));
         let composer = cx.new(|cx| Field::new("composer", 10, cx).with_end_room(voice_view::MIC_ROOM));
@@ -675,9 +676,16 @@ impl Shell {
             late_permits: HashMap::new(),
             queued_late_answers: Vec::new(),
             message_queue,
+            unrestored_queue_threads,
             in_flight_tells: HashMap::new(),
             next_tell_id: 0,
             pending_created_project: None,
+            agni_popup: None,
+            agni_check_in_flight: false,
+            agni_install_status: None,
+            codesweep_results: HashMap::new(),
+            codesweep_sent_threads: HashSet::new(),
+            codesweep_cancel: None,
             last_tick: Instant::now(),
             #[cfg(test)]
             render_count: std::cell::Cell::new(0),
@@ -940,7 +948,10 @@ impl Shell {
         let finished: Vec<String> = self
             .standalone_workers
             .iter()
-            .filter(|(_, w)| {
+            .filter(|(k, w)| {
+                if self.active_chains.values().any(|r| r.thread_id.as_str() == k.as_str()) {
+                    return false;
+                }
                 let all = w.all();
                 let persisted = w.persisted();
                 all.iter().all(|h| h.state != HelperState::Running)
@@ -969,10 +980,11 @@ impl Shell {
     fn open_terminal(&mut self, cx: &mut Context<Self>) {
         let (Some(thread), Some(data)) = (&self.open, self.settings_path.as_deref().and_then(Path::parent)) else { return };
         let project = self.projects.iter().find(|(p, _)| p.id == thread.project).and_then(|(p, _)| p.folder.as_deref());
-        // Spec 28 §7: offers Agni Forge first when installed.
+        // Spec 28 §7 + Spec 30 §6: uses Agni Forge only from 0.8.0+; pop-up only when missing, Unset, and newest >= 0.8.0.
         if let Err(e) = handoff::open_in_terminal(data, project, &thread.id, None) {
             self.error = Some(self.language().with("terminal.failed", "reason", &e.to_string()));
         }
+        self.maybe_prompt_agni_forge(crate::agni_popup_view::AgniTrigger::OpenInTerminal, cx);
         cx.notify();
     }
 
@@ -980,6 +992,7 @@ impl Shell {
         while let Ok(cmd) = self.door_rx.try_recv() {
             match cmd {
                 DoorCmd::Send { thread_id, text, reply } => {
+                    self.codesweep_sent_threads.remove(thread_id.as_str());
                     // Never switch `self.open` or touch the window's composer.
                     let status = if self.running.contains_key(thread_id.as_str()) {
                         self.deliver_or_queue_for_thread(&thread_id, text, crate::queue_view::QueueKind::NextStep, cx);
@@ -1033,6 +1046,32 @@ impl Shell {
                     self.turn_off_bypass(&thread_id, cx);
                     let _ = reply.send(ks_code_core::door::CommandStatus::Ok);
                 }
+                DoorCmd::Snapshot { thread_id, reply } => {
+                    let recent: Vec<String> = self
+                        .ledger
+                        .entries(&thread_id)
+                        .map(|entries| {
+                            entries
+                                .into_iter()
+                                .filter_map(|e| match e.body {
+                                    Body::Message { role, text, .. } => {
+                                        let who = if role == Writer::User { "You" } else { "Assistant" };
+                                        Some(format!("{who}: {text}"))
+                                    }
+                                    _ => None,
+                                })
+                                .rev()
+                                .take(20)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let run_text = self.running.get(thread_id.as_str()).map(|r| r.turn.text.clone()).unwrap_or_default();
+                    let is_run = self.running.contains_key(thread_id.as_str());
+                    let _ = reply.send((recent, run_text, is_run));
+                }
                 DoorCmd::OpenFolder { path, reply } => {
                     self.add_folder(path, window, cx);
                     window.activate_window();
@@ -1042,13 +1081,14 @@ impl Shell {
         }
     }
 
+    /// Updates in-memory door metadata ONLY — never reads conversations from disk on a timer.
+    /// The last 20 messages for a thread are loaded on demand via `DoorCmd::Snapshot` when a terminal joins.
     fn sync_door_snapshot(&self) {
         let active_thread = self.open.as_ref().map(|t| t.id.clone());
         let active_text = self.open_turn().map(|t| t.text.clone()).unwrap_or_default();
         let active_running = self.open_turn().is_some();
         let waiting = self.attention.pending();
         let waiting_ref = &waiting;
-        let mut per_thread: HashMap<ThreadId, (Vec<String>, String, bool)> = HashMap::new();
         let conversations = self
             .projects
             .iter()
@@ -1067,34 +1107,11 @@ impl Shell {
                 })
             })
             .collect();
-        for (_, ts) in &self.projects {
-            for t in ts {
-                let recent: Vec<String> = self
-                    .ledger
-                    .entries(&t.id)
-                    .map(|entries| {
-                        entries
-                            .into_iter()
-                            .filter_map(|e| match e.body {
-                                Body::Message { role, text, .. } => {
-                                    let who = if role == Writer::User { "You" } else { "Assistant" };
-                                    Some(format!("{who}: {text}"))
-                                }
-                                _ => None,
-                            })
-                            .rev()
-                            .take(20)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let run_text = self.running.get(t.id.as_str()).map(|r| r.turn.text.clone()).unwrap_or_default();
-                let is_run = self.running.contains_key(t.id.as_str());
-                per_thread.insert(t.id.clone(), (recent, run_text, is_run));
-            }
-        }
+        let per_thread: HashMap<ThreadId, (Vec<String>, String, bool)> = self
+            .running
+            .iter()
+            .map(|(tid, r)| (ThreadId(tid.clone()), (Vec::new(), r.turn.text.clone(), true)))
+            .collect();
         let seq = self.door_server.as_ref().map_or(0, |s| s.current_seq());
         if let Ok(mut snap) = self.door_snapshot.lock() {
             snap.base = ks_code_core::door::DoorSnapshot {
@@ -1277,7 +1294,13 @@ impl Shell {
         self.reload_thread();
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
-        let draft = self.drafts.remove(id.as_str()).unwrap_or_default();
+        let mut draft = self.drafts.remove(id.as_str()).unwrap_or_default();
+        if self.unrestored_queue_threads.remove(id.as_str()) {
+            let items = self.message_queue.drain_thread(id.as_str()).unwrap_or_default();
+            if !items.is_empty() {
+                draft = crate::queue_view::restore_to_composer(&items, &draft);
+            }
+        }
         self.composer.update(cx, |f, cx| f.set(&draft, cx));
         self.settings_shown = false;
         self.logs_page.shown = false;
@@ -1557,6 +1580,9 @@ impl Shell {
             self.run_own_command(cmd, cx);
             self.composer.update(cx, |f, cx| f.set("", cx));
             return;
+        }
+        if let Some(tid) = self.open.as_ref().map(|t| t.id.0.clone()) {
+            self.codesweep_sent_threads.remove(&tid);
         }
         if self.open_turn().is_some() {
             self.send_queued(crate::queue_view::QueueKind::NextStep, cx);
@@ -1891,10 +1917,17 @@ impl Shell {
                     let _ = this.chain_store_for(&pid_clone).save_chain(updated.clone());
                 }
                 crate::chain_view::ChainViewEvent::Start(chain_id) => {
-                    match this.chain_store_for(&pid_clone).start_chain(chain_id) {
-                        Ok(plan) => this.launch_chain_step(&pid_clone, plan, cx),
-                        Err(e) => {
-                            this.error = Some(e.to_string().into());
+                    let git_ok = this
+                        .project_folder_of(&pid_clone)
+                        .is_some_and(|f| Workers::is_git_repo_with_commit(&f));
+                    if !git_ok {
+                        this.error = Some(this.language().t("chain.error.git_required"));
+                    } else {
+                        match this.chain_store_for(&pid_clone).start_chain(chain_id) {
+                            Ok(plan) => this.launch_chain_step(&pid_clone, plan, None, cx),
+                            Err(e) => {
+                                this.error = Some(e.to_string().into());
+                            }
                         }
                     }
                     this.sync_open_chain_view(&pid_clone, chain_id, cx);
@@ -1902,7 +1935,7 @@ impl Shell {
                 crate::chain_view::ChainViewEvent::GoOn(chain_id) => {
                     match this.chain_store_for(&pid_clone).go_on(chain_id) {
                         Ok(ks_code_core::chain::StepFinishedAction::StartNext(plan)) => {
-                            this.launch_chain_step(&pid_clone, plan, cx);
+                            this.launch_chain_step(&pid_clone, plan, None, cx);
                         }
                         Ok(ks_code_core::chain::StepFinishedAction::RunCheck { command, .. }) => {
                             let folder = this
@@ -1934,6 +1967,9 @@ impl Shell {
                             && let Some(w) = this.standalone_workers.get(run.thread_id.as_str())
                         {
                             let _ = w.stop_one(&hid);
+                        }
+                        if run.kept_worktree {
+                            this.cleanup_chain_worktree(&run.project_id, &run.work_folder);
                         }
                     }
                     let _ = this.chain_store_for(&pid_clone).on_stop(chain_id);
@@ -1976,7 +2012,22 @@ impl Shell {
             .and_then(|(_, ts)| ts.first().map(|t| t.id.clone()))
     }
 
-    fn launch_chain_step(&mut self, project_id: &ProjectId, plan: ks_code_core::chain::StepPlan, cx: &mut Context<Self>) {
+    fn cleanup_chain_worktree(&self, project_id: &ProjectId, work_folder: &Path) {
+        if let Some(project_root) = self.project_folder_of(project_id)
+            && work_folder != project_root.as_path()
+            && work_folder.is_dir()
+        {
+            let _ = Workers::remove_kept_worktree(&project_root, work_folder);
+        }
+    }
+
+    fn launch_chain_step(
+        &mut self,
+        project_id: &ProjectId,
+        plan: ks_code_core::chain::StepPlan,
+        reuse_folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(data) = self.data_folder() else {
             self.error = Some("No data folder for Tasks in order.".into());
             let _ = self.chain_store_for(project_id).on_stop(&plan.chain_id);
@@ -2023,14 +2074,15 @@ impl Shell {
                 .with_store(store);
             self.standalone_workers.insert(key.clone(), w);
         }
+        // Resolve expected_head from the step that actually owns `branch` (fixes step-2+ retry!).
         let from_branch = match &plan.copy {
             ks_code_core::chain::StepCopyPlan::FromBranch(branch) => {
-                let prev_head = self
+                let expected_head = self
                     .chain_store_for(project_id)
                     .chain(&plan.chain_id)
-                    .and_then(|c| plan.step_index.checked_sub(1).and_then(|i| c.steps.get(i)))
+                    .and_then(|c| c.steps.iter().find(|s| s.branch.as_deref() == Some(branch.as_str())))
                     .and_then(|s| s.head_sha.clone());
-                Some((branch.clone(), prev_head))
+                Some((branch.clone(), expected_head))
             }
             ks_code_core::chain::StepCopyPlan::Fresh => None,
         };
@@ -2039,20 +2091,22 @@ impl Shell {
             None => plan.text.clone(),
         };
         let title = format!("Step {}: {}", plan.step_index + 1, plan.text.chars().take(48).collect::<String>());
+        let reuse_clone = reuse_folder.clone();
         let started = {
             let w = self.standalone_workers.get_mut(&key).unwrap();
             w.set_agreed(agreed);
-            w.start_chain_step(title, prompt, &plan.model, from_branch, &providers)
+            w.start_chain_step(title, prompt, &plan.model, from_branch, true, reuse_folder, &providers)
         };
         match started {
             Ok(helper_id) => {
-                let work_folder = self
+                let record_wf = self
                     .standalone_workers
                     .get(&key)
                     .and_then(|w| w.helper_record(&helper_id))
                     .and_then(|r| r.work_folder)
-                    .map(PathBuf::from)
-                    .unwrap_or(folder);
+                    .map(PathBuf::from);
+                let kept_worktree = record_wf.is_some() || reuse_clone.is_some();
+                let work_folder = record_wf.or(reuse_clone).unwrap_or(folder);
                 self.active_chains.insert(
                     plan.chain_id.clone(),
                     ActiveChainRun {
@@ -2060,6 +2114,7 @@ impl Shell {
                         thread_id: thread,
                         helper_id: Some(helper_id),
                         work_folder,
+                        kept_worktree,
                         check_cancel: None,
                         checking: false,
                     },
@@ -2084,8 +2139,9 @@ impl Shell {
         }
         let pid = project_id.clone();
         let cid = chain_id.to_owned();
+        let wf_for_check = work_folder.clone();
         let bg = cx.background_executor().spawn(async move {
-            ks_code_core::provider::run_user_command(&work_folder, &command, Duration::from_secs(120), cancel)
+            ks_code_core::provider::run_user_command(&wf_for_check, &command, Duration::from_secs(1200), cancel)
         });
         cx.spawn(async move |this, cx| {
             let result = bg.await;
@@ -2094,18 +2150,38 @@ impl Shell {
                 if was_stopped {
                     return;
                 }
+                let kept_wf = this
+                    .active_chains
+                    .get(&cid)
+                    .filter(|r| r.kept_worktree)
+                    .map(|r| r.work_folder.clone());
                 if let Some(run) = this.active_chains.get_mut(&cid) {
                     run.check_cancel = None;
                     run.checking = false;
+                }
+                if result.timed_out {
+                    let msg = this.language().t("chain.error.check_timeout").to_string();
+                    let _ = this.chain_store_for(&pid).on_check_timeout(&cid, &msg);
+                    this.active_chains.remove(&cid);
+                    if let Some(wf) = kept_wf {
+                        this.cleanup_chain_worktree(&pid, &wf);
+                    }
+                    this.sync_open_chain_view(&pid, &cid, cx);
+                    cx.notify();
+                    return;
                 }
                 let exit_code = result.exit_code.unwrap_or(-1);
                 let tail = result.output.clone();
                 let action = this.chain_store_for(&pid).on_check_result(&cid, exit_code, &tail);
                 match action {
                     Ok(ks_code_core::chain::CheckResultAction::StartNext(plan)) => {
-                        this.launch_chain_step(&pid, plan, cx);
+                        if let Some(wf) = kept_wf {
+                            this.cleanup_chain_worktree(&pid, &wf);
+                        }
+                        this.launch_chain_step(&pid, plan, None, cx);
                     }
                     Ok(ks_code_core::chain::CheckResultAction::RetryWithOutput(err_tail)) => {
+                        // Reuse the SAME kept worktree folder on retry (keeps node_modules and ignored files!).
                         if let Some(chain) = this.chain_store_for(&pid).chain(&cid).cloned()
                             && let Some(idx) = chain.active_index
                             && let Some(step) = chain.steps.get(idx)
@@ -2124,14 +2200,21 @@ impl Shell {
                                 copy,
                                 retry_output: Some(err_tail),
                             };
-                            this.launch_chain_step(&pid, retry_plan, cx);
+                            this.launch_chain_step(&pid, retry_plan, kept_wf, cx);
                         }
                     }
                     Ok(ks_code_core::chain::CheckResultAction::Paused(_)) => {
                         this.active_chains.remove(&cid);
+                        if let Some(wf) = kept_wf {
+                            this.cleanup_chain_worktree(&pid, &wf);
+                        }
                     }
                     Ok(ks_code_core::chain::CheckResultAction::ReviewReady { branch, head_sha, summary, .. }) => {
                         let thread = this.active_chains.remove(&cid).map(|r| r.thread_id).or_else(|| this.chain_thread_for(&pid));
+                        if let Some(wf) = kept_wf {
+                            this.tidy_helper_copy_if_ready(&wf, &pid);
+                            this.cleanup_chain_worktree(&pid, &wf);
+                        }
                         if let Some(t) = thread {
                             this.push_chain_review_row(&pid, &cid, &t, branch, head_sha, summary, cx);
                         }
@@ -2139,6 +2222,9 @@ impl Shell {
                     Err(e) => {
                         this.error = Some(e.to_string().into());
                         this.active_chains.remove(&cid);
+                        if let Some(wf) = kept_wf {
+                            this.cleanup_chain_worktree(&pid, &wf);
+                        }
                     }
                 }
                 this.sync_open_chain_view(&pid, &cid, cx);
@@ -2194,12 +2280,31 @@ impl Shell {
                 continue;
             }
             let Some(hid) = run.helper_id.clone() else { continue };
-            let helper = self
+            let live_helper = self
                 .standalone_workers
                 .get(run.thread_id.as_str())
                 .and_then(|w| w.all().into_iter().find(|h| h.id == hid));
-            let Some(helper) = helper else { continue };
-            match helper.state {
+            let (h_state, h_branch, h_head, h_work_folder) = if let Some(h) = live_helper {
+                let wf = self
+                    .standalone_workers
+                    .get(run.thread_id.as_str())
+                    .and_then(|w| w.helper_record(&hid))
+                    .and_then(|r| r.work_folder);
+                (h.state, h.branch, h.head_sha, wf)
+            } else if let Some(rec) = self.helper_store(&run.thread_id).and_then(|s| s.lock().ok().and_then(|g| g.record(&hid).cloned())) {
+                let st = match rec.state {
+                    ks_code_core::helpers_store::HelperRecordState::Running => HelperState::Running,
+                    ks_code_core::helpers_store::HelperRecordState::Done => HelperState::Done,
+                    ks_code_core::helpers_store::HelperRecordState::Failed => HelperState::Failed,
+                    ks_code_core::helpers_store::HelperRecordState::Stopped => HelperState::Stopped,
+                    ks_code_core::helpers_store::HelperRecordState::Waiting { .. } => HelperState::Waiting,
+                    ks_code_core::helpers_store::HelperRecordState::HandedOver { .. } => HelperState::HandedOver,
+                };
+                (st, rec.branch, rec.head_sha, rec.work_folder)
+            } else {
+                continue;
+            };
+            match h_state {
                 HelperState::Running => {}
                 HelperState::Waiting => {
                     let _ = self.chain_store_for(&run.project_id).on_model_limit(&cid);
@@ -2219,18 +2324,21 @@ impl Shell {
                             && w.task.as_deref() == Some(hid.as_str())
                             && !matches!(w.reason, Reason::Review)
                     });
-                    let work_folder = self
-                        .standalone_workers
-                        .get(run.thread_id.as_str())
-                        .and_then(|w| w.helper_record(&hid))
-                        .and_then(|r| r.work_folder)
+                    let work_folder = h_work_folder
                         .map(PathBuf::from)
                         .unwrap_or_else(|| run.work_folder.clone());
+                    let is_kept = self.project_folder_of(&run.project_id).is_some_and(|p| p != work_folder);
+                    if is_kept
+                        && let Some(active) = self.active_chains.get_mut(&cid)
+                    {
+                        active.work_folder = work_folder.clone();
+                        active.kept_worktree = true;
+                    }
                     let action = self.chain_store_for(&run.project_id).on_step_finished(
                         &cid,
                         Some(hid),
-                        helper.branch,
-                        helper.head_sha,
+                        h_branch,
+                        h_head,
                         has_open_q,
                     );
                     match action {
@@ -2238,18 +2346,31 @@ impl Shell {
                             self.run_chain_check(&run.project_id, &cid, command, work_folder, cx);
                         }
                         Ok(ks_code_core::chain::StepFinishedAction::StartNext(plan)) => {
-                            self.launch_chain_step(&run.project_id, plan, cx);
+                            if run.kept_worktree {
+                                self.cleanup_chain_worktree(&run.project_id, &work_folder);
+                            }
+                            self.launch_chain_step(&run.project_id, plan, None, cx);
                         }
                         Ok(ks_code_core::chain::StepFinishedAction::Paused(_)) => {
                             self.active_chains.remove(&cid);
+                            if self.project_folder_of(&run.project_id).is_some_and(|p| p != work_folder) {
+                                self.cleanup_chain_worktree(&run.project_id, &work_folder);
+                            }
                         }
                         Ok(ks_code_core::chain::StepFinishedAction::ReviewReady { branch, head_sha, summary, .. }) => {
+                            self.tidy_helper_copy_if_ready(&work_folder, &run.project_id);
                             self.active_chains.remove(&cid);
+                            if self.project_folder_of(&run.project_id).is_some_and(|p| p != work_folder) {
+                                self.cleanup_chain_worktree(&run.project_id, &work_folder);
+                            }
                             self.push_chain_review_row(&run.project_id, &cid, &run.thread_id, branch, head_sha, summary, cx);
                         }
                         Err(e) => {
                             self.error = Some(e.to_string().into());
                             self.active_chains.remove(&cid);
+                            if self.project_folder_of(&run.project_id).is_some_and(|p| p != work_folder) {
+                                self.cleanup_chain_worktree(&run.project_id, &work_folder);
+                            }
                         }
                     }
                     self.sync_open_chain_view(&run.project_id, &cid, cx);
@@ -2468,6 +2589,7 @@ impl Shell {
                     this.sync_beside_focus(cx);
                 }
                 crate::beside_view::BesideEvent::Send { thread_id, text } => {
+                    this.codesweep_sent_threads.remove(thread_id.as_str());
                     if this.running.contains_key(thread_id.as_str()) {
                         this.deliver_or_queue_for_thread(thread_id, text.clone(), crate::queue_view::QueueKind::NextStep, cx);
                         this.sync_beside_if_open(thread_id, cx);
@@ -2774,9 +2896,10 @@ impl Shell {
                         let text = ks_code_core::mail::MailBox::format_message(&msg_for_start);
                         if let Some(open_tid) = this.open.as_ref().map(|t| t.id.clone()) {
                             if this.running.contains_key(open_tid.as_str()) {
-                                if this.deliver_or_queue_for_thread(&open_tid, text, crate::queue_view::QueueKind::NextStep, cx) {
-                                    let _ = this.mailbox.mark_delivered(&msg_for_start.id, ks_code_core::attention::now_ms());
-                                }
+                                // Either sent immediately via `tell` or persisted into the turn's queue: mark delivered
+                                // so the card disappears and a second click cannot send it twice (Claude 10:25).
+                                let _ = this.deliver_or_queue_for_thread(&open_tid, text, crate::queue_view::QueueKind::NextStep, cx);
+                                let _ = this.mailbox.mark_delivered(&msg_for_start.id, ks_code_core::attention::now_ms());
                             } else if let Some(model) = this.model()
                                 && this.begin(&text, &model, this.mode(), window, cx)
                             {
@@ -3396,6 +3519,12 @@ impl Shell {
             _ => false,
         };
         if good {
+            if let Some((_, ref tname, _)) = tool_started_door {
+                let lower = tname.to_ascii_lowercase();
+                if matches!(lower.as_str(), "bash" | "shell" | "run_command" | "command" | "execute" | "terminal") {
+                    self.maybe_prompt_agni_forge(crate::agni_popup_view::AgniTrigger::FirstAgentCommand, cx);
+                }
+            }
             let mut ask_already_handled = false;
             if let Some(mut ask) = ask_snapshot {
                 let denied_by_policy = policy
@@ -3684,24 +3813,6 @@ impl Shell {
             }
             self.refresh_needs_you_badge();
             crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
-            if cap_hit.is_some() {
-                self.restore_unread_tells(thread, cx);
-                self.drain_queue_to_composer(thread, cx);
-            } else {
-                self.restore_unread_tells(thread, cx);
-                if let Some(queued) = self
-                    .message_queue
-                    .for_thread(thread.as_str())
-                    .into_iter()
-                    .find(|m| m.kind == crate::queue_view::QueueKind::AfterAnswer)
-                    && let Some(m) = self.ledger.thread(thread).ok().flatten().and_then(|t| t.model).or_else(|| self.default_model())
-                {
-                    let mode = self.modes.get(thread.as_str()).copied().unwrap_or_default();
-                    if self.begin_on(thread, &queued.text, &m, mode, cx) {
-                        let _ = self.message_queue.remove(queued.id);
-                    }
-                }
-            }
             self.door_broadcast(
                 ks_code_core::door::DoorDeltaKind::TurnEnded {
                     thread_id: thread.clone(),
@@ -3709,6 +3820,30 @@ impl Shell {
                 },
                 Some(thread.clone()),
             );
+            let mut started_queued = false;
+            if cap_hit.is_some() {
+                self.restore_unread_tells(thread, cx);
+                self.drain_queue_to_composer(thread, cx);
+            } else {
+                self.restore_unread_tells(thread, cx);
+                if !self.unrestored_queue_threads.contains(thread.as_str())
+                    && let Some(queued) = self
+                        .message_queue
+                        .for_thread(thread.as_str())
+                        .into_iter()
+                        .find(|m| m.kind == crate::queue_view::QueueKind::AfterAnswer)
+                    && let Some(m) = self.ledger.thread(thread).ok().flatten().and_then(|t| t.model).or_else(|| self.default_model())
+                {
+                    let mode = self.modes.get(thread.as_str()).copied().unwrap_or_default();
+                    if self.begin_on(thread, &queued.text, &m, mode, cx) {
+                        let _ = self.message_queue.remove(queued.id);
+                        started_queued = true;
+                    }
+                }
+            }
+            if !started_queued {
+                self.run_codesweep_after_answer(thread, cx);
+            }
         }
         self.after_turn(thread, cx);
         next
@@ -3846,6 +3981,9 @@ impl Shell {
 
     /// Stops the answer of a thread: Stop here, or the computer that reads it asked for it.
     fn stop_thread(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.codesweep_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             self.late_permits.remove(thread.as_str());
@@ -4468,7 +4606,12 @@ impl Shell {
 
     /// Escape: closes the topmost thing, or stops the answer.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.updating.popup {
+        if self.agni_popup.is_some() {
+            self.settings.agni_terminal_choice = crate::settings::AgniTerminalChoice::UseDefault;
+            self.save_settings();
+            self.agni_popup = None;
+            cx.notify();
+        } else if self.updating.popup {
             self.not_now(window, cx);
         } else if self.compact_ui.handle_escape() {
             cx.notify();
@@ -4891,6 +5034,14 @@ impl Shell {
                                 .aria_label(l.t("group.new"))
                                 .on_click(cx.listener(move |this, _, window, cx| this.begin_new_group(&id_grp, window, cx))),
                         )
+                        .when(self.codesweep_ready() && project.folder.is_some(), |d| {
+                            let id_cs = project.id.clone();
+                            d.child(
+                                button(("cs-proj", n), "✓".into(), c)
+                                    .aria_label(l.t("codesweep.check_project"))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.check_whole_project_codesweep(&id_cs, cx))),
+                            )
+                        })
                         .child(
                             button(("ctx-in", n), "⋯".into(), c)
                                 .aria_label(l.t("project_form.edit_title"))
@@ -5986,6 +6137,17 @@ impl Shell {
                                 .gap_2()
                                 .child(div().flex_1().min_w_0().child(note(headline)))
                                 .children(target_btn)
+                                .when(
+                                    matches!(name.to_ascii_lowercase().as_str(), "bash" | "shell" | "run_command" | "command" | "execute" | "terminal"),
+                                    |d| {
+                                        d.child(
+                                            button(("tool-term", n), l.t("agni.show_in_terminal"), c)
+                                                .text_size(px(12.))
+                                                .border_color(c.hairline)
+                                                .on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))),
+                                        )
+                                    },
+                                )
                                 .children(toggle_btn),
                         )
                         .children(detail_text.map(|d| code(("tool", n), d, c)))
@@ -6265,7 +6427,7 @@ impl Shell {
         } else {
             middle.child(list(self.list.clone(), cx.processor(|this, n: usize, window, cx| this.entry(n, window, cx))).size_full())
         };
-        div().flex().flex_col().size_full().child(header).child(middle)
+        div().flex().flex_col().size_full().child(header).child(middle).children(self.codesweep_banner(l, c, cx))
     }
 
     fn composer(&self, l: Language, c: Colors, height: Pixels, cx: &Context<Self>) -> Div {
@@ -6940,6 +7102,7 @@ impl Render for Shell {
             .children(self.bypass_confirm_panel(l, c, cx))
             .children(self.summary_modal_element(l, c, cx).map(|m| deferred(div().absolute().inset_0().flex().items_center().justify_center().occlude().child(m)).with_priority(3)))
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
+            .children(self.agni_popup.as_ref().map(|p| deferred(p.clone()).with_priority(4)))
             // Under an open list: a click beside it only closes it.
             .when(self.popup.is_some(), |d| {
                 let close = cx.listener(|this: &mut Self, _: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| this.close_popup(window, cx));
@@ -7013,6 +7176,8 @@ fn ask_snapshot_present_in_attention(hub: &AttentionHub, thread: &ThreadId) -> b
     hub.pending().iter().any(|w| &w.thread == thread)
 }
 
+#[path = "codesweep_glue.rs"]
+mod codesweep_glue;
 #[path = "compact_glue.rs"]
 mod compact_glue;
 #[path = "connected_view.rs"]
@@ -7048,6 +7213,7 @@ struct ActiveChainRun {
     thread_id: ThreadId,
     helper_id: Option<String>,
     work_folder: PathBuf,
+    kept_worktree: bool,
     check_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     checking: bool,
 }
@@ -7057,6 +7223,7 @@ enum DoorCmd {
     Answer { thread_id: ThreadId, ask_id: String, reply: AnswerReply, from: AnswerFrom, resp: std::sync::mpsc::SyncSender<ks_code_core::door::CommandStatus> },
     Stop { thread_id: ThreadId, reply: std::sync::mpsc::SyncSender<ks_code_core::door::CommandStatus> },
     BypassOff { thread_id: ThreadId, reply: std::sync::mpsc::SyncSender<ks_code_core::door::CommandStatus> },
+    Snapshot { thread_id: ThreadId, reply: std::sync::mpsc::SyncSender<(Vec<String>, String, bool)> },
     OpenFolder { path: PathBuf, reply: std::sync::mpsc::SyncSender<ks_code_core::door::CommandStatus> },
 }
 
@@ -7118,12 +7285,30 @@ impl ks_code_core::door::DoorHandler for AppDoorHandler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut snap = state.base.clone();
+        drop(state);
         if let Some(tid) = thread_id {
             snap.active_thread = Some(tid.clone());
-            if let Some((recent, active_text, active_running)) = state.per_thread.get(tid) {
-                snap.recent_lines = recent.clone();
-                snap.active_text = active_text.clone();
-                snap.active_running = *active_running;
+            let (reply, rx) = std::sync::mpsc::sync_channel(1);
+            if self.tx.send(DoorCmd::Snapshot { thread_id: tid.clone(), reply }).is_ok() {
+                self.wake.notify();
+                if let Ok((recent, active_text, active_running)) = rx.recv_timeout(Duration::from_secs(2)) {
+                    snap.recent_lines = recent;
+                    snap.active_text = active_text;
+                    snap.active_running = active_running;
+                    return snap;
+                }
+            }
+            let fallback = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .per_thread
+                .get(tid)
+                .cloned();
+            if let Some((_, active_text, active_running)) = fallback {
+                snap.recent_lines.clear();
+                snap.active_text = active_text;
+                snap.active_running = active_running;
             } else {
                 snap.recent_lines.clear();
                 snap.active_text.clear();

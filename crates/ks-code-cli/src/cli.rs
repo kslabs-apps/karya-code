@@ -675,9 +675,9 @@ impl<I: BufRead, O: Write> Talk<I, O> {
 
     fn join_door_session(&mut self, client: DoorClient, summary: DoorConversationSummary) -> Done<i32> {
         if self.person {
-            // Live terminal: switch TTY out of canonical mode via `stty` (restored on Drop) so
-            // bare Esc triggers Stop immediately without Enter, and read stdin on a background
-            // thread so incoming deltas and questions print immediately.
+            // Live terminal: switch TTY to non-canonical, no-echo, no-isig mode (restored on Drop)
+            // so bare Esc stops immediately, Ctrl+C restores terminal mode cleanly, Backspace deletes
+            // full grapheme clusters (Hindi/emoji), and streamed output redraws above our live input.
             #[cfg(unix)]
             struct SttyRawGuard(Option<String>);
             #[cfg(unix)]
@@ -697,7 +697,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                         .filter(|s| !s.is_empty());
                     if saved.is_some() {
                         let _ = std::process::Command::new("stty")
-                            .args(["-icanon", "min", "1"])
+                            .args(["-icanon", "-echo", "-isig", "min", "1"])
                             .stdin(std::process::Stdio::inherit())
                             .status();
                     }
@@ -716,40 +716,34 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                 }
             }
             #[cfg(unix)]
-            let _raw_guard = SttyRawGuard::enter();
+            let raw_guard = SttyRawGuard::enter();
+            #[cfg(unix)]
+            let is_raw = raw_guard.0.is_some();
+            #[cfg(not(unix))]
+            let is_raw = false;
 
-            let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+            let (tx, rx) = std::sync::mpsc::channel::<Option<u8>>();
             std::thread::spawn(move || {
                 use std::io::Read;
                 let mut stdin = std::io::stdin();
-                let mut buf = [0u8; 1];
-                let mut line = Vec::new();
+                let mut buf = [0u8; 1024];
                 loop {
                     match stdin.read(&mut buf) {
                         Ok(0) | Err(_) => {
                             let _ = tx.send(None);
                             break;
                         }
-                        Ok(_) => {
-                            let b = buf[0];
-                            if b == 0x1b && line.is_empty() {
-                                if tx.send(Some("\x1b".into())).is_err() {
-                                    break;
+                        Ok(n) => {
+                            for &b in &buf[..n] {
+                                if tx.send(Some(b)).is_err() {
+                                    return;
                                 }
-                            } else if b == b'\n' || b == b'\r' {
-                                let text = String::from_utf8_lossy(&line).trim_end().to_owned();
-                                line.clear();
-                                if tx.send(Some(text)).is_err() {
-                                    break;
-                                }
-                            } else {
-                                line.push(b);
                             }
                         }
                     }
                 }
             });
-            self.join_door_session_with_rx(client, summary, &rx)
+            self.join_door_session_with_bytes(client, summary, &rx, is_raw)
         } else {
             let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
             while let Some(line) = self.line()? {
@@ -757,6 +751,223 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             }
             drop(tx);
             self.join_door_session_with_rx(client, summary, &rx)
+        }
+    }
+
+    fn join_door_session_with_bytes(
+        &mut self,
+        mut client: DoorClient,
+        summary: DoorConversationSummary,
+        byte_rx: &std::sync::mpsc::Receiver<Option<u8>>,
+        is_raw: bool,
+    ) -> Done<i32> {
+        let thread_id = summary.thread_id.clone();
+        let project = summary.project_name.clone();
+        let mut model = summary.model.clone().unwrap_or_else(|| "default".into());
+        let mut trust = summary.trust_label.clone();
+        let mut active_waiting: Option<Waiting> = None;
+
+        client.subscribe(&thread_id, 0)?;
+        let header = format!(
+            "{}{}{} · {}",
+            self.palette.bold(),
+            plainly(if summary.title.is_empty() { "Conversation" } else { &summary.title }),
+            self.palette.reset(),
+            view::format_notice("Esc stops · Ctrl+C leaves", self.palette)
+        );
+        writeln!(self.out, "{header}")?;
+        view::print_status_line(&mut self.out, self.palette, &project, &model, &trust, "joined", self.width)?;
+
+        if let Ok(Some(DoorServerMsg::Snapshot { snapshot })) = client.next_event(Duration::from_secs(2)) {
+            for line in &snapshot.recent_lines {
+                for w in view::wrap_lines(&plainly(line), self.width) {
+                    writeln!(self.out, "{w}")?;
+                }
+            }
+            if !snapshot.active_text.is_empty() {
+                for w in view::wrap_lines(&plainly(&snapshot.active_text), self.width) {
+                    writeln!(self.out, "{w}")?;
+                }
+            }
+            for w in snapshot.waiting.iter().filter(|w| w.thread == thread_id) {
+                for line in view::format_ask_card(w, self.width, self.palette) {
+                    writeln!(self.out, "{line}")?;
+                }
+                if active_waiting.is_none() {
+                    active_waiting = Some(w.clone());
+                }
+            }
+            view::print_status_line(&mut self.out, self.palette, &project, &model, &trust, "joined", self.width)?;
+        }
+
+        let mut input_line = String::new();
+        let mut utf8_pending: Vec<u8> = Vec::new();
+        let mut paste_skip_lf = false;
+        let mut redraw_needed = is_raw;
+
+        let prompt_str = "> ";
+        if is_raw {
+            write!(self.out, "{prompt_str}")?;
+            let _ = self.out.flush();
+            redraw_needed = false;
+        }
+
+        loop {
+            let mut got_output = false;
+            loop {
+                match client.next_event(Duration::from_millis(25)) {
+                    Ok(Some(msg)) => {
+                        if is_raw && !got_output {
+                            // Clear live prompt/input line before writing streamed output.
+                            write!(self.out, "\r\x1b[2K")?;
+                            got_output = true;
+                        }
+                        self.render_door_msg(msg, &project, &mut model, &mut trust, &mut active_waiting)?;
+                        let _ = self.out.flush();
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        if is_raw {
+                            let _ = writeln!(self.out);
+                        }
+                        writeln!(self.out, "{}", view::format_notice("Connection lost.", self.palette))?;
+                        let _ = self.out.flush();
+                        return Ok(1);
+                    }
+                }
+            }
+            if is_raw && (got_output || redraw_needed) {
+                write!(self.out, "\r\x1b[2K{prompt_str}{input_line}")?;
+                let _ = self.out.flush();
+                redraw_needed = false;
+            }
+
+            // Drain all queued bytes so pasted multi-line text never loses characters.
+            let mut pending_commands: Vec<String> = Vec::new();
+            loop {
+                let b = match byte_rx.try_recv() {
+                    Ok(Some(b)) => b,
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        if is_raw {
+                            let _ = writeln!(self.out);
+                        }
+                        writeln!(self.out, "{}", view::format_notice("Left the conversation. It continues in the app.", self.palette))?;
+                        return Ok(0);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                };
+
+                if paste_skip_lf && b == b'\n' {
+                    paste_skip_lf = false;
+                    continue;
+                }
+                paste_skip_lf = false;
+
+                match b {
+                    0x03 => {
+                        // Ctrl+C: exit cleanly so SttyRawGuard::drop restores terminal mode.
+                        if is_raw {
+                            let _ = writeln!(self.out);
+                        }
+                        writeln!(self.out, "{}", view::format_notice("Left the conversation. It continues in the app.", self.palette))?;
+                        return Ok(0);
+                    }
+                    0x04 => {
+                        // Ctrl+D on empty line leaves.
+                        if input_line.is_empty() && utf8_pending.is_empty() {
+                            if is_raw {
+                                let _ = writeln!(self.out);
+                            }
+                            writeln!(self.out, "{}", view::format_notice("Left the conversation. It continues in the app.", self.palette))?;
+                            return Ok(0);
+                        }
+                    }
+                    0x7f | 0x08 => {
+                        // Grapheme-safe Backspace (handles Hindi Devanagari marks and emoji).
+                        utf8_pending.clear();
+                        let bounds = ks_code_core::text::grapheme_boundary_offsets(&input_line);
+                        if bounds.len() >= 2 {
+                            let prev = bounds[bounds.len() - 2];
+                            input_line.truncate(prev);
+                        } else {
+                            input_line.clear();
+                        }
+                        if is_raw {
+                            write!(self.out, "\r\x1b[2K{prompt_str}{input_line}")?;
+                            let _ = self.out.flush();
+                        }
+                    }
+                    0x1b => {
+                        // Distinguish bare Esc from ANSI CSI (`ESC [ ...`) / SS3 (`ESC O ...`) sequences.
+                        match byte_rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(Some(next)) if next == b'[' || next == b'O' => {
+                                // Consume sequence bytes until final byte in 0x40..=0x7e.
+                                while let Ok(Some(seq_b)) = byte_rx.recv_timeout(Duration::from_millis(50)) {
+                                    if (0x40..=0x7e).contains(&seq_b) {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Some(other)) => {
+                                // Non-CSI byte arrived right after Esc; keep typing intact.
+                                if other == b'\n' || other == b'\r' {
+                                    let text = std::mem::take(&mut input_line);
+                                    if is_raw {
+                                        writeln!(self.out)?;
+                                        redraw_needed = true;
+                                    }
+                                    pending_commands.push(text.trim_end().to_owned());
+                                }
+                            }
+                            Ok(None) | Err(_) => {
+                                if input_line.is_empty() {
+                                    pending_commands.push("\x1b".into());
+                                }
+                            }
+                        }
+                    }
+                    b'\r' | b'\n' => {
+                        if b == b'\r' {
+                            paste_skip_lf = true;
+                        }
+                        utf8_pending.clear();
+                        let text = std::mem::take(&mut input_line);
+                        if is_raw {
+                            writeln!(self.out)?;
+                            redraw_needed = true;
+                        }
+                        pending_commands.push(text.trim_end().to_owned());
+                    }
+                    b if b < 0x20 => {}
+                    other => {
+                        utf8_pending.push(other);
+                        if let Ok(s) = std::str::from_utf8(&utf8_pending) {
+                            input_line.push_str(s);
+                            if is_raw {
+                                write!(self.out, "{s}")?;
+                                let _ = self.out.flush();
+                            }
+                            utf8_pending.clear();
+                        } else if utf8_pending.len() >= 4 {
+                            utf8_pending.clear();
+                        }
+                    }
+                }
+            }
+
+            for line in pending_commands {
+                if let Some(code) = self.handle_door_input_line(
+                    &mut client,
+                    &thread_id,
+                    &project,
+                    &model,
+                    &mut trust,
+                    &mut active_waiting,
+                    &line,
+                )? {
+                    return Ok(code);
+                }
+            }
         }
     }
 
@@ -783,7 +994,6 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         writeln!(self.out, "{header}")?;
         view::print_status_line(&mut self.out, self.palette, &project, &model, &trust, "joined", self.width)?;
 
-        // Wait for initial snapshot and render recent context.
         if let Ok(Some(DoorServerMsg::Snapshot { snapshot })) = client.next_event(Duration::from_secs(2)) {
             for line in &snapshot.recent_lines {
                 for w in view::wrap_lines(&plainly(line), self.width) {
@@ -806,11 +1016,19 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             view::print_status_line(&mut self.out, self.palette, &project, &model, &trust, "joined", self.width)?;
         }
 
-        // Concurrent live event + input loop: deltas and questions render immediately with no keypress.
         loop {
-            while let Ok(Some(msg)) = client.next_event(Duration::from_millis(25)) {
-                self.render_door_msg(msg, &project, &mut model, &mut trust, &mut active_waiting)?;
-                let _ = self.out.flush();
+            loop {
+                match client.next_event(Duration::from_millis(25)) {
+                    Ok(Some(msg)) => {
+                        self.render_door_msg(msg, &project, &mut model, &mut trust, &mut active_waiting)?;
+                        let _ = self.out.flush();
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        writeln!(self.out, "{}", view::format_notice("Connection lost.", self.palette))?;
+                        return Ok(1);
+                    }
+                }
             }
             let line = match input_rx.try_recv() {
                 Ok(Some(l)) => l,
@@ -820,73 +1038,102 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => continue,
             };
-            if line == "\x1b" || line == "/stop" {
-                match client.stop(&new_cmd_id(), &thread_id) {
-                    Ok(CommandStatus::Ok | CommandStatus::Duplicate) => {
-                        writeln!(self.out, "{}", view::format_notice("Stop requested.", self.palette))?;
-                    }
-                    Ok(CommandStatus::Refused { reason }) => {
-                        writeln!(self.out, "{}", view::format_notice(&reason, self.palette))?;
-                    }
-                    _ => {}
+            if let Some(code) = self.handle_door_input_line(
+                &mut client,
+                &thread_id,
+                &project,
+                &model,
+                &mut trust,
+                &mut active_waiting,
+                &line,
+            )? {
+                return Ok(code);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_door_input_line(
+        &mut self,
+        client: &mut DoorClient,
+        thread_id: &ThreadId,
+        project: &str,
+        model: &str,
+        trust: &mut String,
+        active_waiting: &mut Option<Waiting>,
+        line: &str,
+    ) -> Done<Option<i32>> {
+        if line == "\x1b" || line == "/stop" {
+            match client.stop(&new_cmd_id(), thread_id) {
+                Ok(CommandStatus::Ok | CommandStatus::Duplicate) => {
+                    writeln!(self.out, "{}", view::format_notice("Stop requested.", self.palette))?;
                 }
-                continue;
-            }
-            if line == "/leave" || line == "/detach" || line == "/exit" || line == "/quit" {
-                writeln!(self.out, "{}", view::format_notice("Left the conversation. It continues in the app.", self.palette))?;
-                return Ok(0);
-            }
-            if line == "/bypass off" {
-                if let Ok(CommandStatus::Ok) = client.bypass_off(&new_cmd_id(), &thread_id) {
-                    trust = "Ask".into();
-                    view::print_status_line(&mut self.out, self.palette, &project, &model, &trust, "joined", self.width)?;
-                }
-                continue;
-            }
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(ref w) = active_waiting.clone()
-                && let Some(reply) = parse_waiting_reply(&line, Some(w))
-            {
-                let ask_id = w.ask_id.as_deref().unwrap_or(w.id.as_str());
-                match client.answer(&new_cmd_id(), &thread_id, ask_id, reply) {
-                    Ok(CommandStatus::Ok | CommandStatus::Duplicate) => {
-                        writeln!(self.out, "{}", view::format_notice("Answered.", self.palette))?;
-                        active_waiting = None;
-                    }
-                    Ok(CommandStatus::AlreadyAnswered { message, .. }) => {
-                        writeln!(self.out, "{}", view::format_notice(&message, self.palette))?;
-                        active_waiting = None;
-                    }
-                    Ok(CommandStatus::Refused { reason }) => {
-                        writeln!(self.out, "{}", view::format_notice(&reason, self.palette))?;
-                    }
-                    Ok(CommandStatus::NotFound) => {
-                        writeln!(self.out, "{}", view::format_notice("Question is no longer waiting.", self.palette))?;
-                        active_waiting = None;
-                    }
-                    Err(e) => {
-                        writeln!(self.out, "{}", view::format_notice(&format!("Connection lost: {e}"), self.palette))?;
-                        return Ok(1);
-                    }
-                }
-                continue;
-            }
-            match client.send_text(&new_cmd_id(), &thread_id, &line) {
-                Ok(CommandStatus::Ok | CommandStatus::Duplicate) => {}
                 Ok(CommandStatus::Refused { reason }) => {
                     writeln!(self.out, "{}", view::format_notice(&reason, self.palette))?;
                 }
-                Ok(other) => {
-                    writeln!(self.out, "{}", view::format_notice(&format!("{other:?}"), self.palette))?;
+                Err(e) => {
+                    writeln!(self.out, "{}", view::format_notice(&format!("Connection lost: {e}"), self.palette))?;
+                    return Ok(Some(1));
+                }
+                _ => {}
+            }
+            return Ok(None);
+        }
+        if line == "/leave" || line == "/detach" || line == "/exit" || line == "/quit" {
+            writeln!(self.out, "{}", view::format_notice("Left the conversation. It continues in the app.", self.palette))?;
+            return Ok(Some(0));
+        }
+        if line == "/bypass off" {
+            if let Ok(CommandStatus::Ok) = client.bypass_off(&new_cmd_id(), thread_id) {
+                *trust = "Ask".into();
+                view::print_status_line(&mut self.out, self.palette, project, model, trust, "joined", self.width)?;
+            }
+            return Ok(None);
+        }
+        if line.is_empty() {
+            return Ok(None);
+        }
+        if let Some(ref w) = active_waiting.clone()
+            && let Some(reply) = parse_waiting_reply(line, Some(w))
+        {
+            let ask_id = w.ask_id.as_deref().unwrap_or(w.id.as_str());
+            match client.answer(&new_cmd_id(), thread_id, ask_id, reply) {
+                Ok(CommandStatus::Ok | CommandStatus::Duplicate) => {
+                    writeln!(self.out, "{}", view::format_notice("Answered.", self.palette))?;
+                    *active_waiting = None;
+                }
+                Ok(CommandStatus::AlreadyAnswered { message, .. }) => {
+                    writeln!(self.out, "{}", view::format_notice(&message, self.palette))?;
+                    *active_waiting = None;
+                }
+                Ok(CommandStatus::Refused { reason }) => {
+                    writeln!(self.out, "{}", view::format_notice(&reason, self.palette))?;
+                }
+                Ok(CommandStatus::NotFound) => {
+                    writeln!(self.out, "{}", view::format_notice("Question is no longer waiting.", self.palette))?;
+                    *active_waiting = None;
                 }
                 Err(e) => {
                     writeln!(self.out, "{}", view::format_notice(&format!("Connection lost: {e}"), self.palette))?;
-                    return Ok(1);
+                    return Ok(Some(1));
                 }
             }
+            return Ok(None);
         }
+        match client.send_text(&new_cmd_id(), thread_id, line) {
+            Ok(CommandStatus::Ok | CommandStatus::Duplicate) => {}
+            Ok(CommandStatus::Refused { reason }) => {
+                writeln!(self.out, "{}", view::format_notice(&reason, self.palette))?;
+            }
+            Ok(other) => {
+                writeln!(self.out, "{}", view::format_notice(&format!("{other:?}"), self.palette))?;
+            }
+            Err(e) => {
+                writeln!(self.out, "{}", view::format_notice(&format!("Connection lost: {e}"), self.palette))?;
+                return Ok(Some(1));
+            }
+        }
+        Ok(None)
     }
 
     fn render_door_msg(

@@ -267,6 +267,16 @@ impl Shell {
             .border_b_1()
             .border_color(c.hairline)
             .child(div().id("preview-title").role(Role::Heading).aria_label(path.clone()).flex_1().min_w_0().truncate().text_size(px(14.)).child(path))
+            .when(self.codesweep_ready(), |d| {
+                let target_path = shown.path.clone();
+                d.child(
+                    button("format-whole-file", l.t("files.format_whole"), c)
+                        .whitespace_nowrap()
+                        .text_size(px(13.))
+                        .border_color(c.border)
+                        .on_click(cx.listener(move |this, _, _, cx| this.format_whole_preview_file(&target_path, cx))),
+                )
+            })
             .child(button("add-path", l.t("files.add_path"), c).whitespace_nowrap().text_size(px(13.)).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.add_path(window, cx))))
             .child(button("close-preview", l.t("files.close"), c).whitespace_nowrap().text_size(px(13.)).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.close_preview(window, cx))))
             .child(self.settings_button(l, c, cx));

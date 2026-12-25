@@ -5337,3 +5337,163 @@ fn feature_a_queue_waits_restores_on_stop_and_survives_restart(cx: &mut TestAppC
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Combined test for Claude `10:25` points 1 & 2 (plus `10:33` keep-step-copy note):
+/// A 2-step chain where step 2's check runs in step 2's kept worktree (seeing step 2's file),
+/// fails once, retries in the SAME kept worktree on step 2's branch without `verify_branch_at`
+/// failure, passes on retry, cleans up the worktree, and posts a Review row.
+#[gpui::test]
+fn chain_step2_check_sees_step_file_fails_once_and_retries_in_kept_worktree(cx: &mut TestAppContext) {
+    struct OneShot(Option<String>);
+    impl ks_code_core::provider::Answer for OneShot {
+        fn next(&mut self) -> Result<Option<Delta>, ProviderError> {
+            Ok(self.0.take().map(Delta::Text))
+        }
+    }
+
+    struct FileWriterProvider {
+        provider: ks_code_core::provider::Provider,
+        step_dir_log: Arc<Mutex<Vec<PathBuf>>>,
+        step2_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ks_code_core::provider::Adapter for FileWriterProvider {
+        fn provider(&self) -> &ks_code_core::provider::Provider {
+            &self.provider
+        }
+
+        fn ask(&self, request: &ks_code_core::context::Request) -> Result<Box<dyn ks_code_core::provider::Answer>, ProviderError> {
+            let question = request
+                .messages
+                .last()
+                .and_then(|m| {
+                    m.parts.iter().rev().find_map(|p| match p {
+                        ks_code_core::context::Part::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or("");
+            if let Some(folder) = request.folder.clone() {
+                self.step_dir_log.lock().unwrap().push(folder.clone());
+                if question.contains("WRITE_STEP_1") {
+                    std::fs::write(folder.join("step1.txt"), "from-step-1\n").unwrap();
+                } else if question.contains("WRITE_STEP_2") {
+                    let n = self.step2_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 0 {
+                        std::fs::write(folder.join("step2.txt"), "broken\n").unwrap();
+                    } else {
+                        std::fs::write(folder.join("step2.txt"), "fixed\n").unwrap();
+                    }
+                }
+            }
+            Ok(Box::new(OneShot(Some("done".into()))))
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("ks-chain-1025-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data = root.join("data");
+    let repo_dir = root.join("repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let git_cmd = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git_cmd(&["init", "-b", "main"]);
+    git_cmd(&["config", "user.name", "Test User"]);
+    git_cmd(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+    git_cmd(&["add", "."]);
+    git_cmd(&["commit", "-m", "initial"]);
+
+    let provider = ks_code_core::provider::Provider::parse(include_str!("../crates/ks-code-core/providers/fake.toml")).unwrap();
+    let model = ModelRef::new(&provider.id, &provider.models[0].id);
+    let step_dir_log = Arc::new(Mutex::new(Vec::new()));
+    let step2_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let providers = Providers::new(vec![Arc::new(FileWriterProvider {
+        provider,
+        step_dir_log: Arc::clone(&step_dir_log),
+        step2_calls: Arc::clone(&step2_calls),
+    })]);
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let pid = ledger.add_project("ChainRepo", Some(&repo_dir.to_string_lossy())).unwrap();
+    ledger.agree(&pid, "fake").unwrap();
+    let _tid = ledger.start_thread(&pid, Some(model.clone())).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+
+    let step1_check = if cfg!(windows) {
+        "findstr /C:\"from-step-1\" step1.txt"
+    } else {
+        "grep -q from-step-1 step1.txt"
+    };
+    let step2_check = if cfg!(windows) {
+        "findstr /C:\"fixed\" step2.txt"
+    } else {
+        "grep -q fixed step2.txt"
+    };
+
+    let cid = shell.update_in(cx, |s, _, cx| {
+        let chain_id = {
+            let store = s.chain_store_for(&pid);
+            let c = store.create_chain(pid.clone(), "Two steps", Some(step1_check.into())).unwrap();
+            store.add_step(&c.id, "WRITE_STEP_1", model.clone(), Some(step1_check.into())).unwrap();
+            store.add_step(&c.id, "WRITE_STEP_2", model.clone(), Some(step2_check.into())).unwrap();
+            c.id
+        };
+        let plan = s.chain_store_for(&pid).start_chain(&chain_id).unwrap();
+        s.launch_chain_step(&pid, plan, None, cx);
+        chain_id
+    });
+
+    // Wait for step 1 -> check 1 -> step 2 (broken) -> check 2 (fail) -> retry step 2 (fixed) -> check 2 (pass) -> ReviewReady.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut finished = false;
+    while Instant::now() < deadline {
+        shell.update_in(cx, |s, _, cx| {
+            s.poll_active_chains(cx);
+            if let Some(c) = s.chain_store_for(&pid).chain(&cid)
+                && matches!(c.state, ks_code_core::chain::ChainState::ReviewReady)
+            {
+                finished = true;
+            }
+        });
+        cx.run_until_parked();
+        if finished {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    let diag = shell.read_with(cx, |s, _| {
+        format!(
+            "err={:?}, active={:?}, chain={:?}, dirs={:?}, calls={}",
+            s.error,
+            s.active_chains.keys().collect::<Vec<_>>(),
+            s.chain_stores.get(&pid.0).and_then(|st| st.chain(&cid)).map(|c| (c.state.clone(), c.steps.iter().map(|st| (st.state, st.branch.clone(), st.head_sha.clone(), st.last_error.clone())).collect::<Vec<_>>())),
+            step_dir_log.lock().unwrap().clone(),
+            step2_calls.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    });
+    assert!(finished, "expected 2-step chain to finish ReviewReady after step 2 retry; {diag}");
+    let dirs = step_dir_log.lock().unwrap().clone();
+    assert_eq!(dirs.len(), 3, "expected step1, step2 attempt 1, step2 retry; got {dirs:?}");
+    assert_eq!(dirs[1], dirs[2], "step 2 retry MUST reuse the SAME kept worktree folder");
+    assert_eq!(step2_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(!dirs[1].exists(), "kept worktree folder must be cleaned up after ReviewReady");
+    shell.update_in(cx, |s, _, _| {
+        assert!(
+            s.attention.pending().iter().any(|w| matches!(w.reason, Reason::Review)),
+            "expected a Review row in attention hub after chain completed"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}

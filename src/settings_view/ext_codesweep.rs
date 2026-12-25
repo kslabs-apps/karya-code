@@ -37,8 +37,8 @@ impl Shell {
             .when(
                 self.open
                     .as_ref()
-                    .and_then(|o| o.project.items.first())
-                    .is_some_and(|it| has_external_formatter(Path::new(&it.path))),
+                    .and_then(|o| self.project_folder_of(&o.project))
+                    .is_some_and(|p| has_external_formatter(&p)),
                 |d| d.child(hint(l.t("extensions.codesweep.external_formatter"), c)),
             )
     }

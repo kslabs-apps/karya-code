@@ -190,6 +190,7 @@ struct Worker {
     stopped_flag: Arc<AtomicBool>,
     stopped_by_person: bool,
     rate_limit_attempts: u32,
+    work_folder: Option<String>,
 }
 
 impl Worker {
@@ -220,7 +221,7 @@ impl Worker {
             settled_at_ms: None,
             settled_took_changes: None,
             needs_review: None,
-            work_folder: None,
+            work_folder: self.work_folder.clone(),
         }
     }
 }
@@ -576,13 +577,18 @@ impl Workers {
     }
 
     /// Starts one step of a `"Tasks in order"` chain (Spec 29 §2) as a helper.
-    /// Uses `CopyPlan::FromBranch` when `from_branch` names a previous step's branch.
+    /// Uses `CopyPlan::FromBranch` when `from_branch` names a previous step's branch,
+    /// keeps the worktree copy on disk when `keep_work_folder` is true (so checks see
+    /// `node_modules` and ignored files), and reuses `reuse_folder` on retry when present.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_chain_step(
         &mut self,
         title: String,
         task: String,
         model: &ModelRef,
         from_branch: Option<(String, Option<String>)>,
+        keep_work_folder: bool,
+        reuse_folder: Option<PathBuf>,
         providers: &Providers,
     ) -> Result<String, String> {
         let (_, about) = providers.find(model).ok_or("There is no such model.")?;
@@ -614,12 +620,35 @@ impl Workers {
             }
             _ => None,
         };
-        self.spawn_job(title, task, Vec::new(), model.clone(), about.max_output, repo_ok, resolved_from, providers)
+        self.spawn_job_with_copy_opts(
+            title,
+            task,
+            Vec::new(),
+            model.clone(),
+            about.max_output,
+            repo_ok,
+            resolved_from,
+            keep_work_folder,
+            reuse_folder,
+            providers,
+        )
     }
 
     /// Returns the persisted record for one helper (including its copy folder path when available).
     pub fn helper_record(&self, id: &str) -> Option<HelperRecord> {
         self.find_record(id)
+    }
+
+    /// Returns `true` when `folder` is a git repository with at least one commit.
+    pub fn is_git_repo_with_commit(folder: &Path) -> bool {
+        Repository::of(folder).is_ok()
+    }
+
+    /// Removes a kept helper worktree directory belonging to the git repo at `project_folder`.
+    pub fn remove_kept_worktree(project_folder: &Path, work_folder: &Path) -> std::io::Result<()> {
+        let repo = Repository::of(project_folder)?;
+        let root = repo.top_level().to_path_buf();
+        crate::git::remove_worktree_path(&root, work_folder)
     }
 
     /// All persisted helpers for this thread (including earlier turns).
@@ -891,6 +920,23 @@ impl Workers {
         from_branch: Option<(String, String, Option<String>)>,
         providers: &Providers,
     ) -> Result<String, String> {
+        self.spawn_job_with_copy_opts(title, task, steps, model, max_output, changes, from_branch, false, None, providers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_job_with_copy_opts(
+        &mut self,
+        title: String,
+        task: String,
+        steps: Vec<String>,
+        model: ModelRef,
+        max_output: u32,
+        changes: bool,
+        from_branch: Option<(String, String, Option<String>)>,
+        keep_work_folder: bool,
+        reuse_folder: Option<PathBuf>,
+        providers: &Providers,
+    ) -> Result<String, String> {
         let (adapter, _) = providers.find(&model).ok_or("There is no model for a helper.")?;
         let repository = if changes {
             let found = Repository::of(&self.folder).map_err(|e| format!("A helper can change files only in a git repository with a commit: {e}"))?;
@@ -900,11 +946,21 @@ impl Workers {
         };
         let id = lock_store(&self.store).allocate_id();
         let copy_plan = repository.map(|(repository, room)| {
+            if let (Some(existing), Some((base, from, expected_head))) = (reuse_folder.filter(|p| p.is_dir()), from_branch.as_ref()) {
+                return CopyPlan::Reuse {
+                    repository,
+                    to: existing,
+                    branch: from.clone(),
+                    base: base.clone(),
+                    expected_head: expected_head.clone(),
+                    keep_folder: keep_work_folder,
+                };
+            }
             let to = room.join(&id);
             let branch = format!("karya/{}-{id}", self.name);
             match from_branch {
-                Some((base, from, expected_head)) => CopyPlan::FromBranch { repository, to, branch, from_branch: from, base, expected_head },
-                None => CopyPlan::Fresh { repository, to, branch },
+                Some((base, from, expected_head)) => CopyPlan::FromBranch { repository, to, branch, from_branch: from, base, expected_head, keep_folder: keep_work_folder },
+                None => CopyPlan::Fresh { repository, to, branch, keep_folder: keep_work_folder },
             }
         });
         let is_swarm = self.swarm.is_some();
@@ -944,6 +1000,7 @@ impl Workers {
             stopped_flag: Arc::clone(&stopped_flag),
             stopped_by_person: false,
             rate_limit_attempts: 0,
+            work_folder: None,
         };
         let record = worker.to_record();
         let mut state = look(&self.shared);
@@ -1457,29 +1514,41 @@ fn handover_prompt(old: &HelperRecord, changed_files: &str) -> String {
 }
 
 enum CopyPlan {
-    Fresh { repository: Repository, to: PathBuf, branch: String },
-    FromBranch { repository: Repository, to: PathBuf, branch: String, from_branch: String, base: String, expected_head: Option<String> },
+    Fresh { repository: Repository, to: PathBuf, branch: String, keep_folder: bool },
+    FromBranch { repository: Repository, to: PathBuf, branch: String, from_branch: String, base: String, expected_head: Option<String>, keep_folder: bool },
+    Reuse { repository: Repository, to: PathBuf, branch: String, base: String, expected_head: Option<String>, keep_folder: bool },
 }
 
 impl CopyPlan {
     fn branch(&self) -> &str {
         match self {
-            CopyPlan::Fresh { branch, .. } | CopyPlan::FromBranch { branch, .. } => branch,
+            CopyPlan::Fresh { branch, .. } | CopyPlan::FromBranch { branch, .. } | CopyPlan::Reuse { branch, .. } => branch,
         }
     }
 
     fn base(&self) -> Option<&str> {
         match self {
             CopyPlan::Fresh { .. } => None,
-            CopyPlan::FromBranch { base, .. } => Some(base),
+            CopyPlan::FromBranch { base, .. } | CopyPlan::Reuse { base, .. } => Some(base),
         }
     }
 
     fn open(self) -> std::io::Result<WorkCopy> {
         match self {
-            CopyPlan::Fresh { repository, to, branch } => repository.copy(&to, &branch),
-            CopyPlan::FromBranch { repository, to, branch, from_branch, base, expected_head } => {
-                repository.copy_from_branch(&to, &branch, &from_branch, &base, expected_head.as_deref())
+            CopyPlan::Fresh { repository, to, branch, keep_folder } => {
+                let mut c = repository.copy(&to, &branch)?;
+                c.keep_folder = keep_folder;
+                Ok(c)
+            }
+            CopyPlan::FromBranch { repository, to, branch, from_branch, base, expected_head, keep_folder } => {
+                let mut c = repository.copy_from_branch(&to, &branch, &from_branch, &base, expected_head.as_deref())?;
+                c.keep_folder = keep_folder;
+                Ok(c)
+            }
+            CopyPlan::Reuse { repository, to, branch, base, expected_head, keep_folder } => {
+                let mut c = repository.reopen_worktree(&to, &branch, &base, expected_head.as_deref())?;
+                c.keep_folder = keep_folder;
+                Ok(c)
             }
         }
     }
@@ -1513,6 +1582,13 @@ impl Job {
                 Ok(copy) => {
                     self.request.folder = Some(copy.folder.clone());
                     self.record_branch(&copy.base, &copy.branch);
+                    if copy.keep_folder {
+                        let wf = copy.whole.to_string_lossy().into_owned();
+                        look(&self.shared).workers[self.at].work_folder = Some(wf.clone());
+                        let _ = lock_store(&self.store).update(&self.id, |r| {
+                            r.work_folder = Some(wf);
+                        });
+                    }
                     Some(copy)
                 }
                 Err(e) => {

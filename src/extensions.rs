@@ -682,6 +682,9 @@ impl Place {
         if kind == Kind::Browser {
             self.forget_chrome()?;
         }
+        if kind == Kind::CodeSweep {
+            let _ = std::fs::remove_dir_all(codesweep_cargo_cache_root(&self.data));
+        }
         self.made(kind).iter().try_for_each(|p| remove(p))?;
         // `gone` last: while it is there, this was not finished.
         ["new", "tar", "gone"].into_iter().try_for_each(|what| remove(&self.beside(kind, what)))
@@ -925,3 +928,55 @@ pub(crate) fn own_certificate() -> Option<String> {
 #[cfg(test)]
 #[path = "extensions_tests.rs"]
 pub(crate) mod tests;
+
+
+/// Returns the installed `karya-codesweep` executable path if present on disk.
+pub fn codesweep_program_path(data: &Path) -> Option<PathBuf> {
+    let dir = data.join("extensions").join(Kind::CodeSweep.folder());
+    if !dir.join("about.json").is_file() {
+        return None;
+    }
+    let bin_name = if cfg!(windows) {
+        "karya-codesweep.exe"
+    } else {
+        "karya-codesweep"
+    };
+    let exe = dir.join(bin_name);
+    exe.is_file().then_some(exe)
+}
+
+/// Root folder for isolated `karya-codesweep` Rust `cargo check` target caches (`Spec 30 §5`).
+pub fn codesweep_cargo_cache_root(data: &Path) -> PathBuf {
+    data.join("cache").join("codesweep-cargo")
+}
+
+/// Per-project isolated Rust `cargo check` target directory (never inside the project folder).
+pub fn codesweep_cargo_cache_dir(data: &Path, project_folder: &Path) -> PathBuf {
+    let mut hasher = ks_utility::sha256::Sha256::new();
+    hasher.update(project_folder.to_string_lossy().as_bytes());
+    let hash = hasher.finish();
+    let short: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    codesweep_cargo_cache_root(data).join(short)
+}
+
+/// Removes isolated `karya-codesweep` Rust target caches unused for at least `max_age_days` (14 days per Spec 30 §5).
+pub fn prune_stale_codesweep_caches(data: &Path, max_age_days: u64) {
+    let root = codesweep_cargo_cache_root(data);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let max_age = std::time::Duration::from_secs(max_age_days.saturating_mul(86_400));
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let modified = entry.metadata().and_then(|m| m.modified()).ok();
+        if let Some(m) = modified
+            && now.duration_since(m).is_ok_and(|age| age >= max_age)
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}

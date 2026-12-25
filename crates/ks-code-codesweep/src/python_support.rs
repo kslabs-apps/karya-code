@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::{Node, Parser};
 
-use crate::Finding;
+use crate::{Finding, FindingAction};
 
 /// Python stdlib top-level modules: unused imports from these are safe to `"remove"`.
 /// Whole unused imports from third-party/unknown modules go to `"agent"`.
@@ -94,14 +94,7 @@ pub fn check_python(file: &str, text: &str) -> Vec<Finding> {
 /// Runs all Spec 30 §3 Python checks on an already-parsed syntax tree.
 pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding> {
     if let Some(err_line) = first_syntax_error_line(root) {
-        return vec![Finding {
-            file: file.into(),
-            line: err_line,
-            rule: "syntax_error".into(),
-            name: None,
-            message: format!("This file has a mistake near line {err_line}."),
-            action: "agent".into(),
-        }];
+        return vec![Finding::new(file, err_line, "syntax_error", None, format!("This file has a mistake near line {err_line}."), FindingAction::Agent)];
     }
 
     let mut findings = Vec::new();
@@ -317,14 +310,7 @@ pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding>
         {
             let line = node.start_position().row + 1;
             if reported_undeclared.insert((name.to_owned(), line)) {
-                findings.push(Finding {
-                    file: file.into(),
-                    line,
-                    rule: "undeclared_name".into(),
-                    name: Some(name.to_owned()),
-                    message: format!("`{name}` is used here, but was never defined."),
-                    action: "agent".into(),
-                });
+                findings.push(Finding::new(file, line, "undeclared_name", Some(name.to_owned()), format!("`{name}` is used here, but was never defined."), FindingAction::Agent));
             }
         }
     });
@@ -342,55 +328,20 @@ pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding>
                 continue;
             }
             match decl.kind {
-                PyDeclKind::Import { stdlib } => findings.push(Finding {
-                    file: file.into(),
-                    line: decl.line,
-                    rule: "unused_import".into(),
-                    name: Some(decl.name.clone()),
-                    message: format!("`{}` is imported, but not used.", decl.name),
-                    action: if stdlib { "remove" } else { "agent" }.into(),
-                }),
-                PyDeclKind::PlainVar => findings.push(Finding {
-                    file: file.into(),
-                    line: decl.line,
-                    rule: "unused_variable".into(),
-                    name: Some(decl.name.clone()),
-                    message: format!("`{}` gets a value, but nothing reads it.", decl.name),
-                    action: "remove".into(),
-                }),
-                PyDeclKind::CallVar => findings.push(Finding {
-                    file: file.into(),
-                    line: decl.line,
-                    rule: "unused_variable".into(),
-                    name: Some(decl.name.clone()),
-                    message: format!(
+                PyDeclKind::Import { stdlib } => findings.push(Finding::new(file, decl.line, "unused_import", Some(decl.name.clone()), format!("`{}` is imported, but not used.", decl.name), if stdlib { FindingAction::Remove } else { FindingAction::Agent })),
+                PyDeclKind::PlainVar => findings.push(Finding::new(file, decl.line, "unused_variable", Some(decl.name.clone()), format!("`{}` gets a value, but nothing reads it.", decl.name), FindingAction::Remove)),
+                PyDeclKind::CallVar => findings.push(Finding::new(file, decl.line, "unused_variable", Some(decl.name.clone()), format!(
                         "`{}` gets a value from a call, but nothing reads it. Check whether the call is still needed.",
                         decl.name
-                    ),
-                    action: "agent".into(),
-                }),
-                PyDeclKind::Function => findings.push(Finding {
-                    file: file.into(),
-                    line: decl.line,
-                    rule: "unused_function".into(),
-                    name: Some(decl.name.clone()),
-                    message: format!(
+                    ), FindingAction::Agent)),
+                PyDeclKind::Function => findings.push(Finding::new(file, decl.line, "unused_function", Some(decl.name.clone()), format!(
                         "The function `{}` is never used. Remove it, or call it.",
                         decl.name
-                    ),
-                    action: "agent".into(),
-                }),
-                PyDeclKind::Class => findings.push(Finding {
-                    file: file.into(),
-                    line: decl.line,
-                    rule: "unused_class".into(),
-                    name: Some(decl.name.clone()),
-                    message: format!(
+                    ), FindingAction::Agent)),
+                PyDeclKind::Class => findings.push(Finding::new(file, decl.line, "unused_class", Some(decl.name.clone()), format!(
                         "The class `{}` is never used. Remove it, or use it.",
                         decl.name
-                    ),
-                    action: "agent".into(),
-                }),
+                    ), FindingAction::Agent)),
             }
         }
     }
@@ -719,14 +670,7 @@ fn check_unreachable(file: &str, root: Node<'_>, findings: &mut Vec<Finding>) {
                 if child.kind() == "comment" {
                     continue;
                 }
-                findings.push(Finding {
-                    file: file.into(),
-                    line: child.start_position().row + 1,
-                    rule: "unreachable".into(),
-                    name: None,
-                    message: "This line can never run.".into(),
-                    action: "remove".into(),
-                });
+                findings.push(Finding::new(file, child.start_position().row + 1, "unreachable", None, "This line can never run.", FindingAction::Remove));
                 break;
             }
             if matches!(child.kind(), "return_statement" | "raise_statement") {
@@ -755,14 +699,7 @@ fn check_duplicate_dict_keys(file: &str, text: &str, root: Node<'_>, findings: &
             };
             if !seen.insert(canonical.clone()) {
                 let display = canonical.split_once(':').map(|(_, v)| v).unwrap_or(&canonical);
-                findings.push(Finding {
-                    file: file.into(),
-                    line: key_node.start_position().row + 1,
-                    rule: "duplicate_key".into(),
-                    name: Some(display.to_owned()),
-                    message: format!("The key `{display}` appears more than once."),
-                    action: "agent".into(),
-                });
+                findings.push(Finding::new(file, key_node.start_position().row + 1, "duplicate_key", Some(display.to_owned()), format!("The key `{display}` appears more than once."), FindingAction::Agent));
             }
         }
     });
@@ -801,14 +738,7 @@ fn check_empty_except(file: &str, root: Node<'_>, findings: &mut Vec<Finding>) {
                     .filter(|n| n.kind() != "comment")
                     .collect();
                 if stmts.len() == 1 && stmts[0].kind() == "pass_statement" {
-                    findings.push(Finding {
-                        file: file.into(),
-                        line: node.start_position().row + 1,
-                        rule: "empty_except".into(),
-                        name: None,
-                        message: "This except block does nothing and hides errors.".into(),
-                        action: "agent".into(),
-                    });
+                    findings.push(Finding::new(file, node.start_position().row + 1, "empty_except", None, "This except block does nothing and hides errors.", FindingAction::Agent));
                 }
             }
         }
@@ -822,14 +752,7 @@ fn check_breakpoint_calls(file: &str, text: &str, root: Node<'_>, findings: &mut
             && func.kind() == "identifier"
             && slice(text, func) == "breakpoint"
         {
-            findings.push(Finding {
-                file: file.into(),
-                line: node.start_position().row + 1,
-                rule: "breakpoint_call".into(),
-                name: Some("breakpoint".into()),
-                message: "`breakpoint()` was left behind. Remove it before finishing.".into(),
-                action: "agent".into(),
-            });
+            findings.push(Finding::new(file, node.start_position().row + 1, "breakpoint_call", Some("breakpoint".into()), "`breakpoint()` was left behind. Remove it before finishing.", FindingAction::Agent));
         }
     });
 }
@@ -854,14 +777,7 @@ fn check_is_literal_comparison(file: &str, text: &str, root: Node<'_>, findings:
             )
         });
         if has_non_singleton_literal {
-            findings.push(Finding {
-                file: file.into(),
-                line: node.start_position().row + 1,
-                rule: "is_literal_comparison".into(),
-                name: None,
-                message: "Use `==` or `!=` instead of `is` with a text or number.".into(),
-                action: "agent".into(),
-            });
+            findings.push(Finding::new(file, node.start_position().row + 1, "is_literal_comparison", None, "Use `==` or `!=` instead of `is` with a text or number.", FindingAction::Agent));
         }
     });
 }
@@ -937,13 +853,13 @@ def use_checks(x):
         };
 
         // Imports: stdlib -> remove, third-party -> agent
-        assert_eq!(find("unused_import", Some("os")).unwrap().action, "remove");
-        assert_eq!(find("unused_import", Some("requests")).unwrap().action, "agent");
+        assert_eq!(find("unused_import", Some("os")).unwrap().action, FindingAction::Remove);
+        assert_eq!(find("unused_import", Some("requests")).unwrap().action, FindingAction::Agent);
         assert!(find("unused_import", Some("deque")).is_none());
 
         // Plain var -> remove, call var -> agent, self-mod -> unused (remove), _ignored -> skipped
-        assert_eq!(find("unused_variable", Some("plain_unused")).unwrap().action, "remove");
-        assert_eq!(find("unused_variable", Some("call_unused")).unwrap().action, "agent");
+        assert_eq!(find("unused_variable", Some("plain_unused")).unwrap().action, FindingAction::Remove);
+        assert_eq!(find("unused_variable", Some("call_unused")).unwrap().action, FindingAction::Agent);
         assert!(find("unused_variable", Some("self_mod")).is_some());
         assert!(find("unused_variable", Some("_ignored")).is_none());
 
@@ -951,15 +867,15 @@ def use_checks(x):
         assert!(find("unused_function", Some("exported_fn")).is_none(), "__all__ counts as used");
         assert!(find("unused_function", Some("decorated_fn")).is_none(), "decorated counts as used");
         assert!(find("unused_variable", Some("shared_val")).is_none(), "global counts as used");
-        assert_eq!(find("unused_function", Some("unused_fn")).unwrap().action, "agent");
-        assert_eq!(find("unused_class", Some("UnusedClass")).unwrap().action, "agent");
+        assert_eq!(find("unused_function", Some("unused_fn")).unwrap().action, FindingAction::Agent);
+        assert_eq!(find("unused_class", Some("UnusedClass")).unwrap().action, FindingAction::Agent);
 
         // Unreachable, undeclared, dup key, empty except, breakpoint, is literal
-        assert_eq!(find("unreachable", None).unwrap().action, "remove");
-        assert_eq!(find("undeclared_name", Some("missing_name")).unwrap().action, "agent");
-        assert_eq!(find("duplicate_key", Some("a")).unwrap().action, "agent");
-        assert_eq!(find("empty_except", None).unwrap().action, "agent");
-        assert_eq!(find("breakpoint_call", Some("breakpoint")).unwrap().action, "agent");
+        assert_eq!(find("unreachable", None).unwrap().action, FindingAction::Remove);
+        assert_eq!(find("undeclared_name", Some("missing_name")).unwrap().action, FindingAction::Agent);
+        assert_eq!(find("duplicate_key", Some("a")).unwrap().action, FindingAction::Agent);
+        assert_eq!(find("empty_except", None).unwrap().action, FindingAction::Agent);
+        assert_eq!(find("breakpoint_call", Some("breakpoint")).unwrap().action, FindingAction::Agent);
         let is_findings: Vec<_> = findings.iter().filter(|f| f.rule == "is_literal_comparison").collect();
         assert_eq!(is_findings.len(), 1, "`is None` must NOT be flagged");
 

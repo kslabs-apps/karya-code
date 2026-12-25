@@ -801,6 +801,24 @@ impl ChainStore {
         Ok(action)
     }
 
+    /// Marks the active step paused because the check command timed out (never retries).
+    pub fn on_check_timeout(&mut self, chain_id: &str, message: &str) -> io::Result<PauseReason> {
+        let reason = PauseReason::CheckFailed(message.to_owned());
+        {
+            let chain = self.chain_mut(chain_id)?;
+            chain.updated_ms = now_ms();
+            if let Some(idx) = chain.active_index
+                && let Some(step) = chain.steps.get_mut(idx)
+            {
+                step.state = ChainStepState::Paused;
+                step.last_error = Some(message.to_owned());
+            }
+            chain.state = ChainState::Paused(reason.clone());
+        }
+        self.persist()?;
+        Ok(reason)
+    }
+
     pub fn on_model_limit(&mut self, chain_id: &str) -> io::Result<()> {
         let chain = self.chain_mut(chain_id)?;
         if let Some(idx) = chain.active_index

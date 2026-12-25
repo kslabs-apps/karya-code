@@ -945,8 +945,9 @@ impl Shell {
                     shell_diff.update(cx, |this, cx| {
                         this.swarm_ui.error = None;
                         let found = this
-                            .open_turn()
-                            .and_then(|t| t.helpers().into_iter().find(|x| x.id == hid_diff));
+                            .current_helpers()
+                            .into_iter()
+                            .find(|x| x.id == hid_diff);
                         let diff_text = if let Some(h) = found {
                             let folder = this.open.as_ref().and_then(|t| this.project_folder_of(&t.project));
                             match (folder, h.base.as_deref(), h.branch.as_deref()) {

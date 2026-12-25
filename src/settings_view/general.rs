@@ -42,6 +42,38 @@ impl Shell {
             .child(setting("settings.theme", theme))
             .child(notices)
             .child(self.command_section(l, c, cx))
+            .child(self.agni_forge_section(l, c, cx))
+    }
+
+    /// Optional Agni Forge terminal install button (`Spec 30 §6`).
+    fn agni_forge_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let installed = crate::agni_popup_view::is_agni_forge_installed();
+        let status = self.agni_install_status.clone();
+        let part = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_6()
+            .child(heading("agni-settings-title", l.t("agni.settings.title")))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("agni.settings.about"))));
+        if installed {
+            part.child(div().text_size(px(13.)).text_color(c.subtle).child(l.t("agni.settings.installed")))
+        } else {
+            part.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button("agni-settings-install", l.t("agni.settings.install"), c)
+                            .border_color(c.accent)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_agni_install(cx))),
+                    ),
+            )
+            .when_some(status, |d, msg| {
+                d.child(div().text_size(px(13.)).text_color(c.subtle).child(text!(msg)))
+            })
+        }
     }
 
     /// How to have the command in a terminal.

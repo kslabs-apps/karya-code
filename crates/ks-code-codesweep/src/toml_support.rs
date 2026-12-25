@@ -2,7 +2,7 @@
 //! - Validates syntax with `toml::from_str::<toml::Value>` and reports exact 1-based line
 //! - Light formats by trimming trailing spaces (outside multiline strings) and ensuring a single final `\n`
 
-use crate::{Finding, LineRange, format};
+use crate::{Finding, FindingAction, LineRange, format};
 
 /// Validates TOML syntax and returns a `syntax_error` finding with the exact 1-based line on error.
 pub fn check_toml(file: &str, text: &str) -> Vec<Finding> {
@@ -13,14 +13,7 @@ pub fn check_toml(file: &str, text: &str) -> Vec<Finding> {
                 .span()
                 .map(|span| byte_offset_to_line(text, span.start))
                 .unwrap_or(1);
-            vec![Finding {
-                file: file.into(),
-                line,
-                rule: "syntax_error".into(),
-                name: None,
-                message: format!("This file has a mistake near line {line}."),
-                action: "agent".into(),
-            }]
+            vec![Finding::new(file, line, "syntax_error", None, format!("This file has a mistake near line {line}."), FindingAction::Agent)]
         }
     }
 }
@@ -168,7 +161,7 @@ mod tests {
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].rule, "syntax_error");
         assert_eq!(errs[0].line, 3);
-        assert_eq!(errs[0].action, "agent");
+        assert_eq!(errs[0].action, FindingAction::Agent);
         assert!(format_toml(broken, None).is_none());
     }
 }
