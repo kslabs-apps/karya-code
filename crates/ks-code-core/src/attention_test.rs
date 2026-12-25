@@ -393,3 +393,26 @@ fn b0_p1_question_from_live_call_marks_stopped_on_open_and_end() {
     assert!(hub2.get(&row.id).unwrap().agent_stopped_waiting);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parse_waiting_reply_maps_always_allow_and_terminal_still_refuses_it() {
+    assert_eq!(parse_waiting_reply("always_allow", None), Some(AnswerReply::AlwaysAllowCommand));
+    assert_eq!(parse_waiting_reply("allow_once", None), Some(AnswerReply::AllowOnce));
+    assert_eq!(parse_waiting_reply("deny", None), Some(AnswerReply::Deny));
+    assert_eq!(parse_waiting_reply("take_and_settle", None), Some(AnswerReply::TakeAndSettle));
+    assert_eq!(parse_waiting_reply("settle_without", None), Some(AnswerReply::SettleWithout));
+
+    let dir = std::env::temp_dir().join(format!("ks-att-parse-{}-{:?}", std::process::id(), thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = crate::ledger::Ledger::open(&dir, &key).unwrap();
+    let hub = AttentionHub::open(dir.clone(), ledger.attention_seal());
+    let row = hub.push_ask_with_options(ProjectId("p1".into()), ThreadId("t1".into()), None, &sample_ask("a1", "cargo test"), 1_000, true).unwrap();
+    assert_eq!(parse_waiting_reply("2", Some(&row)), Some(AnswerReply::AlwaysAllowCommand));
+    assert_eq!(parse_waiting_reply("3", Some(&row)), Some(AnswerReply::Deny));
+    let err = hub.answer_at(&row.id, AnswerReply::AlwaysAllowCommand, AnswerFrom::Terminal, 1_100).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(hub.get(&row.id).is_some(), "refused terminal always_allow must keep row pending");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -314,6 +314,13 @@ pub struct BesideMessage {
     pub model_badge: Option<String>,
 }
 
+/// One button choice inside a [`BesideQuestion`], keeping both its protocol `id` and display `label`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BesideChoice {
+    pub id: String,
+    pub label: String,
+}
+
 /// One pending permission/decision question scoped strictly to this pane's conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BesideQuestion {
@@ -321,7 +328,9 @@ pub struct BesideQuestion {
     pub ask_id: Option<String>,
     pub sentence: String,
     pub detail: String,
-    pub choices: Vec<String>,
+    pub choices: Vec<BesideChoice>,
+    /// True only for free-form `Reason::Question` rows with choices that do not carry their own deny action.
+    pub show_extra_deny: bool,
 }
 
 /// Events emitted by [`BesideView`]. Every variant carries only this pane's `thread_id`.
@@ -338,6 +347,7 @@ pub enum BesideEvent {
         question_id: String,
         ask_id: Option<String>,
         allow: bool,
+        choice_id: Option<String>,
         choice: Option<String>,
     },
     SetModel {
@@ -592,6 +602,7 @@ impl BesideView {
         &mut self,
         question_id: &str,
         allow: bool,
+        choice_id: Option<String>,
         choice: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -604,6 +615,7 @@ impl BesideView {
             question_id: question.id,
             ask_id: question.ask_id,
             allow,
+            choice_id,
             choice,
         });
         cx.notify();
@@ -1037,7 +1049,7 @@ impl BesideView {
                             .hover(move |s| s.opacity(0.92))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.focus_side(cx);
-                                this.answer_question(&qid_allow, true, None, cx);
+                                this.answer_question(&qid_allow, true, None, None, cx);
                             }))
                             .child(allow_label),
                     )
@@ -1059,20 +1071,21 @@ impl BesideView {
                             .hover(move |s| s.bg(c.bg))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.focus_side(cx);
-                                this.answer_question(&qid_deny, false, None, cx);
+                                this.answer_question(&qid_deny, false, None, None, cx);
                             }))
                             .child(deny_label),
                     );
             } else {
                 for (c_idx, choice) in q.choices.iter().enumerate() {
                     let qid_choice = q.id.clone();
-                    let choice_val = choice.clone();
+                    let choice_id_val = choice.id.clone();
+                    let choice_label_val = choice.label.clone();
                     let is_primary = c_idx == 0;
                     actions = actions.child(
                         div()
                             .id(SharedString::from(format!("beside-choice-{}-{c_idx}", q.id)))
                             .role(Role::Button)
-                            .aria_label(choice.clone())
+                            .aria_label(choice.label.clone())
                             .px_3()
                             .py_1()
                             .rounded(px(7.))
@@ -1090,32 +1103,40 @@ impl BesideView {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.focus_side(cx);
-                                this.answer_question(&qid_choice, true, Some(choice_val.clone()), cx);
+                                this.answer_question(
+                                    &qid_choice,
+                                    true,
+                                    Some(choice_id_val.clone()),
+                                    Some(choice_label_val.clone()),
+                                    cx,
+                                );
                             }))
-                            .child(choice.clone()),
+                            .child(choice.label.clone()),
                     );
                 }
-                actions = actions.child(
-                    div()
-                        .id(SharedString::from(format!("beside-deny-{}", q.id)))
-                        .role(Role::Button)
-                        .aria_label(deny_label.clone())
-                        .px_3()
-                        .py_1()
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(c.border)
-                        .bg(c.surface)
-                        .text_size(px(12.5))
-                        .line_height(px(12.5 * COMPACT_LINE))
-                        .text_color(c.subtle)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.focus_side(cx);
-                            this.answer_question(&qid_deny, false, None, cx);
-                        }))
-                        .child(deny_label),
-                );
+                if q.show_extra_deny {
+                    actions = actions.child(
+                        div()
+                            .id(SharedString::from(format!("beside-deny-{}", q.id)))
+                            .role(Role::Button)
+                            .aria_label(deny_label.clone())
+                            .px_3()
+                            .py_1()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(c.border)
+                            .bg(c.surface)
+                            .text_size(px(12.5))
+                            .line_height(px(12.5 * COMPACT_LINE))
+                            .text_color(c.subtle)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_side(cx);
+                                this.answer_question(&qid_deny, false, None, None, cx);
+                            }))
+                            .child(deny_label),
+                    );
+                }
             }
 
             stack = stack.child(card.child(actions));
@@ -1485,6 +1506,7 @@ mod tests {
                     sentence: "Allow running tests?".into(),
                     detail: "cargo test".into(),
                     choices: vec![],
+                    show_extra_deny: false,
                 }],
                 cx,
             );
@@ -1528,13 +1550,13 @@ mod tests {
 
         // 3. Allow acts ONLY on beside_id.
         view.update(cx, |v, cx| {
-            assert!(v.answer_question("q-1", true, None, cx));
+            assert!(v.answer_question("q-1", true, None, None, cx));
         });
         cx.run_until_parked();
         assert!(
             events.borrow().iter().any(|e| matches!(
                 e,
-                BesideEvent::Answer { thread_id, question_id, ask_id, allow: true, choice: None }
+                BesideEvent::Answer { thread_id, question_id, ask_id, allow: true, choice_id: None, choice: None }
                     if *thread_id == beside_id && question_id == "q-1" && ask_id.as_deref() == Some("ask-42")
             )),
             "expected Allow Answer strictly for beside_id, got {:?}",
@@ -1682,6 +1704,7 @@ mod tests {
                         sentence: "Apply layout fix?".into(),
                         detail: "src/beside_view.rs".into(),
                         choices: vec![],
+                        show_extra_deny: false,
                     }],
                     cx,
                 );

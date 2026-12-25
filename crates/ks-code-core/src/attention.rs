@@ -351,6 +351,47 @@ fn save_file(seal: &AttentionSeal, data: &Path, file: &AttentionFile) -> io::Res
     Ok(())
 }
 
+/// Maps a waiting-choice id or typed reply word into an [`AnswerReply`].
+/// Shared between the terminal CLI and the side-by-side pane so button labels are never
+/// misinterpreted as denials. Note that [`AttentionHub::answer_at`] still refuses
+/// [`AnswerReply::AlwaysAllowCommand`] from [`AnswerFrom::Terminal`] and [`AnswerFrom::Phone`].
+pub fn parse_waiting_reply(raw: &str, waiting: Option<&Waiting>) -> Option<AnswerReply> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.strip_prefix('/').unwrap_or(trimmed).to_ascii_lowercase();
+    match normalized.as_str() {
+        "y" | "yes" | "allow" | "allow_once" => Some(AnswerReply::AllowOnce),
+        "a" | "files" | "allow_files" => Some(AnswerReply::AllowFiles),
+        "always_allow" => Some(AnswerReply::AlwaysAllowCommand),
+        "n" | "no" | "deny" => Some(AnswerReply::Deny),
+        "approve" => Some(AnswerReply::Approve),
+        "not_now" | "notnow" => Some(AnswerReply::NotNow),
+        "take" | "take_and_settle" => Some(AnswerReply::TakeAndSettle),
+        "settle" | "settle_without" => Some(AnswerReply::SettleWithout),
+        other => {
+            if let Some(w) = waiting
+                && let Ok(num) = other.parse::<usize>()
+                && let Some(choice) = num.checked_sub(1).and_then(|i| w.choices.get(i))
+            {
+                return match choice.id.as_str() {
+                    "allow_once" => Some(AnswerReply::AllowOnce),
+                    "allow_files" => Some(AnswerReply::AllowFiles),
+                    "always_allow" => Some(AnswerReply::AlwaysAllowCommand),
+                    "deny" => Some(AnswerReply::Deny),
+                    "approve" => Some(AnswerReply::Approve),
+                    "not_now" => Some(AnswerReply::NotNow),
+                    "take_and_settle" => Some(AnswerReply::TakeAndSettle),
+                    "settle_without" => Some(AnswerReply::SettleWithout),
+                    id => Some(AnswerReply::Choice(id.to_owned())),
+                };
+            }
+            Some(AnswerReply::Text(trimmed.to_owned()))
+        }
+    }
+}
+
 struct HubInner {
     disk: Option<(PathBuf, AttentionSeal)>,
     file: AttentionFile,

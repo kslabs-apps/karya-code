@@ -2572,7 +2572,12 @@ impl Shell {
                 ask_id: w.ask_id,
                 sentence: w.sentence,
                 detail: w.detail,
-                choices: w.choices.into_iter().map(|c| c.label).collect(),
+                choices: w
+                    .choices
+                    .into_iter()
+                    .map(|c| crate::beside_view::BesideChoice { id: c.id, label: c.label })
+                    .collect(),
+                show_extra_deny: matches!(w.reason, ks_code_core::attention::Reason::Question),
             })
             .collect()
     }
@@ -2674,7 +2679,7 @@ impl Shell {
                     this.stop_thread(thread_id, cx);
                     this.sync_beside_if_open(thread_id, cx);
                 }
-                crate::beside_view::BesideEvent::Answer { thread_id, question_id, ask_id, allow, choice } => {
+                crate::beside_view::BesideEvent::Answer { thread_id, question_id, ask_id, allow, choice_id, choice } => {
                     let target = this
                         .attention
                         .pending()
@@ -2683,17 +2688,24 @@ impl Shell {
                             &r.thread == thread_id
                                 && (r.id == *question_id
                                     || (ask_id.is_some() && r.ask_id.as_deref() == ask_id.as_deref()))
-                        })
-                        .map(|r| r.id);
-                    if let Some(wid) = target {
-                        let reply = if let Some(ch) = choice {
-                            AnswerReply::Text(ch.clone())
+                        });
+                    if let Some(waiting) = target {
+                        let reply = if waiting.reason == ks_code_core::attention::Reason::Question {
+                            if let Some(ch) = choice {
+                                AnswerReply::Text(ch.clone())
+                            } else if *allow {
+                                AnswerReply::AllowOnce
+                            } else {
+                                AnswerReply::Deny
+                            }
+                        } else if let Some(cid) = choice_id.as_deref() {
+                            ks_code_core::attention::parse_waiting_reply(cid, Some(&waiting)).unwrap_or(AnswerReply::Deny)
                         } else if *allow {
                             AnswerReply::AllowOnce
                         } else {
                             AnswerReply::Deny
                         };
-                        let _ = this.answer_attention_from_at(&wid, reply, Self::current_answer_from(), ks_code_core::attention::now_ms(), cx);
+                        let _ = this.answer_attention_from_at(&waiting.id, reply, Self::current_answer_from(), ks_code_core::attention::now_ms(), cx);
                         this.sync_beside_if_open(thread_id, cx);
                     }
                 }

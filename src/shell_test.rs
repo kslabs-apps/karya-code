@@ -5539,3 +5539,163 @@ fn shell_open_beside_renders_two_panes_without_hanging(cx: &mut TestAppContext) 
     cx.run_until_parked();
     assert!(shell.read_with(cx, |s, _| s.beside_view.is_none() && s.beside_thread_id.is_none()));
 }
+
+#[gpui::test]
+fn beside_pane_allow_once_deny_and_take_settle_use_real_attention_choices(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-beside-choices-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "t@example.com"]);
+    std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "base"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-b", "helper/w1"]);
+    std::fs::write(repo.join("a.txt"), "from-helper\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "helper change"]);
+    let head_sha = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "main"]);
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("beside-choices", Some(repo.to_str().unwrap())).unwrap();
+    let primary = ledger.start_thread(&proj, Some(ModelRef::new("fake", "wide"))).unwrap();
+    let second = ledger.start_thread(&proj, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    // Seed a real helper record for Case 3 ("Take changes and settle").
+    let mut hstore = ks_code_core::helpers_store::HelperStore::open(
+        data.clone(),
+        second.as_str().into(),
+        ledger.helpers_seal(second.as_str()),
+    );
+    hstore
+        .upsert(ks_code_core::helpers_store::HelperRecord {
+            id: "w1".into(),
+            title: "edit a.txt".into(),
+            task: "change a.txt".into(),
+            model: ModelRef::new("fake", "wide"),
+            steps: Vec::new(),
+            last_report: "changed a.txt".into(),
+            base: Some(base_sha),
+            branch: Some("helper/w1".into()),
+            state: ks_code_core::helpers_store::HelperRecordState::Done,
+            may_change: true,
+            applied: false,
+            head_sha: Some(head_sha),
+            review_state: Some("review".into()),
+            second_look: None,
+            settled_at_ms: None,
+            settled_took_changes: None,
+            needs_review: Some(true),
+            work_folder: None,
+            check_folder: None,
+        })
+        .unwrap();
+    drop(hstore);
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.show(&primary, window, cx);
+        s.open_beside(&second, window, cx);
+    });
+    cx.run_until_parked();
+
+    // Case 1: Permission -> "Allow once" from second pane delivers Reply::Allow and runs command.
+    shell.update_in(cx, |s, _, cx| {
+        assert!(s.begin_on(&second, "/ask", &ModelRef::new("fake", "wide"), Mode::Quick, cx));
+    });
+    until(&shell, cx, "second pane permission ask 1", |s| {
+        s.running.get(second.as_str()).is_some_and(|r| r.turn.asked().is_some())
+            && s.attention.pending().iter().any(|w| w.thread == second && w.reason == Reason::Permission)
+    });
+    let view = shell.read_with(cx, |s, _| s.beside_view.clone().unwrap());
+    let (qid1, allow_choice) = view.read_with(cx, |v, _| {
+        assert_eq!(v.questions.len(), 1);
+        let q = &v.questions[0];
+        assert!(!q.show_extra_deny, "permission card must not show duplicate Don't allow button");
+        let ch = q.choices.iter().find(|c| c.id == "allow_once").expect("allow_once choice").clone();
+        (q.id.clone(), ch)
+    });
+    view.update(cx, |v, cx| {
+        assert!(v.answer_question(&qid1, true, Some(allow_choice.id), Some(allow_choice.label), cx));
+    });
+    until(&shell, cx, "second pane turn finishes after Allow once", |s| !s.running.contains_key(second.as_str()));
+    let entries1 = shell.read_with(cx, |s, _| s.ledger.entries(&second).unwrap());
+    let text1 = entries1
+        .iter()
+        .filter_map(|e| match &e.body {
+            Body::Message { role: Writer::Assistant, text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text1.contains("allowed") || !text1.contains("refused"), "Allow once must not refuse command: {text1}");
+    assert!(
+        entries1.iter().any(|e| matches!(&e.body, Body::Tool { result: Some((ks_code_core::ledger::ToolStatus::Done, _)), .. })),
+        "Allow once must run the tool to ToolStatus::Done: {entries1:?}"
+    );
+
+    // Case 2: Permission -> "Don't allow" from second pane delivers Reply::Deny.
+    shell.update_in(cx, |s, _, cx| {
+        assert!(s.begin_on(&second, "/ask", &ModelRef::new("fake", "wide"), Mode::Quick, cx));
+    });
+    until(&shell, cx, "second pane permission ask 2", |s| {
+        s.running.get(second.as_str()).is_some_and(|r| r.turn.asked().is_some())
+            && s.attention.pending().iter().any(|w| w.thread == second && w.reason == Reason::Permission)
+    });
+    let (qid2, deny_choice) = view.read_with(cx, |v, _| {
+        let q = &v.questions[0];
+        assert!(!q.show_extra_deny);
+        let ch = q.choices.iter().find(|c| c.id == "deny").expect("deny choice").clone();
+        (q.id.clone(), ch)
+    });
+    view.update(cx, |v, cx| {
+        assert!(v.answer_question(&qid2, true, Some(deny_choice.id), Some(deny_choice.label), cx));
+    });
+    until(&shell, cx, "second pane turn finishes after Deny", |s| !s.running.contains_key(second.as_str()));
+    let entries2 = shell.read_with(cx, |s, _| s.ledger.entries(&second).unwrap());
+    assert!(
+        entries2.iter().any(|e| matches!(&e.body, Body::Tool { result: Some((ks_code_core::ledger::ToolStatus::Denied, _)), .. })),
+        "Don't allow must deliver Reply::Deny (ToolStatus::Denied): {entries2:?}"
+    );
+
+    // Case 3: Helper review -> "Take changes and settle" from second pane applies real branch & settles helper.
+    shell.update_in(cx, |s, _, cx| {
+        let _ = s.attention.push_review(proj.clone(), second.clone(), "w1".into(), "Review w1".into(), "diff".into(), 1_000).unwrap();
+        s.sync_beside_if_open(&second, cx);
+    });
+    cx.run_until_parked();
+    let (qid3, take_choice) = view.read_with(cx, |v, _| {
+        let q = v.questions.iter().find(|q| q.sentence == "Review w1").expect("review card in beside");
+        assert!(!q.show_extra_deny, "review card must not show extra Don't allow button");
+        let ch = q.choices.iter().find(|c| c.id == "take_and_settle").expect("take_and_settle choice").clone();
+        (q.id.clone(), ch)
+    });
+    view.update(cx, |v, cx| {
+        assert!(v.answer_question(&qid3, true, Some(take_choice.id), Some(take_choice.label), cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "from-helper\n",
+        "Take changes and settle in second pane must apply real helper branch changes"
+    );
+    shell.update_in(cx, |s, _, _| {
+        let store = s.helper_store(&second).expect("helper store");
+        let guard = store.lock().unwrap();
+        let rec = guard.record("w1").expect("helper record");
+        assert!(rec.applied && rec.settled_at_ms.is_some(), "helper must be settled with applied=true: {rec:?}");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

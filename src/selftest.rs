@@ -353,6 +353,7 @@ fn screenshot_main(screen: String, dark: bool) -> i32 {
                                     sentence: "Allow command `cargo test -p ks-code --lib beside_view`?".into(),
                                     detail: "Runs unit tests in karya-integrate-160".into(),
                                     choices: Vec::new(),
+                                    show_extra_deny: false,
                                 }],
                                 cx,
                             );

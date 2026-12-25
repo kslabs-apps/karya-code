@@ -1139,7 +1139,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             return Ok(None);
         }
         if let Some(ref w) = active_waiting.clone()
-            && let Some(reply) = parse_waiting_reply(line, Some(w))
+            && let Some(reply) = ks_code_core::attention::parse_waiting_reply(line, Some(w))
         {
             let ask_id = w.ask_id.as_deref().unwrap_or(w.id.as_str());
             match client.answer(&new_cmd_id(), thread_id, ask_id, reply) {
@@ -1311,7 +1311,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                     self.say("No running app or terminal owns that question. Open Karya Code to answer.")?;
                     return Ok(1);
                 };
-                let Some(parsed_reply) = parse_waiting_reply(&reply, Some(row)) else {
+                let Some(parsed_reply) = ks_code_core::attention::parse_waiting_reply(&reply, Some(row)) else {
                     self.say("Unrecognized reply. Use allow, files, deny, approve, not_now, take, settle, or a choice number/text.")?;
                     return Ok(2);
                 };
@@ -1758,41 +1758,6 @@ impl DoorHandler for LocalDoorState {
 
     fn bypass_off(&self, _thread_id: &ThreadId) -> CommandStatus {
         CommandStatus::Ok
-    }
-}
-
-fn parse_waiting_reply(raw: &str, waiting: Option<&Waiting>) -> Option<AnswerReply> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let normalized = trimmed.strip_prefix('/').unwrap_or(trimmed).to_ascii_lowercase();
-    match normalized.as_str() {
-        "y" | "yes" | "allow" | "allow_once" => Some(AnswerReply::AllowOnce),
-        "a" | "files" | "allow_files" => Some(AnswerReply::AllowFiles),
-        "n" | "no" | "deny" => Some(AnswerReply::Deny),
-        "approve" => Some(AnswerReply::Approve),
-        "not_now" | "notnow" => Some(AnswerReply::NotNow),
-        "take" | "take_and_settle" => Some(AnswerReply::TakeAndSettle),
-        "settle" | "settle_without" => Some(AnswerReply::SettleWithout),
-        other => {
-            if let Some(w) = waiting
-                && let Ok(num) = other.parse::<usize>()
-                && let Some(choice) = num.checked_sub(1).and_then(|i| w.choices.get(i))
-            {
-                return match choice.id.as_str() {
-                    "allow_once" => Some(AnswerReply::AllowOnce),
-                    "allow_files" => Some(AnswerReply::AllowFiles),
-                    "deny" => Some(AnswerReply::Deny),
-                    "approve" => Some(AnswerReply::Approve),
-                    "not_now" => Some(AnswerReply::NotNow),
-                    "take_and_settle" => Some(AnswerReply::TakeAndSettle),
-                    "settle_without" => Some(AnswerReply::SettleWithout),
-                    id => Some(AnswerReply::Choice(id.to_owned())),
-                };
-            }
-            Some(AnswerReply::Text(trimmed.to_owned()))
-        }
     }
 }
 
