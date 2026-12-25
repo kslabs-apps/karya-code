@@ -923,7 +923,7 @@ export function buildWindowsRemoteScript({
     'RB_POSIX="$(cygpath -u "$RB_WIN")"',
     'CARGO_POSIX="$(cygpath -u "$WIN_CARGO_HOME")"',
     'export PATH="$HOME/.cargo/bin:$PATH"',
-    'export WIX="${WIX:-C:\\Program Files (x86)\\WiX Toolset v3.14\\}"',
+    'if [ -z "${WIX:-}" ]; then export WIX=\'C:\\Program Files (x86)\\WiX Toolset v3.14\\\'; fi',
     'export CARGO_TARGET_DIR="$RB_WIN/cargo-target"',
     'export CARGO_HOME="$WIN_CARGO_HOME"',
     'export RUSTC_WRAPPER=""',

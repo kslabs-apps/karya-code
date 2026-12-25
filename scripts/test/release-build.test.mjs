@@ -302,6 +302,8 @@ test("Point 6: isSafeRemoteBuildDir and buildWindowsRemoteScript enforce clean s
   for (const needle of ["verify-cargo-cache", "make-msi.sh", "pack-archives.mjs", "release-verify.mjs identity", "win-sums.txt", "--report"]) {
     assert.ok(script.includes(needle), `Windows script must contain ${needle}`);
   }
+  const syntax = spawnSync("bash", ["-n"], { input: script, encoding: "utf8" });
+  assert.equal(syntax.status, 0, `Windows script failed bash -n: ${syntax.stderr}`);
 });
 
 test("Point 7: assertDedicatedReleaseCargoHome refuses ~/.cargo and verifyCargoCrateCache checks Cargo.lock SHA-256", () => {
