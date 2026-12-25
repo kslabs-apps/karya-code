@@ -37,6 +37,7 @@ pub mod shell;
 pub mod sound;
 pub mod strings;
 pub mod theme;
+pub mod undo_view;
 mod unpack;
 pub mod updates;
 pub mod wide_view;

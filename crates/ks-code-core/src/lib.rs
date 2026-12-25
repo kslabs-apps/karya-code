@@ -38,4 +38,5 @@ pub mod text;
 pub mod tool_summary;
 pub mod tools;
 pub mod turn;
+pub mod undo_store;
 pub mod workers;
