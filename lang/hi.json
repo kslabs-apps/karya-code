@@ -1041,6 +1041,7 @@
   "undo.will_delete": "फ़ाइलें जो हटाई जाएंगी ({count})",
   "undo.skipped_ignored": "सेव नहीं की गईं (Git द्वारा छोड़ी गईं): {count} ({items})",
   "undo.skipped_too_large": "सेव नहीं की गईं (अनट्रैक्ड, 2 MB से बड़ी): {count} ({items})",
+  "undo.skipped_changed_since": "इन्हें वैसा ही छोड़ा गया क्योंकि इस बीच ये बदल गईं: {files}",
   "undo.conflict.heading": "तब से आपने या किसी अन्य प्रोग्राम ने बदला ({count})",
   "undo.conflict.help": "ये फ़ाइलें अपने-आप नहीं बदली जातीं। चुनें कि कौन सा वर्ज़न रखना है।",
   "undo.conflict.current_label": "मौजूदा (मेरा)",

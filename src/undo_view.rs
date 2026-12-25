@@ -371,6 +371,20 @@ where
         .into_any_element()
 }
 
+/// Formats one localized notice line naming every file `apply_undo` left alone because it
+/// changed between planning and applying. Returns `None` when `paths` is empty.
+pub fn format_skipped_changed_since(paths: &[PathBuf], lang: Language) -> Option<SharedString> {
+    if paths.is_empty() {
+        return None;
+    }
+    let files = paths
+        .iter()
+        .map(|p| p.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(lang.with("undo.skipped_changed_since", "files", &files))
+}
+
 /// Renders the `"Undo from here"` confirmation dialog when `state.open` is true.
 pub fn render_undo_modal<F>(
     state: &UndoModalState,
@@ -666,5 +680,15 @@ mod tests {
         assert!(state.handle_escape());
         assert!(!state.open);
         assert!(state.confirm().is_none());
+    }
+
+    #[test]
+    fn formats_skipped_changed_since_notice() {
+        assert_eq!(format_skipped_changed_since(&[], Language::English), None);
+        let paths = vec![PathBuf::from("src/a.rs"), PathBuf::from("notes.txt")];
+        let en = format_skipped_changed_since(&paths, Language::English).unwrap();
+        assert!(en.contains("src/a.rs") && en.contains("notes.txt"), "{en}");
+        let hi = format_skipped_changed_since(&paths, Language::Hindi).unwrap();
+        assert!(hi.contains("src/a.rs") && hi.contains("notes.txt"), "{hi}");
     }
 }
