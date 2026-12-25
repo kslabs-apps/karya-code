@@ -102,6 +102,8 @@ pub enum FieldEvent {
     AltSubmit,
     /// Escape.
     Cancel,
+    /// User accepted the grey next-message suggestion (`Tab`, `RightArrow`, or pill click; Spec 31).
+    SuggestionAccepted,
 }
 
 pub struct Field {
@@ -126,6 +128,12 @@ pub struct Field {
     end_room: Pixels,
     /// True after a paste or programmatic untyped insertion (Feature D strict typed-only check).
     has_untyped_insert: bool,
+    /// Optional grey next-message suggestion shown beside/in place of placeholder (`Spec 31`).
+    suggestion: Option<SharedString>,
+    /// Short label for the clickable acceptance pill (`"Tab"`).
+    suggestion_pill: SharedString,
+    /// Screen-reader announcement (`"Suggestion: … Press Tab to use it."`).
+    suggestion_a11y: SharedString,
 }
 
 impl EventEmitter<FieldEvent> for Field {}
@@ -147,7 +155,59 @@ impl Field {
             secret: false,
             end_room: px(0.),
             has_untyped_insert: false,
+            suggestion: None,
+            suggestion_pill: SharedString::default(),
+            suggestion_a11y: SharedString::default(),
         }
+    }
+
+    /// Shows or clears a grey next-message suggestion (`Spec 31`).
+    pub fn set_suggestion(
+        &mut self,
+        text: Option<SharedString>,
+        pill: SharedString,
+        a11y: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        self.suggestion = text.filter(|s| !s.is_empty());
+        self.suggestion_pill = pill;
+        self.suggestion_a11y = a11y;
+        cx.notify();
+    }
+
+    pub fn suggestion(&self) -> Option<&SharedString> {
+        self.suggestion.as_ref()
+    }
+
+    /// True when the field is empty, not IME-composing (e.g. Hindi keyboard), and showing a suggestion.
+    pub fn can_accept_suggestion(&self) -> bool {
+        self.edit.text().is_empty() && self.edit.marked().is_none() && self.suggestion.is_some()
+    }
+
+    /// Hides any active grey suggestion without touching text. Returns `true` if one was hidden.
+    pub fn clear_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.suggestion.take().is_some() {
+            self.suggestion_a11y = SharedString::default();
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Takes the active grey suggestion into the box via [`insert_untyped`](Field::insert_untyped),
+    /// so a leading `!` can never run as a typed command. Never sends anything.
+    pub fn accept_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.can_accept_suggestion() {
+            return false;
+        }
+        let Some(text) = self.suggestion.take() else {
+            return false;
+        };
+        self.suggestion_a11y = SharedString::default();
+        self.insert_untyped(&text, cx);
+        cx.emit(FieldEvent::SuggestionAccepted);
+        true
     }
 
     /// True only when the current non-empty text was strictly typed by the person (zero pastes
@@ -333,13 +393,74 @@ impl Render for Field {
         }
         let c = cx.global::<Look>().colors;
         let one_line = self.most_rows == 1;
+        let show_suggestion = self.can_accept_suggestion();
+        let placeholder_for_a11y = if show_suggestion && !self.suggestion_a11y.is_empty() {
+            self.suggestion_a11y.clone()
+        } else {
+            self.placeholder.clone()
+        };
+        let ghost_overlay = show_suggestion.then(|| {
+            let text = self.suggestion.clone().unwrap_or_default();
+            let pill = if self.suggestion_pill.is_empty() {
+                SharedString::from("Tab")
+            } else {
+                self.suggestion_pill.clone()
+            };
+            let a11y = self.suggestion_a11y.clone();
+            div()
+                .id("field-suggestion-overlay")
+                .aria_label(a11y)
+                .absolute()
+                .inset_0()
+                .pl_3()
+                .pr(px(12.) + self.end_room)
+                .py_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .overflow_hidden()
+                .bg(c.surface)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(c.muted)
+                        .line_height(relative(BODY_LINE))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .id("field-suggestion-tab-pill")
+                        .role(Role::Button)
+                        .aria_label(pill.clone())
+                        .flex_none()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(c.border)
+                        .bg(c.raised)
+                        .text_size(px(11.))
+                        .line_height(px(13.))
+                        .text_color(c.muted)
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.accept_suggestion(cx);
+                        }))
+                        .child(pill),
+                )
+        });
         let el = div()
             .id(self.id)
             .key_context("Field")
             .track_focus(&self.focus)
             .role(if one_line { Role::SearchInput } else { Role::MultilineTextInput })
             .aria_label(self.label.clone())
-            .aria_placeholder(self.placeholder.clone())
+            .aria_placeholder(placeholder_for_a11y)
             .aria_value(if self.secret { "*".repeat(self.edit.text().len()) } else { self.edit.text().to_owned() })
             // The system offers to set the value of every field, and a value that nobody takes is lost without a word.
             .on_a11y_action(AccessibleAction::SetValue, {
@@ -373,7 +494,11 @@ impl Render for Field {
                 if !f.edit.selection().is_empty() { f.delete(Move::Left, w, cx) }
             },
             Left => |f, w, cx| f.go(Move::Left, false, w, cx),
-            Right => |f, w, cx| f.go(Move::Right, false, w, cx),
+            Right => |f, w, cx| {
+                if !f.accept_suggestion(cx) {
+                    f.go(Move::Right, false, w, cx);
+                }
+            },
             Up => |f, w, cx| f.go_row(-1, false, w, cx),
             Down => |f, w, cx| f.go_row(1, false, w, cx),
             WordLeft => |f, w, cx| f.go(Move::WordLeft, false, w, cx),
@@ -403,7 +528,9 @@ impl Render for Field {
             AltSubmit => |_, _, cx| cx.emit(FieldEvent::AltSubmit),
             Cancel => |_, _, cx| cx.emit(FieldEvent::Cancel),
         )
+        .relative()
         .child(Text { field: cx.entity() })
+        .children(ghost_overlay)
     }
 }
 

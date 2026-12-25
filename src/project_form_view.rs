@@ -748,7 +748,7 @@ impl ProjectFormView {
                 cx.notify();
             }
             FieldEvent::Submit => this.trigger_submit(cx),
-            FieldEvent::AltSubmit | FieldEvent::Cancel => {}
+            FieldEvent::AltSubmit | FieldEvent::Cancel | FieldEvent::SuggestionAccepted => {}
         });
         let goal_sub = cx.subscribe(&goal_field, |this, field, ev: &FieldEvent, cx| {
             if matches!(ev, FieldEvent::Changed) {
@@ -766,7 +766,7 @@ impl ProjectFormView {
                 cx.notify();
             }
             FieldEvent::Submit => this.trigger_add_pending(cx),
-            FieldEvent::AltSubmit | FieldEvent::Cancel => {}
+            FieldEvent::AltSubmit | FieldEvent::Cancel | FieldEvent::SuggestionAccepted => {}
         });
 
         self.field_subs = vec![name_sub, goal_sub, add_sub];

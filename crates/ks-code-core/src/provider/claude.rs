@@ -83,6 +83,20 @@ impl Adapter for Claude {
     }
 
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        self.ask_inner(request, false)
+    }
+
+    fn ask_with_suggestion(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        self.ask_inner(request, true)
+    }
+
+    fn has_built_in_suggestion(&self) -> bool {
+        true
+    }
+}
+
+impl Claude {
+    fn ask_inner(&self, request: &Request, want_suggestion: bool) -> Result<Box<dyn Answer>, ProviderError> {
         super::folder_is_there(request)?;
         let program = self.program.clone().or_else(|| program::find("claude", &[".local/bin", ".claude/local"]));
         let program = program.ok_or_else(|| error(Problem::NoProgram, "claude"))?;
@@ -90,6 +104,9 @@ impl Adapter for Claude {
         // Only the app's own words are arguments: others can read them. The conversation goes through the input.
         command.args(["--print", "--verbose", "--include-partial-messages", "--input-format", "stream-json", "--output-format", "stream-json"]);
         command.args(["--no-session-persistence", "--restricted", "--permission-mode", "manual"]);
+        if want_suggestion {
+            command.args(["--prompt-suggestions", "true"]);
+        }
         let (asks, connectors) = (request.may_change && request.folder.is_some(), request.connectors);
         // The program fills in a variable's value itself: no argument holds one.
         let shared = mcp::given(&self.servers, |s, about| s.passed().for_each(|v| about["env"][v] = format!("${{{v}}}").into()));
@@ -139,7 +156,7 @@ impl Adapter for Claude {
         // Keep stdin open for tool/project turns (control responses and mid-turn `Replier::tell`, Feature A);
         // close it on plain no-tool turns so stdin reaches EOF cleanly.
         let running = Running::start(&mut command, input, asks || servers || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
-        Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asks, may_ask, asked: Arc::default(), tools: ours, system_file: Some(system_file) }))
+        Ok(Box::new(Reading { running: Some(running), script: Script::default(), ready: VecDeque::new(), over: false, want_suggestion, asks, may_ask, asked: Arc::default(), tools: ours, system_file: Some(system_file) }))
     }
 }
 
@@ -182,10 +199,13 @@ impl Drop for SystemPromptFile {
 }
 
 struct Reading {
-    running: Running,
+    running: Option<Running>,
     script: Script,
     ready: VecDeque<Delta>,
     over: bool,
+    /// When true (`--prompt-suggestions true`), keeps `running` alive briefly after `result`
+    /// so `take_suggestion_waiter()` can wait up to 15 s for `prompt_suggestion`.
+    want_suggestion: bool,
     /// Whether it may ask for changes and commands, and not only for tools of servers.
     asks: bool,
     /// How the names of the tools begin that it may always ask for.
@@ -208,9 +228,12 @@ impl Answer for Reading {
             if self.over {
                 return Ok(None);
             }
-            let line = self.running.line().map_err(|e| error(Problem::Broken, e.to_string()))?;
+            let Some(running) = self.running.as_mut() else {
+                return Ok(None);
+            };
+            let line = running.line().map_err(|e| error(Problem::Broken, e.to_string()))?;
             let Some(line) = line else {
-                let complaint = self.running.complaint();
+                let complaint = running.complaint();
                 return Err(error(Problem::Broken, if complaint.is_empty() { "the program ended without an answer".into() } else { complaint }));
             };
             self.over = self.script.read(&line, &mut self.ready)?;
@@ -221,7 +244,7 @@ impl Answer for Reading {
                 if request["request"]["subtype"] == "can_use_tool" && !self.asks && !of_server {
                     // Only looking: nobody is asked for anything else.
                     self.ready.retain(|d| !matches!(d, Delta::Asks(a) if a.id == id));
-                    if let Some(program) = self.running.input() {
+                    if let Some(program) = self.running.as_ref().and_then(Running::input) {
                         let _ = program.send(format!("{}\n", said_to(&request, Reply::Deny)));
                     }
                     continue;
@@ -230,7 +253,7 @@ impl Answer for Reading {
                     match tools::hear(&request["request"]["message"], &self.tools) {
                         Heard::Call { name, input } => self.ready.push_back(Delta::Uses(Use { id: id.clone(), name, input })),
                         Heard::Answer(answer) => {
-                            if let Some(program) = self.running.input() {
+                            if let Some(program) = self.running.as_ref().and_then(Running::input) {
                                 let _ = program.send(format!("{}\n", mcp(&request, answer)));
                             }
                             continue;
@@ -239,19 +262,21 @@ impl Answer for Reading {
                 }
                 self.asked.lock().unwrap_or_else(PoisonError::into_inner).insert(id, request);
             }
-            if self.over {
-                self.running.close_input();
+            if self.over && !self.want_suggestion {
+                if let Some(running) = self.running.as_mut() {
+                    running.close_input();
+                }
                 self.system_file = None;
             }
         }
     }
 
     fn stopper(&self) -> Option<Stopper> {
-        Some(self.running.stopper())
+        Some(self.running.as_ref()?.stopper())
     }
 
     fn replier(&self) -> Option<Replier> {
-        let (input, asked) = (self.running.input()?, self.asked.clone());
+        let (input, asked) = (self.running.as_ref()?.input()?, self.asked.clone());
         Some(Replier::new_with_tell(move |said| {
             if let Said::Tell(text) = said {
                 let line = json!({
@@ -282,6 +307,93 @@ impl Answer for Reading {
     fn usage(&self) -> Option<super::Usage> {
         self.script.usage
     }
+
+    fn take_suggestion_waiter(&mut self) -> Option<Box<dyn crate::next_message::SuggestionWaiter>> {
+        if !self.want_suggestion || !self.over {
+            return None;
+        }
+        let running = self.running.take()?;
+        let system_file = self.system_file.take();
+        let already = self.script.suggestion.take();
+        Some(Box::new(ClaudeSuggestionWaiter {
+            running,
+            already,
+            _system_file: system_file,
+        }))
+    }
+}
+
+struct ClaudeSuggestionWaiter {
+    running: Running,
+    already: Option<String>,
+    _system_file: Option<SystemPromptFile>,
+}
+
+impl crate::next_message::SuggestionWaiter for ClaudeSuggestionWaiter {
+    fn wait(
+        mut self: Box<Self>,
+        timeout: std::time::Duration,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<crate::next_message::SuggestionResult> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(text) = self.already.take() {
+            return Some(crate::next_message::SuggestionResult { text, usage: None });
+        }
+        let stopper = Arc::new(self.running.stopper());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_watch = Arc::clone(&done);
+        let cancel_watch = Arc::clone(&cancel);
+        let deadline = Instant::now() + timeout;
+        let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let stop_watch = Arc::clone(&stopper);
+        std::thread::spawn(move || {
+            let mut left = timeout;
+            loop {
+                if done_watch.load(Ordering::Acquire) {
+                    return;
+                }
+                if cancel_watch.load(Ordering::Acquire) {
+                    stop_watch.stop();
+                    return;
+                }
+                match stop_rx.recv_timeout(std::time::Duration::from_millis(25).min(left)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let now = Instant::now();
+                        if now >= deadline || cancel_watch.load(Ordering::Acquire) {
+                            stop_watch.stop();
+                            return;
+                        }
+                        left = deadline.saturating_duration_since(now);
+                    }
+                }
+            }
+        });
+        let mut found = None;
+        while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+            match self.running.line() {
+                Ok(Some(line)) => {
+                    if let Some(text) = crate::next_message::parse_claude_suggestion(&line) {
+                        found = Some(text);
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        done.store(true, Ordering::Release);
+        let _ = stop_tx.try_send(());
+        stopper.stop();
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        found.map(|text| crate::next_message::SuggestionResult { text, usage: None })
+    }
 }
 
 /// What the program has said so far.
@@ -300,6 +412,8 @@ struct Script {
     reset_at: Option<String>,
     /// True when the latest `rate_limit_event` reported an exhausted account/plan window.
     rate_limit_window_exhausted: bool,
+    /// Optional suggestion emitted by `--prompt-suggestions true` (never part of answer text).
+    suggestion: Option<String>,
 }
 
 impl Script {
@@ -362,6 +476,11 @@ impl Script {
             Some("rate_limit_event") => {
                 self.reset_at = reset_from_rate_limit_event(&said);
                 self.rate_limit_window_exhausted = self.reset_at.is_some();
+            }
+            Some("prompt_suggestion") => {
+                if let Some(s) = said["suggestion"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    self.suggestion = Some(s.to_owned());
+                }
             }
             Some("result") => {
                 let u = &said["usage"];
@@ -1243,6 +1362,38 @@ printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}
             assert_eq!(parsed["message"]["role"], "user");
             assert_eq!(parsed["message"]["content"], "mid-turn note");
             let _ = std::fs::remove_file(&log);
+        }
+
+        // Spec 31 Test 4: prompt_suggestion after result is read as suggestion and NEVER as part of answer.
+        #[test]
+        fn prompt_suggestion_after_result_is_read_as_suggestion_never_answer() {
+            let script = concat!(
+                r#"printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All done."}}}'"#,
+                "\n",
+                r#"printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"All done.","usage":{"input_tokens":2,"output_tokens":5}}'"#,
+                "\n",
+                "sleep 0.05\n",
+                r#"printf '%s\n' '{"type":"prompt_suggestion","suggestion":"run cargo test","uuid":"u1","session_id":"s1"}'"#,
+                "\n",
+            );
+            let c = claude("sugg", script);
+            let mut answer = c.ask_with_suggestion(&request(vec![message(Role::User, "fix it")])).unwrap();
+            let mut text = String::new();
+            while let Some(delta) = answer.next().unwrap() {
+                if let Delta::Text(chunk) = delta {
+                    text.push_str(&chunk);
+                }
+            }
+            assert_eq!(text, "All done.", "prompt_suggestion must NEVER appear inside the answer text");
+            let waiter = answer.take_suggestion_waiter().expect("waiter must be returned when opted in");
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let got = waiter.wait(std::time::Duration::from_secs(5), cancel).expect("must receive prompt_suggestion after result");
+            assert_eq!(got.text, "run cargo test");
+
+            // Switch OFF (`ask()`): no waiter is created and answer ends immediately.
+            let mut plain = c.ask(&request(vec![message(Role::User, "fix it")])).unwrap();
+            while plain.next().unwrap().is_some() {}
+            assert!(plain.take_suggestion_waiter().is_none());
         }
     }
 }

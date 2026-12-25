@@ -361,6 +361,7 @@ pub struct Shell {
     group_move_for: Option<(ProjectId, ThreadId)>,
     group_input: Entity<Field>,
     beside_view: Option<Entity<crate::beside_view::BesideView>>,
+    beside_thread_id: Option<ThreadId>,
     side_layout: crate::beside_view::SideBySideLayout,
     beside_drag_last_x: Option<f32>,
     #[cfg(feature = "ks-selftest")]
@@ -406,6 +407,8 @@ pub struct Shell {
     codesweep_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Uncommitted file snapshots captured right before each answer starts (keyed by `thread_id`).
     pre_answer_snapshots: HashMap<String, HashMap<String, String>>,
+    /// Spec 31 next-message suggestion state (in memory only, empty while switch is off).
+    next_message: next_message_glue::NextMessageState,
     /// Last time `look_around` ran, used to detect UI stalls >= `FREEZE_SECS` (`journal::record_freeze`).
     last_tick: Instant,
     #[cfg(test)]
@@ -454,8 +457,14 @@ impl Shell {
                 FieldEvent::Cancel => this.dismiss(window, cx),
                 FieldEvent::Changed => {
                     let current = field.read(cx).text().to_owned();
+                    if let Some(tid) = this.open.as_ref().map(|t| t.id.0.clone()) {
+                        this.cancel_suggestion_for(&tid, cx);
+                    }
                     this.compact_ui.slash_popup.update_from_input(&current);
                     this.update_mention_popup(&current, window, cx);
+                    cx.notify();
+                }
+                FieldEvent::SuggestionAccepted => {
                     cx.notify();
                 }
             }),
@@ -466,7 +475,7 @@ impl Shell {
                         this.show(&thread, window, cx);
                     }
                 }
-                FieldEvent::AltSubmit => {}
+                FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted => {}
                 FieldEvent::Cancel => {
                     this.search.update(cx, |f, cx| f.set("", cx));
                     this.find(cx);
@@ -475,29 +484,29 @@ impl Shell {
             }),
             cx.subscribe_in(&logs_filter, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => cx.notify(),
-                FieldEvent::Submit | FieldEvent::AltSubmit => {}
+                FieldEvent::Submit | FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&logs_place, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted => {}
                 FieldEvent::Submit => this.add_log(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&voice_words, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted => {}
                 FieldEvent::Submit => this.add_voice_words(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&journal_note, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted => {}
                 FieldEvent::Submit => this.save_journal_note(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&swarm_tell, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted => {}
                 FieldEvent::Submit | FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
@@ -511,7 +520,7 @@ impl Shell {
         ];
         subscriptions.extend(own.fields().map(|field| {
             cx.subscribe_in(field, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted => {}
                 FieldEvent::Submit => this.add_own(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
@@ -557,7 +566,7 @@ impl Shell {
                 this.group_rename = None;
                 cx.notify();
             }
-            FieldEvent::Changed | FieldEvent::AltSubmit => {}
+            FieldEvent::Changed | FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted => {}
         }));
         let mut shell = Shell {
             ledger,
@@ -664,6 +673,7 @@ impl Shell {
             group_move_for: None,
             group_input,
             beside_view: None,
+            beside_thread_id: None,
             side_layout: crate::beside_view::SideBySideLayout::new(),
             beside_drag_last_x: None,
             #[cfg(feature = "ks-selftest")]
@@ -694,6 +704,7 @@ impl Shell {
             codesweep_sent_threads: HashSet::new(),
             codesweep_cancel: None,
             pre_answer_snapshots: HashMap::new(),
+            next_message: next_message_glue::NextMessageState::default(),
             last_tick: Instant::now(),
             #[cfg(test)]
             render_count: std::cell::Cell::new(0),
@@ -1292,6 +1303,8 @@ impl Shell {
         if let Some(before) = &self.open {
             let draft = self.composer.read(cx).text().to_owned();
             self.drafts.insert(before.id.0.clone(), draft);
+            let old_id = before.id.0.clone();
+            self.cancel_suggestion_for(&old_id, cx);
         }
         let parent = thread.branch.as_ref().and_then(|(from, _)| self.ledger.thread(from).ok().flatten());
         self.parent = parent.map(|p| self.title_of(&p.title));
@@ -1597,6 +1610,10 @@ impl Shell {
             return;
         }
         let Some(model) = self.model() else { return };
+        if self.try_intercept_suggest_slash(&question, cx) {
+            self.composer.update(cx, |f, cx| f.set("", cx));
+            return;
+        }
         if self.try_intercept_slash(&question, window, cx) {
             self.composer.update(cx, |f, cx| f.set("", cx));
             return;
@@ -1634,6 +1651,10 @@ impl Shell {
         } else {
             model
         };
+        if let Some(tid) = self.open.as_ref().map(|t| t.id.clone()) {
+            self.on_user_sent_for_suggestion(&tid, &question, cx);
+            self.note_turn_origin(&tid, true, &question);
+        }
         let final_question = match self
             .open
             .as_ref()
@@ -2624,7 +2645,9 @@ impl Shell {
                 }
                 crate::beside_view::BesideEvent::Send { thread_id, text } => {
                     this.codesweep_sent_threads.remove(thread_id.as_str());
+                    this.on_user_sent_for_suggestion(thread_id, text, cx);
                     if this.running.contains_key(thread_id.as_str()) {
+                        this.note_turn_origin(thread_id, false, text);
                         this.deliver_or_queue_for_thread(thread_id, text.clone(), crate::queue_view::QueueKind::NextStep, cx);
                         this.sync_beside_if_open(thread_id, cx);
                     } else if let Some(model) = this
@@ -2635,6 +2658,7 @@ impl Shell {
                         .and_then(|t| t.model)
                         .or_else(|| this.default_model())
                     {
+                        this.note_turn_origin(thread_id, true, text);
                         let mode = this.modes.get(thread_id.as_str()).copied().unwrap_or_default();
                         if this.begin_on(thread_id, text, &model, mode, cx) {
                             this.sync_beside_if_open(thread_id, cx);
@@ -2706,14 +2730,18 @@ impl Shell {
                     this.door_broadcast(ks_code_core::door::DoorDeltaKind::TrustChanged { thread_id: thread_id.clone(), trust_label: label }, Some(thread_id.clone()));
                     this.sync_beside_if_open(thread_id, cx);
                 }
-                crate::beside_view::BesideEvent::Close(_) => {
+                crate::beside_view::BesideEvent::Close(closed_id) => {
+                    let id = closed_id.0.clone();
+                    this.cancel_suggestion_for(&id, cx);
                     this.beside_view = None;
+                    this.beside_thread_id = None;
                     this.side_layout.select_pane(crate::beside_view::ActivePane::Primary);
                 }
             }
             cx.notify();
         });
         self._subscriptions.push(sub);
+        self.beside_thread_id = Some(tid.clone());
         self.beside_view = Some(view);
         self.side_layout.select_pane(crate::beside_view::ActivePane::Beside);
         self.sync_beside_if_open(&tid, cx);
@@ -3427,7 +3455,20 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let background = cx.background_executor().clone();
             while let Next::Ask(adapter, request) = next {
-                let asked = background.spawn(async move { adapter.ask(&request) }).await;
+                let opt_in = this
+                    .update(cx, |this, _| this.should_opt_in_suggestion(&thread, &request.model))
+                    .unwrap_or(false);
+                let ask_adapter = adapter.clone();
+                let ask_model = request.model.clone();
+                let asked = background
+                    .spawn(async move {
+                        if opt_in {
+                            adapter.ask_with_suggestion(&request)
+                        } else {
+                            adapter.ask(&request)
+                        }
+                    })
+                    .await;
                 let mut answer = match asked {
                     Ok(answer) => answer,
                     Err(e) => {
@@ -3476,6 +3517,11 @@ impl Shell {
                     if cur_billed > last_billed {
                         last_billed = cur_billed;
                     }
+                    let (sugg_waiter, sugg_snap) = if opt_in && matches!(piece, Ok(None)) {
+                        (answer.take_suggestion_waiter(), answer.take_whole_snapshot())
+                    } else {
+                        (None, None)
+                    };
                     let after = this.update(cx, |this, cx| match piece {
                         Ok(Some(piece)) => {
                             let is_text = matches!(&piece, Delta::Text(_));
@@ -3499,7 +3545,26 @@ impl Shell {
                             }
                             this.arrived(&thread, piece, cx).then_some(None)
                         }
-                        Ok(None) => this.complete(&thread, cur_usage, billed_delta, cap_reached, cx).map(Some),
+                        Ok(None) => {
+                            let ended_text = this
+                                .running
+                                .get(thread.as_str())
+                                .is_some_and(|r| !r.turn.text.trim().is_empty());
+                            let res = this.complete(&thread, cur_usage, billed_delta, cap_reached, cx);
+                            if res.is_none() {
+                                this.maybe_start_suggestion(
+                                    &thread,
+                                    ask_adapter.clone(),
+                                    ask_model.clone(),
+                                    sugg_waiter,
+                                    sugg_snap,
+                                    ended_text,
+                                    cap_reached.is_some(),
+                                    cx,
+                                );
+                            }
+                            res.map(Some)
+                        }
                         Err(e) => this.failed(&thread, &e, cur_usage, billed_delta, cap_reached, cx).map(Some),
                     });
                     match after {
@@ -4597,6 +4662,7 @@ impl Shell {
         }
         self.end_dictation();
         self.end_connected();
+        self.next_message.clear_all();
         let _ = self.message_queue.persist_now();
         self.standalone_workers.clear();
         let pending_threads: Vec<ThreadId> = self.pending_fallback_usage.keys().map(|k| ThreadId(k.clone())).collect();
@@ -4654,7 +4720,9 @@ impl Shell {
 
     /// Escape: closes the topmost thing, or stops the answer.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.agni_popup.is_some() {
+        if self.dismiss_focused_suggestion(window, cx) {
+            cx.notify();
+        } else if self.agni_popup.is_some() {
             self.settings.agni_terminal_choice = crate::settings::AgniTerminalChoice::UseDefault;
             self.save_settings();
             self.agni_popup = None;
@@ -7173,7 +7241,22 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Find, window, cx| window.focus(&this.search.focus_handle(cx), cx)))
             .on_action(cx.listener(|this, _: &NextThread, window, cx| this.step_thread(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousThread, window, cx| this.step_thread(-1, window, cx)))
-            .on_action(cx.listener(|this, _: &FocusNext, window, cx| if this.updating.popup { this.step_update_focus(1, window, cx) } else { window.focus_next(cx) }))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                if this.updating.popup {
+                    this.step_update_focus(1, window, cx);
+                } else if let Some(action) = this.compact_ui.slash_popup.accept_selected() {
+                    this.handle_compact_action(action, window, cx);
+                } else if let Some(mention) = this.mention_popup.clone() {
+                    let _ = mention.update(cx, |m, cx| m.pick_highlighted(cx));
+                } else if (this.composer.focus_handle(cx).is_focused(window)
+                    && this.accept_composer_suggestion(cx))
+                    || this.accept_beside_suggestion_if_focused(window, cx)
+                {
+                    cx.notify();
+                } else {
+                    window.focus_next(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| if this.updating.popup { this.step_update_focus(2, window, cx) } else { window.focus_prev(cx) }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .child(self.sidebar(l, c, cx))
@@ -7275,6 +7358,8 @@ mod files_view;
 mod logs_view;
 #[path = "models_view.rs"]
 mod models_view;
+#[path = "next_message_glue.rs"]
+mod next_message_glue;
 #[path = "servers_view.rs"]
 mod servers_view;
 #[path = "settings_view/mod.rs"]

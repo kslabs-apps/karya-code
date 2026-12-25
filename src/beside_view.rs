@@ -8,7 +8,7 @@
 use std::cell::Cell;
 
 use gpui::{
-    AnyElement, App, AppContext, Context, CursorStyle, Entity, EventEmitter, FontWeight,
+    AnyElement, App, AppContext, Context, CursorStyle, Entity, EventEmitter, Focusable, FontWeight,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Role, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px, relative,
 };
@@ -392,10 +392,14 @@ impl BesideView {
             field.set_words(language.t("composer.label"), language.t("composer.placeholder"), cx);
             field
         });
-        let sub = cx.subscribe(&composer, |this, _, event: &FieldEvent, cx| {
-            if matches!(event, FieldEvent::Submit) {
+        let sub = cx.subscribe(&composer, |this, field, event: &FieldEvent, cx| match event {
+            FieldEvent::Submit => {
                 this.submit_composer(cx);
             }
+            FieldEvent::Changed => {
+                let _ = field.update(cx, |f, cx| f.clear_suggestion(cx));
+            }
+            FieldEvent::AltSubmit | FieldEvent::Cancel | FieldEvent::SuggestionAccepted => {}
         });
         Self {
             thread_id,
@@ -532,6 +536,35 @@ impl BesideView {
     }
 
     /// Submits the composer text strictly for this pane's `thread_id`.
+    pub fn thread_id(&self) -> &ThreadId {
+        &self.thread_id
+    }
+
+    pub fn composer_is_empty(&self, cx: &App) -> bool {
+        self.composer.read(cx).text().is_empty()
+    }
+
+    pub fn composer_is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer.focus_handle(cx).is_focused(window)
+    }
+
+    pub fn set_suggestion(
+        &mut self,
+        text: Option<SharedString>,
+        pill: SharedString,
+        a11y: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |f, cx| f.set_suggestion(text, pill, a11y, cx));
+    }
+
+    pub fn clear_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        self.composer.update(cx, |f, cx| f.clear_suggestion(cx))
+    }
+
+    pub fn accept_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        self.composer.update(cx, |f, cx| f.accept_suggestion(cx))
+    }
     pub fn submit_composer(&mut self, cx: &mut Context<Self>) -> bool {
         let text = self.composer.read(cx).text().trim().to_owned();
         if text.is_empty() {

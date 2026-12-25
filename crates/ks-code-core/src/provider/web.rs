@@ -362,6 +362,94 @@ impl Adapter for Web {
     }
 
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        self.ask_inner(request, false)
+    }
+
+    fn ask_with_suggestion(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        self.ask_inner(request, true)
+    }
+
+    fn ask_whole_suggestion(
+        &self,
+        snapshot: &crate::next_message::WholeSnapshot,
+        last_answer: &str,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<crate::next_message::SuggestionResult> {
+        if cancel.load(Ordering::Acquire) || self.source.is_here() {
+            return None;
+        }
+        let body_json = crate::next_message::build_whole_suggestion_body(snapshot, last_answer)?;
+        let body = quoted(&ascii(&body_json));
+        if body.len() > MOST_ASKED {
+            return None;
+        }
+        let mut input = settings(&snapshot.url, snapshot.kind, self.key.as_ref());
+        header(&mut input, "Content-Type: application/json");
+        header(&mut input, "Expect:");
+        if snapshot.kind == Kind::OpenAi {
+            header(&mut input, "Accept: text/event-stream");
+        }
+        input.push_str(&format!("data-raw = {body}\n"));
+        let mut command = sender(&snapshot.host).ok()?;
+        command.args(["--max-time", "15"]);
+        let mut running = Running::start(&mut command, input.to_string(), false).ok()?;
+        let stopper = Arc::new(running.stopper());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_watch = Arc::clone(&done);
+        let cancel_watch = Arc::clone(cancel);
+        let stop_watch = Arc::clone(&stopper);
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while !done_watch.load(Ordering::Acquire) {
+                if cancel_watch.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(15) {
+                    stop_watch.stop();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let mut heard = Heard::default();
+        let mut text = String::new();
+        let mut bytes = 0usize;
+        let mut ok = false;
+        while !cancel.load(Ordering::Acquire) {
+            let Ok(Some(line)) = running.line() else { break };
+            bytes += line.len();
+            if bytes > MOST_HEARD {
+                break;
+            }
+            if let Some(status) = line.strip_prefix(STATUS) {
+                let code = status.trim().parse().unwrap_or(0);
+                ok = (200..300).contains(&code) && heard.stopped.is_none();
+                break;
+            }
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            let data = data.trim();
+            if data == "[DONE]" {
+                heard.ended = true;
+                continue;
+            }
+            if let Ok(said) = serde_json::from_str::<Value>(data)
+                && let Some(chunk) = heard.take(snapshot.kind, &said)
+            {
+                text.push_str(&chunk);
+            }
+        }
+        done.store(true, Ordering::Release);
+        stopper.stop();
+        // Tool calls in `heard.pieces` / `heard.blocks` are intentionally DISCARDED (never planned, never run).
+        if !ok || cancel.load(Ordering::Acquire) || text.trim().is_empty() {
+            return None;
+        }
+        Some(crate::next_message::SuggestionResult {
+            text,
+            usage: heard.usage,
+        })
+    }
+}
+
+impl Web {
+    fn ask_inner(&self, request: &Request, want_suggestion: bool) -> Result<Box<dyn Answer>, ProviderError> {
         if self.source.key && self.key.is_none() {
             return Err(error(Problem::NotAllowed, "the key of this model is not there any more"));
         }
@@ -398,6 +486,8 @@ impl Adapter for Web {
             include_usage: true,
             no_next_round: Arc::new(AtomicBool::new(false)),
             round_done: false,
+            want_suggestion: want_suggestion && !self.source.is_here(),
+            whole_snapshot: None,
             over: false,
         };
         if self.source.kind == Kind::Anthropic {
@@ -540,41 +630,50 @@ struct Talk {
     no_next_round: Arc<AtomicBool>,
     /// True once the active HTTP round has emitted its terminal status line.
     round_done: bool,
+    /// When true (switch ON + remote provider), captures the exact JSON prefix for `Spec 31`.
+    /// Stays false while the switch is OFF so zero conversation copy is kept.
+    want_suggestion: bool,
+    whole_snapshot: Option<crate::next_message::WholeSnapshot>,
     over: bool,
 }
 
 impl Talk {
-    fn body(&self) -> Value {
-        let tools = |one: &dyn Fn(&Offer) -> Value| self.tools.iter().map(one).collect::<Vec<_>>();
-        let system = format!("{}\n\n{}", self.system, if self.work.is_some() { WORKS } else { ONLY_READS });
-        let mut body = match self.source.kind {
-            Kind::OpenAi => {
-                let messages: Vec<Value> = std::iter::once(json!({ "role": "system", "content": system })).chain(self.messages.iter().cloned()).collect();
-                // OpenAI's own newer models refuse the older name, which is the only one that others know.
-                let most = if self.source.host() == "api.openai.com" { "max_completion_tokens" } else { "max_tokens" };
-                let mut req = json!({ "model": self.source.model, "stream": true, "messages": messages, most: self.max_output });
-                if self.include_usage {
-                    req["stream_options"] = json!({ "include_usage": true });
-                }
-                req
-            }
-            Kind::Anthropic => json!({
-                "model": self.source.model, "stream": true, "max_tokens": self.max_output,
-                "system": [{ "type": "text", "text": system }], "messages": self.messages,
-            }),
-            Kind::Google => json!({
-                "systemInstruction": { "parts": [{ "text": system }] }, "contents": self.messages,
-                "generationConfig": { "maxOutputTokens": self.max_output },
-            }),
-        };
-        if !self.tools.is_empty() {
-            body["tools"] = match self.source.kind {
-                Kind::OpenAi => json!(tools(&|Offer { name, about, input }| json!({ "type": "function", "function": { "name": name, "description": about, "parameters": input } }))),
-                Kind::Anthropic => json!(tools(&|Offer { name, about, input }| json!({ "name": name, "description": about, "input_schema": input }))),
-                Kind::Google => json!([{ "functionDeclarations": tools(&|Offer { name, about, input }| json!({ "name": name, "description": about, "parametersJsonSchema": input })) }]),
-            };
+    fn tools_json(&self) -> Option<Value> {
+        if self.tools.is_empty() {
+            return None;
         }
-        body
+        let tools = |one: &dyn Fn(&Offer) -> Value| self.tools.iter().map(one).collect::<Vec<_>>();
+        Some(match self.source.kind {
+            Kind::OpenAi => json!(tools(&|Offer { name, about, input }| json!({ "type": "function", "function": { "name": name, "description": about, "parameters": input } }))),
+            Kind::Anthropic => json!(tools(&|Offer { name, about, input }| json!({ "name": name, "description": about, "input_schema": input }))),
+            Kind::Google => json!([{ "functionDeclarations": tools(&|Offer { name, about, input }| json!({ "name": name, "description": about, "parametersJsonSchema": input })) }]),
+        })
+    }
+
+    fn body_json(&self) -> (String, String) {
+        let system = format!("{}\n\n{}", self.system, if self.work.is_some() { WORKS } else { ONLY_READS });
+        let tools = self.tools_json();
+        let messages: Vec<Value> = match self.source.kind {
+            Kind::OpenAi => std::iter::once(json!({ "role": "system", "content": system }))
+                .chain(self.messages.iter().cloned())
+                .collect(),
+            Kind::Anthropic | Kind::Google => self.messages.clone(),
+        };
+        let prefix = crate::next_message::encode_whole_prefix(
+            self.source.kind,
+            &self.source.model,
+            &system,
+            tools.as_ref(),
+            &messages,
+        );
+        let full = crate::next_message::finish_normal_body(
+            &prefix,
+            self.source.kind,
+            &self.source.host(),
+            self.max_output,
+            self.include_usage,
+        );
+        (prefix, full)
     }
 
     /// Sends everything so far.
@@ -599,7 +698,19 @@ impl Talk {
             // Some servers of this kind send no stream without it.
             header(&mut input, "Accept: text/event-stream");
         }
-        let body = quoted(&ascii(&self.body().to_string()));
+        let (prefix, raw_body) = self.body_json();
+        if self.want_suggestion {
+            self.whole_snapshot = Some(crate::next_message::WholeSnapshot {
+                kind: self.source.kind,
+                host: self.source.host(),
+                url: self.source.url(),
+                messages_prefix_json: prefix,
+                include_usage: self.include_usage,
+                had_cache: false,
+                last_tokens: 0,
+            });
+        }
+        let body = quoted(&ascii(&raw_body));
         if body.len() > MOST_ASKED {
             return Err(error(Problem::Rejected, "the conversation is too long to be sent in one piece"));
         }
@@ -963,6 +1074,22 @@ impl Answer for Talk {
     fn stop_next_round(&self) -> bool {
         self.no_next_round.store(true, Ordering::Release);
         true
+    }
+
+    fn take_whole_snapshot(&mut self) -> Option<crate::next_message::WholeSnapshot> {
+        let mut snap = self.whole_snapshot.take()?;
+        let usage = self.usage()?;
+        let cached = usage.cache_read_input_tokens.unwrap_or(0) > 0
+            || usage.cache_creation_input_tokens.unwrap_or(0) > 0;
+        let total = usage
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_add(usage.cache_read_input_tokens.unwrap_or(0))
+            .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0))
+            .saturating_add(usage.output_tokens.unwrap_or(0));
+        snap.had_cache = cached;
+        snap.last_tokens = u32::try_from(total).unwrap_or(u32::MAX);
+        Some(snap)
     }
 }
 

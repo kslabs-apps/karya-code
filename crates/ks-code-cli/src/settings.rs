@@ -57,6 +57,8 @@ struct File {
     journal_off: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     notices_off: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suggest_next_message: bool,
     #[serde(default, skip_serializing_if = "AgniTerminalChoice::is_unset")]
     agni_terminal_choice: AgniTerminalChoice,
 }
@@ -113,6 +115,8 @@ pub struct Settings {
     pub journal_off: bool,
     /// When true, unfocused-window system notices ("Karya Code needs you") are disabled.
     pub notices_off: bool,
+    /// When true, Karya suggests the next message in grey after an answer (`Spec 31`, D109). OFF by default.
+    pub suggest_next_message: bool,
     /// Remembered choice for the Agni Forge pop-up (`Spec 30 §6`).
     pub agni_terminal_choice: AgniTerminalChoice,
 }
@@ -180,6 +184,7 @@ impl Settings {
                 fallback: f.fallback,
                 journal_off: f.journal_off,
                 notices_off: f.notices_off,
+                suggest_next_message: f.suggest_next_message,
                 agni_terminal_choice: f.agni_terminal_choice,
             },
             Err(_) => {
@@ -212,6 +217,7 @@ impl Settings {
             fallback: self.fallback.clone(),
             journal_off: self.journal_off,
             notices_off: self.notices_off,
+            suggest_next_message: self.suggest_next_message,
             agni_terminal_choice: self.agni_terminal_choice,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
@@ -311,6 +317,7 @@ mod tests {
             fallback: vec![FallbackEntry::new(ModelRef::new("own-1", "model"), Some(25_000))],
             journal_off: true,
             notices_off: true,
+            suggest_next_message: true,
             agni_terminal_choice: AgniTerminalChoice::UseDefault,
         };
         s.save(&path).unwrap();
@@ -427,6 +434,7 @@ mod tests {
             fallback: Vec::new(),
             journal_off: false,
             notices_off: false,
+            suggest_next_message: false,
             agni_terminal_choice: AgniTerminalChoice::Unset,
         };
         s.save(&path).unwrap();

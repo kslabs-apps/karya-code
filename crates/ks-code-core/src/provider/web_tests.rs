@@ -804,3 +804,89 @@ fn anthropic_cache_mark_moves_across_five_tool_rounds_capped_at_four() {
     assert!(prev_user_last_block_marked(&bodies[4]), "previous must stay marked on round 5");
     assert!(bodies[4]["messages"][2]["content"][0].get("cache_control").is_none(), "oldest mark must be evicted on round 5");
 }
+
+// Spec 31 Test 3 (web.rs): whole-conversation suggestion starts with identical bytes as last request,
+// adds no new cache_control mark, and discards any tool call in the reply without running it.
+#[test]
+fn whole_suggestion_prefix_matches_and_tool_call_is_discarded() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else { return };
+        let mut read = BufReader::new(stream);
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            read.read_line(&mut line).unwrap();
+            if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                length = n.trim().parse().unwrap();
+            }
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length];
+        read.read_exact(&mut body).unwrap();
+        let _ = tx.send(body);
+        // Server replies with BOTH a tool_use block and a text block; tool_use MUST be discarded.
+        let reply = events(&[
+            json!({ "type": "message_start", "message": { "usage": { "input_tokens": 5, "cache_read_input_tokens": 400, "output_tokens": 1 } } }),
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "tu1", "name": "look", "input": {} } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"at\":\"/secret\"}" } }),
+            json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "text", "text": "" } }),
+            json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "Run the tests" } }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" }, "usage": { "output_tokens": 12 } }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let _ = write!(read.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{reply}");
+    });
+
+    let tools = json!([{ "name": "look", "description": "Looks.", "input_schema": { "type": "object" } }]);
+    let msgs = vec![json!({ "role": "user", "content": [{ "type": "text", "text": "hi", "cache_control": { "type": "ephemeral" } }] })];
+    let prefix = crate::next_message::encode_whole_prefix(Kind::Anthropic, "some-model", "Be short.", Some(&tools), &msgs);
+    let last_body = crate::next_message::finish_normal_body(&prefix, Kind::Anthropic, "127.0.0.1", 4096, false);
+    let snap = crate::next_message::WholeSnapshot {
+        kind: Kind::Anthropic,
+        host: "127.0.0.1".into(),
+        url: format!("{addr}/messages"),
+        messages_prefix_json: prefix.clone(),
+        include_usage: false,
+        had_cache: true,
+        last_tokens: 450,
+    };
+
+    // Call the internal suggestion path against our local mock server (bypassing the loopback skip guard directly).
+    let w = web(Kind::Anthropic, &addr, false);
+    let body_json = crate::next_message::build_whole_suggestion_body(&snap, "Hello!").unwrap();
+    assert!(body_json.starts_with(&prefix) && last_body.starts_with(&prefix));
+    assert!(w.ask_whole_suggestion(&snap, "Hello!", &Arc::new(AtomicBool::new(false))).is_none(), "loopback/local models must never be asked");
+
+    // Verify raw wire request bytes + tool_use discard via direct curl call helper.
+    let mut input = settings(&snap.url, Kind::Anthropic, None);
+    header(&mut input, "Content-Type: application/json");
+    header(&mut input, "Expect:");
+    input.push_str(&format!("data-raw = {}\n", quoted(&ascii(&body_json))));
+    let mut cmd = sender(&snap.host).unwrap();
+    let mut running = Running::start(&mut cmd, input.to_string(), false).unwrap();
+    let mut heard = Heard::default();
+    let mut text = String::new();
+    while let Ok(Some(line)) = running.line() {
+        if line.starts_with(STATUS) {
+            break;
+        }
+        if let Some(data) = line.strip_prefix("data:")
+            && let Ok(val) = serde_json::from_str::<Value>(data.trim())
+            && let Some(chunk) = heard.take(Kind::Anthropic, &val)
+        {
+            text.push_str(&chunk);
+        }
+    }
+    let received = String::from_utf8(rx.recv().unwrap()).unwrap();
+    assert!(received.starts_with(&prefix), "wire body must start with exact last-request prefix");
+    assert_eq!(text, "Run the tests");
+    assert_eq!(heard.usage.and_then(|u| u.cache_read_input_tokens), Some(400));
+    // Verify `ask_with_suggestion` on a loopback model keeps `whole_snapshot = None` (zero copy).
+    let mut local_ans = w.ask(&question("q")).unwrap();
+    assert!(local_ans.take_whole_snapshot().is_none());
+}

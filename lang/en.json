@@ -905,5 +905,12 @@
   "files.format_whole": "Format whole file",
   "files.format_done": "Formatted spacing.",
   "files.format_unchanged": "No spacing changes needed.",
-  "files.format_readonly": "This folder is read-only."
+  "files.format_readonly": "This folder is read-only.",
+  "suggest.title": "Suggest my next message",
+  "suggest.text": "After an answer, Karya asks the same provider what you may write next and shows it in grey. Tab takes it. It uses some tokens.",
+  "suggest.toggle": "Suggest my next message",
+  "suggest.tab_pill": "Tab",
+  "suggest.a11y": "Suggestion: {text} Press Tab to use it.",
+  "suggest.enabled": "Next-message suggestions turned on.",
+  "suggest.disabled": "Next-message suggestions turned off."
 }

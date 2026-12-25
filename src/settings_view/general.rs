@@ -36,11 +36,38 @@ impl Shell {
                         cx.notify();
                     })),
             );
+        let suggest = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .py_2()
+            .border_b_1()
+            .border_color(c.hairline)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().min_w_0().child(l.t("suggest.title")))
+                    .child(div().min_w_0().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("suggest.text")))),
+            )
+            .child(
+                switch("suggest-next-message", l.t("suggest.toggle"), self.settings.suggest_next_message, c)
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let on = !this.settings.suggest_next_message;
+                        this.set_suggest_next_message(on, cx);
+                    })),
+            );
         div()
             .child(section_heading(Section::General, l))
             .child(setting("settings.language", language))
             .child(setting("settings.theme", theme))
             .child(notices)
+            .child(suggest)
             .child(self.command_section(l, c, cx))
             .child(self.agni_forge_section(l, c, cx))
     }

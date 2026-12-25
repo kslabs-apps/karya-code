@@ -420,6 +420,7 @@ impl ChangesView {
             FieldEvent::Changed => {
                 cx.notify();
             }
+            FieldEvent::SuggestionAccepted => {}
         });
         Self {
             files,

@@ -473,6 +473,14 @@ pub trait Answer: Send {
     fn stop_next_round(&self) -> bool {
         false
     }
+    /// Hands off a background waiter for a built-in suggestion (`claude`, `codex`) after the turn ends.
+    fn take_suggestion_waiter(&mut self) -> Option<Box<dyn crate::next_message::SuggestionWaiter>> {
+        None
+    }
+    /// Hands off the exact byte prefix captured from the last `web.rs` request (only when opted in).
+    fn take_whole_snapshot(&mut self) -> Option<crate::next_message::WholeSnapshot> {
+        None
+    }
 }
 
 /// How the app speaks to one provider. It gets the neutral request and nothing else of the ledger.
@@ -497,6 +505,24 @@ pub trait Adapter: Send + Sync {
     }
     /// Sends the request. May wait, so it is called away from the window's thread.
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError>;
+    /// Same as [`ask`](Adapter::ask), opting into a next-message suggestion (`Spec 31`).
+    /// Never called while the user's `"Suggest my next message"` switch is off.
+    fn ask_with_suggestion(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        self.ask(request)
+    }
+    /// Whether this adapter has a built-in suggestion mechanism (`claude`, `codex`).
+    fn has_built_in_suggestion(&self) -> bool {
+        false
+    }
+    /// Sends a cached whole-conversation suggestion request (`web.rs` only). Tool calls are discarded.
+    fn ask_whole_suggestion(
+        &self,
+        _snapshot: &crate::next_message::WholeSnapshot,
+        _last_answer: &str,
+        _cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<crate::next_message::SuggestionResult> {
+        None
+    }
 }
 
 /// The providers this app can use.

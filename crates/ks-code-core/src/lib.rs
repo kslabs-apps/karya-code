@@ -25,6 +25,7 @@ pub mod lookup;
 pub mod mail;
 pub mod mcp;
 pub mod memory;
+pub mod next_message;
 pub mod projects_store;
 pub mod provider;
 pub mod rules;
