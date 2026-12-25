@@ -187,10 +187,17 @@ pub fn parse_swarm_command(input: &str) -> Result<Option<SwarmCommand>, SwarmErr
     Ok(Some(SwarmCommand { task: plainly(task) }))
 }
 
+/// Returns `true` when Antigravity (`provider == "gemini"`) leads `/swarm` using its own native
+/// parallel subagents instead of Karya's helper tools (`Spec 40 §4`).
+pub fn is_antigravity_native_swarm(config: &SwarmConfig) -> bool {
+    config.leader.provider == "gemini"
+}
+
 /// Validates a swarm start configuration against available providers.
 ///
-/// Refuses leaders without tool/helper support (such as Antigravity) and refuses a
-/// missing helper model without falling back to another model or provider.
+/// Allows Antigravity (`provider == "gemini"`) as leader via its own parallel subagents (skipping
+/// `takes_tools()` and `helper_model` checks). Refuses other leaders without tool/helper support
+/// and refuses a missing helper model without falling back to another model or provider.
 pub fn validate_swarm_start(config: &SwarmConfig, providers: &Providers) -> Result<(), SwarmError> {
     if config.at_once == 0 || config.at_once > MAX_AT_ONCE {
         return Err(SwarmError::InvalidConcurrency {
@@ -201,6 +208,9 @@ pub fn validate_swarm_start(config: &SwarmConfig, providers: &Providers) -> Resu
     let (leader_adapter, _) = providers
         .find(&config.leader)
         .ok_or_else(|| SwarmError::MissingLeaderModel(config.leader.clone()))?;
+    if is_antigravity_native_swarm(config) {
+        return Ok(());
+    }
     if !leader_adapter.takes_tools() {
         let reason = if leader_adapter.provider().id == "gemini" {
             LeaderToolGap::AntigravityNoHelperTools
@@ -2304,16 +2314,14 @@ mod tests {
             }))
         );
 
-        // Antigravity (gemini) cannot lead because it does not take our helper tools.
+        // Antigravity (gemini) leads natively with its own parallel subagents (`Spec 40 §4`),
+        // skipping Karya's `takes_tools()` and `helper_model` checks.
         let gemini_leader = SwarmConfig::new(
             ModelRef::new("gemini", "default"),
-            ModelRef::new("fake", "narrow"),
+            ModelRef::new("missing", "unused"),
         );
-        assert!(matches!(
-            validate_swarm_start(&gemini_leader, &providers),
-            Err(SwarmError::LeaderCannotStartHelpers { provider, reason })
-                if provider == "gemini" && reason == LeaderToolGap::AntigravityNoHelperTools
-        ));
+        assert!(is_antigravity_native_swarm(&gemini_leader));
+        assert!(validate_swarm_start(&gemini_leader, &providers).is_ok());
 
         // Missing helper model is refused with no silent fallback.
         let missing_helper = SwarmConfig::new(
