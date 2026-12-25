@@ -55,6 +55,24 @@ struct File {
     journal_off: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     notices_off: bool,
+    #[serde(default, skip_serializing_if = "AgniTerminalChoice::is_unset")]
+    agni_terminal_choice: AgniTerminalChoice,
+}
+
+/// Remembered answer to the Agni Forge terminal prompt (`Spec 30 §6`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgniTerminalChoice {
+    #[default]
+    Unset,
+    UseDefault,
+    InstallRequested,
+}
+
+impl AgniTerminalChoice {
+    fn is_unset(&self) -> bool {
+        matches!(self, AgniTerminalChoice::Unset)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -91,6 +109,8 @@ pub struct Settings {
     pub journal_off: bool,
     /// When true, unfocused-window system notices ("Karya Code needs you") are disabled.
     pub notices_off: bool,
+    /// Remembered choice for the Agni Forge pop-up (`Spec 30 §6`).
+    pub agni_terminal_choice: AgniTerminalChoice,
 }
 
 /// The one word of Connected Computers in `settings.toml`, which the app reads anyway. Whether its program is
@@ -133,6 +153,7 @@ impl Settings {
                 fallback: f.fallback,
                 journal_off: f.journal_off,
                 notices_off: f.notices_off,
+                agni_terminal_choice: f.agni_terminal_choice,
             },
             Err(_) => {
                 let _ = std::fs::rename(path, path.with_file_name("settings-unreadable.toml"));
@@ -163,6 +184,7 @@ impl Settings {
             fallback: self.fallback.clone(),
             journal_off: self.journal_off,
             notices_off: self.notices_off,
+            agni_terminal_choice: self.agni_terminal_choice,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         write_atomic(path, text.as_bytes())
@@ -260,6 +282,7 @@ mod tests {
             fallback: vec![FallbackEntry::new(ModelRef::new("own-1", "model"), Some(25_000))],
             journal_off: true,
             notices_off: true,
+            agni_terminal_choice: AgniTerminalChoice::UseDefault,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -374,6 +397,7 @@ mod tests {
             fallback: Vec::new(),
             journal_off: false,
             notices_off: false,
+            agni_terminal_choice: AgniTerminalChoice::Unset,
         };
         s.save(&path).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
