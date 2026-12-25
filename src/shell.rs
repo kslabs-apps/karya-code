@@ -337,6 +337,8 @@ pub struct Shell {
     door_server: Option<ks_code_core::door::DoorServer>,
     door_snapshot: Arc<Mutex<ks_code_core::door::DoorSnapshot>>,
     door_rx: std::sync::mpsc::Receiver<DoorCmd>,
+    /// Block 3 (Spec 14 part 2 inter-agent mail + `08:39` rights check).
+    mailbox: ks_code_core::mail::MailBox,
     #[cfg(feature = "ks-selftest")]
     terminal_preview: Option<Entity<selftest::TerminalPreview>>,
     /// 30 ms streaming text delta coalescer to avoid redrawing on every token chunk.
@@ -489,6 +491,10 @@ impl Shell {
             });
             ks_code_core::door::DoorServer::start(d, ks_code_core::door::DoorOwnerKind::App, env!("CARGO_PKG_VERSION"), handler).ok()
         });
+        let mailbox = match ledger.data_folder() {
+            Some(d) => ks_code_core::mail::MailBox::open(d.to_path_buf(), ledger.mail_seal()),
+            None => ks_code_core::mail::MailBox::in_memory(),
+        };
         let mut shell = Shell {
             ledger,
             providers,
@@ -577,6 +583,7 @@ impl Shell {
             door_server,
             door_snapshot,
             door_rx,
+            mailbox,
             #[cfg(feature = "ks-selftest")]
             terminal_preview: None,
             stream_coalescer: StreamCoalescer::default(),
@@ -1396,6 +1403,9 @@ impl Shell {
             None => question,
         };
         if self.begin(&final_question, &active_model, self.mode(), window, cx) {
+            if let Some(tid) = self.open.as_ref().map(|t| t.id.clone()) {
+                let _ = self.mailbox.record_human_message(&tid);
+            }
             self.own_command_show_notice = false;
             self.composer.update(cx, |f, cx| f.set("", cx));
         }
@@ -1621,6 +1631,126 @@ impl Shell {
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
         self.open_changes_view(&out, crate::changes_view::CommentTarget::Conversation, window, cx);
+    }
+
+    fn mail_chat_info_all(&self) -> Vec<ks_code_core::mail::ChatInfo> {
+        self.projects
+            .iter()
+            .flat_map(|(p, ts)| {
+                ts.iter().map(move |t| {
+                    let trust = match self.trusts.get(t.id.as_str()).copied().unwrap_or_default() {
+                        Trust::Ask => ks_code_core::mail::MailTrust::AskFirst,
+                        Trust::Files => ks_code_core::mail::MailTrust::AllowFileChanges,
+                        Trust::All => ks_code_core::mail::MailTrust::Bypass,
+                    };
+                    let mode = match self.running.get(t.id.as_str()).map(|r| r.turn.mode).unwrap_or_default() {
+                        m if m.may_change() => ks_code_core::mail::MailMode::Write,
+                        _ => ks_code_core::mail::MailMode::Read,
+                    };
+                    let state = if self.running.contains_key(t.id.as_str()) {
+                        if self.attention.pending().iter().any(|w| w.thread == t.id) {
+                            ks_code_core::mail::ChatState::WaitingForPerson
+                        } else {
+                            ks_code_core::mail::ChatState::Working
+                        }
+                    } else {
+                        ks_code_core::mail::ChatState::Idle
+                    };
+                    ks_code_core::mail::ChatInfo {
+                        thread: t.id.clone(),
+                        project: p.id.clone(),
+                        title: self.title_of(&t.title).to_string(),
+                        private: t.private,
+                        archived: false,
+                        state,
+                        rights: ks_code_core::mail::MailRights { mode, trust },
+                        agreed_providers: t.model.as_ref().map(|m| vec![m.provider.clone()]).unwrap_or_default(),
+                        reading_provider: t.model.as_ref().map(|m| m.provider.clone()).unwrap_or_default(),
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn handle_mail_tool_call(&self, sender_tid: &ThreadId, tool_name: &str, input: &serde_json::Value) -> String {
+        let all = self.mail_chat_info_all();
+        let Some(sender) = all.iter().find(|c| &c.thread == sender_tid) else {
+            return "Sender conversation not found.".into();
+        };
+        if tool_name == ks_code_core::mail::LIST_CHATS.name {
+            let listed = self.mailbox.list_chats(sender, &all);
+            return serde_json::to_string(&listed).unwrap_or_else(|_| "[]".into());
+        }
+        if tool_name == ks_code_core::mail::MESSAGE_CHAT.name {
+            let parsed = match ks_code_core::mail::parse_message_chat(input) {
+                Ok(p) => p,
+                Err(e) => return e.to_string(),
+            };
+            let Some(receiver) = all.iter().find(|c| c.thread == parsed.to_thread) else {
+                return "Target conversation not found.".into();
+            };
+            let req = ks_code_core::mail::SendMailRequest {
+                sender,
+                receiver,
+                kind: parsed.kind,
+                body: &parsed.body,
+                origin_thread: Some(&sender.thread),
+                now_ms: ks_code_core::attention::now_ms(),
+            };
+            return match self.mailbox.send_mail(req) {
+                Ok(ks_code_core::mail::SendOutcome::Sent { message_id, .. }) => format!("Sent ({message_id})."),
+                Ok(ks_code_core::mail::SendOutcome::WaitingCard { message_id, from_title, .. }) => {
+                    format!("Queued as waiting card from \"{from_title}\" ({message_id}).")
+                }
+                Err(e) => e.to_string(),
+            };
+        }
+        if tool_name == ks_code_core::mail::WAIT_CHAT.name {
+            return match ks_code_core::mail::parse_wait_chat(input) {
+                Ok(w) => {
+                    let busy = self.running.contains_key(w.thread.as_str());
+                    if busy { "Still working.".into() } else { "Conversation is idle.".into() }
+                }
+                Err(e) => e.to_string(),
+            };
+        }
+        "Unknown mail tool.".into()
+    }
+
+    fn mail_waiting_card(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
+        let open_tid = self.open.as_ref()?.id.clone();
+        let pending = self.mailbox.pending_for(&open_tid);
+        let msg = pending.into_iter().next()?;
+        let label = l.with("mail.waiting_card", "name", &msg.from_title);
+        let msg_for_start = msg.clone();
+        Some(
+            div()
+                .id("mail-waiting-card")
+                .role(Role::Status)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.accent)
+                .bg(c.raised)
+                .child(div().text_size(px(13.)).text_color(c.text).child(text!(label)))
+                .child(
+                    primary("mail-start", l.t("mail.start"), c).on_click(cx.listener(move |this, _, window, cx| {
+                        let text = ks_code_core::mail::MailBox::format_message(&msg_for_start);
+                        if let Some(model) = this.model()
+                            && this.begin(&text, &model, this.mode(), window, cx)
+                        {
+                            let _ = this.mailbox.mark_delivered(&msg_for_start.id, ks_code_core::attention::now_ms());
+                        }
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn own_command_banner(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
@@ -2164,6 +2294,12 @@ impl Shell {
             }
             _ => None,
         };
+        let mail_call_snapshot = match &piece {
+            Delta::Uses(call) if ks_code_core::mail::MAIL_TOOLS.iter().any(|t| t.name == call.name) => {
+                Some((call.id.clone(), call.name.clone(), call.input.clone()))
+            }
+            _ => None,
+        };
         let added = running.turn.add(&mut self.ledger, piece);
         let good = self.ok(added).is_some();
         let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
@@ -2275,6 +2411,13 @@ impl Shell {
                 self.notify_attention_if_due();
                 self.refresh_needs_you_badge();
                 self.refresh_wide_board_if_open(cx);
+            }
+            if let Some((call_id, tool_name, input)) = mail_call_snapshot {
+                let reply = self.handle_mail_tool_call(thread, &tool_name, &input);
+                if let Some(running) = self.running.get_mut(thread.as_str()) {
+                    let _ = running.turn.answer_person_ask(&call_id, &reply);
+                }
+                cx.notify();
             }
         } else {
             self.running.remove(thread.as_str());
@@ -4810,7 +4953,7 @@ impl Shell {
                 div().id("antigravity-ask-note").text_size(px(11.)).text_color(c.muted).child(text!(note))
             });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.mention_popup.clone()).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.mail_waiting_card(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.mention_popup.clone()).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()

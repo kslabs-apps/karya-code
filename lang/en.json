@@ -842,5 +842,7 @@
   "send_to.button": "Send to…",
   "changes.title": "Changes",
   "command.install": "Install CLI command",
-  "command.path_warning": "~/.local/bin is not in your shell PATH yet. Add it to use karya in any terminal."
+  "command.path_warning": "~/.local/bin is not in your shell PATH yet. Add it to use karya in any terminal.",
+  "mail.waiting_card": "Message from {name}",
+  "mail.start": "Start"
 }

@@ -842,5 +842,7 @@
   "send_to.button": "यहाँ भेजें…",
   "changes.title": "बदलाव",
   "command.install": "CLI कमांड इंस्टॉल करें",
-  "command.path_warning": "~/.local/bin अभी आपके शेल PATH में नहीं है। किसी भी टर्मिनल में karya चलाने के लिए इसे जोड़ें।"
+  "command.path_warning": "~/.local/bin अभी आपके शेल PATH में नहीं है। किसी भी टर्मिनल में karya चलाने के लिए इसे जोड़ें।",
+  "mail.waiting_card": "{name} का संदेश",
+  "mail.start": "शुरू करें"
 }

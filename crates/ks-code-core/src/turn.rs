@@ -419,11 +419,13 @@ impl Turn {
         let files = if self.folder.is_some() { &lookup::FILES[..] } else { &[] };
         let helpers: &[&Tool] = if self.workers.is_some() { &[&workers::SPAWN, &workers::WAIT, &workers::APPLY] } else { &[] };
         // `08:31` point 9: offer `ask_person` whenever the adapter takes our tools, even without helpers.
+        // `Spec 14 pt 2`: offer inter-agent mail tools whenever the adapter takes our tools.
         lookup::CHATS
             .iter()
             .chain(files)
             .chain(helpers.iter().copied())
             .chain(std::iter::once(&crate::attention::ASK_PERSON))
+            .chain(crate::mail::MAIL_TOOLS.iter().copied())
             .collect()
     }
 
@@ -675,6 +677,11 @@ impl Turn {
                 }
                 Err(msg) => self.after(call, Wants::Said(false, msg.into())),
             }
+            return Ok(());
+        }
+        if crate::mail::MAIL_TOOLS.iter().any(|t| t.name == call.name) {
+            // Handled in `Shell::arrived` where live conversation list, trust, and `MailBox` live.
+            self.person_uses.insert(call.id.clone(), call);
             return Ok(());
         }
         let wants = match &mut self.workers {
