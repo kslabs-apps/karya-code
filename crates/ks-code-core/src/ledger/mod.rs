@@ -499,6 +499,21 @@ impl Ledger {
         ProjectSeal { seal: Arc::clone(&self.seal), project: project.into() }
     }
 
+    /// Encrypts inter-agent mail files in `<data>/mail/` with this ledger's key.
+    pub fn close_mail(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_mail(text)
+    }
+
+    /// None when it was changed or belongs to another ledger.
+    pub fn open_mail(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_mail(record)
+    }
+
+    /// A thread-safe sealer bound to this ledger for `<data>/mail/`.
+    pub fn mail_seal(&self) -> MailSeal {
+        MailSeal { seal: Arc::clone(&self.seal) }
+    }
+
     /// The app's data folder for this ledger; `None` for in-memory ledgers.
     pub fn data_folder(&self) -> Option<&Path> {
         self.folder.as_deref()
@@ -1188,6 +1203,22 @@ impl ProjectSeal {
 
     pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         self.seal.open_project(&self.project, record)
+    }
+}
+
+/// Thread-safe handle to seal and unseal inter-agent mail files in `<data>/mail/` without borrowing [`Ledger`].
+#[derive(Clone)]
+pub struct MailSeal {
+    seal: Arc<Seal>,
+}
+
+impl MailSeal {
+    pub fn close(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_mail(text)
+    }
+
+    pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_mail(record)
     }
 }
 

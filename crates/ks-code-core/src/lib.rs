@@ -18,6 +18,7 @@ pub mod helpers_store;
 pub mod journal;
 pub mod ledger;
 pub mod lookup;
+pub mod mail;
 pub mod mcp;
 pub mod memory;
 pub mod projects_store;

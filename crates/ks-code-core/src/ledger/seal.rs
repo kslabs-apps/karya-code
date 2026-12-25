@@ -286,6 +286,19 @@ impl Seal {
         self.open(record, &self.project_bound(project))
     }
 
+    /// Inter-agent mail files (`<data>/mail/`), bound to this ledger.
+    fn mail_bound(&self) -> Vec<u8> {
+        [b"ks-code mail 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_mail(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.mail_bound())
+    }
+
+    pub fn open_mail(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.mail_bound())
+    }
+
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
         self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
     }
@@ -447,6 +460,23 @@ mod tests {
             let mut changed = kept.clone();
             changed[at] ^= 1;
             assert!(seal.open_rules(&changed).is_none() && seal.open_rules(&kept[..at]).is_none(), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn mail_opens_only_in_its_own_ledger() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let kept = seal.close_mail(b"mail").unwrap();
+        assert_eq!(**seal.open_mail(&kept).unwrap(), *b"mail");
+        assert!(seal.open_attention(&kept).is_none() && seal.open_rules(&kept).is_none() && seal.open_words(&kept).is_none() && seal.open_head(&kept).is_none());
+        assert!(seal.open_mail(&seal.close_attention(b"mail").unwrap()).is_none());
+        assert!(Seal::new(&key, [2; 16]).open_mail(&kept).is_none(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_mail(&kept).is_none(), "with another key");
+        for at in 0..kept.len() {
+            let mut changed = kept.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_mail(&changed).is_none() && seal.open_mail(&kept[..at]).is_none(), "byte {at}");
         }
     }
 
