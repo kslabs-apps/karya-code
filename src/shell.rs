@@ -339,6 +339,9 @@ pub struct Shell {
     door_rx: std::sync::mpsc::Receiver<DoorCmd>,
     /// Block 3 (Spec 14 part 2 inter-agent mail + `08:39` rights check).
     mailbox: ks_code_core::mail::MailBox,
+    /// Block 4 (Spec 29 §2 tasks in order).
+    chain_view: Option<Entity<crate::chain_view::ChainView>>,
+    chain_stores: HashMap<String, ks_code_core::chain::ChainStore>,
     #[cfg(feature = "ks-selftest")]
     terminal_preview: Option<Entity<selftest::TerminalPreview>>,
     /// 30 ms streaming text delta coalescer to avoid redrawing on every token chunk.
@@ -584,6 +587,8 @@ impl Shell {
             door_snapshot,
             door_rx,
             mailbox,
+            chain_view: None,
+            chain_stores: HashMap::new(),
             #[cfg(feature = "ks-selftest")]
             terminal_preview: None,
             stream_coalescer: StreamCoalescer::default(),
@@ -1631,6 +1636,95 @@ impl Shell {
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
         self.open_changes_view(&out, crate::changes_view::CommentTarget::Conversation, window, cx);
+    }
+
+    fn chain_store_for(&mut self, project_id: &ProjectId) -> &mut ks_code_core::chain::ChainStore {
+        let key = project_id.0.clone();
+        if !self.chain_stores.contains_key(&key) {
+            let store = match self.ledger.data_folder() {
+                Some(data) => ks_code_core::chain::ChainStore::open(
+                    data.to_path_buf(),
+                    key.clone(),
+                    self.ledger.chain_seal(&key),
+                ),
+                None => ks_code_core::chain::ChainStore::in_memory(),
+            };
+            self.chain_stores.insert(key.clone(), store);
+        }
+        self.chain_stores.get_mut(&key).unwrap()
+    }
+
+    pub(in crate::shell) fn open_chain_view(&mut self, project_id: &ProjectId, window: &Window, cx: &mut Context<Self>) {
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        let lang = self.language();
+        let models = self.available_model_choices();
+        let pid_clone = project_id.clone();
+        let chain = {
+            let store = self.chain_store_for(project_id);
+            if let Some(first) = store.chains().first().cloned() {
+                first
+            } else {
+                store
+                    .create_chain(project_id.clone(), "Tasks in order", None)
+                    .unwrap_or_else(|_| ks_code_core::chain::TaskChain {
+                        id: "chain-1".into(),
+                        project: project_id.clone(),
+                        title: "Tasks in order".into(),
+                        check_command: None,
+                        go_on_without_check: false,
+                        steps: Vec::new(),
+                        active_index: None,
+                        state: ks_code_core::chain::ChainState::Idle,
+                        review_summary: None,
+                        updated_ms: ks_code_core::attention::now_ms(),
+                    })
+            }
+        };
+        let view = cx.new(|cx| crate::chain_view::ChainView::new(chain, models, lang, dark, cx));
+        let view_for_sync = view.clone();
+        let sub = cx.subscribe(&view, move |this, _, event: &crate::chain_view::ChainViewEvent, cx| {
+            match event {
+                crate::chain_view::ChainViewEvent::Save(updated) => {
+                    let _ = this.chain_store_for(&pid_clone).save_chain(updated.clone());
+                }
+                crate::chain_view::ChainViewEvent::Start(chain_id) => {
+                    if let Ok(_plan) = this.chain_store_for(&pid_clone).start_chain(chain_id)
+                        && let Some(c) = this.chain_store_for(&pid_clone).chain(chain_id).cloned()
+                    {
+                        view_for_sync.update(cx, |v, cx| v.set_chain(c, cx));
+                    }
+                }
+                crate::chain_view::ChainViewEvent::GoOn(chain_id) => {
+                    if let Ok(_act) = this.chain_store_for(&pid_clone).go_on(chain_id)
+                        && let Some(c) = this.chain_store_for(&pid_clone).chain(chain_id).cloned()
+                    {
+                        view_for_sync.update(cx, |v, cx| v.set_chain(c, cx));
+                    }
+                }
+                crate::chain_view::ChainViewEvent::Stop(chain_id) => {
+                    if let Ok(()) = this.chain_store_for(&pid_clone).on_stop(chain_id)
+                        && let Some(c) = this.chain_store_for(&pid_clone).chain(chain_id).cloned()
+                    {
+                        view_for_sync.update(cx, |v, cx| v.set_chain(c, cx));
+                    }
+                }
+                crate::chain_view::ChainViewEvent::OpenReview(_) => {
+                    this.chain_view = None;
+                    this.swarm_ui.open = true;
+                    this.invalidate_agents_pane();
+                }
+                crate::chain_view::ChainViewEvent::Close => {
+                    this.chain_view = None;
+                }
+            }
+            cx.notify();
+        });
+        self._subscriptions.push(sub);
+        self.chain_view = Some(view);
+        self.changes_view = None;
+        self.project_form = None;
+        self.wide_board_shown = false;
+        cx.notify();
     }
 
     fn mail_chat_info_all(&self) -> Vec<ks_code_core::mail::ChatInfo> {
@@ -4892,6 +4986,11 @@ impl Shell {
                     .child(div().flex_none().text_size(px(13.)).text_color(c.subtle).child(l.t("thread.private")))
                     .child(switch("private", l.t("thread.private.label"), thread.private, c).on_click(cx.listener(|this, _, _, cx| this.switch_private(cx))))
                     .child(self.agents_button(l, c, cx))
+                    .child(button("chain-btn", l.t("chain.button"), c).on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(pid) = this.open.as_ref().map(|t| t.project.clone()) {
+                            this.open_chain_view(&pid, window, cx);
+                        }
+                    })))
                     .when(self.open.as_ref().and_then(|t| self.project_folder_of(&t.project)).is_some(), |d| {
                         d.child(button("changes-btn", l.t("changes.title"), c).on_click(cx.listener(|this, _, window, cx| this.open_project_changes(window, cx))))
                     })
@@ -5357,6 +5456,12 @@ impl Render for Shell {
                         }))),
                 )
                 .child(div().id("project-form-scroll").flex_1().min_h_0().overflow_y_scroll().child(form))
+        } else if let Some(chain) = self.chain_view.clone() {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(div().id("chain-scroll").flex_1().min_h_0().overflow_y_scroll().child(chain))
         } else if let Some(changes) = self.changes_view.clone() {
             div()
                 .flex()
