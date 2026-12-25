@@ -522,20 +522,18 @@ fn messages_of(kind: Kind, messages: &[crate::context::Message]) -> Vec<Value> {
     for m in messages {
         match kind {
             Kind::OpenAi if m.role == Role::Assistant => {
-                let mut texts = Vec::new();
+                let mut texts: Vec<String> = Vec::new();
                 let mut tool_calls = Vec::new();
-                let mut image_notes = Vec::new();
                 for part in &m.parts {
                     match part {
-                        Part::Text(t) => texts.push(t.as_str()),
+                        Part::Text(t) => texts.push(t.clone()),
                         Part::ToolCall { id, name, input } => {
                             let arguments = if input.trim().is_empty() { "{}" } else { input.as_str() };
                             tool_calls.push(json!({ "id": id, "type": "function", "function": { "name": name, "arguments": arguments } }));
                         }
-                        Part::ToolResult { output, .. } => texts.push(output.as_str()),
+                        Part::ToolResult { output, .. } => texts.push(output.clone()),
                         Part::Image { name, .. } => {
-                            image_notes.push(format!("[Picture: {name}]"));
-                            texts.push(image_notes.last().unwrap().as_str());
+                            texts.push(format!("[Picture: {name}]"));
                         }
                     }
                 }

@@ -217,6 +217,59 @@ mod tests {
                 assert!(table(Language::English).contains_key(key), "{key} has no text");
             }
         }
+        // Also check conditional first-argument branches: `.t(if cond { "a" } else { "b" })`, etc.
+        for call in [".t(if ", ".with(if ", ".text(if ", ".text_with(if "] {
+            for part in source.split(call).skip(1) {
+                let bytes = part.as_bytes();
+                let mut i = 0usize;
+                let mut brace_depth = 0usize;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'{' => {
+                            brace_depth += 1;
+                            i += 1;
+                        }
+                        b'}' => {
+                            brace_depth = brace_depth.saturating_sub(1);
+                            i += 1;
+                        }
+                        b',' | b')' if brace_depth == 0 => break,
+                        b'"' if brace_depth > 0 => {
+                            let start = i + 1;
+                            i = start;
+                            while i < bytes.len() {
+                                if bytes[i] == b'\\' {
+                                    i += 2;
+                                    continue;
+                                }
+                                if bytes[i] == b'"' {
+                                    break;
+                                }
+                                i += 1;
+                            }
+                            let key = &part[start..i];
+                            assert!(table(Language::English).contains_key(key), "{key} has no text");
+                            i += 1;
+                        }
+                        b'"' => {
+                            i += 1;
+                            while i < bytes.len() {
+                                if bytes[i] == b'\\' {
+                                    i += 2;
+                                    continue;
+                                }
+                                if bytes[i] == b'"' {
+                                    break;
+                                }
+                                i += 1;
+                            }
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -693,6 +693,7 @@ mod tests {
             context_window: 128_000,
             max_output: 4_096,
             tools,
+            sees: false,
             tier: ks_code_core::provider::Tier::Fast,
         }
     }

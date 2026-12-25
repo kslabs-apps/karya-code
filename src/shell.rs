@@ -178,6 +178,8 @@ struct Running {
     stopper: Option<Stopper>,
     /// What to wake when the person has decided.
     decided: Option<Waker>,
+    /// Turn user-message seq and project folder captured by `undo_store::snapshot_before_turn`.
+    undo_ctx: Option<(Seq, PathBuf)>,
     _task: Task<()>,
 }
 
@@ -402,6 +404,8 @@ pub struct Shell {
     show_earlier_cleared: bool,
     journal_card: Option<Entity<crate::journal_card_view::JournalCardView>>,
     btw_modal: Option<(Entity<crate::btw_view::BtwModalView>, Subscription)>,
+    undo_modal: crate::undo_view::UndoModalState,
+    undo_question: Option<(ThreadId, String)>,
     pending_pictures: crate::pictures_view::PendingPictures,
     chat_drag_y: Option<Pixels>,
     chat_scroll_timer_active: bool,
@@ -774,6 +778,8 @@ impl Shell {
             show_earlier_cleared: false,
             journal_card: None,
             btw_modal: None,
+            undo_modal: crate::undo_view::UndoModalState::default(),
+            undo_question: None,
             pending_pictures: crate::pictures_view::PendingPictures::new(),
             chat_drag_y: None,
             chat_scroll_timer_active: false,
@@ -2036,6 +2042,124 @@ impl Shell {
             self.show(&id, window, cx);
         }
         cx.notify();
+    }
+
+    fn take_undo_snapshot_after(&self, thread: &ThreadId, undo_ctx: Option<(Seq, PathBuf)>, cx: &Context<Self>) {
+        let (Some((turn_seq, folder)), Some(data)) = (undo_ctx, self.data_folder()) else { return };
+        let tid = thread.0.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = ks_code_core::undo_store::snapshot_after_turn(&data, &tid, turn_seq, &folder);
+            })
+            .detach();
+    }
+
+    fn open_undo_modal(&mut self, at: Seq, question_text: String, cx: &mut Context<Self>) {
+        if !self.may_write() || self.connected.viewing.is_some() || self.open_turn().is_some() {
+            return;
+        }
+        let Some(open) = self.open.as_ref() else { return };
+        let thread_id = open.id.clone();
+        let project_id = open.project.clone();
+        let folder = self.project_folder_of(&project_id);
+        let data = self.data_folder();
+
+        let (Some(data), Some(folder)) = (data, folder) else {
+            self.undo_question = Some((thread_id.clone(), question_text));
+            self.undo_modal.open_with(ks_code_core::undo_store::no_git_plan(thread_id.as_str(), at, Path::new("")));
+            cx.notify();
+            return;
+        };
+
+        let tid_bg = thread_id.0.clone();
+        let folder_bg = folder.clone();
+        let plan_task = cx.background_executor().spawn(async move {
+            match ks_code_core::undo_store::plan_undo(&data, &tid_bg, at, &folder_bg) {
+                Ok(plan) => Ok(plan),
+                Err(ks_code_core::undo_store::UndoError::MissingSnapshot { .. }) => {
+                    Ok(ks_code_core::undo_store::no_git_plan(&tid_bg, at, &folder_bg))
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = plan_task.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.is_open(&thread_id) || this.open_turn().is_some() {
+                    return;
+                }
+                match result {
+                    Ok(plan) => {
+                        this.undo_question = Some((thread_id, question_text));
+                        this.undo_modal.open_with(plan);
+                    }
+                    Err(msg) => {
+                        this.error = Some(SharedString::from(msg));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_undo_action(&mut self, action: crate::undo_view::UndoViewAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            crate::undo_view::UndoViewAction::SetConflictChoice { path, choice } => {
+                self.undo_modal.set_choice(path, choice);
+                cx.notify();
+            }
+            crate::undo_view::UndoViewAction::Cancel => {
+                self.undo_modal.close();
+                self.undo_question = None;
+                self.focus_main(window, cx);
+                cx.notify();
+            }
+            crate::undo_view::UndoViewAction::Confirm { turn_seq, resolutions } => {
+                let plan = self.undo_modal.plan.clone();
+                self.undo_modal.close();
+                let saved_question = self.undo_question.take();
+                if !self.may_write() || self.open_turn().is_some() {
+                    self.focus_main(window, cx);
+                    return cx.notify();
+                }
+                let Some(open) = self.open.clone() else {
+                    self.focus_main(window, cx);
+                    return cx.notify();
+                };
+                if let Some(plan) = plan
+                    && !plan.no_git
+                    && let Err(err) = ks_code_core::undo_store::apply_undo(&plan, &resolutions)
+                {
+                    self.error = Some(SharedString::from(err.to_string()));
+                    self.focus_main(window, cx);
+                    return cx.notify();
+                }
+                let prev_seq = self.entries.iter().rev().find(|e| e.seq < turn_seq).map(|e| e.seq);
+                let new_id = match prev_seq {
+                    Some(seq) => {
+                        let made = self.ledger.branch(&open.id, seq);
+                        self.ok(made)
+                    }
+                    None => {
+                        let model = open.model.clone().or_else(|| self.default_model());
+                        let started = self.ledger.start_thread(&open.project, model);
+                        self.ok(started)
+                    }
+                };
+                if let Some(id) = new_id {
+                    self.reload_sidebar();
+                    self.show(&id, window, cx);
+                    if let Some((orig_tid, question)) = saved_question
+                        && orig_tid == open.id
+                    {
+                        self.composer.update(cx, |f, cx| f.set(&question, cx));
+                    }
+                }
+                self.focus_main(window, cx);
+                cx.notify();
+            }
+        }
     }
 
     fn find(&mut self, cx: &mut Context<Self>) {
@@ -3827,9 +3951,28 @@ impl Shell {
         // without recording a miss. Human sends already ran `on_user_sent_for_suggestion` first.
         self.cancel_suggestion_for(thread.as_str(), cx);
         self.learn_words(question, cx);
+        let undo_ctx = if mode.may_change()
+            && let Some(data) = self.data_folder()
+            && let Some(pid) = self.ledger.thread(thread).ok().flatten().map(|t| t.project)
+            && let Some(folder) = self.project_folder_of(&pid)
+            && let Some(turn_seq) = self.ledger.entries(thread).ok().and_then(|es| {
+                es.into_iter().rev().find_map(|e| match e.body {
+                    Body::Message { role: Writer::User, .. } => Some(e.seq),
+                    _ => None,
+                })
+            })
+            && let Ok(meta) = ks_code_core::undo_store::snapshot_before_turn(&data, thread.as_str(), turn_seq, &folder)
+            && !meta.no_git
+        {
+            Some((turn_seq, folder))
+        } else {
+            None
+        };
         if let Next::Ask(..) = next {
             let task = self.ask(thread.clone(), next, cx);
-            self.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: task });
+            self.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx, _task: task });
+        } else {
+            self.take_undo_snapshot_after(thread, undo_ctx, cx);
         }
         let trust_label = self.trusts.get(thread.as_str()).copied().unwrap_or_default().word().to_string();
         self.door_broadcast(
@@ -4468,7 +4611,8 @@ impl Shell {
                 self.open_journal_card_draft(draft, cx);
             }
         } else {
-            self.running.remove(thread.as_str());
+            let undo_ctx = self.running.remove(thread.as_str()).and_then(|r| r.undo_ctx);
+            self.take_undo_snapshot_after(thread, undo_ctx, cx);
         }
         if good {
             if let Some((id, name, input)) = tool_started_door {
@@ -4624,7 +4768,9 @@ impl Shell {
             if let Some(Next::Ask(..)) = &next {
                 // Paid response finished; refuse sending any follow-up request / tool round.
                 if let Some(mut running) = self.running.remove(thread.as_str()) {
+                    let undo_ctx = running.undo_ctx.take();
                     let _ = running.turn.cancel(&mut self.ledger);
+                    self.take_undo_snapshot_after(thread, undo_ctx, cx);
                 }
                 self.drain_queue_to_composer(thread, cx);
                 self.after_turn(thread, cx);
@@ -4637,7 +4783,8 @@ impl Shell {
             if let Some(fb) = self.fallback_states.get_mut(thread.as_str()) {
                 fb.finish_answer();
             }
-            self.running.remove(thread.as_str());
+            let undo_ctx = self.running.remove(thread.as_str()).and_then(|r| r.undo_ctx);
+            self.take_undo_snapshot_after(thread, undo_ctx, cx);
             self.late_permits.remove(thread.as_str());
             let _ = self.attention.mark_thread_process_ended(thread);
             self.invalidate_agents_pane();
@@ -4738,8 +4885,10 @@ impl Shell {
                     }
                     FallbackDecision::NeedsConsent { next: target, provider_name, provider_known_as, .. } => {
                         if let Some(mut running) = self.running.remove(thread.as_str()) {
+                            let undo_ctx = running.undo_ctx.take();
                             let written = running.turn.fail(&mut self.ledger, error);
                             self.ok(written);
+                            self.take_undo_snapshot_after(thread, undo_ctx, cx);
                         }
                         self.queue_fallback_consent(
                             thread.clone(),
@@ -4787,9 +4936,11 @@ impl Shell {
         }
         self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
+            let undo_ctx = running.undo_ctx.take();
             self.late_permits.remove(thread.as_str());
             let written = running.turn.fail(&mut self.ledger, error);
             self.ok(written);
+            self.take_undo_snapshot_after(thread, undo_ctx, cx);
             let _ = self.attention.mark_thread_process_ended(thread);
             self.restore_unread_tells(thread, cx);
             self.drain_queue_to_composer(thread, cx);
@@ -4819,9 +4970,11 @@ impl Shell {
         }
         self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
+            let undo_ctx = running.undo_ctx.take();
             self.late_permits.remove(thread.as_str());
             let written = running.turn.cancel(&mut self.ledger);
             self.ok(written);
+            self.take_undo_snapshot_after(thread, undo_ctx, cx);
             // 07:59 small point: pressing Stop removes that conversation's waiting questions
             // instead of marking them "the agent stopped waiting".
             let _ = self.attention.remove_for_thread(thread);
@@ -5447,7 +5600,11 @@ impl Shell {
 
     /// Escape: closes the topmost thing, or stops the answer.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.journal_card.take().is_some() || self.delete_confirm.take().is_some() {
+        if self.undo_modal.handle_escape() {
+            self.undo_question = None;
+            self.focus_main(window, cx);
+            cx.notify();
+        } else if self.journal_card.take().is_some() || self.delete_confirm.take().is_some() {
             self.focus_main(window, cx);
             cx.notify();
         } else if self.dismiss_focused_suggestion(window, cx) {
@@ -7326,7 +7483,11 @@ impl Shell {
                                     })))
                                 })
                                 // Only a thread of this ledger that is written here can have a branch.
-                                .when(self.connected.viewing.is_none(), |d| d.child(button(("branch", n), l.t("message.branch"), c).on_click(cx.listener(move |this, _, window, cx| this.branch(at, window, cx))))),
+                                .when(self.connected.viewing.is_none(), |d| d.child(button(("branch", n), l.t("message.branch"), c).on_click(cx.listener(move |this, _, window, cx| this.branch(at, window, cx)))))
+                                .when(mine && self.connected.viewing.is_none() && self.open_turn().is_none(), |d| {
+                                    let undo_text = text.clone();
+                                    d.child(button(("undo", n), l.t(crate::undo_view::ACTION_LABEL_KEY), c).on_click(cx.listener(move |this, _, _, cx| this.open_undo_modal(at, undo_text.clone(), cx))))
+                                }),
                         )
                         .when_some(
                             self.send_to_picker.as_ref().filter(|(idx, _)| *idx == n).map(|(_, p)| p.clone()),
@@ -7909,7 +8070,7 @@ impl Shell {
                     cx.notify();
                 });
             },
-            move |window, app| {
+            move |_window, app| {
                 let prompt = app.prompt_for_paths(PathPromptOptions {
                     files: true,
                     directories: false,
@@ -7917,15 +8078,15 @@ impl Shell {
                     prompt: None,
                 });
                 let target = shell_add.clone();
-                let _ = app.spawn(async move |cx| {
+                app.spawn(async move |cx| {
                     if let Ok(Ok(Some(paths))) = prompt.await {
                         let _ = target.update(cx, |this, cx| {
                             this.pending_pictures.add_paths(&paths);
                             cx.notify();
                         });
                     }
-                    let _ = window;
-                });
+                })
+                .detach();
             },
         );
         let cannot_see_banner = crate::pictures_view::render_cannot_see_banner(
@@ -8713,6 +8874,27 @@ impl Render for Shell {
             .children(self.delete_confirm_panel(l, c, cx))
             .children(self.summary_modal_element(l, c, cx).map(|m| deferred(div().absolute().inset_0().flex().items_center().justify_center().occlude().child(m)).with_priority(3)))
             .children(self.btw_modal.as_ref().map(|(v, _)| deferred(div().absolute().inset_0().flex().items_center().justify_center().p_4().bg(gpui::black().opacity(0.35)).occlude().child(v.clone())).with_priority(3)))
+            .children({
+                let weak = cx.entity().downgrade();
+                crate::undo_view::render_undo_modal(&self.undo_modal, c, l, move |action, window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.handle_undo_action(action, window, cx));
+                })
+                .map(|m| {
+                    deferred(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p_4()
+                            .bg(gpui::black().opacity(0.45))
+                            .occlude()
+                            .child(m),
+                    )
+                    .with_priority(4)
+                })
+            })
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
             .children(self.agni_popup.as_ref().map(|p| deferred(p.clone()).with_priority(4)))
             .children(self.journal_card.clone().map(|card| {

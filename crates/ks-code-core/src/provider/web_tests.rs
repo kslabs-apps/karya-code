@@ -108,40 +108,41 @@ fn openais_way_with_image_url_and_other_providers() {
             data_base64: "iVBORw0KGgo=".into(),
         },
     ];
+    let msg = vec![crate::context::Message { role: Role::User, parts }];
     assert_eq!(
-        message_parts(Kind::OpenAi, true, &parts),
-        json!({
+        messages_of(Kind::OpenAi, &msg),
+        vec![json!({
             "role": "user",
             "content": [
                 { "type": "text", "text": "What is here?" },
                 { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }
             ]
-        })
+        })]
     );
     assert_eq!(
-        message_parts(Kind::Anthropic, true, &parts),
-        json!({
+        messages_of(Kind::Anthropic, &msg),
+        vec![json!({
             "role": "user",
             "content": [
                 { "type": "text", "text": "What is here?" },
                 { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } }
             ]
-        })
+        })]
     );
     assert_eq!(
-        message_parts(Kind::Google, true, &parts),
-        json!({
+        messages_of(Kind::Google, &msg),
+        vec![json!({
             "role": "user",
             "parts": [
                 { "text": "What is here?" },
                 { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } }
             ]
-        })
+        })]
     );
     // Text-only OpenAI messages remain plain strings for maximum server compatibility.
     assert_eq!(
-        message_parts(Kind::OpenAi, true, &[Part::Text("plain".into())]),
-        json!({ "role": "user", "content": "plain" })
+        messages_of(Kind::OpenAi, &[crate::context::Message { role: Role::User, parts: vec![Part::Text("plain".into())] }]),
+        vec![json!({ "role": "user", "content": "plain" })]
     );
 }
 

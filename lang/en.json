@@ -1030,7 +1030,6 @@
   "pictures.error.format_mismatch": "The file extension does not match the picture format.",
   "pictures.error.too_large": "Each picture must be 5 MB or smaller. Please resize it and try again.",
   "pictures.error.too_many": "You can attach up to 5 pictures per message.",
-  "pictures.error.missing": "Picture file is missing.",
   "pictures.error.read_failed": "Could not read that picture.",
   "undo.action": "Undo from here",
   "undo.title": "Undo from here",

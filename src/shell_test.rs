@@ -530,8 +530,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, clear all, chats, files, new group, project context, new thread, one thread, archive, delete, open beside, new project, open folder, logs, report problem, private, agents, tasks in order, settings, copy/send-to/branch, composer, model, mode, trust, review, send.
-    assert_eq!(stops, 30);
+    // Search, clear all, chats, files, new group, project context, new thread, one thread, archive, delete, open beside, new project, open folder, logs, report problem, private, agents, tasks in order, settings, copy/send-to/branch/undo, composer, add picture, model, mode, trust, review, send.
+    assert_eq!(stops, 31);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }
@@ -656,7 +656,7 @@ fn an_update_found_while_an_answer_is_written_waits_for_the_next_start(cx: &mut 
         let project = s.ledger.add_project("demo", None).unwrap();
         let thread = s.ledger.start_thread(&project, None).unwrap();
         let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "/long", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
-        s.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: Task::ready(()) });
+        s.running.insert(thread.0, Running { turn, stopper: None, decided: None, undo_ctx: None, _task: Task::ready(()) });
         s.look_for_updates(false, window, cx);
     });
     cx.run_until_parked();
@@ -687,7 +687,7 @@ fn writing(s: &mut Shell) {
     let project = s.ledger.add_project("demo", None).unwrap();
     let thread = s.ledger.start_thread(&project, None).unwrap();
     let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "/long", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
-    s.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: Task::ready(()) });
+    s.running.insert(thread.0, Running { turn, stopper: None, decided: None, undo_ctx: None, _task: Task::ready(()) });
 }
 
 // issue: CD-022
@@ -2086,7 +2086,7 @@ fn background_fallback_consent_stays_on_project_a_when_project_b_is_open(cx: &mu
         let p = s.providers.clone().with_helpers(helpers);
         let (turn, _) = Turn::start(&mut s.ledger, &p, &thread_a, "work in A", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
         let dummy = cx.spawn(async move |_, _| {});
-        s.running.insert(thread_a.0.clone(), Running { turn, stopper: None, decided: None, _task: dummy });
+        s.running.insert(thread_a.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: dummy });
         s.show(&thread_b, window, cx);
     });
 
@@ -3057,7 +3057,7 @@ fn a1_5_fallback_usage_accumulates_in_memory_and_flushes_once_off_thread(cx: &mu
         s.reload_sidebar();
         s.show(&thread, window, cx);
         let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "hi", &model, Mode::Quick).unwrap().unwrap();
-        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: gpui::Task::ready(()) });
         assert_eq!(s.record_billable_delta(&thread, 500), None);
         assert!(s.pending_fallback_usage.is_empty(), "empty fallback list must skip queuing usage");
         s.flush_fallback_usage(&thread);
@@ -3117,7 +3117,7 @@ fn a2_1_quit_prompt_guards_running_answers_and_updates_badge(cx: &mut gpui::Test
         // Reset ended flag to test busy path.
         s.ended = false;
         let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "running", &model, Mode::Quick).unwrap().unwrap();
-        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: gpui::Task::ready(()) });
         assert_eq!(s.busy_for_quit(), (1, 0));
         assert!(!s.request_quit(cx), "must refuse immediate quit while an answer runs");
         assert_eq!(s.quit_prompt, Some((1, 0)));
@@ -3181,7 +3181,7 @@ fn end_flushes_pending_fallback_usage_synchronously_before_quit(cx: &mut gpui::T
         s.show(&thread, window, cx);
         s.settings.fallback = vec![ks_code_core::fallback::FallbackEntry { model: model.clone(), token_limit: Some(5_000) }];
         let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "mid-answer", &model, Mode::Quick).unwrap().unwrap();
-        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: gpui::Task::ready(()) });
         assert_eq!(s.record_billable_delta(&thread, 350), None);
         assert_eq!(s.record_billable_delta(&thread, 450), None);
         // Simulate quit during an answer.

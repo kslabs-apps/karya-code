@@ -976,6 +976,25 @@ fn preview_from_disk(project_folder: &Path, rel: &Path) -> FilePreview {
     }
 }
 
+/// Builds a conversation-only [`UndoPlan`] (`no_git: true`) when no project folder,
+/// git repository, or pre-turn snapshot is available.
+pub fn no_git_plan(thread_id: &str, turn_seq: Seq, project_folder: &Path) -> UndoPlan {
+    UndoPlan {
+        thread_id: thread_id.to_owned(),
+        turn_seq,
+        project_folder: project_folder.to_path_buf(),
+        store_git_dir: PathBuf::new(),
+        will_restore: Vec::new(),
+        will_delete: Vec::new(),
+        conflicts: Vec::new(),
+        skipped_ignored: Vec::new(),
+        skipped_too_large: Vec::new(),
+        no_git: true,
+        restore_entries: HashMap::new(),
+        delete_entries: HashMap::new(),
+    }
+}
+
 /// Computes an [`UndoPlan`] for rolling back `turn_seq` on `project_folder`.
 ///
 /// Compares `before_tree`, `after_tree`, and the current files on disk:
