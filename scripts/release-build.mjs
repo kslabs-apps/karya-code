@@ -572,13 +572,34 @@ export function preflightMacSigningCert({
   if (!existsSync(refApp)) {
     throw new Error(`reference installed app not found: ${refApp}`);
   }
-  const resolved = resolveKeychainSigningIdentity(kcPath, { requireTrusted, exec });
+  const resolved = resolveKeychainSigningIdentity(kcPath, { requireTrusted: false, exec });
   const appSha = readAppCertSha256(refApp, exec);
   const match = verifyMacCertMatch({ keychainCertSha256: resolved.sha256, installedAppCertSha256: appSha });
   if (!match.ok) throw new Error(match.problem);
+
+  let trusted = true;
+  let trustWarning = null;
+  if (requireTrusted) {
+    try {
+      const validOut = exec("security", ["find-identity", "-v", "-p", "codesigning", kcPath], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const validIds = parseCodesigningIdentities(validOut);
+      if (!validIds.some((id) => id.sha1 === resolved.sha1)) {
+        trusted = false;
+        trustWarning = `WARNING: could not confirm code-signing trust for ${resolved.sha1} ("${resolved.name}") while keychain "${keychainName}" is locked/outside search list; trust will be enforced as a hard stop at signing.`;
+      }
+    } catch (e) {
+      trusted = false;
+      trustWarning = `WARNING: could not query code-signing trust for ${resolved.sha1} while keychain "${keychainName}" is locked/outside search list (${e.message}); trust will be enforced as a hard stop at signing.`;
+    }
+    if (trustWarning) console.warn(trustWarning);
+  }
+
   console.log(`Mac signing preflight OK (keychain=${keychainName}, SHA-1=${resolved.sha1}, SHA-256 matches ${refApp}).`);
   console.log(`NOTE: The password for keychain "${keychainName}" will be asked for after about 2 minutes (once compilation finishes).`);
-  return { kcPath, ...resolved };
+  return { kcPath, ...resolved, trusted, trustWarning };
 }
 
 /**

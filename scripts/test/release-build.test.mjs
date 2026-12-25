@@ -27,6 +27,7 @@ import {
   parseReleaseFilesDescription,
   preflightMacSigningCert,
   RELEASE_FILES_CONTEXT,
+  resolveKeychainSigningIdentity,
   runDryRunSelfCheck,
   runPreflight,
   uploadDraftRelease,
@@ -340,8 +341,11 @@ test("Point 6: isSafeRemoteBuildDir and buildWindowsRemoteScript enforce clean s
   assert.equal(syntax.status, 0, `Windows script failed bash -n: ${syntax.stderr}`);
 });
 
-test("Correction 1 (06:54): run-gui-selftest.sh refuses missing, prod, and wrong-commit KS_DEV_DMG", () => {
+test("Correction 1 (06:54 & 07:09): run-gui-selftest.sh refuses missing, prod, wrong-commit, missing meta/sums, and mismatched SHA-256 KS_DEV_DMG", () => {
   const scriptPath = join(root, "test-suite/run-gui-selftest.sh");
+  const headSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();
+  const shortSha = headSha.slice(0, 12);
+
   const missing = spawnSync("bash", [scriptPath], { env: { ...process.env, KS_TEST_DEVICE: "mac", KS_DEV_DMG: "" }, encoding: "utf8", cwd: root });
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /KS_DEV_DMG/);
@@ -359,6 +363,85 @@ test("Correction 1 (06:54): run-gui-selftest.sh refuses missing, prod, and wrong
     const wrongRes = spawnSync("bash", [scriptPath], { env: { ...process.env, KS_TEST_DEVICE: "mac", KS_DEV_DMG: wrongDmg }, encoding: "utf8", cwd: root });
     assert.equal(wrongRes.status, 1);
     assert.match(wrongRes.stderr, /does not match commit/);
+
+    const distDir = join(dir, `dist-${shortSha}`);
+    const metaDir = join(dir, `meta-${shortSha}`);
+    const devDmg = join(distDir, "ks-code-dev-1.6.0-macos-arm64.dmg");
+    mkdirSync(distDir, { recursive: true });
+    writeFileSync(devDmg, "fake-dev-dmg-bytes");
+
+    const noMetaRes = spawnSync("bash", [scriptPath], { env: { ...process.env, KS_TEST_DEVICE: "mac", KS_DEV_DMG: devDmg }, encoding: "utf8", cwd: root });
+    assert.equal(noMetaRes.status, 1);
+    assert.match(noMetaRes.stderr, /missing build-meta\.json/);
+
+    mkdirSync(metaDir, { recursive: true });
+    writeFileSync(join(metaDir, "build-meta.json"), JSON.stringify({ variant: "dev", commit: headSha }));
+    const noSumsRes = spawnSync("bash", [scriptPath], { env: { ...process.env, KS_TEST_DEVICE: "mac", KS_DEV_DMG: devDmg }, encoding: "utf8", cwd: root });
+    assert.equal(noSumsRes.status, 1);
+    assert.match(noSumsRes.stderr, /missing SHA256SUMS/);
+
+    writeFileSync(join(metaDir, "SHA256SUMS"), `${"0".repeat(64)}  ks-code-dev-1.6.0-macos-arm64.dmg\n`);
+    const badShaRes = spawnSync("bash", [scriptPath], { env: { ...process.env, KS_TEST_DEVICE: "mac", KS_DEV_DMG: devDmg }, encoding: "utf8", cwd: root });
+    assert.equal(badShaRes.status, 1);
+    assert.match(badShaRes.stderr, /SHA-256 mismatch/);
+
+    writeFileSync(join(metaDir, "SHA256SUMS"), `${"a".repeat(64)}  other-file.dmg\n`);
+    const missingEntryRes = spawnSync("bash", [scriptPath], { env: { ...process.env, KS_TEST_DEVICE: "mac", KS_DEV_DMG: devDmg }, encoding: "utf8", cwd: root });
+    assert.equal(missingEntryRes.status, 1);
+    assert.match(missingEntryRes.stderr, /missing SHA256SUMS entry/);
+  });
+});
+
+test("Correction 2 (07:09): preflightMacSigningCert warns on locked-keychain trust check while signing stays strict", () => {
+  withTemp((dir) => {
+    const kcPath = join(dir, "ks-release.keychain-db");
+    const refApp = join(dir, "Karya Code.app");
+    writeFileSync(kcPath, "dummy-kc");
+    mkdirSync(refApp, { recursive: true });
+
+    const sha1 = "1234567890abcdef1234567890abcdef12345678";
+    const sha1Colon = sha1.match(/.{2}/g).join(":").toUpperCase();
+    const sha256 = "ab".repeat(32);
+    const sha256Colon = sha256.match(/.{2}/g).join(":").toUpperCase();
+    const other256Colon = "cd".repeat(32).match(/.{2}/g).join(":").toUpperCase();
+
+    const makeExec = (appShaColon, validOut = "     0 valid identities found\n") => (cmd, args) => {
+      if (cmd === "security" && args[0] === "find-identity" && args.includes("-v")) return validOut;
+      if (cmd === "security" && args[0] === "find-identity") {
+        return `  1) ${sha1.toUpperCase()} "Developer ID Application: Test"\n     1 identities found\n`;
+      }
+      if (cmd === "security" && args[0] === "find-certificate") {
+        return "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+      }
+      if (cmd === "codesign") {
+        const prefixArg = args.find((a) => a.startsWith("--extract-certificates="));
+        writeFileSync(`${prefixArg.split("=")[1]}0`, "der");
+        return "";
+      }
+      if (cmd === "openssl" && args.includes("-sha1")) return `sha1 Fingerprint=${sha1Colon}\n`;
+      if (cmd === "openssl" && args.includes("-sha256")) {
+        return args.includes("DER")
+          ? `sha256 Fingerprint=${appShaColon}\n`
+          : `sha256 Fingerprint=${sha256Colon}\n`;
+      }
+      return "";
+    };
+
+    const warnRes = preflightMacSigningCert({ keychainName: kcPath, refApp, exec: makeExec(sha256Colon) });
+    assert.equal(warnRes.sha1, sha1);
+    assert.equal(warnRes.sha256, sha256);
+    assert.equal(warnRes.trusted, false);
+    assert.match(warnRes.trustWarning, /hard stop at signing/);
+
+    assert.throws(
+      () => resolveKeychainSigningIdentity(kcPath, { requireTrusted: true, exec: makeExec(sha256Colon) }),
+      /not trusted for code signing/,
+    );
+
+    assert.throws(
+      () => preflightMacSigningCert({ keychainName: kcPath, refApp, exec: makeExec(other256Colon) }),
+      /mismatch/,
+    );
   });
 });
 

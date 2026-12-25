@@ -23,15 +23,45 @@ if [ "$DEVICE" = "mac" ]; then
       exit 1
       ;;
   esac
-  META_JSON="$(dirname "$DEV_DMG")/../meta-${SHORT}/build-meta.json"
-  if [ -f "$META_JSON" ]; then
-    node -e '
-      const fs = require("node:fs");
-      const meta = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-      if (meta.variant !== "dev") { console.error("FAIL: build-meta variant is not dev: " + meta.variant); process.exit(1); }
-      if (meta.commit !== process.argv[2]) { console.error("FAIL: build-meta commit " + meta.commit + " != " + process.argv[2]); process.exit(1); }
-    ' "$META_JSON" "$SHA"
+  META_DIR="$(dirname "$DEV_DMG")/../meta-${SHORT}"
+  META_JSON="$META_DIR/build-meta.json"
+  META_SUMS="$META_DIR/SHA256SUMS"
+  if [ ! -f "$META_JSON" ]; then
+    echo "FAIL: missing build-meta.json at $META_JSON" >&2
+    exit 1
   fi
+  node -e '
+    const fs = require("node:fs");
+    const meta = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    if (meta.variant !== "dev") { console.error("FAIL: build-meta variant is not dev: " + meta.variant); process.exit(1); }
+    if (meta.commit !== process.argv[2]) { console.error("FAIL: build-meta commit " + meta.commit + " != " + process.argv[2]); process.exit(1); }
+  ' "$META_JSON" "$SHA"
+  if [ ! -f "$META_SUMS" ]; then
+    echo "FAIL: missing SHA256SUMS at $META_SUMS" >&2
+    exit 1
+  fi
+  GOT_SHA="$(shasum -a 256 "$DEV_DMG" | awk '{print $1}' | tr 'A-F' 'a-f')"
+  node -e '
+    const fs = require("node:fs");
+    const [sumsPath, targetName, gotSha] = process.argv.slice(1);
+    const lines = fs.readFileSync(sumsPath, "utf8").split(/\r?\n/);
+    let expected = null;
+    for (const line of lines) {
+      const m = /^([0-9A-Fa-f]{64})\s+\*?(.+)$/.exec(line.trim());
+      if (m && m[2].trim() === targetName) {
+        expected = m[1].toLowerCase();
+        break;
+      }
+    }
+    if (!expected) {
+      console.error("FAIL: missing SHA256SUMS entry for " + targetName + " in " + sumsPath);
+      process.exit(1);
+    }
+    if (expected !== gotSha) {
+      console.error("FAIL: SHA-256 mismatch for " + targetName + ": got " + gotSha + ", expected " + expected);
+      process.exit(1);
+    }
+  ' "$META_SUMS" "$DMG_BASE" "$GOT_SHA"
 
   mkdir -p "$HOME/aiDevTest"
   TMP_DATA="$(mktemp -d "$HOME/aiDevTest/karya-round-data-${SHORT}.XXXXXX")"
