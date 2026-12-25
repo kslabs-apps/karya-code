@@ -1,0 +1,54 @@
+{
+  "baseline_version": "1.5.0",
+  "baseline_platform": "macos-arm64",
+  "measured_at": "2026-12-25",
+  "speed_win_rule": {
+    "rounds": 8,
+    "random_order": true,
+    "require_all_rounds": true,
+    "min_gain_pct": 15.0
+  },
+  "limits": {
+    "start_to_window_ms": {
+      "baseline": 266.5,
+      "goal": 200.0,
+      "stop_max": 319.8,
+      "note": "20% over released 1.5.0 median (Spec 27 §5a)"
+    },
+    "start_to_ready_ms": {
+      "baseline": 1280.8,
+      "goal": 1280.8,
+      "stop_max": 1537.0,
+      "note": "20% over released 1.5.0 median (first 2 s < 10% CPU of 1 core)"
+    },
+    "memory_30s_mb": {
+      "baseline": 40.0,
+      "goal": 40.0,
+      "stop_max": 44.0,
+      "note": "10% over released 1.5.0 median (Spec 27 §5a)"
+    },
+    "memory_peak_mb": {
+      "baseline": 77.0,
+      "goal": 77.0,
+      "stop_max": 84.7,
+      "note": "10% over released 1.5.0 median peak during first 30 s"
+    },
+    "idle_cpu_pct": {
+      "baseline": 0.03,
+      "goal": 0.1,
+      "stop_max": 0.5,
+      "note": "Spec 27 §5a limit: 0.5% of one core"
+    },
+    "download_bytes": {
+      "baseline": 8822077,
+      "pr_reason_threshold_bytes": 314572,
+      "stop_max": 14064957,
+      "note": "Owner decision 2026-12-25 07:29: +5 MiB (5,242,880 B) over 1.5.0 needs owner yes; >0.3 MiB in one change needs PR reason"
+    },
+    "installed_bytes": {
+      "baseline": 19886786,
+      "stop_max": 21983938,
+      "note": "+2 MiB (2,097,152 B) over 1.5.0 (Spec 27 §5a)"
+    }
+  }
+}
