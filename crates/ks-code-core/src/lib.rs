@@ -20,6 +20,7 @@ pub mod ledger;
 pub mod lookup;
 pub mod mcp;
 pub mod memory;
+pub mod projects_store;
 pub mod provider;
 pub mod rules;
 pub mod slash;

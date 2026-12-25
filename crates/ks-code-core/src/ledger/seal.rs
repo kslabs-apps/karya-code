@@ -273,6 +273,19 @@ impl Seal {
         self.open(record, &self.attention_bound())
     }
 
+    /// Per-project context and area notes (`<data>/projects/<project_id>`), bound to this ledger and project id.
+    fn project_bound(&self, project: &str) -> Vec<u8> {
+        [b"ks-code project 1\0", &self.ledger[..], project.as_bytes()].concat()
+    }
+
+    pub fn close_project(&self, project: &str, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.project_bound(project))
+    }
+
+    pub fn open_project(&self, project: &str, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.project_bound(project))
+    }
+
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
         self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
     }
@@ -399,6 +412,24 @@ mod tests {
             let mut changed = kept.clone();
             changed[at] ^= 1;
             assert!(seal.open_helpers("thread-a", &changed).is_none() && seal.open_helpers("thread-a", &kept[..at]).is_none(), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn project_opens_only_for_its_project_and_ledger() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let kept = seal.close_project("proj-a", b"project").unwrap();
+        assert_eq!(**seal.open_project("proj-a", &kept).unwrap(), *b"project");
+        assert!(seal.open_project("proj-b", &kept).is_none(), "in another project");
+        assert!(seal.open_helpers("proj-a", &kept).is_none() && seal.open_attention(&kept).is_none() && seal.open_head(&kept).is_none());
+        assert!(seal.open_project("proj-a", &seal.close_helpers("proj-a", b"project").unwrap()).is_none());
+        assert!(Seal::new(&key, [2; 16]).open_project("proj-a", &kept).is_none(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_project("proj-a", &kept).is_none(), "with another key");
+        for at in 0..kept.len() {
+            let mut changed = kept.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_project("proj-a", &changed).is_none() && seal.open_project("proj-a", &kept[..at]).is_none(), "byte {at}");
         }
     }
 
