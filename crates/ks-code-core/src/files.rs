@@ -4,10 +4,176 @@
 
 use std::collections::HashSet;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::git::git;
 use crate::lookup::inside;
+
+/// Enforces `"Only read"` project folders across file writes and shell commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WritePolicy {
+    pub writable_roots: Vec<PathBuf>,
+    pub readonly_roots: Vec<PathBuf>,
+}
+
+const SYMLINK_HOPS: usize = 16;
+
+impl WritePolicy {
+    /// Checks whether writing to `target` would touch an `"Only read"` folder.
+    ///
+    /// Resolves symlinks (including dangling leaf symlinks) and canonicalizes the nearest
+    /// existing ancestor for new files so a symlink inside a writable folder pointing into
+    /// an `"Only read"` folder is also refused.
+    pub fn check_write_path(&self, target: &Path) -> Result<(), &'static str> {
+        if self.readonly_roots.is_empty() {
+            return Ok(());
+        }
+        let resolved = resolve_for_write(target);
+        for root in &self.readonly_roots {
+            let resolved_root = resolve_for_write(root);
+            if resolved.starts_with(&resolved_root) || target.starts_with(root) {
+                return Err("This folder is set to Only read.");
+            }
+        }
+        Ok(())
+    }
+
+    /// Detects shell commands referencing any `"Only read"` folder (literal, canonicalized,
+    /// or `~/`-shortened form) and returns `Some(matched_path)` when matched.
+    ///
+    /// Uses shell/path boundary checks so sibling names (e.g. `/tmp/ro-other`) do not
+    /// falsely match `/tmp/ro`.
+    pub fn command_targets_readonly(&self, cmd: &str) -> Option<String> {
+        if self.readonly_roots.is_empty() || cmd.trim().is_empty() {
+            return None;
+        }
+        let home = std::env::home_dir();
+        let canonical_home = home.as_ref().and_then(|h| h.canonicalize().ok());
+        let cmd_norm = cmd.replace('\\', "/");
+        let cmd_cmp = if cfg!(windows) { cmd_norm.to_lowercase() } else { cmd_norm };
+
+        for root in &self.readonly_roots {
+            let mut candidates: Vec<PathBuf> = vec![root.clone()];
+            if let Ok(canon) = root.canonicalize()
+                && !candidates.contains(&canon)
+            {
+                candidates.push(canon);
+            }
+            let mut needles: Vec<String> = Vec::new();
+            for cand in &candidates {
+                push_needle(&mut needles, &cand.to_string_lossy());
+                for h in [home.as_ref(), canonical_home.as_ref()].into_iter().flatten() {
+                    if let Ok(rel) = cand.strip_prefix(h)
+                        && !rel.as_os_str().is_empty()
+                    {
+                        push_needle(&mut needles, &format!("~/{}", rel.to_string_lossy()));
+                    }
+                }
+            }
+            for needle in needles {
+                if contains_path_token(&cmd_cmp, &needle) {
+                    return Some(root.to_string_lossy().into_owned());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn push_needle(needles: &mut Vec<String>, raw: &str) {
+    let mut s = raw.replace('\\', "/");
+    if s.len() > 1 && !(s.len() == 3 && s.as_bytes()[1] == b':' && s.ends_with('/')) {
+        s = s.trim_end_matches('/').to_owned();
+    }
+    if cfg!(windows) {
+        s = s.to_lowercase();
+    }
+    if !s.is_empty() && !needles.contains(&s) {
+        needles.push(s);
+    }
+}
+
+fn contains_path_token(haystack: &str, needle: &str) -> bool {
+    let is_before = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '=' | ':' | ';' | '&' | '|' | '(' | '>' | '<' | ',' | '`');
+    let is_after = |c: char| c == '/' || c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '&' | '|' | ')' | '>' | '<' | ',' | ':' | '=' | '`');
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let before_ok = haystack[..start].chars().next_back().is_none_or(is_before);
+        let after_ok = if needle == "/" {
+            false
+        } else {
+            haystack[end..].chars().next().is_none_or(is_after)
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Resolves `path` for write-boundary checks:
+/// - follows leaf symlinks even when dangling (up to `SYMLINK_HOPS`),
+/// - canonicalizes the nearest existing ancestor when the full path does not exist,
+/// - lexically normalizes remaining `.` and `..` segments.
+fn resolve_for_write(path: &Path) -> PathBuf {
+    let mut current = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    for _ in 0..SYMLINK_HOPS {
+        if let Ok(canon) = current.canonicalize() {
+            return canon;
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::read_link(&current) {
+                Ok(target) if target.is_absolute() => current = target,
+                Ok(target) => {
+                    let parent = current.parent().unwrap_or(Path::new(""));
+                    current = normalize_lexical(&parent.join(target));
+                }
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    let normalized = normalize_lexical(&current);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = normalized.as_path();
+    loop {
+        if let Ok(canon) = probe.canonicalize() {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (probe.parent(), probe.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                probe = parent;
+            }
+            _ => return normalized,
+        }
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
 
 /// More of one folder is counted, not shown.
 const MOST: usize = 1000;
@@ -241,5 +407,38 @@ mod tests {
         run(&["checkout", "-q", "--detach"]);
         assert_eq!(git_state(&place.project()).unwrap().branch, run(&["rev-parse", "HEAD"])[..7]);
         assert_eq!(git_state(&place.project().join("new folder")).unwrap().changed, 2, "only of the project's folder");
+    }
+
+    #[test]
+    fn write_policy_blocks_readonly_paths_new_files_symlinks_and_commands() {
+        let place = Place::new("write-policy");
+        let ro = place.0.join("readonly");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::write(ro.join("keep.txt"), "original").unwrap();
+        let policy = WritePolicy {
+            writable_roots: vec![place.project()],
+            readonly_roots: vec![ro.clone()],
+        };
+
+        assert!(policy.check_write_path(&place.project().join("ok.txt")).is_ok());
+        assert!(policy.check_write_path(&ro.join("keep.txt")).is_err());
+        assert!(policy.check_write_path(&ro.join("deep/new.txt")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&ro, place.project().join("link_dir")).unwrap();
+            symlink(ro.join("keep.txt"), place.project().join("link_file")).unwrap();
+            symlink(ro.join("future.txt"), place.project().join("dangling_link")).unwrap();
+            assert!(policy.check_write_path(&place.project().join("link_dir/new.txt")).is_err());
+            assert!(policy.check_write_path(&place.project().join("link_file")).is_err());
+            assert!(policy.check_write_path(&place.project().join("dangling_link")).is_err());
+        }
+
+        let ro_str = ro.to_string_lossy();
+        assert!(policy.command_targets_readonly(&format!("rm -rf \"{ro_str}/keep.txt\"")).is_some());
+        assert!(policy.command_targets_readonly(&format!("echo hi > {ro_str}/new.txt")).is_some());
+        assert!(policy.command_targets_readonly(&format!("ls {ro_str}-other")).is_none(), "sibling folder must not match");
+        assert!(policy.command_targets_readonly("echo hello > ok.txt").is_none());
     }
 }

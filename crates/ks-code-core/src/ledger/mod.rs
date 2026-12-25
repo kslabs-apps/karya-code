@@ -484,6 +484,21 @@ impl Ledger {
         AttentionSeal { seal: Arc::clone(&self.seal) }
     }
 
+    /// Encrypts per-project context and area notes with this ledger's key.
+    pub fn close_project(&self, project: &str, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_project(project, text)
+    }
+
+    /// None when it was changed or belongs to another project or ledger.
+    pub fn open_project(&self, project: &str, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_project(project, record)
+    }
+
+    /// A thread-safe sealer bound to this ledger and `project` for `<data>/projects/<project_id>`.
+    pub fn project_seal(&self, project: &str) -> ProjectSeal {
+        ProjectSeal { seal: Arc::clone(&self.seal), project: project.into() }
+    }
+
     /// The app's data folder for this ledger; `None` for in-memory ledgers.
     pub fn data_folder(&self) -> Option<&Path> {
         self.folder.as_deref()
@@ -1156,6 +1171,23 @@ impl AttentionSeal {
 
     pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         self.seal.open_attention(record)
+    }
+}
+
+/// Thread-safe handle to seal and unseal one project's context file without borrowing [`Ledger`].
+#[derive(Clone)]
+pub struct ProjectSeal {
+    seal: Arc<Seal>,
+    project: String,
+}
+
+impl ProjectSeal {
+    pub fn close(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_project(&self.project, text)
+    }
+
+    pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_project(&self.project, record)
     }
 }
 

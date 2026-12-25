@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use super::program::{Running, Shared, end, is_stopped};
 use super::{AskKind, plainly};
+use crate::files::WritePolicy;
 use crate::tools::Tool;
 use crate::workers::may_be_changed;
 use crate::{diff, lookup, spec_file};
@@ -89,6 +90,8 @@ pub(super) struct Work {
     folder: PathBuf,
     /// What the model knows of each file.
     seen: HashMap<PathBuf, u64>,
+    /// Optional enforcement for `"Only read"` project folders.
+    write_policy: Option<WritePolicy>,
 }
 
 pub(super) fn is_one(name: &str) -> bool {
@@ -97,7 +100,15 @@ pub(super) fn is_one(name: &str) -> bool {
 
 impl Work {
     pub fn new(folder: PathBuf) -> Work {
-        Work { folder, seen: HashMap::new() }
+        Work { folder, seen: HashMap::new(), write_policy: None }
+    }
+
+    /// Attaches an optional [`WritePolicy`] to enforce `"Only read"` project folders.
+    /// Kept ready for Step 4b request wiring.
+    #[allow(dead_code)]
+    pub fn with_write_policy(mut self, write_policy: Option<WritePolicy>) -> Work {
+        self.write_policy = write_policy;
+        self
     }
 
     /// Looks at a file just before the model is given it: when it changes in between, it counts as changed. Only
@@ -125,6 +136,11 @@ impl Work {
             let command = word("command")?;
             if command.trim().is_empty() || command.len() > LONGEST_COMMAND || command.contains('\0') {
                 return Err(format!("A command has 1 to {LONGEST_COMMAND} bytes."));
+            }
+            if let Some(policy) = &self.write_policy
+                && let Some(matched) = policy.command_targets_readonly(command)
+            {
+                return Err(format!("Blocked: command references an Only read folder ({matched})."));
             }
             let most = Duration::from_secs(input["seconds"].as_u64().unwrap_or(120).clamp(1, 600));
             let shown = Shown { kind: AskKind::Command, what: plainly(command), detail: String::new() };
@@ -183,10 +199,14 @@ impl Work {
         if path.is_empty() || path.contains(['\n', '\t']) || plainly(path) != path {
             return Err(no());
         }
+        let candidate = self.folder.join(path);
+        if let Some(policy) = &self.write_policy {
+            policy.check_write_path(&candidate).map_err(str::to_owned)?;
+        }
         if !may_be_changed(&self.folder, Path::new(path)) {
             return Err(no());
         }
-        let file = self.folder.join(path);
+        let file = candidate;
         let name = |file: &Path| file.file_name().map(|n| n.to_string_lossy().into_owned());
         let is_named = matches!(file.components().next_back(), Some(Component::Normal(_)));
         if !is_named || name(&file).is_none_or(|n| lookup::may_be_secret(&n)) {
@@ -197,6 +217,9 @@ impl Work {
             Ok(about) if about.is_file() => {
                 // As the system itself writes it: it may have been found under another spelling.
                 let file = file.canonicalize().map_err(|e| e.to_string())?;
+                if let Some(policy) = &self.write_policy {
+                    policy.check_write_path(&file).map_err(str::to_owned)?;
+                }
                 if name(&file).is_none_or(|n| lookup::may_be_secret(&n)) { Err(no()) } else { Ok(Some(file)) }
             }
             _ => Err(no()),
@@ -206,7 +229,14 @@ impl Work {
     /// Does what was planned. None: it was stopped. May take as long as the command may.
     pub fn carry_out(&mut self, step: Step, place: &Shared) -> Option<Said> {
         let done = match step {
-            Step::Command { command, most } => return run(&self.folder, &command, most, place),
+            Step::Command { command, most } => {
+                if let Some(policy) = &self.write_policy
+                    && let Some(matched) = policy.command_targets_readonly(&command)
+                {
+                    return Some((false, format!("Blocked: command references an Only read folder ({matched}).")));
+                }
+                return run(&self.folder, &command, most, place);
+            }
             Step::Change { file, path, before, after } => self.change(&file, &path, &before, &after).map(|()| "The file is changed."),
             Step::New { path, text } => self.write(&path, &text).map(|()| "The file is written."),
         };

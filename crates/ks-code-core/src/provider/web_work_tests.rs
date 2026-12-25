@@ -335,3 +335,85 @@ fn what_leaves_its_group_does_not_hold_the_answer_up() {
     let (_, step) = work.plan(COMMAND, &command("sleep 5; echo whole", 30)).unwrap();
     assert_eq!(work.carry_out(step, &shared).unwrap(), (true, "whole".into()));
 }
+
+#[test]
+fn d101_edit_and_write_inside_readonly_folder_are_refused() {
+    let place = Place::new("d101-ro-edit");
+    let ro = place.0.join("readonly");
+    std::fs::create_dir_all(&ro).unwrap();
+    let target = ro.join("keep.txt");
+    std::fs::write(&target, "untouched\n").unwrap();
+
+    let policy = WritePolicy {
+        writable_roots: vec![place.project()],
+        readonly_roots: vec![ro.clone()],
+    };
+    let work = Work::new(place.project()).with_write_policy(Some(policy));
+
+    let err_write = work.plan(WRITE, &json!({ "path": target, "content": "overwritten" })).err().unwrap();
+    assert!(err_write.contains("Only read"), "{err_write}");
+    let err_edit = work.plan(EDIT, &edit(&target.to_string_lossy(), "untouched", "hacked")).err().unwrap();
+    assert!(err_edit.contains("Only read"), "{err_edit}");
+    let err_new = work.plan(WRITE, &json!({ "path": ro.join("new.txt"), "content": "nope" })).err().unwrap();
+    assert!(err_new.contains("Only read"), "{err_new}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+    assert!(!ro.join("new.txt").exists());
+}
+
+#[test]
+fn d101_shell_command_referencing_readonly_folder_is_blocked() {
+    let place = Place::new("d101-ro-cmd");
+    let ro = place.0.join("readonly");
+    std::fs::create_dir_all(&ro).unwrap();
+    let target = ro.join("keep.txt");
+    std::fs::write(&target, "untouched\n").unwrap();
+
+    let policy = WritePolicy {
+        writable_roots: vec![place.project()],
+        readonly_roots: vec![ro.clone()],
+    };
+    assert!(policy.command_targets_readonly(&format!("echo bad > {}", target.display())).is_some());
+
+    let mut work = Work::new(place.project()).with_write_policy(Some(policy));
+    let err = work.plan(COMMAND, &command(&format!("echo bad > \"{}\"", target.display()), 5)).err().unwrap();
+    assert!(err.contains("Only read"), "{err}");
+    // Defense-in-depth: carry_out also refuses a pre-built Step::Command touching readonly.
+    let (good, msg) = work
+        .carry_out(Step::Command { command: format!("rm -f \"{}\"", target.display()), most: Duration::from_secs(5) }, &Shared::default())
+        .unwrap();
+    assert!(!good && msg.contains("Only read"), "{msg}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+    // Unrelated command inside writable folder still succeeds.
+    let ok = done(&mut work, COMMAND, &command("echo ok", 5));
+    assert_eq!(ok, (true, "ok".into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn d101_symlink_in_writable_pointing_to_readonly_is_refused() {
+    use std::os::unix::fs::symlink;
+    let place = Place::new("d101-ro-symlink");
+    let ro = place.0.join("readonly");
+    std::fs::create_dir_all(&ro).unwrap();
+    let target = ro.join("secret.txt");
+    std::fs::write(&target, "untouched\n").unwrap();
+    symlink(&ro, place.project().join("ro_dir_link")).unwrap();
+    symlink(&target, place.project().join("ro_file_link.txt")).unwrap();
+    symlink(ro.join("future.txt"), place.project().join("ro_new_link.txt")).unwrap();
+
+    let policy = WritePolicy {
+        writable_roots: vec![place.project()],
+        readonly_roots: vec![ro.clone()],
+    };
+    let work = Work::new(place.project()).with_write_policy(Some(policy));
+
+    for path in ["ro_dir_link/secret.txt", "ro_dir_link/created.txt", "ro_file_link.txt", "ro_new_link.txt"] {
+        let err = work.plan(WRITE, &json!({ "path": path, "content": "hacked" })).err().unwrap_or_else(|| panic!("{path} was allowed"));
+        assert!(err.contains("Only read"), "{path}: {err}");
+    }
+    let err = work.plan(EDIT, &edit("ro_file_link.txt", "untouched", "hacked")).err().unwrap();
+    assert!(err.contains("Only read"), "{err}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+    assert!(!ro.join("created.txt").exists());
+    assert!(!ro.join("future.txt").exists());
+}

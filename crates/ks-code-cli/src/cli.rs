@@ -111,6 +111,7 @@ impl Drop for WaitingNotice {
     }
 }
 
+use ks_code_core::attention::{AnswerFrom, AnswerOutcome, AnswerReply, AttentionHub, Reason, Waiting, now_ms};
 use ks_code_core::ledger::{Body, Key, Ledger, LedgerError, Locked, Mode, ModelRef, Project, Role, Standing, Thread, ThreadId, ToolStatus, TurnOutcome};
 use ks_code_core::provider::{AskKind, Delta, Providers, Reply, Web, plainly, share_terminal};
 use ks_code_core::turn::{Next, Turn};
@@ -119,6 +120,12 @@ use crate::handoff;
 use crate::keys::{NoKey, own_models};
 use crate::settings::{APP_NAME, Settings, data_folder};
 use crate::strings::Language;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WaitingCmd {
+    List,
+    Answer { target: String, reply: String },
+}
 
 /// What the command was started with.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -129,6 +136,7 @@ pub struct Wish {
     list: bool,
     model: Option<ModelRef>,
     question: String,
+    waiting: Option<WaitingCmd>,
 }
 
 enum Start {
@@ -138,26 +146,73 @@ enum Start {
     Wrong(String),
 }
 
+fn is_waiting_id(word: &str) -> bool {
+    word.len() >= 16 && word.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_digits(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn read_arguments(all: impl Iterator<Item = String>) -> Start {
-    let (mut wish, mut words, mut all) = (Wish::default(), Vec::new(), all);
+    let (mut wish, mut words, mut all, mut saw_flag) = (Wish::default(), Vec::new(), all, false);
     while let Some(word) = all.next() {
         match word.as_str() {
             "-h" | "--help" => return Start::Help,
             "-V" | "--version" => return Start::Version,
-            "-c" | "--continue" => wish.last = true,
-            "-p" | "--plan" => wish.plan = true,
-            "-l" | "--list" => wish.list = true,
+            "-c" | "--continue" => {
+                saw_flag = true;
+                wish.last = true;
+            }
+            "-p" | "--plan" => {
+                saw_flag = true;
+                wish.plan = true;
+            }
+            "-l" | "--list" => {
+                saw_flag = true;
+                wish.list = true;
+            }
             "-r" | "--resume" => match all.next().as_deref().and_then(handoff::thread_of) {
-                Some(thread) => wish.resume = Some(thread),
+                Some(thread) => {
+                    saw_flag = true;
+                    wish.resume = Some(thread);
+                }
                 None => return Start::Wrong(word),
             },
             "-m" | "--model" => match all.next().as_deref().and_then(model) {
-                Some(model) => wish.model = Some(model),
+                Some(model) => {
+                    saw_flag = true;
+                    wish.model = Some(model);
+                }
                 None => return Start::Wrong(word),
             },
-            "--" => words.extend(all.by_ref()),
+            "--" => {
+                saw_flag = true;
+                words.extend(all.by_ref());
+            }
             other if other.starts_with('-') => return Start::Wrong(word),
             _ => words.push(word),
+        }
+    }
+    if !saw_flag && words.first().map(String::as_str) == Some("waiting") {
+        if words.len() == 1 {
+            wish.waiting = Some(WaitingCmd::List);
+            return Start::Go(wish);
+        }
+        let target = &words[1];
+        if is_digits(target) {
+            if target.parse::<usize>().ok().is_none_or(|n| n == 0) || words.len() < 3 {
+                return Start::Wrong(target.clone());
+            }
+            wish.waiting = Some(WaitingCmd::Answer { target: target.clone(), reply: words[2..].join(" ") });
+            return Start::Go(wish);
+        }
+        if is_waiting_id(target) {
+            if words.len() < 3 {
+                return Start::Wrong(target.clone());
+            }
+            wish.waiting = Some(WaitingCmd::Answer { target: target.clone(), reply: words[2..].join(" ") });
+            return Start::Go(wish);
         }
     }
     wish.question = words.join(" ");
@@ -352,6 +407,9 @@ impl<I: BufRead, O: Write> Talk<I, O> {
     }
 
     fn run(&mut self, wish: Wish) -> Done<i32> {
+        if let Some(cmd) = wish.waiting {
+            return self.waiting(cmd);
+        }
         if wish.list {
             return self.list().map(|()| 0);
         }
@@ -451,6 +509,75 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             self.say(&format!("{}  {}", thread.id, thread.title.replace('\n', " ")))?;
         }
         Ok(())
+    }
+
+    fn waiting(&mut self, cmd: WaitingCmd) -> Done<i32> {
+        let hub = AttentionHub::open(self.data.clone(), self.ledger.attention_seal());
+        if hub.is_corrupt() {
+            self.say("The waiting queue could not be opened.")?;
+            return Ok(1);
+        }
+        match cmd {
+            WaitingCmd::List => {
+                let pending = hub.pending();
+                if pending.is_empty() {
+                    self.say("Nothing is waiting for you.")?;
+                    return Ok(0);
+                }
+                let names: std::collections::HashMap<_, _> = self
+                    .ledger
+                    .projects()?
+                    .into_iter()
+                    .map(|p| (p.id, p.name))
+                    .collect();
+                let now = now_ms();
+                for (i, row) in pending.iter().enumerate() {
+                    let project = names.get(&row.project).map_or(row.project.as_str(), String::as_str);
+                    let wait = format_wait_duration(now.saturating_sub(row.since_ms) / 1000);
+                    let stopped = if row.agent_stopped_waiting { " [agent stopped waiting]" } else { "" };
+                    self.say(&format!(
+                        "{}. {} | {} | {} ({}){stopped}",
+                        i + 1,
+                        row.reason.word(),
+                        project,
+                        row.sentence,
+                        wait
+                    ))?;
+                }
+                Ok(0)
+            }
+            WaitingCmd::Answer { target, reply } => {
+                let pending = hub.pending();
+                let (id, row_opt) = if is_digits(&target) {
+                    let idx = target.parse::<usize>().unwrap_or(0);
+                    match idx.checked_sub(1).and_then(|i| pending.get(i)) {
+                        Some(row) => (row.id.clone(), Some(row)),
+                        None => {
+                            self.say(&format!("No waiting item #{idx}."))?;
+                            return Ok(1);
+                        }
+                    }
+                } else {
+                    let found = pending.iter().find(|r| r.id == target);
+                    (target.clone(), found)
+                };
+                let parsed = parse_waiting_reply(&reply, row_opt);
+                match hub.answer(&id, parsed, AnswerFrom::Terminal)? {
+                    AnswerOutcome::Accepted { waiting, .. } => {
+                        self.say(&format!("Answered: {} ({})", waiting.sentence, waiting.reason.word()))?;
+                        Ok(0)
+                    }
+                    AnswerOutcome::AlreadyAnswered { message, .. } => {
+                        self.say(&message)?;
+                        Ok(1)
+                    }
+                    AnswerOutcome::NotFound => {
+                        self.say("That waiting item is no longer pending.")?;
+                        Ok(1)
+                    }
+                }
+            }
+        }
     }
 
     fn models(&mut self) -> Done {
@@ -756,6 +883,51 @@ impl<I: BufRead, O: Write> Talk<I, O> {
     }
 }
 
+fn format_wait_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 { format!("{h}h") } else { format!("{h}h {m}m") }
+    } else {
+        let d = secs / 86_400;
+        let h = (secs % 86_400) / 3600;
+        if h == 0 { format!("{d}d") } else { format!("{d}d {h}h") }
+    }
+}
+
+fn parse_waiting_reply(raw: &str, waiting: Option<&Waiting>) -> AnswerReply {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "allow" | "allow-once" | "allow_once" => AnswerReply::AllowOnce,
+        "allow-files" | "allow_files" => AnswerReply::AllowFiles,
+        "deny" => AnswerReply::Deny,
+        "approve" => AnswerReply::Approve,
+        "not-now" | "not_now" => AnswerReply::NotNow,
+        "settle" | "take" | "take-and-settle" | "take_and_settle" => AnswerReply::TakeAndSettle,
+        "settle-without" | "settle_without" => AnswerReply::SettleWithout,
+        _ => {
+            if let Some(w) = waiting {
+                if let Some(choice) = w.choices.iter().find(|c| {
+                    c.id.eq_ignore_ascii_case(trimmed) || c.label.eq_ignore_ascii_case(trimmed)
+                }) {
+                    return AnswerReply::Choice(choice.id.clone());
+                }
+                if w.reason == Reason::Question
+                    && let Ok(n) = trimmed.parse::<usize>()
+                    && let Some(choice) = n.checked_sub(1).and_then(|i| w.choices.get(i))
+                {
+                    return AnswerReply::Choice(choice.id.clone());
+                }
+            }
+            AnswerReply::Text(trimmed.to_owned())
+        }
+    }
+}
+
 /// Starts the app, or brings it to the front, where it looks for what it was asked to show.
 fn start_app() -> io::Result<()> {
     let program = std::env::current_exe()?.canonicalize()?;
@@ -1027,6 +1199,109 @@ mod tests {
         assert!(!cli_msg.contains("window"), "must not blame the GUI window when another karya holds lock: {cli_msg:?}");
 
         drop(_held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiting_lists_pending_answers_and_refuses_double_answer() {
+        use ks_code_core::attention::{parse_ask_person};
+        use ks_code_core::provider::Ask;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ks-code-cli-waiting-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = Key::generate().unwrap();
+        let mut ledger = Ledger::open(&dir, &key).unwrap();
+        let project = ledger.add_project("KS App", Some("/work/ks")).unwrap();
+        let thread = ledger.start_thread(&project, None).unwrap();
+
+        let run_waiting = |args: &str, l: Ledger| -> (i32, String, Ledger) {
+            let mut t = Talk {
+                ledger: l,
+                providers: Providers::new(vec![Arc::new(Fake::instant())]),
+                l: Language::English,
+                data: dir.clone(),
+                here: "/work/ks".into(),
+                model: None,
+                person: false,
+                input: Cursor::new(String::new()),
+                out: Vec::new(),
+            };
+            let code = t.run(wish(args)).unwrap();
+            (code, String::from_utf8(t.out).unwrap(), t.ledger)
+        };
+
+        // Empty queue.
+        let (code, said, ledger) = run_waiting("waiting", ledger);
+        assert!(code == 0 && said.contains("Nothing is waiting"), "{said}");
+
+        // Normal sentence starting with "waiting" stays a question, not a subcommand.
+        let q = wish("waiting for the build to pass");
+        assert!(q.waiting.is_none() && q.question == "waiting for the build to pass");
+        assert!(matches!(read_arguments(["waiting", "0", "allow"].into_iter().map(str::to_owned)), Start::Wrong(_)));
+        assert!(matches!(read_arguments(["waiting", "1"].into_iter().map(str::to_owned)), Start::Wrong(_)));
+
+        // Populate Permission (will be marked stopped on reopen) + Question.
+        let hub = AttentionHub::open(dir.clone(), ledger.attention_seal());
+        let ask = Ask {
+            id: "ask-1".into(),
+            call: "c1".into(),
+            kind: AskKind::Command,
+            what: "cargo test".into(),
+            also: Vec::new(),
+            detail: String::new(),
+            files: true,
+            server: None,
+        };
+        let perm = hub.push_ask(project.clone(), thread.clone(), None, &ask, now_ms().saturating_sub(120_000)).unwrap();
+        let q_call = parse_ask_person(&serde_json::json!({
+            "kind": "choice",
+            "sentence": "Which build flavor?",
+            "choices": ["dev", "prod"]
+        }))
+        .unwrap();
+        let question = hub.push_ask_person(project.clone(), thread.clone(), None, &q_call, now_ms().saturating_sub(10_000)).unwrap();
+        drop(hub);
+
+        // Listing reopens attention.sealed, marks Permission as [agent stopped waiting], shows 1-based index, reason, project, sentence, wait time.
+        let (code, said, ledger) = run_waiting("waiting", ledger);
+        assert_eq!(code, 0);
+        assert!(said.contains("1. Permission | KS App | Run command: cargo test (2m) [agent stopped waiting]"), "{said}");
+        assert!(said.contains("2. Question | KS App | Which build flavor? (10s)"), "{said}");
+
+        // Answer item #1 via reply keyword ("allow").
+        let (code, said, ledger) = run_waiting("waiting 1 allow", ledger);
+        assert!(code == 0 && said.contains("Answered: Run command: cargo test (Permission)"), "{said}");
+
+        // Double-answer by id prints "already answered on the terminal".
+        let (code, said, ledger) = run_waiting(&format!("waiting {} deny", perm.id), ledger);
+        assert!(code == 1 && said.contains("already answered on the terminal"), "{said}");
+
+        // Verify reply mapping for question choices and remaining keywords.
+        assert_eq!(parse_waiting_reply("allow-once", Some(&perm)), AnswerReply::AllowOnce);
+        assert_eq!(parse_waiting_reply("allow-files", Some(&perm)), AnswerReply::AllowFiles);
+        assert_eq!(parse_waiting_reply("deny", Some(&perm)), AnswerReply::Deny);
+        assert_eq!(parse_waiting_reply("approve", None), AnswerReply::Approve);
+        assert_eq!(parse_waiting_reply("not-now", None), AnswerReply::NotNow);
+        assert_eq!(parse_waiting_reply("settle", None), AnswerReply::TakeAndSettle);
+        assert_eq!(parse_waiting_reply("take", None), AnswerReply::TakeAndSettle);
+        assert_eq!(parse_waiting_reply("settle-without", None), AnswerReply::SettleWithout);
+        assert_eq!(parse_waiting_reply("prod", Some(&question)), AnswerReply::Choice("c2".into()));
+        assert_eq!(parse_waiting_reply("2", Some(&question)), AnswerReply::Choice("c2".into()));
+        assert_eq!(parse_waiting_reply("free form note", None), AnswerReply::Text("free form note".into()));
+
+        // Answer remaining item (#1 now that perm was removed) with a choice label.
+        let (code, said, ledger) = run_waiting("waiting 1 prod", ledger);
+        assert!(code == 0 && said.contains("Answered: Which build flavor? (Question)"), "{said}");
+
+        // Out-of-range index refused cleanly.
+        let (code, said, _ledger) = run_waiting("waiting 1 allow", ledger);
+        assert!(code == 1 && said.contains("No waiting item #1."), "{said}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
