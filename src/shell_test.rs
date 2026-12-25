@@ -5940,7 +5940,11 @@ fn b14_manual_compact_works_on_short_thread_and_errors_when_empty(cx: &mut gpui:
     let empty_thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
     let short_thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
 
-    // ~1K tokens: well below KEPT_TAIL_TOKENS (15,000), must still compact when user asks.
+    // ~1K tokens: well below KEPT_TAIL_TOKENS (15,000), starting with ModelSwitched, must still compact when user asks.
+    ledger.append(&[ks_code_core::ledger::Event::ModelSwitched {
+        thread: short_thread.clone(),
+        model: model.clone(),
+    }]).unwrap();
     let chunk = "short thread conversation detail about app layout. ".repeat(40);
     let t1 = ledger.begin_turn(&short_thread, &chunk, &model, Mode::Quick).unwrap();
     ledger.end_turn(&short_thread, &t1, &model, &chunk, TurnOutcome::Done, "").unwrap();
@@ -6053,6 +6057,7 @@ fn b27_typed_own_commands_run_locally_and_never_send_to_model(cx: &mut gpui::Tes
     shell.read_with(cx, |s, _| {
         assert!(s.ledger.entries(&thread).unwrap().is_empty(), "!cmd must NOT send to the model");
         let out = s.local_command_output.get(thread.as_str()).expect("local output recorded");
+        assert!(!out.is_local, "single `!` command must be marked shared (is_local == false)");
         assert!(out.result.output.contains("hello_bang_test"));
         assert!(s.pending_own_command.get(thread.as_str()).is_some_and(|t| t.contains("hello_bang_test")));
     });
@@ -6067,6 +6072,7 @@ fn b27_typed_own_commands_run_locally_and_never_send_to_model(cx: &mut gpui::Tes
     shell.read_with(cx, |s, _| {
         assert!(s.ledger.entries(&thread).unwrap().is_empty(), "!!cmd must NOT send to the model");
         let out = s.local_command_output.get(thread.as_str()).expect("local output recorded");
+        assert!(out.is_local, "`!!` command must be marked local-only (is_local == true)");
         assert!(out.result.output.contains("hello_local_test"));
         assert!(!s.pending_own_command.contains_key(thread.as_str()), "!!cmd must NOT attach to next message");
     });

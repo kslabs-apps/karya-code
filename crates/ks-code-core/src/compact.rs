@@ -605,6 +605,15 @@ pub fn split_for_compaction(entries: &[Entry], keep_tail_tokens: u32) -> Compact
         }
         chosen
     };
+    let split_at = if split_at > 0
+        && !entries[..split_at]
+            .iter()
+            .any(|e| format_summary_entry(e, false).is_some())
+    {
+        0
+    } else {
+        split_at
+    };
     let to_summarize: Vec<&Entry> = entries[..split_at].iter().collect();
     let kept_tail: Vec<&Entry> = entries[split_at..].iter().collect();
     let up_to_seq = to_summarize.last().map(|e| e.seq);
@@ -1659,5 +1668,25 @@ mod tests {
         }
         assert!(chunks.first().unwrap().contains("FIRST_PART"));
         assert!(chunks.iter().any(|c| c.contains("TAIL_DECISION")));
+    }
+
+    #[test]
+    fn split_for_compaction_ignores_leading_model_switched_without_messages() {
+        let entries = [
+            Entry {
+                seq: 1,
+                at_ms: 1000,
+                inherited: false,
+                body: Body::ModelSwitched {
+                    to: ModelRef::new("fake", "narrow"),
+                },
+            },
+            msg(2, Role::User, "first question"),
+            msg(3, Role::Assistant, "first answer"),
+        ];
+        let split = split_for_compaction(&entries, KEPT_TAIL_TOKENS);
+        assert_eq!(split.up_to_seq, None);
+        assert!(split.to_summarize.is_empty());
+        assert_eq!(split.kept_tail.len(), entries.len());
     }
 }

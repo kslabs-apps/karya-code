@@ -109,6 +109,8 @@ pub fn format_for_next_message(command: &str, result: &UserCommandResult) -> Str
 pub struct LocalCommandOutput {
     pub command: String,
     pub result: UserCommandResult,
+    /// `true` for `!!command` (local only, never sent), `false` for `!command` (sent with next message).
+    pub is_local: bool,
 }
 
 /// Tracks whether the first-time one-line notice for `!` commands has been shown.
@@ -181,7 +183,7 @@ pub fn render_share_notice(c: Colors, lang: Language) -> AnyElement {
         .into_any_element()
 }
 
-/// Renders an ephemeral `!!command` output banner with a dismiss button.
+/// Renders an ephemeral `!command` / `!!command` output banner with a dismiss button.
 pub fn render_local_command_banner<F>(
     local: &LocalCommandOutput,
     c: Colors,
@@ -191,7 +193,11 @@ pub fn render_local_command_banner<F>(
 where
     F: Fn(&mut Window, &mut App) + 'static,
 {
-    let badge = localized_or(lang, "own_command.local_badge", "Local only — not sent");
+    let (badge, prefix) = if local.is_local {
+        (localized_or(lang, "own_command.local_badge", "Local only — not sent"), "!!")
+    } else {
+        (localized_or(lang, "own_command.shared_badge", "Sent with next message"), "!")
+    };
     let dismiss_label = localized_or(lang, "own_command.dismiss", "Dismiss");
     let status = localized_status(lang, &local.result);
     let output_text: SharedString = if local.result.output.is_empty() {
@@ -199,8 +205,8 @@ where
     } else {
         SharedString::from(local.result.output.clone())
     };
-    let banner_label: SharedString = format!("{badge}: !!{}", local.command).into();
-    let command_text: SharedString = format!("!!{}", local.command).into();
+    let banner_label: SharedString = format!("{badge}: {prefix}{}", local.command).into();
+    let command_text: SharedString = format!("{prefix}{}", local.command).into();
     let has_warning = local.result.stopped || local.result.timed_out || matches!(local.result.exit_code, Some(code) if code != 0);
     let status_color = if has_warning { c.warning } else { c.subtle };
 
@@ -359,9 +365,26 @@ mod tests {
                 stopped: false,
                 truncated: false,
             },
+            is_local: true,
         };
+        assert!(local.is_local);
         assert_eq!(local.command, "echo secret");
         assert_eq!(local.result.output, "secret");
+
+        let shared = LocalCommandOutput {
+            command: "echo share".into(),
+            result: UserCommandResult {
+                output: "share".into(),
+                exit_code: Some(0),
+                timed_out: false,
+                stopped: false,
+                truncated: false,
+            },
+            is_local: false,
+        };
+        assert!(!shared.is_local);
+        assert_eq!(shared.command, "echo share");
+        assert_eq!(shared.result.output, "share");
 
         // Confirm running a real command when cancelled never executes.
         let cancelled = Arc::new(AtomicBool::new(true));

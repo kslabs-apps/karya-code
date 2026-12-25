@@ -2736,7 +2736,11 @@ impl Shell {
                 // Show output to the person for BOTH `!` and `!!`; only `!` attaches it to the next message.
                 this.local_command_output.insert(
                     tid.0.clone(),
-                    crate::own_command::LocalCommandOutput { command: raw_cmd.clone(), result: result.clone() },
+                    crate::own_command::LocalCommandOutput {
+                        command: raw_cmd.clone(),
+                        result: result.clone(),
+                        is_local,
+                    },
                 );
                 if !is_local {
                     let formatted = crate::own_command::format_for_next_message(&raw_cmd, &result);
@@ -7171,17 +7175,33 @@ impl Shell {
                     .items_center()
                     .gap_1()
                     .child(div().flex_1().min_w_0().child(self.search.clone()))
-                    .when(total_chats > 0, |d| {
-                        d.child(
-                            button("clear-all-chats", SharedString::from(format!("🗑 {}", l.t("chats.clear_all"))), c)
-                                .aria_label(l.t("chats.clear_all.label"))
-                                .text_size(px(11.))
-                                .px_1()
-                                .py_1()
-                                .border_color(c.border)
-                                .whitespace_nowrap()
-                                .on_click(cx.listener(|this, _, window, cx| this.prompt_clear_all(window, cx))),
-                        )
+                    .child(if total_chats > 0 {
+                        button("clear-all-chats", SharedString::from(format!("🗑 {}", l.t("chats.clear_all"))), c)
+                            .aria_label(l.t("chats.clear_all.label"))
+                            .text_size(px(11.))
+                            .px_1()
+                            .py_1()
+                            .border_color(c.border)
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(|this, _, window, cx| this.prompt_clear_all(window, cx)))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("clear-all-chats-disabled")
+                            .role(Role::Button)
+                            .aria_label(l.t("chats.clear_all.label"))
+                            .px_1()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(c.border)
+                            .text_size(px(11.))
+                            .text_color(c.subtle)
+                            .opacity(0.45)
+                            .cursor_default()
+                            .whitespace_nowrap()
+                            .child(SharedString::from(format!("🗑 {}", l.t("chats.clear_all"))))
+                            .into_any_element()
                     }),
             )
             .children(self.files_switch(l, c, cx))

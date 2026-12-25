@@ -77,7 +77,8 @@ fn remove_wal_shm(base: &Path) -> Result<()> {
 }
 
 fn sync_file(path: &Path) -> Result<()> {
-    let file = fs::File::open(path).map_err(LedgerError::File)?;
+    // Win32 FlushFileBuffers requires GENERIC_WRITE; opening read-only fails with os error 5.
+    let file = fs::File::options().write(true).open(path).map_err(LedgerError::File)?;
     file.sync_all().map_err(LedgerError::File)
 }
 
@@ -458,12 +459,19 @@ fn write_rewritten_conn(
 
 /// Opens `path` read-only with an in-memory main database for verification.
 fn attach_readonly(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_in_memory()?;
+    let conn = Connection::open_in_memory_with_flags(
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_URI,
+    )?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.pragma_update(None, "trusted_schema", false)?;
     let path_str = path.to_str().ok_or(LedgerError::Refused("the folder's name is no Unicode text"))?;
-    let uri = format!("file:{}?mode=ro", path_str.replace('%', "%25").replace('?', "%3f").replace('#', "%23"));
+    let normalized = if cfg!(windows) {
+        path_str.replace('\\', "/")
+    } else {
+        path_str.to_owned()
+    };
+    let uri = format!("file:{}?mode=ro", normalized.replace('%', "%25").replace('?', "%3f").replace('#', "%23"));
     conn.execute("ATTACH ?1 AS disk", [uri])?;
     Ok(conn)
 }
