@@ -497,8 +497,10 @@ jobs:
             --dir "$RUNNER_TEMP/own-verify" --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
       - name: Write release notes
         run: |
-          node scripts/release-notes.mjs "$KS_TAG" > notes.md
-          printf '\nBuilt on our own computers (not attested by GitHub Actions).\n' >> notes.md
+          node scripts/release-notes.mjs "$KS_TAG" --own \
+            --ks-utility "$KS_UTILITY" \
+            --signing "macOS: signed with the suite's own certificate, not by Apple. Windows: not signed." \
+            > notes.md
       - name: Sign SHA256SUMS
         env:
           KS_UPDATE_KEY: ${{ secrets.KS_UPDATE_KEY }}

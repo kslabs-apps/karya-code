@@ -442,10 +442,11 @@ export function parseCodesigningIdentities(output) {
 
 /**
  * Adds `keychainName` to the front of the user keychain search list and unlocks it strictly
- * for the duration of `fn(kcPath)`. Always restores the exact previous search list and locks
- * the keychain in `finally`, even when `fn` throws (Point 2).
+ * for the duration of `fn(kcPath)`, allowing up to `maxUnlockAttempts` (default 3) tries for
+ * a typing mistake. Always restores the exact previous search list and locks the keychain in
+ * `finally`, even when `fn` throws (Point 2, Correction 4).
  */
-export function withSigningKeychain(keychainName, fn, { exec = execFileSync, unlock = null } = {}) {
+export function withSigningKeychain(keychainName, fn, { exec = execFileSync, unlock = null, maxUnlockAttempts = 3 } = {}) {
   const kcPath = resolveKeychainPath(keychainName);
   if (!existsSync(kcPath)) {
     throw new Error(`release signing keychain not found: ${kcPath} (run scripts/mac/setup-release-keychain.sh first)`);
@@ -460,8 +461,22 @@ export function withSigningKeychain(keychainName, fn, { exec = execFileSync, unl
     stdio: ["ignore", "pipe", "pipe"],
   });
   try {
-    if (unlock) unlock(kcPath);
-    else exec("security", ["unlock-keychain", kcPath], { stdio: "inherit" });
+    let lastErr = null;
+    const tries = Math.max(1, maxUnlockAttempts);
+    for (let attempt = 1; attempt <= tries; attempt++) {
+      try {
+        if (unlock) unlock(kcPath, attempt);
+        else exec("security", ["unlock-keychain", kcPath], { stdio: "inherit" });
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        if (attempt < tries) {
+          console.error(`Keychain unlock failed (attempt ${attempt} of ${tries}); try again.`);
+        }
+      }
+    }
+    if (lastErr) throw lastErr;
     return fn(kcPath);
   } finally {
     let restoreErr = null;
@@ -537,6 +552,33 @@ export function resolveKeychainSigningIdentity(keychainPath, { requireTrusted = 
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+}
+
+/**
+ * Pre-compile macOS signing check (Correction 4): verifies without unlocking or asking for a
+ * password that the release keychain exists, holds exactly one valid code-signing identity,
+ * and matches the installed app's leaf SHA-256. Prints when the password will be prompted.
+ */
+export function preflightMacSigningCert({
+  keychainName = "ks-release",
+  refApp = "/Applications/Karya Code.app",
+  requireTrusted = true,
+  exec = execFileSync,
+} = {}) {
+  const kcPath = resolveKeychainPath(keychainName);
+  if (!existsSync(kcPath)) {
+    throw new Error(`release signing keychain not found: ${kcPath} (run scripts/mac/setup-release-keychain.sh first)`);
+  }
+  if (!existsSync(refApp)) {
+    throw new Error(`reference installed app not found: ${refApp}`);
+  }
+  const resolved = resolveKeychainSigningIdentity(kcPath, { requireTrusted, exec });
+  const appSha = readAppCertSha256(refApp, exec);
+  const match = verifyMacCertMatch({ keychainCertSha256: resolved.sha256, installedAppCertSha256: appSha });
+  if (!match.ok) throw new Error(match.problem);
+  console.log(`Mac signing preflight OK (keychain=${keychainName}, SHA-1=${resolved.sha1}, SHA-256 matches ${refApp}).`);
+  console.log(`NOTE: The password for keychain "${keychainName}" will be asked for after about 2 minutes (once compilation finishes).`);
+  return { kcPath, ...resolved };
 }
 
 /**
@@ -934,7 +976,9 @@ export function buildWindowsRemoteScript({
     'mkdir -p "$RB_POSIX/src" "$RB_POSIX/out" "$RB_POSIX/cargo-target" "$CARGO_POSIX"',
     'step extract tar -xf "$RB_POSIX/src.tar" -C "$RB_POSIX/src"',
     'if [ -f "$RB_POSIX/cargo-cache.tar" ]; then',
-    '  step unpack_cargo_cache bash -c \'rm -rf "$1/registry/src" && tar -xf "$2/cargo-cache.tar" -C "$1"\' _ "$CARGO_POSIX" "$RB_POSIX"',
+    '  step unpack_cargo_cache bash -c \'rm -rf "$1/registry/src" "$1/git/checkouts" && tar -xf "$2/cargo-cache.tar" -C "$1"\' _ "$CARGO_POSIX" "$RB_POSIX"',
+    "else",
+    '  rm -rf "$CARGO_POSIX/registry/src" "$CARGO_POSIX/git/checkouts"',
     "fi",
     'cd "$RB_POSIX/src"',
     "step npm_ci npm ci",
@@ -998,6 +1042,7 @@ function prepareMacCargoCache({ repoDir, commit, platform, macCargoHome, tempRoo
   }
 
   rmSync(join(macCargoHome, "registry", "src"), { recursive: true, force: true });
+  rmSync(join(macCargoHome, "git", "checkouts"), { recursive: true, force: true });
   const lockText = readFileSync(join(srcDir, "Cargo.lock"), "utf8");
   const check = verifyCargoCrateCache(macCargoHome, lockText, { pruneStale: true });
   if (!check.ok) {
@@ -1031,6 +1076,8 @@ function runLocalMacBuild({ repoDir, version, commit, variant, workRoot, cargoHo
   const plan = buildPlan({ version, commit, os: "macos", variant, workRoot, cargoHome, keychainName, refApp });
   const iso = plan.isolated;
   rmSync(workRoot, { recursive: true, force: true });
+  rmSync(join(iso.cargoHome, "registry", "src"), { recursive: true, force: true });
+  rmSync(join(iso.cargoHome, "git", "checkouts"), { recursive: true, force: true });
   mkdirSync(iso.outDir, { recursive: true });
   timings.mac_extract = timedStep("extract", () => extractCleanArchive(repoDir, commit, iso.sourceDir)).secs;
 
@@ -1116,6 +1163,10 @@ function runLocalMacBuild({ repoDir, version, commit, variant, workRoot, cargoHo
   for (const f of readdirSync(iso.outDir)) {
     if (IGNORED_META_FILES.has(f)) continue;
     copyFileSync(join(iso.outDir, f), join(outDir, f));
+  }
+  if (variant === "dev") {
+    const dmgName = expectedPrimaryFiles(`v${version}`, "mac", variant)[0];
+    console.log(`KS_DEV_DMG=${join(outDir, dmgName)}`);
   }
 }
 
@@ -1452,6 +1503,12 @@ async function main(argv) {
     if (platform === "windows" || platform === "all") {
       runRemoteWindowsPreflight(repoDir, winHost);
     }
+    if (variant === "prod" && (platform === "macos" || platform === "all")) {
+      preflightMacSigningCert({
+        keychainName: o.keychain || "ks-release",
+        refApp: o["ref-app"] || "/Applications/Karya Code.app",
+      });
+    }
 
     const paths = defaultBuildPaths(version, variant, pf.commit, tmpdir(), o.work || null);
     assertEmptyOrNewDir(paths.outDir);
@@ -1505,6 +1562,20 @@ async function main(argv) {
     }
 
     const sums = writeChecksums(paths.outDir, paths.metaDir);
+    const tree = execFileSync("git", ["-C", repoDir, "rev-parse", `${pf.commit}^{tree}`], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim().toLowerCase();
+    const buildMeta = {
+      app: "karya-code",
+      version,
+      variant,
+      commit: pf.commit,
+      tree,
+      filesSha256: sums.filesSha256,
+      files: readdirSync(paths.outDir).filter((f) => !IGNORED_META_FILES.has(f)).sort(),
+    };
+    writeFileSync(join(paths.metaDir, "build-meta.json"), `${JSON.stringify(buildMeta, null, 2)}\n`, "utf8");
     const totalSecs = ((Date.now() - totalStart) / 1000).toFixed(1);
     console.log(`release-build timings: ${JSON.stringify({ ...timings, total: Number(totalSecs) })}`);
     console.log(`release-build complete: out=${paths.outDir} meta=${paths.metaDir} files-sha256=${sums.filesSha256} total=${totalSecs}s`);

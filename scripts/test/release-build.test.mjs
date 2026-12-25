@@ -25,6 +25,7 @@ import {
   parseCodesigningIdentities,
   parseKeychainList,
   parseReleaseFilesDescription,
+  preflightMacSigningCert,
   RELEASE_FILES_CONTEXT,
   runDryRunSelfCheck,
   runPreflight,
@@ -120,7 +121,7 @@ test("Point 1: parseCodesigningIdentities extracts SHA-1 and buildPlan uses reso
   assert.ok(!JSON.stringify(mac.steps).includes("KS Suite Mac Signing"));
 });
 
-test("Point 2: withSigningKeychain restores search list and locks keychain on both success and failure", () => {
+test("Point 2: withSigningKeychain restores search list and locks keychain on success, retry, and failure", () => {
   withTemp((dir) => {
     const kcFile = join(dir, "ks-release.keychain-db");
     writeFileSync(kcFile, "stub");
@@ -149,6 +150,36 @@ test("Point 2: withSigningKeychain restores search list and locks keychain on bo
       ["security", "lock-keychain", kcFile],
     ]);
 
+    // Correction 4: retries unlock up to 3 times (passes on attempt 3)
+    let attempts = 0;
+    const retryOut = withSigningKeychain(kcFile, () => "ok-on-3", {
+      exec: fakeExec,
+      unlock: () => {
+        attempts++;
+        if (attempts < 3) throw new Error(`wrong pw ${attempts}`);
+      },
+    });
+    assert.equal(retryOut, "ok-on-3");
+    assert.equal(attempts, 3);
+
+    // Fails after 3 failed attempts and still restores search list & locks
+    const failUnlockCalls = [];
+    const failUnlockExec = (cmd, args) => {
+      failUnlockCalls.push([cmd, ...args]);
+      if (args[0] === "list-keychains" && !args.includes("-s")) return '    "/Users/a/login.keychain-db"\n';
+      return "";
+    };
+    let badAttempts = 0;
+    assert.throws(() => withSigningKeychain(kcFile, () => "never", {
+      exec: failUnlockExec,
+      unlock: () => { badAttempts++; throw new Error("bad-pw"); },
+    }), /bad-pw/);
+    assert.equal(badAttempts, 3);
+    assert.deepEqual(failUnlockCalls.slice(-2), [
+      ["security", "list-keychains", "-d", "user", "-s", "/Users/a/login.keychain-db"],
+      ["security", "lock-keychain", kcFile],
+    ]);
+
     const failCalls = [];
     const failExec = (cmd, args) => {
       failCalls.push([cmd, ...args]);
@@ -163,6 +194,9 @@ test("Point 2: withSigningKeychain restores search list and locks keychain on bo
       ["security", "list-keychains", "-d", "user", "-s", "/Users/a/login.keychain-db"],
       ["security", "lock-keychain", kcFile],
     ]);
+
+    // Correction 4: preflightMacSigningCert fails early on missing keychain
+    assert.throws(() => preflightMacSigningCert({ keychainName: join(dir, "missing.keychain-db"), refApp: dir }), /not found/);
   });
 });
 
@@ -299,11 +333,33 @@ test("Point 6: isSafeRemoteBuildDir and buildWindowsRemoteScript enforce clean s
     variant: "dev",
   });
   assert.ok(!script.includes("\r"), "must use LF line endings");
-  for (const needle of ["verify-cargo-cache", "make-msi.sh", "pack-archives.mjs", "release-verify.mjs identity", "win-sums.txt", "--report"]) {
+  for (const needle of ["verify-cargo-cache", "git/checkouts", "registry/src", "make-msi.sh", "pack-archives.mjs", "release-verify.mjs identity", "win-sums.txt", "--report"]) {
     assert.ok(script.includes(needle), `Windows script must contain ${needle}`);
   }
   const syntax = spawnSync("bash", ["-n"], { input: script, encoding: "utf8" });
   assert.equal(syntax.status, 0, `Windows script failed bash -n: ${syntax.stderr}`);
+});
+
+test("Correction 1 (06:54): run-gui-selftest.sh refuses missing, prod, and wrong-commit KS_DEV_DMG", () => {
+  const scriptPath = join(root, "test-suite/run-gui-selftest.sh");
+  const missing = spawnSync("bash", [scriptPath], { env: { ...process.env, KS_TEST_DEVICE: "mac", KS_DEV_DMG: "" }, encoding: "utf8", cwd: root });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /KS_DEV_DMG/);
+
+  withTemp((dir) => {
+    const prodDmg = join(dir, "ks-code-v1.6.0-macos-arm64.dmg");
+    writeFileSync(prodDmg, "not-a-real-dmg");
+    const prodRes = spawnSync("bash", [scriptPath], { env: { ...process.env, KS_TEST_DEVICE: "mac", KS_DEV_DMG: prodDmg }, encoding: "utf8", cwd: root });
+    assert.equal(prodRes.status, 1);
+    assert.match(prodRes.stderr, /refusing non-DEV/);
+
+    const wrongDmg = join(dir, "dist-000000000000", "ks-code-dev-1.6.0-macos-arm64.dmg");
+    mkdirSync(join(dir, "dist-000000000000"), { recursive: true });
+    writeFileSync(wrongDmg, "not-a-real-dmg");
+    const wrongRes = spawnSync("bash", [scriptPath], { env: { ...process.env, KS_TEST_DEVICE: "mac", KS_DEV_DMG: wrongDmg }, encoding: "utf8", cwd: root });
+    assert.equal(wrongRes.status, 1);
+    assert.match(wrongRes.stderr, /does not match commit/);
+  });
 });
 
 test("Point 7: assertDedicatedReleaseCargoHome refuses ~/.cargo and verifyCargoCrateCache checks Cargo.lock SHA-256", () => {

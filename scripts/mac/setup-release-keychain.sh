@@ -116,8 +116,8 @@ trap cleanup EXIT INT TERM
 
 prompt_hidden() {
   prompt=$1
-  printf '%s' "$prompt" > /dev/tty
   stty -echo < /dev/tty
+  printf '%s' "$prompt" > /dev/tty
   IFS= read -r reply < /dev/tty
   stty echo < /dev/tty
   printf '\n' > /dev/tty

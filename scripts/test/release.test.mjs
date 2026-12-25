@@ -45,9 +45,21 @@ test("the notes are the tag's section and only its files", () => {
   const log = "# Changelog\r\n\r\n## [Unreleased]\r\n- no\r\n## [macOS 1.1.0] - 2027-01-02\r\n\r\n- new\r\n\r\n## [1.0.0] - 2027-01-01\r\n- first\r\n";
   const mac = notes(log, "mac-v1.1.0");
   assert.ok(mac.startsWith("- new\n\n### Install\n") && mac.includes("ks-code-v1.1.0-macos-arm64.dmg") && !mac.includes(".msi"));
+  assert.ok(mac.includes("Every file has a build provenance attestation:"));
   const all = notes(log, "v1.0.0");
   assert.ok(all.startsWith("- first\n") && all.includes("ks-code-v1.0.0-macos-arm64.dmg") && all.includes("ks-code-v1.0.0-windows-x64.msi"));
   assert.throws(() => notes(log, "windows-v1.1.0"), /no section for Windows 1\.1\.0/);
+
+  // Corrections 2 & 3 (06:54): own-way notes omit GitHub attestation, include ks-utility version & signing lines
+  const own = notes(log, "v1.0.0", {
+    buildPlace: "own",
+    ksUtility: "v0.36.0",
+    signing: "macOS: signed with the suite's own certificate, not by Apple. Windows: not signed.",
+  });
+  assert.ok(!own.includes("build provenance attestation"), "own-way notes must not promise GitHub attestation");
+  assert.match(own, /Built on ks-utility v0\.36\.0\./);
+  assert.ok(own.includes("macOS: signed with the suite's own certificate"));
+  assert.ok(own.includes("Built on our own computers, checked with `SHA256SUMS` and its signature (`SHA256SUMS.sig`)."));
 });
 
 test("licence expressions", () => {
@@ -195,6 +207,7 @@ test("release workflow supports KS_BUILD_PLACE github (default) and own", () => 
   assert.ok(publishOwn.includes("node scripts/release-build.mjs verify-draft"), "publish-own must verify draft files");
   assert.ok(publishOwn.includes("release-verify.mjs updater"), "publish-own must run updater check");
   assert.ok(publishOwn.includes("release-verify.mjs baseline"), "publish-own must attach download-baseline.json");
+  assert.ok(publishOwn.includes('--own') && publishOwn.includes('--ks-utility "$KS_UTILITY"'), "publish-own must write own-way notes with ks-utility version");
   assert.ok(publishOwn.includes("KS_SITE_DISPATCH_TOKEN"), "publish-own must notify site (D95)");
   const signStep = publishOwn.slice(publishOwn.indexOf("- name: Sign SHA256SUMS"), publishOwn.indexOf("- name: Attach signature"));
   assert.ok(signStep.includes("KS_UPDATE_KEY"), "signing step must hold KS_UPDATE_KEY");
