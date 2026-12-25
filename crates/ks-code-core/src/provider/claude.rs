@@ -136,8 +136,9 @@ impl Adapter for Claude {
         // Set when the app itself was started from Claude Code, which then refuses to start another one.
         command.env_remove("CLAUDECODE");
         let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content_blocks(request) } }));
-        // Keep stdin open so mid-turn messages (`Replier::tell`, Feature A) can be delivered at the next step.
-        let running = Running::start(&mut command, input, true).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
+        // Keep stdin open for tool/project turns (control responses and mid-turn `Replier::tell`, Feature A);
+        // close it on plain no-tool turns so stdin reaches EOF cleanly.
+        let running = Running::start(&mut command, input, asks || servers || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asks, may_ask, asked: Arc::default(), tools: ours, system_file: Some(system_file) }))
     }
 }
@@ -1231,7 +1232,7 @@ printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}
                 log.display()
             );
             let c = claude("tell", &script);
-            let mut answer = c.ask(&request(vec![message(Role::User, "start")])).unwrap();
+            let mut answer = c.ask(&Request { folder: Some(std::env::temp_dir()), may_change: true, ..request(vec![message(Role::User, "start")]) }).unwrap();
             let replier = answer.replier().expect("claude must provide a replier");
             assert!(replier.supports_tell(), "claude replier must support mid-turn tell (Feature A)");
             replier.tell("mid-turn note");

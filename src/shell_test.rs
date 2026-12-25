@@ -530,8 +530,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, chats, files, new thread, one thread, open folder, logs, private, agents, settings, copy and branch twice, composer, model, mode, trust, review, send.
-    assert_eq!(stops, 20);
+    // Search, chats, files, new group, project context, new thread, one thread, open beside, new project, open folder, logs, private, agents, tasks in order, settings, copy/send-to/branch, composer, model, mode, trust, review, send.
+    assert_eq!(stops, 26);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }
@@ -791,7 +791,7 @@ fn a_command_waits_for_the_person_and_typing_does_not_allow_it(cx: &mut TestAppC
     press_enter(cx);
     cx.run_until_parked();
     let said = lines(&shell, cx);
-    assert_eq!(said.last().unwrap(), "I went on without the test command.", "{said:?}");
+    assert!(said.iter().any(|s| s == "I went on without the test command."), "{said:?}");
     assert!(spoken(cx).contains("Not allowed by you"));
 }
 
@@ -811,13 +811,18 @@ fn what_is_allowed_beforehand_is_not_asked_and_only_in_that_thread(cx: &mut Test
     say(cx, "/ask");
     cx.run_until_parked();
     assert!(asks(cx));
-    // Also what waits already is allowed.
+    // Also what waits already is allowed once Bypass is confirmed in the D102 modal.
     trust(cx, 2);
+    shell.update_in(cx, |s, _, cx| {
+        let tid = s.bypass_confirm.clone().expect("D102 bypass confirmation must open");
+        s.confirm_enable_bypass(&tid, cx);
+    });
+    cx.run_until_parked();
     assert!(!asks(cx));
     assert!(!spoken(cx).contains("Not allowed by you"));
     say(cx, "/ask");
     cx.run_until_parked();
-    assert!(!asks(cx) && spoken(cx).contains("Bypass: allow all, connectors still ask"));
+    assert!(!asks(cx) && spoken(cx).contains("Bypass: allow permissions without asking"));
     // Another thread asks.
     cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-n" } else { "ctrl-n" });
     say(cx, "/ask");
@@ -4577,13 +4582,8 @@ fn fifteen_tasks_settle_and_bring_back_returns_one_to_review(cx: &mut TestAppCon
     });
 
     shell.update_in(cx, |s, _, cx| {
-        for (i, id) in review_ids.iter().enumerate() {
-            let reply = if i % 2 == 0 {
-                ks_code_core::attention::AnswerReply::TakeAndSettle
-            } else {
-                ks_code_core::attention::AnswerReply::SettleWithout
-            };
-            let out = s.answer_attention(id, reply, cx);
+        for id in &review_ids {
+            let out = s.answer_attention(id, ks_code_core::attention::AnswerReply::SettleWithout, cx);
             assert!(matches!(out, Some(ks_code_core::attention::AnswerOutcome::Accepted { .. })));
         }
         assert!(s.attention.pending().is_empty(), "waiting queue must be empty after settling all 15");

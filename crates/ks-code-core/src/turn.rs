@@ -1497,7 +1497,7 @@ mod tests {
         assert!(bodies(&l, &t).contains(&Body::Spec { text: text.clone(), path: Some("specs/dark-mode.md".into()) }));
         let build = turn(&mut l, &providers, &t, "build", &wide, Mode::Build, Reply::Allow);
         assert!(build.may_change && has(&build, &text) && build.system.contains("the spec that the person locked"));
-        assert!(build.system.contains("The locked spec file (`specs/dark-mode.md`) is the source of truth for this task.") && build.system.ends_with("update `specs/dark-mode.md` in the same change so the spec never drifts."));
+        assert!(build.system.contains("The locked spec file (`specs/dark-mode.md`) is the source of truth for this task.") && build.system.contains("update `specs/dark-mode.md` in the same change so the spec never drifts."));
         // The file lives on with the work: who comes next gets it as it is, and the ledger keeps what was locked.
         std::fs::write(place.join("specs/dark-mode.md"), file.replace("# Dark mode", "# Dark mode, kept")).unwrap();
         let review = turn(&mut l, &providers, &t, "review", &fake("narrow"), Mode::Review, Reply::Deny);

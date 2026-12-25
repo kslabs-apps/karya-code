@@ -8,11 +8,24 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ### Added
 - **Model-written `/compact`:** summarizes older messages off the window thread with a visible **Stop** button, Undo, post-`/clear` safety, token-budget chunking, provider consent check, and optional automatic compacting when a conversation fills up.
-- **Question before quitting:** warns before closing the window or quitting while a conversation or helper is still working.
-- **`"Needs you"` count in the window title:** shows how many conversations are waiting for your reply and clears to zero when none remain.
+- **Question before quitting & `"Needs you"` count:** warns before closing or quitting while a conversation or helper is working, shows how many conversations wait for your reply in the window title and Dock badge, and shows a 3-level cached Agents pane with a 3-column wide view (`This project` / `All projects`) and repeat notices.
+- **Three ways to allow & `ask_person` (D102 / D103):** exact `(folder, command)` `"Always allow this command"` persisted per project, confirmed **Bypass** mode (amber pill to turn off mid-answer; choices still wait), read-only `karya waiting` CLI command, and structured `ask_person` choices/text input for models that support tools (Claude, Codex, Web models; honest note for Antigravity).
+- **Write while the agent works:** queue follow-up messages during a running answer (sealed across restarts; Edit/Remove bar; Stop restores queued text in order without auto-sending).
+- **`@` mentions & `"Send to…"`:** reference another non-private conversation's last answer in the same project (capped at 2,000 tokens, untyped) or send an answer straight to another chat's composer.
+- **Comment on changed lines:** inspect git diffs in the new Changes view, attach comments to specific lines, and send them together as one message (preserving stale-line notices).
+- **`!command` and `!!command`:** run a one-line shell command in the project folder to attach capped output (32 KB) to your next message (`!`) or view it locally without sending or storing (`!!`).
+- **`karya` in any terminal (Spec 28):** attach a live terminal view to running conversations over the local guarded door (`live.sock` / pipe), with Devanagari grapheme-safe wrapping, Light/Dark/Plain themes, fixed bottom status line, Agni Forge-first launch, and Mac Settings `"Install CLI command"`.
+- **Agents writing to each other (Spec 14 pt 2):** sealed inter-agent mailbox with `list_chats`, `message_chat`, and `wait_chat`, 20-message back-and-forth stop (reset on human send), idle `"Message from {name} · Start"` card, and the single rights check ensuring the receiving chat cannot hold more rights than the sender.
+- **Tasks in order (Spec 29 §2):** sealed sequential task chains per project running each task as a helper from the previous branch (`CopyPlan::FromBranch`), retrying a failed check command once, pausing on questions/limits/Stop/restart, and collecting one Review row at the end.
+- **Conversation groups & two side by side (Spec 29 §3):** collapsible project groups (create, rename, remove, move; saved in the project's sealed file with `1.5.0` compatibility) and a standalone second conversation pane with a movable divider (`0.25..=0.75`), active-side border, isolated Enter/Stop/Allow/Bypass actions, and automatic single-pane switch below 1,000 px.
 
 ### Changed
 - **Faster startup, search, and streaming:** deferred ledger indexing with larger cache, coalesced streaming redraws, `Condvar` helper waits (no polling while idle), and slimmer release build (`thin` LTO, `codegen-units = 1`, size-optimized log helper).
+
+### Fixed
+- **New project & Edit context form:** real editable text fields, native folder/file picker, real model ordering, inline validation errors, and no duplicate project on save failure.
+- **Late answers & permits:** late replies to stopped-waiting `ask_person` / `Release` / `Permission` rows restart cleanly with their question and input field, late `"Always allow"` saves and permits the command once, unused late permits expire on completion/failure/Stop, and turning Bypass off mid-approval requeues the ask instead of hanging.
+- **Translation audit:** fixed inline `#[cfg(test)]` truncation in `ks-code-cli::strings::tests::the_code_and_the_files_agree`, removed 4 unused keys, and added missing `project_form.edit_title` in English and Hindi.
 
 ## [1.5.0] - 2026-12-24
 

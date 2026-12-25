@@ -304,7 +304,8 @@ impl DoorAnswerTracker {
         from: AnswerFrom,
     ) -> CommandStatus {
         let key = (thread_id.clone(), ask_id.to_owned());
-        if let Some((by, message)) = lock(&self.answered).get(&key).cloned() {
+        let mut map = lock(&self.answered);
+        if let Some((by, message)) = map.get(&key).cloned() {
             return CommandStatus::AlreadyAnswered { by, message };
         }
         // Match strictly by BOTH thread_id and (waiting.id OR waiting.ask_id).
@@ -323,19 +324,19 @@ impl DoorAnswerTracker {
         match hub.answer(&row.id, reply, from) {
             Ok(AnswerOutcome::Accepted { .. }) => {
                 let message = format!("already answered on {}", from.place());
-                self.record(key, from, message.clone());
-                self.record((thread_id.clone(), row.id), from, message.clone());
+                self.record_locked(&mut map, key, from, message.clone());
+                self.record_locked(&mut map, (thread_id.clone(), row.id), from, message.clone());
                 if let Some(orig) = row_ask_id {
-                    self.record((thread_id.clone(), orig), from, message);
+                    self.record_locked(&mut map, (thread_id.clone(), orig), from, message);
                 }
                 CommandStatus::Ok
             }
             Ok(AnswerOutcome::AlreadyAnswered { by, message, .. }) => {
-                self.record(key, by, message.clone());
+                self.record_locked(&mut map, key, by, message.clone());
                 CommandStatus::AlreadyAnswered { by, message }
             }
             Ok(AnswerOutcome::NotFound) => {
-                if let Some((by, message)) = lock(&self.answered).get(&key).cloned() {
+                if let Some((by, message)) = map.get(&key).cloned() {
                     CommandStatus::AlreadyAnswered { by, message }
                 } else {
                     CommandStatus::NotFound
@@ -345,8 +346,13 @@ impl DoorAnswerTracker {
         }
     }
 
-    fn record(&self, key: (ThreadId, String), by: AnswerFrom, message: String) {
-        let mut map = lock(&self.answered);
+    fn record_locked(
+        &self,
+        map: &mut HashMap<(ThreadId, String), (AnswerFrom, String)>,
+        key: (ThreadId, String),
+        by: AnswerFrom,
+        message: String,
+    ) {
         let mut order = lock(&self.order);
         if !map.contains_key(&key) {
             order.push_back(key.clone());
