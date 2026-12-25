@@ -996,5 +996,19 @@
   "chats.row.delete": "हटाएं",
   "copy.selection": "कॉपी करें",
   "copy.whole_message": "पूरा मैसेज कॉपी करें",
-  "copy.code_block": "कॉपी करें"
+  "copy.code_block": "कॉपी करें",
+"btw.title": "अलग सवाल (/btw)",
+  "btw.note": "सिर्फ पढ़ने के लिए · सेव नहीं होता · कोई टूल नहीं",
+  "btw.system_note": "यह बातचीत के बारे में एक छोटा और सिर्फ पढ़ने वाला अलग सवाल (/btw) है। आपके पास कोई टूल नहीं है, आप कोई फ़ाइल नहीं बदल सकते और यह सेव नहीं होगा। सीधे और संक्षेप में जवाब दें।",
+  "btw.question_label": "सवाल",
+  "btw.answer_label": "जवाब",
+  "btw.thinking": "सोच रहा है…",
+  "btw.copy": "कॉपी करें",
+  "btw.copied": "कॉपी हो गया",
+  "btw.close": "बंद करें",
+  "btw.model_label": "मॉडल: {model}",
+  "btw.error.empty": "/btw के बाद एक सवाल लिखें।",
+  "btw.error.no_model": "इस अलग सवाल का जवाब देने के लिए कोई मॉडल उपलब्ध नहीं है।",
+  "btw.error.failed": "जवाब नहीं मिल पाया: {reason}",
+  "btw.hint.esc": "बंद करने के लिए Esc दबाएं"
 }

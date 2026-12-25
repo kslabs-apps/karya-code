@@ -996,5 +996,19 @@
   "chats.row.delete": "Delete",
   "copy.selection": "Copy",
   "copy.whole_message": "Copy whole message",
-  "copy.code_block": "Copy"
+  "copy.code_block": "Copy",
+"btw.title": "Side question (/btw)",
+  "btw.note": "Read-only · not saved · no tools",
+  "btw.system_note": "This is a quick read-only side question (/btw) about the conversation. You have no tools, cannot change any files, and this exchange will not be saved. Answer briefly and directly.",
+  "btw.question_label": "Question",
+  "btw.answer_label": "Answer",
+  "btw.thinking": "Thinking…",
+  "btw.copy": "Copy",
+  "btw.copied": "Copied",
+  "btw.close": "Close",
+  "btw.model_label": "Model: {model}",
+  "btw.error.empty": "Type a question after /btw.",
+  "btw.error.no_model": "No model is available to answer this side question.",
+  "btw.error.failed": "Could not answer: {reason}",
+  "btw.hint.esc": "Esc to close"
 }

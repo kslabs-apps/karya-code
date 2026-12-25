@@ -12,6 +12,7 @@ pub mod agni_popup_view;
 pub mod app;
 pub mod beside_view;
 pub mod birds_view;
+pub mod btw_view;
 pub mod changes_view;
 pub mod chain_view;
 pub mod cli;
