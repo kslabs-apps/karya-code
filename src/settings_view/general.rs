@@ -36,6 +36,33 @@ impl Shell {
                         cx.notify();
                     })),
             );
+        let wait_sound = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .py_2()
+            .border_b_1()
+            .border_color(c.hairline)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().min_w_0().child(l.t("wait_sound.title")))
+                    .child(div().min_w_0().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("wait_sound.text")))),
+            )
+            .child(
+                switch("wait-sound", l.t("wait_sound.toggle"), self.settings.wait_sound_on, c)
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.wait_sound_on = !this.settings.wait_sound_on;
+                        this.save_settings();
+                        cx.notify();
+                    })),
+            );
         let suggest = div()
             .flex()
             .items_center()
@@ -67,6 +94,7 @@ impl Shell {
             .child(setting("settings.language", language))
             .child(setting("settings.theme", theme))
             .child(notices)
+            .child(wait_sound)
             .child(suggest)
             .child(self.command_section(l, c, cx))
             .child(self.agni_forge_section(l, c, cx))

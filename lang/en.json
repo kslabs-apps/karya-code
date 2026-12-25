@@ -910,5 +910,9 @@
   "suggest.text": "After an answer, Karya asks the same provider what you may write next and shows it in grey. Tab takes it. It uses some tokens.",
   "suggest.toggle": "Suggest my next message",
   "suggest.tab_pill": "Tab",
-  "suggest.a11y": "Suggestion: {text} Press Tab to use it."
+  "suggest.a11y": "Suggestion: {text} Press Tab to use it.",
+  "wait_sound.title": "Wait sound",
+  "wait_sound.text": "Play a short sound when an agent waits for your answer.",
+  "wait_sound.toggle": "Play a sound when an agent waits",
+  "problem_report.failed_a11y": "Report a problem with this failed answer. Opens GitHub with only the version, system, provider, and model."
 }
