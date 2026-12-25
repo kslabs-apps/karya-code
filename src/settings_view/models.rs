@@ -108,15 +108,15 @@ impl Shell {
             .when(on, |d| d.child(setting_line(l.t("helpers.most"), most)).child(setting_line(l.t("helpers.model"), helper_model)).child(setting_line(l.t("helpers.ask"), second)))
     }
 
-    /// Optional fixed model for peer review (auto-picks another provider when unset).
+    /// Optional fixed model for peer review (off by default; Spec 40 §1).
     fn peer_reviewer_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         let current = self.settings.peer_reviewer.as_ref();
         let available = self.ordered_models();
-        let auto_chosen = current.is_none();
-        let auto_btn = button("peer-reviewer-auto", l.t("peer_reviewer.auto"), c)
-            .border_color(if auto_chosen { c.accent } else { c.border })
-            .when(auto_chosen, |d| d.bg(c.surface))
-            .aria_selected(auto_chosen)
+        let off_chosen = current.is_none();
+        let off_btn = button("peer-reviewer-off", l.t("peer_reviewer.off"), c)
+            .border_color(if off_chosen { c.accent } else { c.border })
+            .when(off_chosen, |d| d.bg(c.surface))
+            .aria_selected(off_chosen)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.settings.peer_reviewer = None;
                 this.save_settings();
@@ -152,7 +152,7 @@ impl Shell {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(auto_btn)
+                    .child(off_btn)
                     .children(model_buttons)
                     .children(current_missing.map(|id| {
                         button("peer-reviewer-missing", l.with("peer_reviewer.current_missing", "model", &id), c)
