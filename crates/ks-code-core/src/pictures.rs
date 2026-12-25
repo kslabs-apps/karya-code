@@ -11,6 +11,7 @@
 //! **Limits:** at most 5 pictures per message, 5 MB each (larger images are rejected clearly;
 //! no image-resizing crate is added to keep `Cargo.lock` unchanged).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -22,7 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::compact::write_atomic_0600;
 use crate::context::{Part, Request};
-use crate::ledger::{Ledger, ModelRef, Role, ThreadId};
+use crate::ledger::{Ledger, ModelRef, Role, Seq, ThreadId};
 use crate::provider::Model;
 
 /// Subfolder inside the app's data directory holding sealed picture blobs and thread indices.
@@ -187,6 +188,9 @@ pub struct LoadedPicture {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndexedPicture {
+    /// Ledger sequence number of the message carrying this marker, when known (used for branch filtering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<Seq>,
     /// 1-based picture index inside its message (`[Picture N: name]`).
     pub index: usize,
     pub id: String,
@@ -210,7 +214,12 @@ impl PictureIndex {
     }
 
     pub fn push(&mut self, index: usize, meta: &PictureMeta) {
+        self.push_at(None, index, meta);
+    }
+
+    pub fn push_at(&mut self, seq: Option<Seq>, index: usize, meta: &PictureMeta) {
         self.entries.push(IndexedPicture {
+            seq,
             index,
             id: meta.id.clone(),
             name: meta.name.clone(),
@@ -479,21 +488,29 @@ pub fn save_index(
     write_atomic_0600(&path, &sealed).map_err(|e| PictureError::Io(e.to_string()))
 }
 
-/// Deletes all picture blobs referenced by `thread`'s index and the index file itself.
-/// Safe to call when no pictures exist.
+/// Deletes picture blobs referenced exclusively by `thread` and removes `thread`'s index file.
+///
+/// Ref-count safe across threads and branches: any blob id still referenced by another surviving
+/// thread's index file is kept intact. Fails closed on ANY directory or index read error so zero
+/// blobs are deleted when references cannot be verified.
 pub fn delete_thread_pictures(
     ledger: &Ledger,
     data: &Path,
     thread: &ThreadId,
 ) -> Result<(), PictureError> {
-    if let Ok(index) = load_index(ledger, data, thread) {
-        for entry in index.entries {
-            if let Ok(path) = blob_path(data, &entry.id) {
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(PictureError::Io(e.to_string())),
-                }
+    let index = load_index(ledger, data, thread)?;
+    let mut excluding = HashSet::new();
+    excluding.insert(thread.clone());
+    let still_referenced = collect_referenced_picture_ids_except(ledger, data, &excluding)?;
+    for entry in index.entries {
+        if still_referenced.contains(&entry.id) {
+            continue;
+        }
+        if let Ok(path) = blob_path(data, &entry.id) {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(PictureError::Io(e.to_string())),
             }
         }
     }
@@ -503,6 +520,149 @@ pub fn delete_thread_pictures(
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(PictureError::Io(e.to_string())),
     }
+}
+
+/// Collects every picture blob id referenced by thread index files in `<data>/pictures/`,
+/// excluding threads in `excluding_threads`.
+///
+/// Fails closed on ANY directory or index read/unseal error so callers never delete a blob
+/// whose ownership cannot be proven.
+pub fn collect_referenced_picture_ids_except(
+    ledger: &Ledger,
+    data: &Path,
+    excluding_threads: &HashSet<ThreadId>,
+) -> Result<HashSet<String>, PictureError> {
+    let dir = data.join(FOLDER);
+    let entries = match fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(PictureError::Io(e.to_string())),
+    };
+    let mut ids = HashSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| PictureError::Io(e.to_string()))?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            return Err(PictureError::Corrupt);
+        };
+        let Some(tid_str) = name.strip_prefix("index-") else {
+            continue;
+        };
+        let tid = ThreadId(tid_str.to_owned());
+        if excluding_threads.contains(&tid) {
+            continue;
+        }
+        let idx = load_index(ledger, data, &tid)?;
+        for pic in idx.entries {
+            ids.insert(pic.id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Copies picture index entries from `from_thread` to `to_thread` when branching a thread
+/// (sharing sealed blobs under `<data>/pictures/<id>`).
+///
+/// When `up_to_seq` is `Some(cutoff)`, entries tagged with `seq > cutoff` are omitted;
+/// untagged legacy entries (`seq: None`) are preserved conservatively. Returns the number
+/// of entries copied.
+pub fn copy_thread_picture_index_for_branch(
+    ledger: &Ledger,
+    data: &Path,
+    from_thread: &ThreadId,
+    to_thread: &ThreadId,
+    up_to_seq: Option<Seq>,
+) -> Result<usize, PictureError> {
+    if from_thread == to_thread {
+        return Ok(0);
+    }
+    let source = load_index(ledger, data, from_thread)?;
+    let filtered: Vec<IndexedPicture> = source
+        .entries
+        .into_iter()
+        .filter(|e| match (up_to_seq, e.seq) {
+            (Some(cutoff), Some(s)) => s <= cutoff,
+            _ => true,
+        })
+        .collect();
+    if filtered.is_empty() {
+        return Ok(0);
+    }
+    let mut target = load_index(ledger, data, to_thread)?;
+    let mut copied = 0usize;
+    for entry in filtered {
+        if !target.entries.iter().any(|existing| {
+            existing.seq == entry.seq && existing.index == entry.index && existing.id == entry.id
+        }) {
+            target.entries.push(entry);
+            copied += 1;
+        }
+    }
+    if copied > 0 {
+        save_index(ledger, data, to_thread, &target)?;
+    }
+    Ok(copied)
+}
+
+/// Strips `[Picture N: name]` markers from `message_text` back to clean editable prompt text
+/// and loads the referenced picture bytes from `thread`'s sealed picture index so `"Undo from here"`
+/// can restore both text and attachments into the composer.
+pub fn load_pictures_for_message_edit(
+    ledger: &Ledger,
+    data: &Path,
+    thread: &ThreadId,
+    message_text: &str,
+) -> (String, Vec<(String, Vec<u8>)>) {
+    let markers = parse_picture_markers(message_text);
+    if markers.is_empty() {
+        return (message_text.to_owned(), Vec::new());
+    }
+    let index = load_index(ledger, data, thread).unwrap_or_default();
+    let mut loaded = Vec::with_capacity(markers.len());
+    for marker in &markers {
+        if let Some(entry) = index.find(marker.index, &marker.name)
+            && let Ok(Some(pic)) = load_picture(ledger, data, &entry.id)
+        {
+            loaded.push((pic.meta.name, pic.bytes));
+        }
+    }
+
+    let mut stripped = String::with_capacity(message_text.len());
+    let mut pos = 0usize;
+    for marker in &markers {
+        stripped.push_str(&message_text[pos..marker.range.start]);
+        pos = marker.range.end;
+    }
+    stripped.push_str(&message_text[pos..]);
+
+    // Clean up blank lines left behind where marker blocks stood, keeping inline text tidy.
+    let mut lines: Vec<&str> = stripped
+        .lines()
+        .map(|l| l.trim_end())
+        .collect();
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    let cleaned = if lines.len() == 1 {
+        // Collapse double space left by removing an inline marker inside a single line.
+        lines[0].split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        let mut out_lines = Vec::with_capacity(lines.len());
+        let mut prev_empty = false;
+        for line in lines {
+            let empty = line.is_empty();
+            if empty && prev_empty {
+                continue;
+            }
+            out_lines.push(line);
+            prev_empty = empty;
+        }
+        out_lines.join("\n")
+    };
+    (cleaned, loaded)
 }
 
 /// Resolves plain `[Picture N: name]` markers inside `request.messages` into [`Part::Image`] parts:
@@ -934,6 +1094,60 @@ mod tests {
         delete_thread_pictures(&ledger, &dir.0, &thread).unwrap();
         assert!(load_index(&ledger, &dir.0, &thread).unwrap().entries.is_empty());
         assert_eq!(load_picture(&ledger, &dir.0, &t1_pics[0].id).unwrap(), None);
+    }
+
+    #[test]
+    fn branch_shares_blobs_refcount_safe_delete_and_edit_reload() {
+        let dir = TempDir::new("branch-refcount");
+        let ledger = Ledger::in_memory().unwrap();
+        let parent = ThreadId("parent-thread".into());
+        let branch = ThreadId("branch-thread".into());
+
+        let meta_early = save_picture(&ledger, &dir.0, Some("early.png"), PNG_BYTES).unwrap();
+        let meta_late = save_picture(&ledger, &dir.0, Some("late.jpg"), JPEG_BYTES).unwrap();
+        let mut p_idx = PictureIndex::default();
+        p_idx.push_at(Some(2), 1, &meta_early);
+        p_idx.push_at(Some(10), 1, &meta_late);
+        save_index(&ledger, &dir.0, &parent, &p_idx).unwrap();
+
+        // Branch at seq 5: only meta_early copies over; meta_late stays parent-only.
+        let copied = copy_thread_picture_index_for_branch(&ledger, &dir.0, &parent, &branch, Some(5)).unwrap();
+        assert_eq!(copied, 1);
+        let b_idx = load_index(&ledger, &dir.0, &branch).unwrap();
+        assert_eq!(b_idx.entries.len(), 1);
+        assert_eq!(b_idx.entries[0].id, meta_early.id);
+
+        // Edit reload strips markers cleanly and returns the picture bytes.
+        let msg = append_markers("Please check this screenshot", std::slice::from_ref(&meta_early));
+        let (clean, reloaded) = load_pictures_for_message_edit(&ledger, &dir.0, &branch, &msg);
+        assert_eq!(clean, "Please check this screenshot");
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!((reloaded[0].0.as_str(), reloaded[0].1.as_slice()), ("early.png", PNG_BYTES));
+
+        // Inline marker and marker-only messages clean up neatly.
+        let (inline_clean, _) = load_pictures_for_message_edit(&ledger, &dir.0, &branch, "Before [Picture 1: early.png] after");
+        assert_eq!(inline_clean, "Before after");
+        let (only_clean, _) = load_pictures_for_message_edit(&ledger, &dir.0, &branch, "[Picture 1: early.png]");
+        assert_eq!(only_clean, "");
+
+        // Delete parent thread: shared blob (meta_early) survives for branch; parent-only (meta_late) is deleted.
+        delete_thread_pictures(&ledger, &dir.0, &parent).unwrap();
+        assert_eq!(load_picture(&ledger, &dir.0, &meta_late.id).unwrap(), None);
+        assert!(load_picture(&ledger, &dir.0, &meta_early.id).unwrap().is_some());
+
+        // Delete branch thread: now meta_early has zero references and IS deleted.
+        delete_thread_pictures(&ledger, &dir.0, &branch).unwrap();
+        assert_eq!(load_picture(&ledger, &dir.0, &meta_early.id).unwrap(), None);
+
+        // Corrupt unrelated index makes delete fail closed (zero blobs deleted).
+        let keep_pic = save_picture(&ledger, &dir.0, Some("keep.png"), PNG_BYTES).unwrap();
+        let thr_a = ThreadId("thr-a".into());
+        let mut idx_a = PictureIndex::default();
+        idx_a.push(1, &keep_pic);
+        save_index(&ledger, &dir.0, &thr_a, &idx_a).unwrap();
+        fs::write(index_path(&dir.0, &ThreadId("corrupt-b".into())).unwrap(), b"NOT-SEALED").unwrap();
+        assert_eq!(delete_thread_pictures(&ledger, &dir.0, &thr_a), Err(PictureError::Corrupt));
+        assert!(load_picture(&ledger, &dir.0, &keep_pic.id).unwrap().is_some());
     }
 
     #[test]

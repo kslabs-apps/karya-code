@@ -2788,6 +2788,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "gpui_platform_apple",
+ "image",
  "ks-code-browser",
  "ks-code-cli",
  "ks-code-connected-wire",

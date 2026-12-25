@@ -7,6 +7,7 @@
 //! public types and render functions exported by this module.
 
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -154,16 +155,153 @@ impl PendingPictures {
     }
 }
 
+/// Maximum raw BMP clipboard/file size accepted before decoding to PNG (64 MB covers 5K screenshots).
+const MAX_RAW_BMP_BYTES: usize = 64 * 1024 * 1024;
+
+/// Decodes BMP image bytes (e.g. Windows Print Screen clipboard) and re-encodes as PNG,
+/// verifying the resulting PNG stays within [`MAX_BYTES`] (5 MB).
+pub fn encode_bmp_to_png(bmp_bytes: &[u8]) -> Result<Vec<u8>, PictureError> {
+    if bmp_bytes.is_empty() {
+        return Err(PictureError::Empty);
+    }
+    if bmp_bytes.len() > MAX_RAW_BMP_BYTES {
+        return Err(PictureError::TooLarge {
+            size: bmp_bytes.len(),
+            max: MAX_RAW_BMP_BYTES,
+        });
+    }
+    let decoded = image::load_from_memory_with_format(bmp_bytes, image::ImageFormat::Bmp)
+        .map_err(|_| PictureError::Corrupt)?;
+    let mut png_bytes = Vec::new();
+    decoded
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .map_err(|_| PictureError::Corrupt)?;
+    PictureFormat::verify(&png_bytes, None)?;
+    Ok(png_bytes)
+}
+
+fn is_picture_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp"))
+}
+
+fn decode_file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri
+        .strip_prefix("file://")
+        .or_else(|| uri.strip_prefix("FILE://"))?;
+    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+    // Percent-decode UTF-8 sequences cleanly.
+    let raw = path_part.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            let hi = (raw[i + 1] as char).to_digit(16);
+            let lo = (raw[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    // Handle Windows file:///C:/... URIs by dropping the leading '/'.
+    let normalized = if decoded.len() >= 3
+        && decoded.as_bytes()[0] == b'/'
+        && decoded.as_bytes()[1].is_ascii_alphabetic()
+        && decoded.as_bytes()[2] == b':'
+    {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
+    };
+    Some(PathBuf::from(normalized))
+}
+
+fn is_absolute_path_text(line: &str) -> bool {
+    line.starts_with('/')
+        || line.starts_with("\\\\")
+        || (line.len() >= 3
+            && line.as_bytes()[0].is_ascii_alphabetic()
+            && line.as_bytes()[1] == b':'
+            && matches!(line.as_bytes()[2], b'\\' | b'/'))
+}
+
+fn is_pure_image_path_text(text: &str, item: &ClipboardItem) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return false;
+    }
+    let external_paths: Vec<&Path> = item
+        .entries()
+        .iter()
+        .filter_map(|e| {
+            if let ClipboardEntry::ExternalPaths(p) = e {
+                Some(p.0.iter().map(PathBuf::as_path))
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .collect();
+    lines.iter().all(|line| {
+        if let Some(p) = decode_file_uri_to_path(line) {
+            return is_picture_extension(&p);
+        }
+        if is_absolute_path_text(line) {
+            return is_picture_extension(Path::new(line));
+        }
+        // Match plain filename/path only when it explicitly corresponds to an ExternalPaths picture entry.
+        let line_path = Path::new(line);
+        is_picture_extension(line_path)
+            && external_paths
+                .iter()
+                .any(|ep| ep == &line_path || ep.file_name() == line_path.file_name())
+    })
+}
+
 /// Raw validated image tuple returned from clipboard or dropped file paths.
 pub type ExtractedPicture = (String, PictureFormat, Vec<u8>);
 
-/// Extracts a supported image (PNG, JPEG, WebP) from a clipboard item, if present.
-/// Returns `Ok(None)` when the clipboard holds only text (so normal paste proceeds unchanged).
+/// Extracts a supported image (PNG, JPEG, WebP; or BMP converted to PNG) from a clipboard item.
+///
+/// Returns `Ok(None)` so `Field` pastes text cleanly when:
+/// - the clipboard holds text alongside a picture (e.g. copied Excel/Word cells), or
+/// - the clipboard holds a non-picture file path / `file://` URI (e.g. `.rs`, `.txt`, `.pdf`).
+///
+/// Only returns `Err(...)` for actual pictures that are too large or corrupt.
 pub fn extract_image_from_clipboard(
     item: &ClipboardItem,
 ) -> Result<Option<ExtractedPicture>, PictureError> {
+    // Point 7(a)/(c): check actual ClipboardEntry::String entries (NOT ClipboardItem::text(),
+    // which concatenates multiple ExternalPaths with no separator). If there is non-empty text
+    // that is NOT purely an image path/URI, prefer pasting text instead of losing it to a picture.
+    let string_text: String = item
+        .entries()
+        .iter()
+        .filter_map(|e| {
+            if let ClipboardEntry::String(s) = e {
+                Some(s.text().as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !string_text.trim().is_empty() && !is_pure_image_path_text(&string_text, item) {
+        return Ok(None);
+    }
+
     for entry in item.entries() {
         if let ClipboardEntry::Image(image) = entry {
+            // Point 7(b): convert Windows Print Screen BMP clipboard images to PNG.
+            if image.format == ImageFormat::Bmp || image.bytes.starts_with(b"BM") {
+                let png_bytes = encode_bmp_to_png(&image.bytes)?;
+                return Ok(Some(("clipboard.png".into(), PictureFormat::Png, png_bytes)));
+            }
             let Some(format) = from_gpui_format(image.format) else {
                 return Err(PictureError::UnsupportedFormat);
             };
@@ -178,11 +316,41 @@ pub fn extract_image_from_clipboard(
             return Ok(Some((name, verified, image.bytes.clone())));
         }
     }
+
+    // Point 7(c): copied non-picture files return Ok(None) so the path pastes as text.
     for entry in item.entries() {
-        if let ClipboardEntry::ExternalPaths(paths) = entry
-            && let Some(first) = read_dropped_paths(&paths.0).into_iter().next()
-        {
-            return first.map(Some);
+        if let ClipboardEntry::ExternalPaths(paths) = entry {
+            for path in &paths.0 {
+                if !is_picture_extension(path) {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if ext == "bmp" {
+                    let meta = fs::metadata(path).map_err(|e| PictureError::Io(e.to_string()))?;
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    if meta.len() == 0 {
+                        return Err(PictureError::Empty);
+                    }
+                    if meta.len() > MAX_RAW_BMP_BYTES as u64 {
+                        return Err(PictureError::TooLarge {
+                            size: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                            max: MAX_RAW_BMP_BYTES,
+                        });
+                    }
+                    let raw = fs::read(path).map_err(|e| PictureError::Io(e.to_string()))?;
+                    let png_bytes = encode_bmp_to_png(&raw)?;
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("picture");
+                    let name = sanitize_name(&format!("{stem}.png"), PictureFormat::Png);
+                    return Ok(Some((name, PictureFormat::Png, png_bytes)));
+                }
+                return read_one_path(path).map(Some);
+            }
         }
     }
     Ok(None)
@@ -486,6 +654,97 @@ mod tests {
         assert!(matches!(&res[0], Ok((n, PictureFormat::Png, _)) if n == "ok.png"));
         assert!(matches!(res[1], Err(PictureError::FormatMismatch { .. })));
         assert!(matches!(res[2], Err(PictureError::TooLarge { .. })));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_prefers_text_over_image_for_excel_and_word() {
+        let img = Image::from_bytes(ImageFormat::Png, PNG_BYTES.to_vec());
+        // Simulates Excel/Word putting both text cells and a raster snapshot on the clipboard.
+        let mut entries = ClipboardItem::new_string("A1\tB1\n1\t2".into()).entries;
+        entries.push(ClipboardEntry::Image(img.clone()));
+        let combined = ClipboardItem { entries };
+        assert_eq!(extract_image_from_clipboard(&combined), Ok(None));
+
+        // Plain image file URI paired with image still extracts the picture.
+        let mut uri_entries = ClipboardItem::new_string("file:///tmp/my%20shot.png".into()).entries;
+        uri_entries.push(ClipboardEntry::Image(img));
+        let uri_item = ClipboardItem { entries: uri_entries };
+        let got = extract_image_from_clipboard(&uri_item).unwrap().unwrap();
+        assert_eq!(got.1, PictureFormat::Png);
+    }
+
+    #[test]
+    fn clipboard_converts_bmp_to_png() {
+        // Minimal valid 2x2 24-bit uncompressed BMP (14-byte file header + 40-byte DIB + 16-byte rows).
+        let mut bmp = Vec::new();
+        let file_size: u32 = 14 + 40 + 16;
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+        // BITMAPINFOHEADER
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // header size
+        bmp.extend_from_slice(&2i32.to_le_bytes()); // width
+        bmp.extend_from_slice(&2i32.to_le_bytes()); // height
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // compression (BI_RGB)
+        bmp.extend_from_slice(&16u32.to_le_bytes()); // image size
+        bmp.extend_from_slice(&[0u8; 16]); // ppm + colors
+        // 2 rows x (2 pixels * 3 bytes + 2 bytes padding = 8 bytes)
+        bmp.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0]);
+        bmp.extend_from_slice(&[0, 0, 255, 255, 255, 255, 0, 0]);
+
+        let item = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Bmp, bmp));
+        let (name, fmt, png_bytes) = extract_image_from_clipboard(&item).unwrap().unwrap();
+        assert_eq!(name, "clipboard.png");
+        assert_eq!(fmt, PictureFormat::Png);
+        assert_eq!(PictureFormat::detect_magic(&png_bytes), Some(PictureFormat::Png));
+    }
+
+    #[test]
+    fn clipboard_ignores_non_picture_files_and_errors_on_oversized_picture() {
+        let dir = std::env::temp_dir().join(format!("ks-pictures-clip-7c-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let code_file = dir.join("main.rs");
+        fs::write(&code_file, b"fn main() {}").unwrap();
+        let txt_uri = ClipboardItem::new_string("file:///tmp/notes.txt".into());
+        assert_eq!(extract_image_from_clipboard(&txt_uri), Ok(None));
+
+        let non_pic = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [code_file.clone()].into_iter().collect(),
+            ))],
+        };
+        assert_eq!(extract_image_from_clipboard(&non_pic), Ok(None));
+
+        // Non-picture followed by valid picture extracts the picture.
+        let good_pic = dir.join("shot.png");
+        fs::write(&good_pic, PNG_BYTES).unwrap();
+        let mixed = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [code_file, good_pic].into_iter().collect(),
+            ))],
+        };
+        let (name, fmt, _) = extract_image_from_clipboard(&mixed).unwrap().unwrap();
+        assert_eq!((name.as_str(), fmt), ("shot.png", PictureFormat::Png));
+
+        // Oversized real picture still returns TooLarge error.
+        let huge_pic = dir.join("huge.png");
+        fs::write(&huge_pic, vec![0u8; MAX_BYTES + 1]).unwrap();
+        let huge_item = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [huge_pic].into_iter().collect(),
+            ))],
+        };
+        assert!(matches!(
+            extract_image_from_clipboard(&huge_item),
+            Err(PictureError::TooLarge { .. })
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
