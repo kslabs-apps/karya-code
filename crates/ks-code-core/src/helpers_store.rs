@@ -62,6 +62,20 @@ pub struct HelperRecord {
     pub may_change: bool,
     #[serde(default)]
     pub applied: bool,
+    /// Optional 1.6.0+ fields (Review / Settle / Second look / Working folder).
+    /// Always optional so released 1.5.0 continues to read HelperRecord without error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_look: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_took_changes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_review: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_folder: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +315,12 @@ mod tests {
                 state: HelperRecordState::Waiting { reset_at: Some("in 60s".into()) },
                 may_change: true,
                 applied: false,
+                review_state: None,
+                second_look: None,
+                settled_at_ms: None,
+                settled_took_changes: None,
+                needs_review: None,
+                work_folder: None,
             })
             .unwrap();
 
@@ -339,6 +359,12 @@ mod tests {
                 state: HelperRecordState::Done,
                 may_change: false,
                 applied: false,
+                review_state: None,
+                second_look: None,
+                settled_at_ms: None,
+                settled_took_changes: None,
+                needs_review: None,
+                work_folder: None,
             })
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), garbage);
