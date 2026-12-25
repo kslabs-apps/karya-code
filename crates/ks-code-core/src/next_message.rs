@@ -28,7 +28,8 @@ pub const MAX_WHOLE_TOKENS: u32 = 8_000;
 /// Maximum estimated tokens for the short-question fallback path.
 pub const MAX_SHORT_TOKENS: u32 = 2_000;
 /// Maximum output tokens requested when the provider allows setting it.
-pub const MAX_OUTPUT_TOKENS: u32 = 60;
+/// Kept large enough for reasoning models whose thinking tokens share the output cap.
+pub const MAX_OUTPUT_TOKENS: u32 = 1_000;
 /// Maximum wait for any suggestion call (built-in grace, whole conversation, or short question).
 pub const SUGGESTION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum characters accepted in a validated suggestion.
@@ -150,7 +151,7 @@ pub struct WholeSnapshot {
     pub include_usage: bool,
     /// Whether the last answer reported cached tokens (read or written).
     pub had_cache: bool,
-    /// Total tokens of the last request/answer checked against [`MAX_WHOLE_TOKENS`].
+    /// Output tokens of the last answer checked against [`MAX_WHOLE_TOKENS`].
     pub last_tokens: u32,
 }
 

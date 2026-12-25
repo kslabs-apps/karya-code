@@ -433,15 +433,25 @@ fn coalesce_line_ranges(prefix: usize, zero_based_indices: &[usize]) -> Vec<CsLi
     ranges
 }
 
+#[cfg(test)]
 fn build_post_answer_requests(
     project_folder: &Path,
     snapshot: &HashMap<String, String>,
     readonly_roots: &[PathBuf],
 ) -> Vec<CsFileReq> {
+    build_post_answer_requests_with_before(project_folder, snapshot, readonly_roots).0
+}
+
+fn build_post_answer_requests_with_before(
+    project_folder: &Path,
+    snapshot: &HashMap<String, String>,
+    readonly_roots: &[PathBuf],
+) -> (Vec<CsFileReq>, HashMap<String, Option<String>>) {
     let Some((repo_top, dirty)) = dirty_files_in_repo(project_folder) else {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     };
     let mut reqs = Vec::new();
+    let mut before_texts = HashMap::new();
     for f in dirty {
         if is_readonly_path(&f.full_path, readonly_roots)
             || !is_codesweep_file(&f.full_path)
@@ -452,35 +462,40 @@ fn build_post_answer_requests(
         let Ok(after_text) = std::fs::read_to_string(&f.full_path) else {
             continue;
         };
-        let ranges = if let Some(before_text) = snapshot.get(&f.proj_rel) {
+        let (ranges, before_entry) = if let Some(before_text) = snapshot.get(&f.proj_rel) {
             if &after_text == before_text {
                 continue;
             }
-            compute_changed_lines(before_text, &after_text)
+            (compute_changed_lines(before_text, &after_text), Some(before_text.clone()))
         } else if let Some(head_text) = git_show_head(&repo_top, &f.repo_rel) {
             if head_text == after_text {
                 continue;
             }
-            compute_changed_lines(&head_text, &after_text)
+            let ranges = compute_changed_lines(&head_text, &after_text);
+            (ranges, Some(head_text))
         } else {
             let line_count = after_text.lines().count();
             if line_count == 0 {
                 continue;
             }
-            vec![CsLineRange {
-                start: 1,
-                end: line_count,
-            }]
+            (
+                vec![CsLineRange {
+                    start: 1,
+                    end: line_count,
+                }],
+                None,
+            )
         };
         if ranges.is_empty() {
             continue;
         }
+        before_texts.insert(f.proj_rel.clone(), before_entry);
         reqs.push(CsFileReq {
             path: f.proj_rel,
             changed_lines: Some(ranges),
         });
     }
-    reqs
+    (reqs, before_texts)
 }
 
 fn run_codesweep_process(
@@ -652,8 +667,10 @@ impl Shell {
         let snapshot = self.pre_answer_snapshots.remove(thread.as_str());
         let folder_bg = folder.clone();
         let bg = cx.background_executor().spawn(async move {
-            let (files, allow_writes) = if let Some(ref snap) = snapshot {
-                (build_post_answer_requests(&folder_bg, snap, &readonly_roots), true)
+            let (files, allow_writes, before_texts) = if let Some(ref snap) = snapshot {
+                let (reqs, before_texts) =
+                    build_post_answer_requests_with_before(&folder_bg, snap, &readonly_roots);
+                (reqs, true, before_texts)
             } else {
                 // Without a pre-answer snapshot, run check-only and never auto-edit or format.
                 let check_only = dirty_files_in_repo(&folder_bg)
@@ -672,7 +689,7 @@ impl Shell {
                             .collect()
                     })
                     .unwrap_or_default();
-                (check_only, false)
+                (check_only, false, HashMap::new())
             };
             if files.is_empty() {
                 return None;
@@ -712,14 +729,28 @@ impl Shell {
                 Duration::from_secs(10)
             };
             let res = run_codesweep_process(&exe, &req, timeout, &cancel);
-            Some((res, readonly_roots, before_hashes, allow_writes, changed_lines_map))
+            Some((
+                res,
+                readonly_roots,
+                before_hashes,
+                allow_writes,
+                changed_lines_map,
+                before_texts,
+            ))
         });
 
         cx.spawn(async move |this, cx| {
             let done = bg.await;
             let _ = this.update(cx, |this, cx| {
                 this.codesweep_cancel = None;
-                let Some((res, readonly_roots, before_hashes, allow_writes, changed_lines_map)) = done
+                let Some((
+                    res,
+                    readonly_roots,
+                    before_hashes,
+                    allow_writes,
+                    mut changed_lines_map,
+                    before_texts,
+                )) = done
                 else {
                     return;
                 };
@@ -732,6 +763,36 @@ impl Shell {
                             &before_hashes,
                             allow_writes,
                         );
+                        if allow_writes {
+                            for rel in undo_snapshots.keys() {
+                                let Ok(post_text) = std::fs::read_to_string(folder.join(rel))
+                                else {
+                                    continue;
+                                };
+                                let ranges = match before_texts.get(rel) {
+                                    Some(Some(before_text)) => {
+                                        compute_changed_lines(before_text, &post_text)
+                                    }
+                                    Some(None) => {
+                                        let line_count = post_text.lines().count();
+                                        if line_count == 0 {
+                                            Vec::new()
+                                        } else {
+                                            vec![CsLineRange {
+                                                start: 1,
+                                                end: line_count,
+                                            }]
+                                        }
+                                    }
+                                    None => continue,
+                                };
+                                if ranges.is_empty() {
+                                    changed_lines_map.remove(rel);
+                                } else {
+                                    changed_lines_map.insert(rel.clone(), ranges);
+                                }
+                            }
+                        }
                         let mut all_findings = resp.findings;
                         for se in resp.syntax_errors {
                             if !all_findings.iter().any(|f| f.id == se.id) {

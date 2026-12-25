@@ -458,7 +458,7 @@ impl Shell {
                 FieldEvent::Changed => {
                     let current = field.read(cx).text().to_owned();
                     if let Some(tid) = this.open.as_ref().map(|t| t.id.0.clone()) {
-                        this.cancel_suggestion_for(&tid, cx);
+                        this.on_composer_typed_for_suggestion(&tid, cx);
                     }
                     this.compact_ui.slash_popup.update_from_input(&current);
                     this.update_mention_popup(&current, window, cx);
@@ -3132,6 +3132,9 @@ impl Shell {
         turn.set_fallback_list(fb_list);
         self.fallback_states.entry(thread.0.clone()).or_default().begin_answer();
         self.fallback_notices.remove(thread.as_str());
+        // Cancel any running/shown suggestion for self-started turns (CodeSweep, mail, queue, Tasks in order)
+        // without recording a miss. Human sends already ran `on_user_sent_for_suggestion` first.
+        self.cancel_suggestion_for(thread.as_str(), cx);
         self.learn_words(question, cx);
         if let Next::Ask(..) = next {
             let task = self.ask(thread.clone(), next, cx);

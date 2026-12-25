@@ -256,4 +256,80 @@ fn tab_takes_suggestion_via_insert_untyped_without_sending_and_without_suggestio
             assert_eq!(h.submits, 0);
         })
         .unwrap();
+
+    // 3. Backoff classification when typing over a shown suggestion vs accepting with Tab (Claude 12:15 point 1).
+    let mut shown: Option<String> = None;
+    let mut backoff = ks_code_core::next_message::BackoffTracker::new();
+    let on_typed = |field: &mut Field, cx: &mut Context<Field>| {
+        // Mirrors `on_composer_typed_for_suggestion`: hides grey text while keeping `shown`.
+        field.clear_suggestion(cx);
+    };
+    let on_send = |shown: &mut Option<String>, backoff: &mut ks_code_core::next_message::BackoffTracker, sent: &str| {
+        if let Some(s) = shown.take() {
+            if ks_code_core::next_message::BackoffTracker::is_taken(sent, &s) {
+                backoff.record_taken();
+            } else {
+                backoff.record_missed();
+            }
+        }
+    };
+
+    // (a) Show suggestion -> type something else -> send -> 1 miss recorded.
+    window
+        .update(&mut cx, |h, window, cx| {
+            window.focus(&h.field.focus_handle(cx), cx);
+            h.field.update(cx, |f, cx| {
+                f.set("", cx);
+                f.set_suggestion(
+                    Some("Run the tests".into()),
+                    "Tab".into(),
+                    "Suggestion: Run the tests Press Tab to use it.".into(),
+                    cx,
+                );
+                shown = Some("Run the tests".into());
+            });
+        })
+        .unwrap();
+    cx.simulate_keystrokes("other");
+    window
+        .update(&mut cx, |h, _, cx| {
+            let sent = h.field.update(cx, |f, cx| {
+                on_typed(f, cx);
+                assert!(f.suggestion().is_none(), "grey text hidden while typing");
+                f.text().to_owned()
+            });
+            on_send(&mut shown, &mut backoff, &sent);
+            assert_eq!(backoff.consecutive_misses(), 1, "typing something else and sending must record 1 miss");
+        })
+        .unwrap();
+
+    // (b) Show suggestion -> take with Tab -> add a word -> send -> taken (misses reset to 0).
+    window
+        .update(&mut cx, |h, window, cx| {
+            window.focus(&h.field.focus_handle(cx), cx);
+            h.field.update(cx, |f, cx| {
+                f.set("", cx);
+                f.set_suggestion(
+                    Some("Run the tests".into()),
+                    "Tab".into(),
+                    "Suggestion: Run the tests Press Tab to use it.".into(),
+                    cx,
+                );
+                shown = Some("Run the tests".into());
+            });
+        })
+        .unwrap();
+    cx.simulate_keystrokes("tab");
+    window
+        .update(&mut cx, |h, window, cx| {
+            let sent = h.field.update(cx, |f, cx| {
+                assert_eq!(f.text(), "Run the tests");
+                f.insert(" now", window, cx);
+                on_typed(f, cx);
+                f.text().to_owned()
+            });
+            on_send(&mut shown, &mut backoff, &sent);
+            assert_eq!(backoff.consecutive_misses(), 0, "taking with Tab, adding a word, and sending must reset misses to 0");
+        })
+        .unwrap();
 }

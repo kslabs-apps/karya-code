@@ -48,6 +48,14 @@ impl NextMessageState {
         }
         self.shown.remove(thread);
     }
+
+    /// Cancels any in-flight suggestion request for `thread` while keeping `shown`
+    /// so backoff can still classify the upcoming send as taken vs missed.
+    pub fn cancel_pending_only(&mut self, thread: &str) {
+        if let Some(flag) = self.pending_cancel.remove(thread) {
+            flag.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl Shell {
@@ -107,6 +115,22 @@ impl Shell {
             }
         }
         self.cancel_suggestion_for(thread.as_str(), cx);
+    }
+
+    /// Cancels any in-flight suggestion call and hides grey text on the composer when the person
+    /// types, while keeping `shown` until send / Esc / conversation switch / self-started turn.
+    pub(in crate::shell) fn on_composer_typed_for_suggestion(&mut self, thread: &str, cx: &mut Context<Self>) {
+        self.next_message.cancel_pending_only(thread);
+        if self.open.as_ref().is_some_and(|t| t.id.as_str() == thread) {
+            self.composer.update(cx, |f, cx| {
+                f.clear_suggestion(cx);
+            });
+        }
+        if let Some(beside) = self.beside_view.clone()
+            && beside.read(cx).thread_id().as_str() == thread
+        {
+            beside.update(cx, |v, cx| v.clear_suggestion(cx));
+        }
     }
 
     /// Cancels any active suggestion call and hides grey text for `thread`.

@@ -1081,14 +1081,8 @@ impl Answer for Talk {
         let usage = self.usage()?;
         let cached = usage.cache_read_input_tokens.unwrap_or(0) > 0
             || usage.cache_creation_input_tokens.unwrap_or(0) > 0;
-        let total = usage
-            .input_tokens
-            .unwrap_or(0)
-            .saturating_add(usage.cache_read_input_tokens.unwrap_or(0))
-            .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0))
-            .saturating_add(usage.output_tokens.unwrap_or(0));
         snap.had_cache = cached;
-        snap.last_tokens = u32::try_from(total).unwrap_or(u32::MAX);
+        snap.last_tokens = u32::try_from(usage.output_tokens.unwrap_or(0)).unwrap_or(u32::MAX);
         Some(snap)
     }
 }
