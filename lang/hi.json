@@ -838,5 +838,6 @@
   "own_command.status_stopped": "रोका गया",
   "own_command.status_timed_out": "समय समाप्त",
   "own_command.status_exit": "एग्ज़िट {code}",
-  "own_command.status_no_exit": "एग्ज़िट कोड के बिना बंद हुआ"
+  "own_command.status_no_exit": "एग्ज़िट कोड के बिना बंद हुआ",
+  "send_to.button": "यहाँ भेजें…"
 }

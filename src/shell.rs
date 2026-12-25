@@ -328,6 +328,9 @@ pub struct Shell {
     local_command_output: HashMap<String, crate::own_command::LocalCommandOutput>,
     own_command_notice: crate::own_command::ShareNoticeState,
     own_command_show_notice: bool,
+    /// Block 1B (`@` mention popup & `"Send to…"` picker on answers).
+    mention_popup: Option<Entity<crate::mention_view::MentionPopup>>,
+    send_to_picker: Option<(usize, Entity<crate::mention_view::SendToPicker>)>,
     /// 30 ms streaming text delta coalescer to avoid redrawing on every token chunk.
     stream_coalescer: StreamCoalescer,
     compact_ui: crate::compact_view::CompactViewState,
@@ -398,6 +401,7 @@ impl Shell {
                 FieldEvent::Changed => {
                     let current = field.read(cx).text().to_owned();
                     this.compact_ui.slash_popup.update_from_input(&current);
+                    this.update_mention_popup(&current, window, cx);
                     cx.notify();
                 }
             }),
@@ -541,6 +545,8 @@ impl Shell {
             local_command_output: HashMap::new(),
             own_command_notice: crate::own_command::ShareNoticeState::new(),
             own_command_show_notice: false,
+            mention_popup: None,
+            send_to_picker: None,
             stream_coalescer: StreamCoalescer::default(),
             compact_ui: crate::compact_view::CompactViewState::default(),
             compact_record: None,
@@ -1317,6 +1323,137 @@ impl Shell {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn conversation_targets(&self) -> Vec<crate::mention_view::ConversationTarget> {
+        let Some(open) = &self.open else { return Vec::new() };
+        let Some((_, threads)) = self.projects.iter().find(|(p, _)| p.id == open.project) else {
+            return Vec::new();
+        };
+        threads
+            .iter()
+            .filter(|t| !t.private && t.id != open.id)
+            .map(|t| {
+                let last_answer = self
+                    .ledger
+                    .entries(&t.id)
+                    .ok()
+                    .and_then(|es| {
+                        es.into_iter().rev().find_map(|e| match e.body {
+                            Body::Message { role: Writer::Assistant, text, .. } => Some(text),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_default();
+                crate::mention_view::ConversationTarget {
+                    id: t.id.0.clone(),
+                    project_id: t.project.0.clone(),
+                    title: self.title_of(&t.title).to_string(),
+                    private: t.private,
+                    last_answer,
+                    busy: self.running.contains_key(t.id.as_str()),
+                }
+            })
+            .collect()
+    }
+
+    fn update_mention_popup(&mut self, current: &str, window: &Window, cx: &mut Context<Self>) {
+        let Some((at_byte, query)) = crate::mention_view::detect_at_query(current) else {
+            self.mention_popup = None;
+            return;
+        };
+        let Some(open) = &self.open else {
+            self.mention_popup = None;
+            return;
+        };
+        let targets = crate::mention_view::filter_mention_targets(
+            &self.conversation_targets(),
+            open.project.as_str(),
+            open.id.as_str(),
+            query,
+        )
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        match self.mention_popup.clone() {
+            Some(existing) => {
+                existing.update(cx, |p, cx| {
+                    p.set_dark(dark);
+                    p.set_targets(targets);
+                    p.set_query(query);
+                    cx.notify();
+                });
+            }
+            None => {
+                let q = query.to_owned();
+                let popup = cx.new(|_| crate::mention_view::MentionPopup::new(targets, dark).with_query(q));
+                let sub = cx.subscribe(&popup, move |this, _, event: &crate::mention_view::MentionEvent, cx| {
+                    match event {
+                        crate::mention_view::MentionEvent::Picked(target_id) => {
+                            if let Some(target) = this.conversation_targets().into_iter().find(|t| &t.id == target_id) {
+                                let prefix = this.composer.read(cx).text().get(..at_byte).unwrap_or("").to_owned();
+                                let snippet = crate::mention_view::format_conversation_context(&target.title, &target.last_answer);
+                                this.composer.update(cx, |f, cx| {
+                                    f.set(&prefix, cx);
+                                    f.insert_untyped(&snippet, cx);
+                                });
+                            }
+                            this.mention_popup = None;
+                        }
+                        crate::mention_view::MentionEvent::Cancel => {
+                            this.mention_popup = None;
+                        }
+                    }
+                    cx.notify();
+                });
+                self._subscriptions.push(sub);
+                self.mention_popup = Some(popup);
+            }
+        }
+    }
+
+    pub(in crate::shell) fn open_send_to_picker(&mut self, entry_idx: usize, from_title: &str, answer: &str, window: &Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else { return };
+        if self.send_to_picker.as_ref().is_some_and(|(i, _)| *i == entry_idx) {
+            self.send_to_picker = None;
+            cx.notify();
+            return;
+        }
+        let payload = crate::mention_view::format_send_to_payload(from_title, answer);
+        let all = self.conversation_targets();
+        let cur_proj = open.project.0.clone();
+        let cur_tid = open.id.0.clone();
+        let from_owned = from_title.to_owned();
+        let answer_owned = answer.to_owned();
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        let picker = cx.new(|_| {
+            let mut p = crate::mention_view::SendToPicker::for_project(&all, &cur_proj, &cur_tid, from_owned, answer_owned, dark);
+            p.set_open(true);
+            p
+        });
+        let payload_send = payload;
+        let sub = cx.subscribe(&picker, move |this, _, event: &crate::mention_view::MentionEvent, cx| {
+            match event {
+                crate::mention_view::MentionEvent::Picked(target_id) => {
+                    let target_tid = ThreadId(target_id.clone());
+                    this.send_to_picker = None;
+                    if this.open_thread(&target_tid, cx) {
+                        this.composer.update(cx, |f, cx| {
+                            f.set("", cx);
+                            f.insert_untyped(&payload_send, cx);
+                        });
+                    }
+                }
+                crate::mention_view::MentionEvent::Cancel => {
+                    this.send_to_picker = None;
+                }
+            }
+            cx.notify();
+        });
+        self._subscriptions.push(sub);
+        self.send_to_picker = Some((entry_idx, picker));
         cx.notify();
     }
 
@@ -4096,8 +4233,19 @@ impl Shell {
                                 .text_size(px(13.))
                                 .text_color(c.subtle)
                                 .child(button(("copy", n), l.t("message.copy"), c).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))))
+                                .when(!mine && self.connected.viewing.is_none(), |d| {
+                                    let send_text = text.clone();
+                                    let from_title = self.open.as_ref().map(|t| self.title_of(&t.title).to_string()).unwrap_or_default();
+                                    d.child(button(("send-to", n), l.t("send_to.button"), c).on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_send_to_picker(n, &from_title, &send_text, window, cx);
+                                    })))
+                                })
                                 // Only a thread of this ledger that is written here can have a branch.
                                 .when(self.connected.viewing.is_none(), |d| d.child(button(("branch", n), l.t("message.branch"), c).on_click(cx.listener(move |this, _, window, cx| this.branch(at, window, cx))))),
+                        )
+                        .when_some(
+                            self.send_to_picker.as_ref().filter(|(idx, _)| *idx == n).map(|(_, p)| p.clone()),
+                            |d, picker| d.child(div().pt_1().child(picker)),
                         )
                 }
                 Body::Tool { name, input, result, .. } => {
@@ -4486,7 +4634,7 @@ impl Shell {
                 div().id("antigravity-ask-note").text_size(px(11.)).text_color(c.muted).child(text!(note))
             });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.mention_popup.clone()).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
