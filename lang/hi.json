@@ -1028,7 +1028,7 @@
   "pictures.error.empty": "यह तस्वीर फ़ाइल खाली है।",
   "pictures.error.unsupported": "सिर्फ़ PNG, JPEG और WebP तस्वीरें समर्थित हैं।",
   "pictures.error.format_mismatch": "फ़ाइल का एक्सटेंशन तस्वीर के प्रकार से मेल नहीं खाता।",
-  "pictures.error.too_large": "हर तस्वीर 5 MB या उससे छोटी होनी चाहिए। कृपया आकार छोटा करके फिर कोशिश करें।",
+  "pictures.error.too_large": "हर तस्वीर 5 MB या उससे छोटी होनी चाहिए। कृपया साइज़ छोटा करके फिर कोशिश करें।",
   "pictures.error.too_many": "एक संदेश में ज़्यादा से ज़्यादा 5 तस्वीरें जोड़ी जा सकती हैं।",
   "pictures.error.missing": "तस्वीर की फ़ाइल नहीं मिली।",
   "pictures.error.read_failed": "यह तस्वीर पढ़ी नहीं जा सकी।"

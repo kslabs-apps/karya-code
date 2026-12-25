@@ -402,6 +402,7 @@ pub struct Shell {
     show_earlier_cleared: bool,
     journal_card: Option<Entity<crate::journal_card_view::JournalCardView>>,
     btw_modal: Option<(Entity<crate::btw_view::BtwModalView>, Subscription)>,
+    pending_pictures: crate::pictures_view::PendingPictures,
     chat_drag_y: Option<Pixels>,
     chat_scroll_timer_active: bool,
     compact_override: HashMap<String, ks_code_core::compact::CompactThreshold>,
@@ -537,6 +538,19 @@ impl Shell {
                 FieldEvent::SuggestionAccepted => {
                     cx.notify();
                 }
+                FieldEvent::ImagePasted => {
+                    if let Some(res) = field.update(cx, |f, _| f.take_pasted_image()) {
+                        match res {
+                            Ok((name, _, bytes)) => {
+                                let _ = this.pending_pictures.add(Some(&name), bytes);
+                            }
+                            Err(err) => {
+                                this.pending_pictures.set_error(err);
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
             }),
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => this.find(cx),
@@ -545,7 +559,7 @@ impl Shell {
                         this.show(&thread, window, cx);
                     }
                 }
-                FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
+                FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
                 FieldEvent::Cancel => {
                     this.search.update(cx, |f, cx| f.set("", cx));
                     this.find(cx);
@@ -554,29 +568,29 @@ impl Shell {
             }),
             cx.subscribe_in(&logs_filter, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => cx.notify(),
-                FieldEvent::Submit | FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
+                FieldEvent::Submit | FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&logs_place, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
                 FieldEvent::Submit => this.add_log(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&voice_words, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
                 FieldEvent::Submit => this.add_voice_words(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&journal_note, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
                 FieldEvent::Submit => this.save_journal_note(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&swarm_tell, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
                 FieldEvent::Submit | FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
@@ -590,7 +604,7 @@ impl Shell {
         ];
         subscriptions.extend(own.fields().map(|field| {
             cx.subscribe_in(field, window, |this, _, event, window, cx| match event {
-                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
                 FieldEvent::Submit => this.add_own(cx),
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
@@ -636,7 +650,7 @@ impl Shell {
                 this.group_rename = None;
                 cx.notify();
             }
-            FieldEvent::Changed | FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down => {}
+            FieldEvent::Changed | FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
         }));
         let mut shell = Shell {
             ledger,
@@ -760,6 +774,7 @@ impl Shell {
             show_earlier_cleared: false,
             journal_card: None,
             btw_modal: None,
+            pending_pictures: crate::pictures_view::PendingPictures::new(),
             chat_drag_y: None,
             chat_scroll_timer_active: false,
             compact_override: HashMap::new(),
@@ -1561,7 +1576,12 @@ impl Shell {
         };
 
         if let Some(data) = self.data_folder() {
-            let protected_pics = HashSet::new();
+            let protected_pics: HashSet<String> = self
+                .pending_pictures
+                .items()
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
             let _ = ks_code_core::ledger::cleanup_deleted_thread_files(
                 &self.ledger,
                 &data,
@@ -2294,11 +2314,33 @@ impl Shell {
             Some(attached) => format!("{attached}\n\n{question}"),
             None => question,
         };
+        let mut final_question = final_question;
+        if !self.pending_pictures.is_empty() {
+            let model_sees = self.providers.find(&active_model).is_some_and(|(_, d)| d.sees);
+            if !model_sees {
+                cx.notify();
+                return;
+            }
+            if let (Some(data), Some(tid)) = (self.data_folder(), self.open.as_ref().map(|t| t.id.clone())) {
+                let items = self.pending_pictures.as_save_slice();
+                match ks_code_core::pictures::save_message_pictures(&self.ledger, &data, &tid, &items) {
+                    Ok(saved) => {
+                        final_question = ks_code_core::pictures::append_markers(&final_question, &saved);
+                    }
+                    Err(err) => {
+                        self.pending_pictures.set_error(err);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
         if self.begin(&final_question, &active_model, self.mode(), window, cx) {
             if let Some(tid) = self.open.as_ref().map(|t| t.id.clone()) {
                 let _ = self.mailbox.record_human_message(&tid);
                 self.local_command_output.remove(tid.as_str());
             }
+            self.pending_pictures.clear();
             self.own_command_show_notice = false;
             self.composer.update(cx, |f, cx| f.set("", cx));
         }
@@ -4106,9 +4148,21 @@ impl Shell {
     fn ask(&self, thread: ThreadId, mut next: Next, cx: &Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             let background = cx.background_executor().clone();
-            while let Next::Ask(adapter, request) = next {
+            while let Next::Ask(adapter, mut request) = next {
                 let opt_in = this
-                    .update(cx, |this, _| this.should_opt_in_suggestion(&thread, &request.model))
+                    .update(cx, |this, _| {
+                        let model_sees = this.providers.find(&request.model).is_some_and(|(_, d)| d.sees);
+                        if let Some(data) = this.data_folder() {
+                            ks_code_core::pictures::resolve_pictures_for_request(
+                                &this.ledger,
+                                &data,
+                                &thread,
+                                &mut request,
+                                model_sees,
+                            );
+                        }
+                        this.should_opt_in_suggestion(&thread, &request.model)
+                    })
                     .unwrap_or(false);
                 let ask_adapter = adapter.clone();
                 let ask_model = request.model.clone();
@@ -7836,6 +7890,61 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
         let (ctx_pill, ctx_panel) = self.context_pill_and_panel(l, c, cx);
+        let active_model_sees = self
+            .model()
+            .and_then(|m| self.providers.find(&m).map(|(_, d)| d.sees))
+            .unwrap_or(false);
+        let vision_suggestion = ks_code_core::pictures::suggest_vision_model(self.providers.models_usable_first())
+            .map(|(r, m)| (r, m.name.clone()));
+        let shell_rm = cx.entity().downgrade();
+        let shell_add = cx.entity().downgrade();
+        let shell_sw = cx.entity().downgrade();
+        let pictures_strip = crate::pictures_view::render_attachment_strip(
+            &self.pending_pictures,
+            l,
+            c,
+            move |idx, _, app| {
+                let _ = shell_rm.update(app, |this, cx| {
+                    this.pending_pictures.remove(idx);
+                    cx.notify();
+                });
+            },
+            move |window, app| {
+                let prompt = app.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: None,
+                });
+                let target = shell_add.clone();
+                let _ = app.spawn(async move |cx| {
+                    if let Ok(Ok(Some(paths))) = prompt.await {
+                        let _ = target.update(cx, |this, cx| {
+                            this.pending_pictures.add_paths(&paths);
+                            cx.notify();
+                        });
+                    }
+                    let _ = window;
+                });
+            },
+        );
+        let cannot_see_banner = crate::pictures_view::render_cannot_see_banner(
+            !self.pending_pictures.is_empty(),
+            active_model_sees,
+            vision_suggestion,
+            l,
+            c,
+            move |model_ref, _, app| {
+                let _ = shell_sw.update(app, |this, cx| {
+                    if let Some(tid) = this.open.as_ref().map(|t| t.id.clone()) {
+                        let sw = this.ledger.switch_model(&tid, &model_ref);
+                        this.ok(sw);
+                        this.reload_thread();
+                        cx.notify();
+                    }
+                });
+            },
+        );
         let gemini_note = self
             .model()
             .is_some_and(|m| m.provider == "gemini")
@@ -7843,8 +7952,19 @@ impl Shell {
                 let note = l.t("provider.antigravity_no_ask_person");
                 div().id("antigravity-ask-note").text_size(px(11.)).text_color(c.muted).child(text!(note))
             });
-        div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.mail_waiting_card(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children((self.entries.is_empty() && !self.has_hidden_clear_header()).then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.mention_popup.clone()).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+        div()
+            .flex_none()
+            .flex()
+            .justify_center()
+            .px_4()
+            .pb_4()
+            .pt_2()
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                this.pending_pictures.add_paths(paths.paths());
+                cx.notify();
+            }))
+            .child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.mail_waiting_card(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children((self.entries.is_empty() && !self.has_hidden_clear_header()).then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.mention_popup.clone()).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).children(cannot_see_banner).child(pictures_strip).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()

@@ -872,10 +872,12 @@ pub fn cleanup_deleted_thread_files(
         remove_path_any(&data.join("chains"))?;
     }
 
-    // Remove unreferenced pictures. On ANY read error while scanning surviving threads
-    // (both active and archived), delete ZERO picture files to avoid data loss.
+    // Remove unreferenced pictures. Read surviving threads' sealed `pictures/index-<thread>`
+    // files AND message text so active, archived, and unsent pictures are all protected.
+    // On ANY read error while scanning surviving threads, delete ZERO picture files.
     let pictures_dir = data.join("pictures");
     if pictures_dir.is_dir() {
+        let mut surviving_ids: HashSet<String> = HashSet::new();
         let mut surviving_text = String::new();
         let mut scan_failed = false;
         if !remove_all_projects {
@@ -893,6 +895,22 @@ pub fn cleanup_deleted_thread_files(
                             for t in threads {
                                 if dropped_set.contains(&t.id) {
                                     continue;
+                                }
+                                // Check sealed picture index if present.
+                                if let Ok(idx_path) = crate::pictures::index_path(data, &t.id)
+                                    && idx_path.exists()
+                                {
+                                    match crate::pictures::load_index(ledger, data, &t.id) {
+                                        Ok(index) => {
+                                            for entry in index.entries {
+                                                surviving_ids.insert(entry.id);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            scan_failed = true;
+                                            break 'scan;
+                                        }
+                                    }
                                 }
                                 let entries = match ledger.entries(&t.id) {
                                     Ok(es) => es,
@@ -919,13 +937,22 @@ pub fn cleanup_deleted_thread_files(
         {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
+                // Handle dropped threads' index-<tid> files directly.
+                if let Some(tid_part) = name.strip_prefix("index-") {
+                    if remove_all_projects || dropped_set.contains(&ThreadId(tid_part.to_owned())) {
+                        let _ = remove_path_any(&entry.path());
+                    }
+                    continue;
+                }
                 let stem = entry
                     .path()
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let protected = protected_picture_ids.contains(&name)
-                    || (!stem.is_empty() && protected_picture_ids.contains(&stem));
+                    || (!stem.is_empty() && protected_picture_ids.contains(&stem))
+                    || surviving_ids.contains(&name)
+                    || (!stem.is_empty() && surviving_ids.contains(&stem));
                 if protected {
                     continue;
                 }
