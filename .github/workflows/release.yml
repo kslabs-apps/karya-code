@@ -493,7 +493,9 @@ jobs:
             case "$base" in SHA256SUMS|SHA256SUMS.sig|files-sha256) continue ;; esac
             cp "$f" "$RUNNER_TEMP/own-verify/files/$base"
           done
-          node node_modules/ks-utility/typescript/tools/release-verify.mjs updater \
+          rm -rf "$RUNNER_TEMP/ks-rv-ts"
+          cp -R node_modules/ks-utility/typescript "$RUNNER_TEMP/ks-rv-ts"
+          node "$RUNNER_TEMP"/ks-rv-ts/tools/release-verify.mjs updater \
             --dir "$RUNNER_TEMP/own-verify" --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
       - name: Write release notes
         run: |
@@ -517,14 +519,14 @@ jobs:
           latest=false
           case "$KS_TAG" in v[0-9]*) latest=true ;; esac
           gh release edit "$KS_TAG" --repo "$GH_REPO" --draft=false --notes-file notes.md --latest="$latest"
-          node node_modules/ks-utility/typescript/tools/release-verify.mjs published \
+          node "$RUNNER_TEMP"/ks-rv-ts/tools/release-verify.mjs published \
             --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
       - name: Record the download baseline
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          node node_modules/ks-utility/typescript/tools/release-verify.mjs baseline \
+          node "$RUNNER_TEMP"/ks-rv-ts/tools/release-verify.mjs baseline \
             --dir "$RUNNER_TEMP/own-verify" --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
       - name: Tell the site
         continue-on-error: true

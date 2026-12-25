@@ -20,6 +20,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -43,6 +44,22 @@ export const DEFAULT_MAC_CARGO_HOME = join(homedir(), "Library/Caches/ks-release
 export const DEFAULT_WIN_CARGO_HOME = "C:/ks-release-cargo-home";
 export const RELEASE_FILES_CONTEXT = "release-files";
 const RELEASE_BUILD_VERIFY_TOOL = "node_modules/ks-utility/typescript/tools/release-verify.mjs";
+
+/**
+ * Copies `node_modules/ks-utility/typescript` outside `node_modules` so Node v26 can run
+ * `release-verify.mjs` subcommands (`previous`, `updater`, `baseline`) that import `../src/appUpdate.ts`.
+ */
+export function withReleaseVerifyTool(repoDir, fn) {
+  const srcDir = join(repoDir, "node_modules", "ks-utility", "typescript");
+  const tmpDir = mkdtempSync(join(tmpdir(), "ks-rv-"));
+  try {
+    const destDir = join(tmpDir, "typescript");
+    cpSync(srcDir, destDir, { recursive: true });
+    return fn(join(destDir, "tools", "release-verify.mjs"));
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
 const HEX_64 = /^[0-9a-f]{64}$/;
 const HEX_40 = /^[0-9a-f]{40}$/;
 const IGNORED_META_FILES = new Set(["SHA256SUMS", "SHA256SUMS.sig", "files-sha256"]);
@@ -1175,15 +1192,16 @@ function runLocalMacBuild({ repoDir, version, commit, variant, workRoot, cargoHo
       mkdirSync(filesDir, { recursive: true });
       const dmgName = expectedPrimaryFiles(`v${version}`, "mac", variant)[0];
       copyFileSync(dmgFile, join(filesDir, dmgName));
-      const tool = join(iso.sourceDir, RELEASE_BUILD_VERIFY_TOOL);
       const baseArgs = ["--dir", stageDir, "--repo", repo, "--tag", `v${version}`, "--version", version, "--only", "macos-arm64"];
-      if (variant === "prod") {
-        const prevDir = join(vDir, "previous");
-        run("node", [tool, "previous", "--previous", prevDir, ...baseArgs]);
-        run("node", [tool, "identity", "--previous", prevDir, ...baseArgs]);
-      } else {
-        run("node", [tool, "identity", ...baseArgs, "--report"]);
-      }
+      withReleaseVerifyTool(iso.sourceDir, (tool) => {
+        if (variant === "prod") {
+          const prevDir = join(vDir, "previous");
+          run("node", [tool, "previous", "--previous", prevDir, ...baseArgs]);
+          run("node", [tool, "identity", "--previous", prevDir, ...baseArgs]);
+        } else {
+          run("node", [tool, "identity", ...baseArgs, "--report"]);
+        }
+      });
     } finally {
       rmSync(vDir, { recursive: true, force: true });
     }
@@ -1225,12 +1243,13 @@ function runRemoteWindowsBuild({ repoDir, version, commit, variant, winHost, win
       const prevOut = join(localTmp, "prev-out");
       mkdirSync(join(prevStage, "files"), { recursive: true });
       writeFileSync(join(prevStage, "files", msiName), "");
-      const tool = join(repoDir, RELEASE_BUILD_VERIFY_TOOL);
-      execFileSync(
-        "node",
-        [tool, "previous", "--dir", prevStage, "--previous", prevOut, "--repo", repo, "--tag", `v${version}`, "--version", version, "--only", "windows-x64"],
-        { stdio: "inherit" },
-      );
+      withReleaseVerifyTool(repoDir, (tool) => {
+        execFileSync(
+          "node",
+          [tool, "previous", "--dir", prevStage, "--previous", prevOut, "--repo", repo, "--tag", `v${version}`, "--version", version, "--only", "windows-x64"],
+          { stdio: "inherit" },
+        );
+      });
       const bucket = join(prevOut, msiName);
       if (existsSync(bucket)) {
         const files = readdirSync(bucket);

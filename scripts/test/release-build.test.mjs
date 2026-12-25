@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -35,6 +35,7 @@ import {
   verifyDraftDir,
   verifyMacCertMatch,
   verifyOwnBuildFiles,
+  withReleaseVerifyTool,
   withSigningKeychain,
   writeChecksums,
 } from "../release-build.mjs";
@@ -584,4 +585,20 @@ test("windows-build-setup.ps1 checks all required tools with full Git Bash path 
     assert.ok(ps1.includes(needle), `windows-build-setup.ps1 must check ${needle}`);
   }
   assert.ok(!/Add-MpPreference|Set-MpPreference|MpComputerStatus/i.test(ps1), "never touch Windows Defender");
+});
+
+test("withReleaseVerifyTool runs release-verify outside node_modules and cleans up", () => {
+  let capturedTool = null;
+  let capturedAppUpdate = null;
+  const result = withReleaseVerifyTool(root, (toolPath) => {
+    capturedTool = toolPath;
+    capturedAppUpdate = join(toolPath, "..", "..", "src", "appUpdate.ts");
+    assert.ok(!toolPath.includes("node_modules"), `tool path must be outside node_modules: ${toolPath}`);
+    assert.ok(existsSync(toolPath), `copied release-verify.mjs must exist: ${toolPath}`);
+    assert.ok(existsSync(capturedAppUpdate), `copied appUpdate.ts must exist: ${capturedAppUpdate}`);
+    return "ok";
+  });
+  assert.equal(result, "ok");
+  assert.ok(!existsSync(capturedTool), "temp release-verify copy must be cleaned up");
+  assert.ok(!existsSync(capturedAppUpdate), "temp appUpdate.ts copy must be cleaned up");
 });
