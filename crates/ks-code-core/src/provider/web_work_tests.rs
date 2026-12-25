@@ -420,3 +420,82 @@ fn d101_symlink_in_writable_pointing_to_readonly_is_refused() {
     assert!(!ro.join("created.txt").exists());
     assert!(!ro.join("future.txt").exists());
 }
+
+#[test]
+fn run_user_command_runs_in_folder_caps_at_32kb_and_preserves_utf8() {
+    let place = Place::new("user-cmd");
+    place.put("marker.txt", "नमस्ते\n");
+    let read = if cfg!(windows) { "Get-Content -Encoding UTF8 marker.txt" } else { "cat marker.txt" };
+    let res = run_user_command(&place.project(), read, Duration::from_secs(30), Arc::new(AtomicBool::new(false)));
+    assert_eq!(res.output, "नमस्ते");
+    assert_eq!(res.exit_code, Some(0));
+    assert!(!res.timed_out);
+    assert!(!res.stopped);
+    assert!(!res.truncated);
+
+    // Output larger than 32 KB (multi-byte UTF-8) is capped at <= 32 KB on a valid boundary.
+    let big_cmd = if cfg!(windows) {
+        "[Console]::Out.Write(('अ' * 15000))"
+    } else {
+        "printf 'अ%.0s' $(seq 1 15000)"
+    };
+    let big = run_user_command(&place.project(), big_cmd, Duration::from_secs(30), Arc::new(AtomicBool::new(false)));
+    assert!(big.truncated, "expected truncation, got len={}", big.output.len());
+    assert!(big.output.len() <= USER_COMMAND_MAX_BYTES, "len={}", big.output.len());
+    assert_eq!(big.exit_code, Some(0));
+    assert!(!big.timed_out);
+    assert!(!big.stopped);
+    assert!(big.output.starts_with("अअ"));
+}
+
+#[test]
+fn run_user_command_exact_32kb_not_marked_truncated() {
+    let mut capped = CappedOutput::default();
+    capped.add(&"a".repeat(USER_COMMAND_MAX_BYTES));
+    // Matches WATCH's blank separator line right before `karya-exit:0`.
+    capped.add("");
+    capped.add(&format!("{CODE}0"));
+    let (code, text, truncated) = capped.finish();
+    assert_eq!(code, Some(0));
+    assert_eq!(text.len(), USER_COMMAND_MAX_BYTES);
+    assert!(!truncated);
+}
+
+#[cfg(unix)]
+#[test]
+fn run_user_command_stops_cleanly_on_cancel() {
+    let place = Place::new("user-cmd-cancel");
+    let word = sleep(6);
+    let cmd = format!("echo started; {word}");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = cancel.clone();
+    let folder = place.project();
+    let handle = std::thread::spawn(move || {
+        run_user_command(&folder, &cmd, Duration::from_secs(60), cancel_thread)
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !runs(&word) {
+        assert!(Instant::now() < deadline, "command never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cancel.store(true, Ordering::Release);
+    let res = handle.join().unwrap();
+    assert!(res.stopped, "{res:?}");
+    assert!(!res.timed_out, "{res:?}");
+    assert!(res.output.contains("started"), "{res:?}");
+    gone(&word);
+}
+
+#[cfg(unix)]
+#[test]
+fn run_user_command_respects_timeout() {
+    let place = Place::new("user-cmd-timeout");
+    let word = sleep(7);
+    let started = Instant::now();
+    let res = run_user_command(&place.project(), &format!("echo waiting; {word}"), Duration::from_secs(1), Arc::new(AtomicBool::new(false)));
+    assert!(res.timed_out, "{res:?}");
+    assert!(!res.stopped, "{res:?}");
+    assert!(res.output.contains("waiting"), "{res:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    gone(&word);
+}

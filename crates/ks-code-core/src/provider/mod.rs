@@ -36,6 +36,7 @@ pub use description::{Model, Provider, Tier};
 pub use gemini::Gemini;
 pub use web::{Kind, More, PRESETS, Secret, Source, Web, Wrong, address};
 pub use web_list::{Offered, offered};
+pub use web_work::{USER_COMMAND_MAX_BYTES, UserCommandResult, run_user_command};
 pub use program::{Stopper, share_terminal};
 pub(crate) use program::{find, no_window};
 #[cfg(any(test, feature = "fake-provider"))]
