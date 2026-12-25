@@ -156,7 +156,7 @@ test("licences metadataArgs filters by platform for notices and stays unfiltered
   assert.deepEqual(metadataArgs(TARGETS.macos), ["metadata", "--locked", "--format-version", "1", "--filter-platform", "aarch64-apple-darwin"]);
 });
 
-// Spec 23 §4a: KS_BUILD_PLACE defaults to github (identical to 1.5.0); own skips package jobs and uses publish-own.
+// Spec 23 §4a: KS_BUILD_PLACE defaults to github (identical to 1.5.0); own skips package jobs, runs verify-windows-own, and uses publish-own.
 test("release workflow supports KS_BUILD_PLACE github (default) and own", () => {
   const wf = read(".github/workflows/release.yml");
   for (const name of ["package-mac", "package-windows"]) {
@@ -167,10 +167,22 @@ test("release workflow supports KS_BUILD_PLACE github (default) and own", () => 
   assert.ok(publish.includes("(vars.KS_BUILD_PLACE || 'github') != 'own'"), "publish must run only for github build place");
   assert.ok(!/build-place:/m.test(publish), "ks-core v0.36.0 publish workflow does not take build-place input");
 
+  const verifyWinOwn = jobBlock(wf, "verify-windows-own");
+  assert.match(verifyWinOwn, /^    runs-on: windows-2025$/m, "verify-windows-own must run on clean windows-2025 runner");
+  assert.ok(!/secrets\./.test(verifyWinOwn), "verify-windows-own must not hold secrets");
+  assert.ok(!/^\s+environment:/m.test(verifyWinOwn), "verify-windows-own must not enter production environment");
+  assert.ok(verifyWinOwn.includes("node scripts/release-build.mjs verify-draft"), "verify-windows-own must verify draft & release-files status");
+  assert.ok(verifyWinOwn.includes("desktop/windows/test-installer.sh"), "verify-windows-own must install, check, and uninstall prod MSI");
+  assert.ok(verifyWinOwn.includes("kslabs-apps/ks-core/.github/actions/verify-installer@release"), "verify-windows-own must run verify-installer");
+
   const publishOwn = jobBlock(wf, "publish-own");
+  assert.match(publishOwn, /^    needs: \[version, approve, proofs, verify-windows-own\]$/m, "publish-own must wait for verify-windows-own");
   assert.match(publishOwn, /^    environment: production$/m, "publish-own must run in environment production");
   assert.ok(publishOwn.includes("(vars.KS_BUILD_PLACE || 'github') == 'own'"), "publish-own must run only when KS_BUILD_PLACE == 'own'");
+  assert.ok(publishOwn.includes("fetch-depth: 0"), "publish-own must fetch full history for same-tree parent lookup");
   assert.ok(publishOwn.includes("node scripts/release-build.mjs verify-draft"), "publish-own must verify draft files");
+  assert.ok(publishOwn.includes("release-verify.mjs updater"), "publish-own must run updater check");
+  assert.ok(publishOwn.includes("release-verify.mjs baseline"), "publish-own must attach download-baseline.json");
   assert.ok(publishOwn.includes("KS_SITE_DISPATCH_TOKEN"), "publish-own must notify site (D95)");
   const signStep = publishOwn.slice(publishOwn.indexOf("- name: Sign SHA256SUMS"), publishOwn.indexOf("- name: Attach signature"));
   assert.ok(signStep.includes("KS_UPDATE_KEY"), "signing step must hold KS_UPDATE_KEY");

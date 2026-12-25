@@ -291,11 +291,10 @@ jobs:
       title: Karya Code ${{ needs.version.outputs.heading }}
       notes: node scripts/release-notes.mjs "$KS_TAG" > notes.md
 
-  # Spec 23 §4a: when KS_BUILD_PLACE == 'own', macOS and Windows packages were built on our own
-  # computers and uploaded as a draft release. Linux verifies every file against SHA256SUMS and
-  # files-sha256 (plus device-round status when present), signs SHA256SUMS.sig in isolation,
-  # publishes the draft, and notifies the site (D95).
-  publish-own:
+  # Spec 23 §4a (Point 8): when KS_BUILD_PLACE == 'own', install, start, and uninstall the
+  # production Windows .msi from the draft on a clean windows-2025 runner (never on Sumit-PC,
+  # where the owner's app lives) before publish-own signs and publishes.
+  verify-windows-own:
     needs: [version, approve, proofs]
     if: >-
       ${{ !cancelled()
@@ -305,7 +304,78 @@ jobs:
       && (vars.KS_BUILD_PLACE || 'github') == 'own'
       && needs.version.result == 'success'
       && needs.approve.result == 'success'
-      && needs.proofs.result == 'success' }}
+      && needs.proofs.result == 'success'
+      && needs.version.outputs.platform != 'mac' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      statuses: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      KS_TAG: ${{ needs.version.outputs.tag }}
+      KS_VERSION: ${{ needs.version.outputs.version }}
+      KS_PLATFORM: ${{ needs.version.outputs.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - name: Download the pre-uploaded draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          is_draft=$(gh release view "$KS_TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft')
+          [ "$is_draft" = "true" ] || { echo "::error::$KS_TAG is not a draft release (isDraft=$is_draft): refusing to verify a published release."; exit 1; }
+          mkdir -p "$RUNNER_TEMP/own-draft"
+          gh release download "$KS_TAG" --repo "$GH_REPO" --dir "$RUNNER_TEMP/own-draft"
+      - name: Verify draft files and mandatory release-files status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          node scripts/release-build.mjs verify-draft \
+            --tag "$KS_TAG" \
+            --platform "$KS_PLATFORM" \
+            --files "$RUNNER_TEMP/own-draft" \
+            --repo "$GH_REPO" \
+            --sha "$TARGET_SHA"
+      - name: Install, look, uninstall
+        run: sh desktop/windows/test-installer.sh "$RUNNER_TEMP/own-draft/ks-code-v${KS_VERSION}-windows-x64.msi" "Karya Code"
+      - name: Verify the installer
+        uses: kslabs-apps/ks-core/.github/actions/verify-installer@release
+        with:
+          file: ${{ runner.temp }}/own-draft/ks-code-v${{ needs.version.outputs.version }}-windows-x64.msi
+          tag: ${{ needs.version.outputs.tag }}
+          version: ${{ needs.version.outputs.version }}
+          variant: prod
+
+  # Spec 23 §4a: when KS_BUILD_PLACE == 'own', macOS and Windows packages were built on our own
+  # computers and uploaded as a draft release. Linux verifies every file against SHA256SUMS,
+  # files-sha256, and mandatory release-files commit status, runs updater check, signs
+  # SHA256SUMS.sig in isolation, publishes the draft, checks published, records
+  # download-baseline.json, and notifies the site (D95).
+  publish-own:
+    needs: [version, approve, proofs, verify-windows-own]
+    if: >-
+      ${{ !cancelled()
+      && github.event_name == 'push'
+      && github.ref_type == 'tag'
+      && needs.version.outputs.rehearsal != 'true'
+      && (vars.KS_BUILD_PLACE || 'github') == 'own'
+      && needs.version.result == 'success'
+      && needs.approve.result == 'success'
+      && needs.proofs.result == 'success'
+      && (needs.version.outputs.platform == 'mac' || needs.verify-windows-own.result == 'success') }}
     runs-on: ubuntu-24.04
     environment: production
     timeout-minutes: 20
@@ -327,6 +397,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26"
@@ -339,9 +410,12 @@ jobs:
         run: |
           is_draft=$(gh release view "$KS_TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft')
           [ "$is_draft" = "true" ] || { echo "::error::$KS_TAG is not a draft release (isDraft=$is_draft): refusing to modify a published release."; exit 1; }
-          mkdir -p "$RUNNER_TEMP/own-draft"
+          mkdir -p "$RUNNER_TEMP/own-draft" "$RUNNER_TEMP/own-verify/files" "$RUNNER_TEMP/own-verify/meta"
           gh release download "$KS_TAG" --repo "$GH_REPO" --dir "$RUNNER_TEMP/own-draft"
-      - name: Verify draft files against SHA256SUMS and files-sha256
+          id="$(gh release view "$KS_TAG" --repo "$GH_REPO" --json databaseId --jq .databaseId)"
+          gh api "repos/$GH_REPO/releases/$id" > "$RUNNER_TEMP/own-verify/meta/release.json"
+          gh api "repos/$GH_REPO/releases?per_page=100" --jq '[.[] | select(.draft | not)]' > "$RUNNER_TEMP/own-verify/meta/releases.json"
+      - name: Verify draft files against SHA256SUMS, files-sha256, and release-files status
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -353,6 +427,14 @@ jobs:
             --files "$RUNNER_TEMP/own-draft" \
             --repo "$GH_REPO" \
             --sha "$TARGET_SHA"
+          cp "$RUNNER_TEMP/own-draft/SHA256SUMS" "$RUNNER_TEMP/own-verify/meta/SHA256SUMS"
+          for f in "$RUNNER_TEMP/own-draft"/*; do
+            base="$(basename "$f")"
+            case "$base" in SHA256SUMS|SHA256SUMS.sig|files-sha256) continue ;; esac
+            cp "$f" "$RUNNER_TEMP/own-verify/files/$base"
+          done
+          node node_modules/ks-utility/typescript/tools/release-verify.mjs updater \
+            --dir "$RUNNER_TEMP/own-verify" --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
       - name: Write release notes
         run: |
           node scripts/release-notes.mjs "$KS_TAG" > notes.md
@@ -375,6 +457,13 @@ jobs:
           gh release edit "$KS_TAG" --repo "$GH_REPO" --draft=false --notes-file notes.md --latest="$latest"
           node node_modules/ks-utility/typescript/tools/release-verify.mjs published \
             --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
+      - name: Record the download baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          node node_modules/ks-utility/typescript/tools/release-verify.mjs baseline \
+            --dir "$RUNNER_TEMP/own-verify" --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
       - name: Tell the site
         continue-on-error: true
         env:

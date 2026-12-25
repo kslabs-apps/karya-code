@@ -227,7 +227,7 @@ if ($drive) {
     Add-Check "Free disk ($($sysDrive):)" $false "Could not query drive $($sysDrive):"
 }
 
-# 13. Power plan & AC status (informational — warn clearly when on battery)
+# 13. Power plan & battery rule (2026-12-25 06:32): AC -> OK; battery >= 50% -> OK with notice; < 50% or unreadable -> stop
 $activeScheme = ""
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
@@ -239,17 +239,42 @@ try {
     $ErrorActionPreference = $prevEap
 }
 $powerStatus = "Unknown"
+$batteryPct = $null
 try {
     Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
-    $powerStatus = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus.ToString()
+    $ps = [System.Windows.Forms.SystemInformation]::PowerStatus
+    $powerStatus = $ps.PowerLineStatus.ToString()
+    if ($null -ne $ps.BatteryLifePercent -and $ps.BatteryLifePercent -ge 0 -and $ps.BatteryLifePercent -le 1) {
+        $batteryPct = [int][math]::Floor($ps.BatteryLifePercent * 100)
+    }
 } catch {
     $bat = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $bat) { $powerStatus = "Online (no battery)" }
     elseif ($bat.BatteryStatus -eq 2) { $powerStatus = "Online" }
-    else { $powerStatus = "Offline (battery $($bat.EstimatedChargeRemaining)%)" }
+    else {
+        $powerStatus = "Offline"
+        if ($null -ne $bat.EstimatedChargeRemaining) { $batteryPct = [int]$bat.EstimatedChargeRemaining }
+    }
 }
-$powerOk = $powerStatus -like "Online*"
-Add-Check "Power / AC status" $powerOk "PowerLineStatus=$powerStatus; $activeScheme" $(if (-not $powerOk) { "Connect AC charger before running release builds" } else { "" })
+if ($powerStatus -like "Online*") {
+    $powerOk = $true
+    $powerDetail = "PowerLineStatus=$powerStatus; $activeScheme"
+    $powerFix = ""
+} elseif ($null -ne $batteryPct -and $batteryPct -ge 50) {
+    $powerOk = $true
+    Write-Host "Battery power: $batteryPct% (>= 50%), continuing."
+    $powerDetail = "PowerLineStatus=$powerStatus ($batteryPct% >= 50%); $activeScheme"
+    $powerFix = ""
+} elseif ($null -ne $batteryPct) {
+    $powerOk = $false
+    $powerDetail = "PowerLineStatus=$powerStatus ($batteryPct% < 50%); $activeScheme"
+    $powerFix = "Connect AC charger (battery must be >= 50%)"
+} else {
+    $powerOk = $false
+    $powerDetail = "PowerLineStatus=$powerStatus (battery percentage unreadable); $activeScheme"
+    $powerFix = "Connect AC charger (battery percentage could not be read)"
+}
+Add-Check "Power / AC status" $powerOk $powerDetail $powerFix
 
 Write-Host ""
 Write-Host "KS-Suite Windows Build Machine Check (Spec 23)"
