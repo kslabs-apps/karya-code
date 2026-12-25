@@ -245,6 +245,11 @@ impl Shell {
         let helper = self.swarm_ui.helper.clone().or_else(|| leader.clone());
         let leader_name = leader.as_ref().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(m));
         let helper_name = helper.as_ref().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(m));
+        let reviewer_label = self
+            .settings
+            .peer_reviewer
+            .as_ref()
+            .map_or_else(|| l.t("peer_reviewer.auto"), |m| self.model_name(m));
         let limit_label: SharedString = match self.swarm_ui.budget.symbol() {
             Some(sym) => sym.into(),
             None => l.t("swarm.budget.off"),
@@ -286,6 +291,7 @@ impl Shell {
                         .child(div().font_weight(gpui::FontWeight::MEDIUM).text_size(px(13.)).child(l.t("swarm.bar.title")))
                         .child(field("swarm.bar.leader", self.drop_down(Popup::SwarmLeader, leader_name, cx)))
                         .child(field("swarm.bar.helper", self.drop_down(Popup::SwarmHelper, helper_name, cx)))
+                        .child(field("swarm.bar.reviewer", self.drop_down(Popup::SwarmReviewer, reviewer_label, cx)))
                         .child(field("swarm.bar.at_once", self.drop_down(Popup::SwarmAtOnce, self.swarm_ui.at_once.to_string().into(), cx)))
                         .child(field("swarm.bar.limit", self.drop_down(Popup::SwarmLimit, limit_label, cx)))
                         .child(
@@ -1048,6 +1054,16 @@ impl Shell {
                     .map(|(m, about)| (about.name.clone().into(), Some(m), 0))
                     .collect(),
             ),
+            Popup::SwarmReviewer => {
+                let mut list = vec![(l.t("peer_reviewer.auto"), None, 0)];
+                list.extend(
+                    self.ordered_models()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, (m, about))| (about.name.clone().into(), Some(m), idx + 1)),
+                );
+                Some(list)
+            }
             Popup::SwarmAtOnce => Some(
                 AT_ONCE_CHOICES
                     .into_iter()

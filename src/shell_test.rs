@@ -6177,3 +6177,38 @@ fn b30_sync_skips_chain_step_helpers_so_only_combined_review_shows(cx: &mut gpui
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn peer_reviewer_mutual_review_and_fallback(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-peer-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let m_small = ModelRef::new("fake", "narrow");
+    let m_wide = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(m_wide.clone())).unwrap();
+    let t1 = ledger.begin_turn(&thread, "q1", &m_wide, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t1, &m_wide, "a1", TurnOutcome::Done, "").unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        // Configured peer reviewer differs from last author (`wide`) -> picked.
+        s.settings.peer_reviewer = Some(m_small.clone());
+        assert_eq!(s.reviewer(), Some(m_small.clone()));
+        // When the configured peer reviewer wrote the last message -> falls back to another model (mutual review).
+        let t2 = s.ledger.begin_turn(&thread, "q2", &m_small, Mode::Quick).unwrap();
+        s.ledger.end_turn(&thread, &t2, &m_small, "a2", TurnOutcome::Done, "").unwrap();
+        s.reload_thread();
+        assert_ne!(s.reviewer(), Some(m_small.clone()));
+        assert!(s.reviewer().is_some());
+        // Missing/unavailable peer reviewer falls back cleanly to providers.reviewer().
+        s.settings.peer_reviewer = Some(ModelRef::new("missing", "ghost"));
+        assert_eq!(s.reviewer(), s.providers.reviewer(&s.entries));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

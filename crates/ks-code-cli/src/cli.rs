@@ -1903,7 +1903,7 @@ mod tests {
     fn plan_approve_build_and_review_in_one_talk() {
         let (code, said, l) = talk(Ledger::in_memory().unwrap(), true, "/approve\n/review\n/plan\nmake it\n/approve\n/review\n/nonsense\n/exit\n", Wish::default());
         assert!(code == 0 && said.contains("There is no plan to approve.") && said.contains("Nothing to review yet"), "{said}");
-        assert!(said.contains("Build the approved plan.") && said.contains("Review the work of this conversation."), "{said}");
+        assert!(said.contains("Build the approved plan.") && said.contains("Review the work of this conversation critically."), "{said}");
         assert!(said.contains("\nBuild > "), "{said}");
         let project = l.projects().unwrap().remove(0).id;
         let threads = l.threads(&project, false).unwrap();

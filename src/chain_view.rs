@@ -1131,19 +1131,29 @@ mod tests {
             ChainState::Paused(PauseReason::Restarted)
         );
         reopened.start_chain(&c.id).unwrap();
+        // B30: open question still pauses; no check command advances automatically.
         assert_eq!(
             reopened
-                .on_step_finished(&c.id, None, Some("karya/ui-1".into()), None, false)
+                .on_step_finished(&c.id, None, Some("karya/ui-1".into()), None, true)
                 .unwrap(),
-            StepFinishedAction::Paused(PauseReason::NoCheckPause)
+            StepFinishedAction::Paused(PauseReason::OpenQuestion)
         );
         match reopened.go_on(&c.id).unwrap() {
             StepFinishedAction::StartNext(plan) => {
+                assert_eq!(plan.step_index, 0);
+            }
+            other => panic!("expected StartNext resume of step 0, got {other:?}"),
+        }
+        match reopened
+            .on_step_finished(&c.id, None, Some("karya/ui-1".into()), None, false)
+            .unwrap()
+        {
+            StepFinishedAction::StartNext(plan) => {
+                assert_eq!(plan.step_index, 1);
                 assert_eq!(plan.copy, StepCopyPlan::FromBranch("karya/ui-1".into()));
             }
-            other => panic!("expected StartNext, got {other:?}"),
+            other => panic!("expected automatic StartNext, got {other:?}"),
         }
-        reopened.set_go_on_without_check(&c.id, true).unwrap();
         assert!(matches!(
             reopened
                 .on_step_finished(&c.id, None, Some("karya/ui-2".into()), None, false)

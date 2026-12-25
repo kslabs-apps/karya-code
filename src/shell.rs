@@ -125,6 +125,7 @@ enum Popup {
     VoiceModel,
     SwarmLeader,
     SwarmHelper,
+    SwarmReviewer,
     SwarmAtOnce,
     SwarmLimit,
 }
@@ -4240,8 +4241,20 @@ impl Shell {
         cx.notify();
     }
 
-    /// Who reviews the last answer: a model of another provider, else another one of the same.
+    /// Who reviews the last answer: the configured peer reviewer when available and different from
+    /// the last author model (for mutual review), else a model of another provider / same provider.
     fn reviewer(&self) -> Option<ModelRef> {
+        if let Some(target) = self.settings.peer_reviewer.as_ref()
+            && self.providers.find(target).is_some()
+        {
+            let last_author = self.entries.iter().rev().find_map(|e| match &e.body {
+                Body::Message { model: Some(m), .. } => Some(m),
+                _ => None,
+            });
+            if last_author != Some(target) {
+                return Some(target.clone());
+            }
+        }
         self.providers.reviewer(&self.entries)
     }
 
@@ -5890,6 +5903,15 @@ impl Shell {
                     .map(|(label, m, _)| (label, m == chosen))
                     .collect()
             }
+            Popup::SwarmReviewer => {
+                let mut list = vec![(l.t("peer_reviewer.auto"), self.settings.peer_reviewer.is_none())];
+                list.extend(
+                    self.ordered_models()
+                        .into_iter()
+                        .map(|(m, d)| (SharedString::from(d.name.clone()), self.settings.peer_reviewer.as_ref() == Some(&m))),
+                );
+                list
+            }
             Popup::SwarmAtOnce => AT_ONCE_CHOICES.map(|n| (n.to_string().into(), n == self.swarm_ui.at_once)).to_vec(),
             Popup::SwarmLimit => BudgetPreset::ALL
                 .into_iter()
@@ -5988,6 +6010,13 @@ impl Shell {
             Popup::SwarmHelper => {
                 self.swarm_ui.helper = self.providers.models().nth(at).map(|(m, _)| m);
                 self.swarm_ui.error = None;
+            }
+            Popup::SwarmReviewer => {
+                self.settings.peer_reviewer = if at == 0 {
+                    None
+                } else {
+                    self.ordered_models().into_iter().nth(at - 1).map(|(m, _)| m)
+                };
             }
             Popup::SwarmAtOnce => {
                 if let Some(&n) = AT_ONCE_CHOICES.get(at) {
@@ -6114,6 +6143,7 @@ impl Shell {
             Popup::VoiceModel => ("voice-model", l.t("extensions.voice.model"), false),
             Popup::SwarmLeader => ("swarm-leader", l.t("swarm.bar.leader"), true),
             Popup::SwarmHelper => ("swarm-helper", l.t("swarm.bar.helper"), true),
+            Popup::SwarmReviewer => ("swarm-reviewer", l.t("swarm.bar.reviewer"), true),
             Popup::SwarmAtOnce => ("swarm-at-once", l.t("swarm.bar.at_once"), true),
             Popup::SwarmLimit => ("swarm-limit", l.t("swarm.bar.limit"), true),
         };
