@@ -5506,3 +5506,36 @@ fn chain_step2_check_sees_step_file_fails_once_and_retries_in_kept_worktree(cx: 
     });
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[gpui::test]
+fn shell_open_beside_renders_two_panes_without_hanging(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    let second = shell.update_in(cx, |s, window, cx| {
+        let pid = s.open.as_ref().expect("primary thread open").project.clone();
+        let tid = s.ledger.start_thread(&pid, None).unwrap();
+        s.reload_sidebar();
+        s.open_beside(&tid, window, cx);
+        tid
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |_, window, _| window.refresh());
+    cx.run_until_parked();
+    let (has_view, thread_matches, redraws, bypass_open) = shell.read_with(cx, |s, cx| {
+        let view = s.beside_view.clone();
+        (
+            view.is_some(),
+            s.beside_thread_id.as_ref() == Some(&second),
+            view.as_ref().map_or(0, |v| v.read(cx).redraw_count()),
+            s.bypass_confirm.is_some(),
+        )
+    });
+    assert!(has_view, "beside_view must be present after open_beside");
+    assert!(thread_matches, "beside_thread_id must match second conversation");
+    assert!(redraws >= 1, "beside_view must render at least once without hanging (got {redraws})");
+    assert!(!bypass_open, "sync_trust must not open bypass confirmation or emit SetTrust");
+
+    let view = shell.read_with(cx, |s, _| s.beside_view.clone().unwrap());
+    view.update(cx, |v, cx| v.close(cx));
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.beside_view.is_none() && s.beside_thread_id.is_none()));
+}

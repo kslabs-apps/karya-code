@@ -2600,7 +2600,7 @@ impl Shell {
             v.set_messages(messages, cx);
             v.set_questions(questions, cx);
             v.set_running(running, cx);
-            v.set_trust(trust, cx);
+            v.sync_trust(trust, cx);
             v.set_models(models, current_id, current_label, cx);
         });
     }

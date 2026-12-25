@@ -638,6 +638,18 @@ impl BesideView {
         cx.notify();
     }
 
+    /// Updates the displayed trust level from the host without emitting `BesideEvent::SetTrust`.
+    pub fn sync_trust(&mut self, trust: BesideTrust, cx: &mut Context<Self>) {
+        if trust != BesideTrust::Bypass {
+            self.previous_non_bypass_trust = trust;
+        }
+        if self.trust != trust {
+            self.trust = trust;
+            self.trust_menu_open = false;
+            cx.notify();
+        }
+    }
+
     /// Toggles Bypass on or off strictly for this pane's `thread_id`, restoring the previous
     /// non-Bypass trust setting when turned off.
     pub fn toggle_bypass(&mut self, cx: &mut Context<Self>) {
