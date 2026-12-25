@@ -2199,8 +2199,15 @@ impl Shell {
                     cx.spawn_in(window, async move |this, cx| {
                         let outcome = bg.await;
                         let _ = this.update_in(cx, |this, window, cx| match outcome {
-                            Ok(_out) => {
+                            Ok(out) => {
                                 finish_undo(this, open, turn_seq, saved_question, window, cx);
+                                if let Some(msg) = crate::undo_view::format_skipped_changed_since(
+                                    &out.skipped_changed_since,
+                                    this.language(),
+                                ) {
+                                    this.error = Some(msg);
+                                    cx.notify();
+                                }
                             }
                             Err(err) => {
                                 this.error = Some(SharedString::from(err.to_string()));
