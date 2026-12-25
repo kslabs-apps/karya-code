@@ -1332,9 +1332,10 @@ mod tests {
         run(&mut l, &p, &t, "/tool", &fake("wide"), usize::MAX);
         let asked = run(&mut l, &p, &t, "Which port?", &fake("narrow"), usize::MAX);
         let seen = format!("{asked:?}");
-        for part in ["4711", "I called the tool test_tool", "fake/wide", "Which port?"] {
+        for part in ["4711", "earlier action already completed: test_tool", "fake/wide", "Which port?"] {
             assert!(seen.contains(part), "{part}");
         }
+        assert!(!seen.contains("[I called the tool"), "non-tool phrasing must not be imitable");
         assert!(!seen.contains("ToolCall"), "the new model has no tools");
         assert_eq!(asked[0].model, fake("narrow"));
     }

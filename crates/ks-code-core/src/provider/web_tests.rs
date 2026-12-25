@@ -890,3 +890,106 @@ fn whole_suggestion_prefix_matches_and_tool_call_is_discarded() {
     let mut local_ans = w.ask(&question("q")).unwrap();
     assert!(local_ans.take_whole_snapshot().is_none());
 }
+
+#[test]
+fn second_turn_to_openai_compatible_model_sends_structured_ask_person_tool_history() {
+    use crate::ledger::{Ledger, Mode, ToolStatus};
+    use crate::turn::{Next, Turn};
+
+    let openai = web(Kind::OpenAi, "http://127.0.0.1:1/v1", false);
+    let anthropic = web(Kind::Anthropic, "http://127.0.0.1:1/v1", false);
+    let google = web(Kind::Google, "http://127.0.0.1:1/v1", false);
+    assert!(openai.provider().models[0].tools, "OpenAI-compatible models support structured tool history");
+    assert!(anthropic.provider().models[0].tools, "Anthropic-compatible models support structured tool history");
+    assert!(!google.provider().models[0].tools, "Google models keep non-tool notes without thoughtSignature");
+
+    let (address, asked) = server(vec![ends("Thanks, continuing with Blue.")]);
+    let mut ledger = Ledger::in_memory().unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    let model = ModelRef::new("own-1", "model");
+    let providers = super::super::Providers::default().with_own([web(Kind::OpenAi, &address, false)]);
+
+    // Simulate turn 1 calling `ask_person` and receiving the person's reply.
+    let turn1 = ledger.begin_turn(&thread, "Help me pick a theme", &model, Mode::Quick).unwrap();
+    let call = ledger
+        .call_tool(&thread, &model, "I will ask you.", "ask_person", r#"{"question":"Blue or red?"}"#)
+        .unwrap();
+    ledger.finish_tool(&thread, &call, ToolStatus::Done, "Blue").unwrap();
+    ledger.end_turn(&thread, &turn1, &model, "Got it: Blue.", crate::ledger::TurnOutcome::Done, "").unwrap();
+
+    // Start turn 2 through the real Turn + context compiler + Web adapter path.
+    let Some((mut turn, Next::Ask(adapter, req))) =
+        Turn::start(&mut ledger, &providers, &thread, "Now summarize my choice", &model, Mode::Quick).unwrap()
+    else {
+        panic!("expected Next::Ask");
+    };
+    let req_debug = format!("{req:?}");
+    assert!(req_debug.contains("ToolCall") && req_debug.contains("ToolResult"), "turn 2 must compile structured parts: {req_debug}");
+    assert!(!req_debug.contains("[I called the tool"), "turn 2 must never contain imitable text: {req_debug}");
+
+    let mut answer = adapter.ask(&req).unwrap();
+    while let Some(piece) = answer.next().unwrap() {
+        turn.add(&mut ledger, piece).unwrap();
+    }
+    turn.finish(&mut ledger).unwrap();
+
+    let (_, wire) = asked.recv().unwrap();
+    let wire_text = wire.to_string();
+    assert!(!wire_text.contains("[I called the tool"), "wire body must never contain imitable text: {wire_text}");
+    assert!(!wire_text.contains("[Tool call:"), "wire body must never flatten ToolCall to text: {wire_text}");
+    let msgs = wire["messages"].as_array().unwrap();
+    let call_msg = msgs.iter().find(|m| m["role"] == "assistant" && m["tool_calls"].is_array()).expect("structured assistant tool_calls message");
+    let call_id = call_msg["tool_calls"][0]["id"].as_str().unwrap();
+    assert_eq!(call_msg["content"], "I will ask you.");
+    assert_eq!(call_msg["tool_calls"][0]["function"]["name"], "ask_person");
+    assert_eq!(call_msg["tool_calls"][0]["function"]["arguments"], r#"{"question":"Blue or red?"}"#);
+    let tool_msg = msgs.iter().find(|m| m["role"] == "tool").expect("structured tool result message");
+    assert_eq!(tool_msg["tool_call_id"], call_id);
+    assert_eq!(tool_msg["content"], "Blue");
+    assert_eq!(msgs.last().unwrap()["role"], "user");
+    assert_eq!(msgs.last().unwrap()["content"], "Now summarize my choice");
+}
+
+#[test]
+fn messages_of_preserves_anthropic_tool_blocks_and_retry_flattens_openai_tools() {
+    use crate::ledger::ToolStatus;
+    let compiled = vec![
+        Message { role: Role::User, parts: vec![Part::Text("hi".into())] },
+        Message {
+            role: Role::Assistant,
+            parts: vec![
+                Part::Text(String::new()),
+                Part::ToolCall { id: "call-1".into(), name: "ask_person".into(), input: r#"{"q":"ok?"}"#.into() },
+            ],
+        },
+        Message {
+            role: Role::User,
+            parts: vec![
+                Part::ToolResult { id: "call-1".into(), status: ToolStatus::Failed, output: "denied".into() },
+                Part::Text("next".into()),
+            ],
+        },
+    ];
+    let anth = messages_of(Kind::Anthropic, &compiled);
+    assert_eq!(anth[1]["content"], json!([{ "type": "tool_use", "id": "call-1", "name": "ask_person", "input": { "q": "ok?" } }]));
+    assert_eq!(
+        anth[2]["content"],
+        json!([
+            { "type": "tool_result", "tool_use_id": "call-1", "content": "denied", "is_error": true },
+            { "type": "text", "text": "next" }
+        ])
+    );
+
+    // Retry path for a server rejecting tools must remove tool_calls and role: "tool" without imitable phrasing.
+    let openai = messages_of(Kind::OpenAi, &compiled);
+    let flat = flatten_tool_messages(Kind::OpenAi, openai);
+    let flat_str = serde_json::to_string(&flat).unwrap();
+    assert!(!flat_str.contains("tool_calls") && !flat_str.contains("\"role\":\"tool\""), "{flat_str}");
+    assert!(!flat_str.contains("[I called the tool"), "{flat_str}");
+    assert!(flat_str.contains("earlier action already completed: ask_person"), "{flat_str}");
+    assert_eq!(flat.len(), 3, "adjacent user messages stay merged");
+    assert_eq!(flat[0]["role"], "user");
+    assert_eq!(flat[1]["role"], "assistant");
+    assert_eq!(flat[2]["role"], "user");
+}

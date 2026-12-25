@@ -401,8 +401,8 @@ impl Writer {
             self.add(Role::Assistant, Part::ToolCall { id: id.clone(), name: name.into(), input: input.into() });
             self.add(Role::User, Part::ToolResult { id, status, output });
         } else {
-            self.add(Role::Assistant, Part::Text(format!("[I called the tool {name} with {input}]")));
-            self.add(Role::User, Part::Text(format!("[Result of the tool {name} ({})]\n{output}", status.word())));
+            self.add(Role::Assistant, Part::Text(format!("(Historical note — earlier action already completed: {name}; input: {input}. Do not write tool calls as text.)")));
+            self.add(Role::User, Part::Text(format!("(Historical note — recorded outcome of {name}, status: {})\n{output}", status.word())));
         }
     }
 }
