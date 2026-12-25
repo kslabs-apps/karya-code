@@ -6,7 +6,8 @@ pub mod format;
 pub mod json_support;
 pub mod python_support;
 pub mod remove;
-pub mod rust_support;
+// TODO(merge-1b): re-enable rust_support/json_support/toml_support/python_support after merging Worker 1b.
+// pub mod rust_support;
 pub mod toml_support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +58,13 @@ pub struct Request {
     pub format: bool,
     #[serde(default)]
     pub whole_file: bool,
+    #[serde(default)]
+    pub remove_ids: Vec<String>,
+    #[serde(default)]
+    pub auto_remove_changed: bool,
+    /// Optional host-supplied isolated Cargo target directory (never hardcoded here).
+    #[serde(default)]
+    pub rust_target_dir: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -69,25 +77,186 @@ pub struct FormattedFile {
     pub text: String,
 }
 
+/// Byte-offset edit span in the file as read (UTF-8 byte offsets).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EditSpan {
+    pub start: usize,
+    pub end: usize,
+    pub replacement: String,
+}
+
+/// Action kind for a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingAction {
+    Remove,
+    Change,
+    Agent,
+    Show,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Finding {
+    /// Stable deterministic id derived from file + rule + line + name/span.
+    pub id: String,
     pub file: String,
+    /// 1-based line number.
     pub line: usize,
+    /// 1-based column in UTF-16 code units (as VS Code expects).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<usize>,
+    /// 1-based end line number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    /// 1-based end column in UTF-16 code units (as VS Code expects).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_col: Option<usize>,
+    /// Optional safe edit span in UTF-8 byte offsets of the file as read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_span: Option<EditSpan>,
+    /// Hex fingerprint of the file bytes as read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_fingerprint: Option<String>,
     pub rule: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub message: String,
-    /// One of: "remove", "change", "agent", "show".
-    pub action: String,
+    pub action: FindingAction,
+}
+
+impl Finding {
+    /// Convenience constructor for hosts and language modules (e.g. Worker 1b modules on merge).
+    pub fn new(
+        file: impl Into<String>,
+        line: usize,
+        rule: impl Into<String>,
+        name: Option<String>,
+        message: impl Into<String>,
+        action: FindingAction,
+    ) -> Self {
+        let file = file.into();
+        let rule = rule.into();
+        let id = make_finding_id(&file, &rule, line, name.as_deref(), None);
+        Self {
+            id,
+            file,
+            line,
+            col: None,
+            end_line: None,
+            end_col: None,
+            edit_span: None,
+            file_fingerprint: None,
+            rule,
+            name,
+            message: message.into(),
+            action,
+        }
+    }
+}
+
+/// Safe removal/change edit produced for a file during the guarded 5-pass loop.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AutoEditFile {
+    pub path: String,
+    pub file_fingerprint: String,
+    pub before_text: String,
+    pub after_text: String,
+    pub applied_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Response {
     pub formatted_files: Vec<FormattedFile>,
+    #[serde(default)]
+    pub auto_edits: Vec<AutoEditFile>,
     pub findings: Vec<Finding>,
     pub external_formatter_detected: bool,
     pub syntax_errors: Vec<Finding>,
     pub rust_warnings: Vec<Finding>,
+}
+
+/// Converts a UTF-8 byte offset in `text` to a 1-based `(line, col_utf16)` pair.
+/// Handles LF, CRLF, multi-byte BMP characters (e.g. Hindi Devanagari = 1 UTF-16 unit),
+/// and astral-plane characters (e.g. emojis = 2 UTF-16 code units).
+pub fn byte_offset_to_line_col_utf16(text: &str, byte_offset: usize) -> (usize, usize) {
+    let mut end = byte_offset.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[..end];
+    let bytes = slice.as_bytes();
+    let mut line = 1usize;
+    let mut col_utf16 = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = slice[i..].chars().next().unwrap();
+        let next = i + ch.len_utf8();
+        if ch == '\r' {
+            if next < bytes.len() && bytes[next] == b'\n' {
+                // CRLF counts as a single line break.
+                line += 1;
+                col_utf16 = 1;
+                i = next + 1;
+                continue;
+            }
+            if next == bytes.len()
+                && text.as_bytes().get(next) == Some(&b'\n')
+            {
+                // Offset sits between '\r' and '\n' in CRLF: stay on current line.
+                col_utf16 += 1;
+                i = next;
+                continue;
+            }
+            line += 1;
+            col_utf16 = 1;
+            i = next;
+            continue;
+        }
+        if ch == '\n' {
+            line += 1;
+            col_utf16 = 1;
+            i = next;
+            continue;
+        }
+        col_utf16 += ch.len_utf16();
+        i = next;
+    }
+    (line, col_utf16)
+}
+
+/// Converts a UTF-8 byte span `(start, end)` to 1-based `(line, col_utf16, end_line, end_col_utf16)`.
+pub fn span_to_range_utf16(text: &str, start: usize, end: usize) -> (usize, usize, usize, usize) {
+    let (line, col) = byte_offset_to_line_col_utf16(text, start);
+    let (end_line, end_col) = byte_offset_to_line_col_utf16(text, end.max(start));
+    (line, col, end_line, end_col)
+}
+
+/// Returns a deterministic 32-char lowercase hex fingerprint of `bytes` (128-bit FNV-1a).
+pub fn fingerprint_bytes(bytes: &[u8]) -> String {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for &b in bytes {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:032x}")
+}
+
+/// Builds a stable deterministic finding ID from file, rule, 1-based line, optional name, and span.
+pub fn make_finding_id(
+    file: &str,
+    rule: &str,
+    line: usize,
+    name: Option<&str>,
+    span: Option<(usize, usize)>,
+) -> String {
+    let key = match span {
+        Some((s, e)) => format!("{file}\0{rule}\0{line}\0{}\0{s}:{e}", name.unwrap_or("")),
+        None => format!("{file}\0{rule}\0{line}\0{}\0-", name.unwrap_or("")),
+    };
+    let hex = fingerprint_bytes(key.as_bytes());
+    hex[..16].to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +349,11 @@ pub fn detect_external_formatter(folder: &Path) -> bool {
 /// Resolves a requested file path relative to `folder`, rejecting paths escaping `folder`.
 fn resolve_file(folder: &Path, rel: &str) -> Option<PathBuf> {
     let p = Path::new(rel);
-    let candidate = if p.is_absolute() { p.to_path_buf() } else { folder.join(p) };
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        folder.join(p)
+    };
     let canon_folder = std::fs::canonicalize(folder).ok()?;
     let canon_file = std::fs::canonicalize(&candidate).ok()?;
     if !canon_file.starts_with(&canon_folder) || !canon_file.is_file() {
@@ -201,19 +374,21 @@ pub fn run(request: Request) -> Response {
         ..Response::default()
     };
 
-    let files: Vec<FileRequest> = if request.mode == Mode::WholeProject && request.files.is_empty() {
+    let files: Vec<FileRequest> = if request.mode == Mode::WholeProject && request.files.is_empty()
+    {
         collect_project_files(folder)
             .into_iter()
-            .map(|path| FileRequest { path, changed_lines: None })
+            .map(|path| FileRequest {
+                path,
+                changed_lines: None,
+            })
             .collect()
     } else {
         request.files.clone()
     };
 
-    // For whole-project unused export analysis across JS/TS/JSX files.
-    let mut js_exports: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
-    let mut js_refs_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
+    // Load all requested files first so safe removal can run before final checks/formatting.
+    let mut loaded: Vec<(FileRequest, PathBuf, Lang, String)> = Vec::new();
     for file_req in &files {
         let Some(full_path) = resolve_file(folder, &file_req.path) else {
             continue;
@@ -222,64 +397,116 @@ pub fn run(request: Request) -> Response {
             continue;
         };
         let lang = Lang::from_path(&full_path);
+        loaded.push((file_req.clone(), full_path, lang, original));
+    }
+
+    let mut effective_texts: BTreeMap<String, String> = BTreeMap::new();
+    if request.auto_remove_changed || !request.remove_ids.is_empty() {
+        let buffers: Vec<remove::FileBuffer> = loaded
+            .iter()
+            .map(|(req, _, lang, text)| remove::FileBuffer {
+                path: req.path.clone(),
+                lang: *lang,
+                original_text: text.clone(),
+                changed_lines: req.changed_lines.clone(),
+            })
+            .collect();
+        let edits = remove::apply_safe_removals(
+            &buffers,
+            request.mode,
+            request.auto_remove_changed,
+            &request.remove_ids,
+        );
+        for edit in &edits {
+            effective_texts.insert(edit.path.clone(), edit.after_text.clone());
+        }
+        response.auto_edits = edits;
+    }
+
+    // For whole-project unused export analysis across JS/TS/JSX files.
+    struct ProjectExport {
+        file: String,
+        text: String,
+        start_byte: usize,
+        end_byte: usize,
+        fingerprint: String,
+    }
+    let mut js_exports: BTreeMap<String, Vec<ProjectExport>> = BTreeMap::new();
+    let mut js_refs_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let entry_files = collect_package_entry_files(folder);
+
+    for (file_req, full_path, lang, original) in &loaded {
+        let lang = *lang;
+        let current = effective_texts
+            .get(&file_req.path)
+            .map(String::as_str)
+            .unwrap_or(original.as_str());
 
         if lang == Lang::Rust {
-            if request.format
-                && let Some(formatted) = rust_support::format_rust(
-                    folder,
-                    &full_path,
-                    &original,
-                    if request.whole_file { None } else { file_req.changed_lines.as_deref() },
-                )
-                && formatted != original
-                && format::only_whitespace_changed(&original, &formatted)
-            {
-                response.formatted_files.push(FormattedFile {
-                    path: file_req.path.clone(),
-                    text: formatted,
-                });
-            }
+            // TODO(merge-1b): re-enable rust_support/json_support/toml_support/python_support after merging Worker 1b.
             continue;
         }
 
-        let tree = lang.parse(&original);
+        let tree = lang.parse(current);
         let mut has_syntax_error = false;
+        let fp = fingerprint_bytes(current.as_bytes());
 
         if let Some(ref t) = tree
-            && let Some(err_line) = checks::first_syntax_error_line(t.root_node())
+            && let Some((err_line, (s, e))) = checks::first_syntax_error_span(t.root_node())
         {
             has_syntax_error = true;
-            let finding = Finding {
-                file: file_req.path.clone(),
-                line: err_line,
-                rule: "syntax_error".into(),
-                name: None,
-                message: format!("This file has a mistake near line {err_line}."),
-                action: "agent".into(),
-            };
+            let finding = checks::make_finding(
+                &file_req.path,
+                current,
+                &fp,
+                s,
+                e,
+                "syntax_error",
+                None,
+                format!("This file has a mistake near line {err_line}."),
+                FindingAction::Agent,
+                None,
+            );
             response.syntax_errors.push(finding.clone());
             response.findings.push(finding);
         }
 
         if request.check && !has_syntax_error && let Some(ref t) = tree {
-            let file_findings = checks::check_file(&file_req.path, lang, &original, t.root_node());
+            let file_findings = checks::check_file(&file_req.path, lang, current, t.root_node());
             response.findings.extend(file_findings);
 
             if request.mode == Mode::WholeProject && lang.is_js_like() {
-                let (exports, refs) = checks::collect_exports_and_refs(&original, t.root_node());
-                for (name, line) in exports {
-                    js_exports.entry(name).or_default().push((file_req.path.clone(), line));
+                let (exports, refs) = checks::collect_exports_and_refs(current, t.root_node());
+                for site in exports {
+                    js_exports.entry(site.name).or_default().push(ProjectExport {
+                        file: file_req.path.clone(),
+                        text: current.to_owned(),
+                        start_byte: site.start_byte,
+                        end_byte: site.end_byte,
+                        fingerprint: fp.clone(),
+                    });
                 }
                 js_refs_by_file.insert(file_req.path.clone(), refs);
             }
         }
 
         if request.format && !has_syntax_error && !response.external_formatter_detected {
-            let ranges = if request.whole_file { None } else { file_req.changed_lines.as_deref() };
-            let formatted = format::format_text(folder, &full_path, lang, &original, tree.as_ref(), ranges);
+            let ranges = if request.whole_file {
+                None
+            } else {
+                file_req.changed_lines.as_deref()
+            };
+            let formatted = format::format_text(
+                folder,
+                full_path,
+                lang,
+                current,
+                tree.as_ref(),
+                ranges,
+            );
             if let Some(text) = formatted
-                && text != original
-                && format::only_whitespace_changed(&original, &text)
+                && text != current
+                && format::only_whitespace_changed(current, &text)
             {
                 response.formatted_files.push(FormattedFile {
                     path: file_req.path.clone(),
@@ -294,33 +521,111 @@ pub fn run(request: Request) -> Response {
             if name.starts_with('_') {
                 continue;
             }
-            for (decl_file, line) in locations {
-                let used_elsewhere = js_refs_by_file
-                    .iter()
-                    .any(|(other_file, refs)| other_file != &decl_file && refs.contains(&name));
-                if !used_elsewhere {
-                    response.findings.push(Finding {
-                        file: decl_file,
-                        line,
-                        rule: "unused_export".into(),
-                        name: Some(name.clone()),
-                        message: format!(
+            for exp in locations {
+                let norm = normalize_rel_path(&exp.file);
+                if entry_files.contains(&norm) || is_test_file(&norm) {
+                    continue;
+                }
+                let used_by_non_test = js_refs_by_file.iter().any(|(other_file, refs)| {
+                    other_file != &exp.file
+                        && !is_test_file(&normalize_rel_path(other_file))
+                        && refs.contains(&name)
+                });
+                if !used_by_non_test {
+                    response.findings.push(checks::make_finding(
+                        &exp.file,
+                        &exp.text,
+                        &exp.fingerprint,
+                        exp.start_byte,
+                        exp.end_byte,
+                        "unused_export",
+                        Some(name.clone()),
+                        format!(
                             "Nothing in this project uses `{name}`. If it is meant for others, leave it."
                         ),
-                        action: "show".into(),
-                    });
+                        FindingAction::Show,
+                        None,
+                    ));
                 }
             }
         }
 
-        response.rust_warnings = rust_support::check_rust_project(folder);
+        // TODO(merge-1b): re-enable rust_support/json_support/toml_support/python_support after merging Worker 1b.
+        // response.rust_warnings = rust_support::check_rust_project(folder);
     }
 
     response
 }
 
+fn normalize_rel_path(path: &str) -> String {
+    let slash = path.replace('\\', "/");
+    slash.strip_prefix("./").unwrap_or(&slash).to_owned()
+}
+
+fn is_test_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.starts_with("test/")
+        || lower.starts_with("tests/")
+        || lower.starts_with("__tests__/")
+        || lower.contains("/test/")
+        || lower.contains("/tests/")
+        || lower.contains("/__tests__/")
+}
+
+fn collect_package_entry_files(folder: &Path) -> BTreeSet<String> {
+    let mut entries = BTreeSet::new();
+    let pkg_path = folder.join("package.json");
+    let Ok(text) = std::fs::read_to_string(pkg_path) else {
+        return entries;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return entries;
+    };
+    for field in ["main", "module", "types", "typings"] {
+        if let Some(s) = val.get(field).and_then(|v| v.as_str()) {
+            entries.insert(normalize_rel_path(s));
+        }
+    }
+    if let Some(bin) = val.get("bin") {
+        collect_json_strings(bin, &mut entries);
+    }
+    if let Some(exports) = val.get("exports") {
+        collect_json_strings(exports, &mut entries);
+    }
+    entries
+}
+
+fn collect_json_strings(val: &serde_json::Value, out: &mut BTreeSet<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            out.insert(normalize_rel_path(s));
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                collect_json_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_project_files(folder: &Path) -> Vec<String> {
-    const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "dist", "build", ".next", "__pycache__"];
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        "target",
+        "node_modules",
+        "dist",
+        "build",
+        ".next",
+        "__pycache__",
+    ];
     let mut out = Vec::new();
     let mut stack = vec![folder.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -342,8 +647,10 @@ fn collect_project_files(folder: &Path) -> Vec<String> {
                 }
             } else if meta.is_file() {
                 let lang = Lang::from_path(&path);
-                if matches!(lang, Lang::Js | Lang::Jsx | Lang::Ts | Lang::Tsx | Lang::Python | Lang::Rust)
-                    && let Ok(rel) = path.strip_prefix(folder)
+                if matches!(
+                    lang,
+                    Lang::Js | Lang::Jsx | Lang::Ts | Lang::Tsx | Lang::Python | Lang::Rust
+                ) && let Ok(rel) = path.strip_prefix(folder)
                 {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
                 }
