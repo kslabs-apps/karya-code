@@ -110,7 +110,7 @@
   "spec.build_question": "Build the locked spec.",
   "review.button": "Review",
   "review.by": "Review by {model}",
-  "review.question": "Review the work of this conversation.",
+  "review.question": "Review the work of this conversation critically. Verify every claim, line number, and assumption against the actual code and tests. Push back on anything wrong, risky, or unnecessary, and suggest better options instead of agreeing blindly.",
   "ask.command": "The model wants to run this command:",
   "ask.change": "The model wants to change this file:",
   "ask.other": "The model wants to use this tool:",
@@ -764,6 +764,7 @@
   "swarm.bar.title": "Swarm mode",
   "swarm.bar.leader": "Leader",
   "swarm.bar.helper": "Helper",
+  "swarm.bar.reviewer": "Peer reviewer",
   "swarm.bar.at_once": "At once",
   "swarm.bar.limit": "Limit",
   "swarm.bar.on": "On",
@@ -1014,7 +1015,7 @@
   "wait_sound.title": "Wait sound",
   "wait_sound.text": "Play a short sound when an agent waits for your answer.",
   "wait_sound.toggle": "Play a sound when an agent waits",
-  "problem_report.failed_a11y": "Report a problem with this failed answer. Opens GitHub with only the version, system, provider, and model.",
+  "problem_report.failed_a11y": "Report a problem with this failed answer. Opens the Report a problem form with only the version, system, provider, and model.",
   "slash.btw.desc": "Ask a quick read-only side question",
   "project_form.pick_folder": "Choose folder",
   "project_form.pick_files": "Choose files",
@@ -1057,5 +1058,8 @@
   "undo.conflict.kind.deleted_and_recreated": "Removed by answer, then recreated",
   "undo.confirm": "Undo from here",
   "undo.cancel": "Cancel",
-  "undo.more": "+{count} more"
+  "undo.more": "+{count} more",
+  "peer_reviewer.auto": "Auto (another provider)",
+  "peer_reviewer.about": "Reviews the main model's work critically: verifies claims against the real code, pushes back on flaws, and suggests better options. When both models alternate, each reviews the other's work.",
+  "peer_reviewer.current_missing": "{model} (unavailable)"
 }

@@ -41,6 +41,8 @@ struct File {
     helpers_unasked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     helper_model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_reviewer: Option<ModelRef>,
     logs: Extension,
     voice: Voice,
     #[serde(skip_serializing_if = "ConnectedSwitch::is_off")]
@@ -108,6 +110,8 @@ pub struct Settings {
     pub helpers_unasked: bool,
     /// Optional fixed model for every helper, overriding tier/provider selection.
     pub helper_model: Option<ModelRef>,
+    /// Optional fixed model for peer review (`Review` button and second look). `None` auto-picks another provider.
+    pub peer_reviewer: Option<ModelRef>,
     /// The log helper.
     pub logs: Extension,
     /// Dictation.
@@ -201,6 +205,7 @@ impl Settings {
                 max_helpers: f.max_helpers,
                 helpers_unasked: f.helpers_unasked,
                 helper_model: f.helper_model,
+                peer_reviewer: f.peer_reviewer,
                 logs: f.logs,
                 voice: f.voice,
                 connected: f.connected,
@@ -240,6 +245,7 @@ impl Settings {
             max_helpers: self.max_helpers,
             helpers_unasked: self.helpers_unasked,
             helper_model: self.helper_model.clone(),
+            peer_reviewer: self.peer_reviewer.clone(),
             logs: self.logs,
             voice: self.voice,
             connected: self.connected,
@@ -384,6 +390,7 @@ mod tests {
             max_helpers: 12,
             helpers_unasked: true,
             helper_model: Some(ModelRef::new("own-1", "model")),
+            peer_reviewer: Some(ModelRef::new("claude", "sonnet")),
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true },
@@ -507,6 +514,7 @@ mod tests {
             max_helpers: 8,
             helpers_unasked: true,
             helper_model: Some(ModelRef::new("own-1", "model")),
+            peer_reviewer: None,
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true },
@@ -612,6 +620,28 @@ mod tests {
         let raw_on = std::fs::read_to_string(&path).unwrap();
         assert!(raw_on.contains("wait_sound_on = true"), "{raw_on}");
         assert!(Settings::load(&path).wait_sound_on);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn peer_reviewer_defaults_none_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("ks-code-settings-reviewer-{}", std::process::id()));
+        make_private(&dir).unwrap();
+        let path = dir.join("settings.toml");
+
+        let default = Settings::default();
+        assert_eq!(default.peer_reviewer, None);
+        default.save(&path).unwrap();
+        let raw_default = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw_default.contains("peer_reviewer"), "unset peer_reviewer must be omitted:\n{raw_default}");
+
+        let target = ModelRef::new("anthropic", "claude-sonnet-4-5");
+        let set = Settings { peer_reviewer: Some(target.clone()), ..Settings::default() };
+        set.save(&path).unwrap();
+        let raw_set = std::fs::read_to_string(&path).unwrap();
+        assert!(raw_set.contains("[peer_reviewer]"), "{raw_set}");
+        assert_eq!(Settings::load(&path).peer_reviewer, Some(target));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
