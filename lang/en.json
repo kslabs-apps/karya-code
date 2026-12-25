@@ -983,5 +983,8 @@
   "chats.archived.banner": "This chat is archived. Bring it back to continue.",
   "chats.archived.undo_banner": "Archived “{title}”.",
   "chats.archived.undo": "Undo",
-  "chats.row.delete": "Delete"
+  "chats.row.delete": "Delete",
+  "copy.selection": "Copy",
+  "copy.whole_message": "Copy whole message",
+  "copy.code_block": "Copy"
 }

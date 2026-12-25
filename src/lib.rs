@@ -28,6 +28,7 @@ pub mod own_command;
 pub mod place;
 pub mod project_form_view;
 pub mod queue_view;
+pub mod selectable_text;
 pub mod settings;
 pub mod shell;
 pub mod strings;

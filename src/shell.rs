@@ -41,7 +41,7 @@ use crate::settings::{APP_NAME, Settings};
 use crate::strings::{Language, LanguageChoice, Texts};
 use crate::theme::{BODY_LINE, COMPACT_LINE, Colors, code_font, ui_font};
 
-actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, ReportProblem, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose, Dictate]);
+actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, ReportProblem, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose, Dictate, CopyChatSelection, SelectAllChat]);
 
 pub fn bind_keys(cx: &mut App) {
     let shell = Some("Shell");
@@ -56,6 +56,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextThread, shell),
         KeyBinding::new("ctrl-shift-tab", PreviousThread, shell),
         KeyBinding::new("ctrl-shift-space", Dictate, shell),
+        KeyBinding::new(main_key!("c"), CopyChatSelection, Some("Chat")),
+        KeyBinding::new(main_key!("a"), SelectAllChat, Some("Chat")),
         KeyBinding::new("tab", FocusNext, shell),
         KeyBinding::new("shift-tab", FocusPrevious, shell),
         KeyBinding::new("escape", Dismiss, shell),
@@ -407,6 +409,8 @@ pub struct Shell {
     rules_pending: HashMap<String, (ProjectId, ks_code_core::rules::ProjectRules, Telling)>,
     rules_skipped: HashSet<String>,
     focus: FocusHandle,
+    chat_focus: FocusHandle,
+    chat_selection: std::rc::Rc<std::cell::RefCell<crate::selectable_text::ChatSelectionState>>,
     error: Option<SharedString>,
     ended: bool,
     /// The looks left out since the last one.
@@ -758,6 +762,8 @@ impl Shell {
             rules_pending: HashMap::new(),
             rules_skipped: HashSet::new(),
             focus: cx.focus_handle(),
+            chat_focus: cx.focus_handle(),
+            chat_selection: std::rc::Rc::new(std::cell::RefCell::new(crate::selectable_text::ChatSelectionState::new())),
             error: None,
             ended: false,
             skipped: 0,
@@ -1834,6 +1840,7 @@ impl Shell {
         // Of another project, if it is one.
         self.refresh_files(cx);
         self.load_compact_for(id);
+        self.chat_selection.borrow_mut().clear();
         self.sync_visible_list();
         self.popup = None;
         true
@@ -5329,6 +5336,8 @@ impl Shell {
         } else if self.compact_ui.handle_escape() {
             self.composer.update(cx, |f, _| f.set_intercept_arrows(self.mention_popup.is_some()));
             cx.notify();
+        } else if self.chat_selection.borrow_mut().clear() {
+            cx.notify();
         } else if self.popup.is_some() {
             self.close_popup(window, cx);
         } else if self.error.take().is_some() {
@@ -7087,21 +7096,79 @@ impl Shell {
         Some(div().id("helpers").role(Role::Status).aria_label(l.t("helpers.title")).max_h(px(160.)).overflow_y_scroll().flex().flex_col().gap_1().text_size(px(13.)).text_color(c.subtle).children(lines))
     }
 
+    fn copyable_rows(&self) -> Vec<crate::selectable_text::CopyableRow> {
+        let start = self.visible_entry_start();
+        let mut rows: Vec<crate::selectable_text::CopyableRow> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| {
+                let is_visible = idx >= start;
+                let text = match &e.body {
+                    Body::Message { text, .. } => text.clone(),
+                    Body::Tool { name, input, result, .. } => {
+                        let summary = tool_summary::summarize_tool_call(name, input);
+                        let mut parts = Vec::new();
+                        if let Some(d) = summary.detail() {
+                            parts.push(d.to_owned());
+                        } else {
+                            parts.push(input.clone());
+                        }
+                        if let Some((_, output)) = result
+                            && !output.is_empty()
+                        {
+                            parts.push(output.clone());
+                        }
+                        parts.join("\n\n")
+                    }
+                    _ => String::new(),
+                };
+                crate::selectable_text::CopyableRow::new(idx, text.clone(), is_visible && !text.is_empty())
+            })
+            .collect();
+        if let Some(t) = self.live_there() {
+            rows.push(crate::selectable_text::CopyableRow::new(self.entries.len(), t.to_owned(), true));
+        } else if let Some(turn) = self.open_turn()
+            && !turn.text.is_empty()
+        {
+            rows.push(crate::selectable_text::CopyableRow::new(self.entries.len(), turn.text.clone(), true));
+        }
+        rows
+    }
+
+    fn selection_change_cb(&self, cx: &Context<Self>) -> crate::selectable_text::SelectionChangeCallback {
+        let weak = cx.entity().downgrade();
+        std::rc::Rc::new(move |window: &mut Window, app: &mut App| {
+            let _ = weak.update(app, |this, cx| {
+                if !this.chat_focus.is_focused(window) {
+                    window.focus(&this.chat_focus, cx);
+                }
+                cx.notify();
+            });
+        })
+    }
+
     fn entry(&mut self, n: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let n = self.visible_entry_start() + n;
         let Look { language: l, colors: c } = *cx.global::<Look>();
+        let sel_state = std::rc::Rc::clone(&self.chat_selection);
+        let on_sel_change = self.selection_change_cb(cx);
         let note = |text: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = ("note", n), text));
         let content = match self.entries.get(n) {
             None => {
                 // The answer that is arriving there, on the computer that writes in the thread.
                 if let Some(text) = self.live_there() {
                     let name = self.holder_there().map_or_else(|| l.t("connected.thread.another"), |h| self.computer_name(&h));
-                    let body = message_text(n, text, c);
+                    let body = message_text(n, text, l, c, sel_state, on_sel_change);
                     return div().w_full().flex().justify_center().px_4().py_2().child(div().w_full().min_w_0().max_w(px(760.)).child(who(name, c)).child(body)).into_any_element();
                 }
                 // The answer that is arriving.
                 let Some(turn) = self.open_turn() else { return div().into_any_element() };
-                let body = if turn.text.is_empty() { note(l.t(if turn.asked().is_some() { "turn.asks" } else { "turn.waiting" })) } else { message_text(n, &turn.text, c) };
+                let body = if turn.text.is_empty() {
+                    div().child(note(l.t(if turn.asked().is_some() { "turn.asks" } else { "turn.waiting" })))
+                } else {
+                    message_text(n, &turn.text, l, c, sel_state, on_sel_change)
+                };
                 div().child(who(self.model_name(&turn.model), c)).child(body)
             }
             Some(entry) => match &entry.body {
@@ -7111,7 +7178,7 @@ impl Shell {
                     div()
                         .when(mine, |d| d.px_3().py_2().rounded(px(8.)).bg(c.raised))
                         .child(who(name, c))
-                        .child(message_text(n, text, c))
+                        .child(message_text(n, text, l, c, sel_state, on_sel_change))
                         .child(
                             div()
                                 .flex()
@@ -7218,7 +7285,18 @@ impl Shell {
                                 )
                                 .children(toggle_btn),
                         )
-                        .children(detail_text.map(|d| code(("tool", n), d, c)))
+                        .children(detail_text.map(|d| {
+                            crate::selectable_text::code_block_with_copy(
+                                ("tool", n),
+                                n,
+                                0,
+                                d,
+                                l.t("copy.code_block"),
+                                c,
+                                sel_state,
+                                Some(on_sel_change),
+                            )
+                        }))
                 }
                 Body::Spec { path: Some(path), .. } => note(l.with(if is_update(&self.entries, n) { "spec.updated" } else { "spec.locked" }, "file", path)),
                 Body::Spec { path: None, .. } => note(l.t("plan.approved")),
@@ -7542,7 +7620,86 @@ impl Shell {
                     .pt_2()
                     .child(div().w_full().min_w_0().max_w(px(760.)).child(d))
             });
-        let middle = div().id("conversation").role(Role::Log).aria_label(l.t("thread.conversation")).flex_1().min_h_0();
+        let ctx_menu = self.chat_selection.borrow().context_menu().map(|(pos, row_idx)| {
+            let has_sel = self.chat_selection.borrow().has_selection();
+            let weak_sel = cx.entity().downgrade();
+            let weak_whole = cx.entity().downgrade();
+            crate::selectable_text::selection_context_menu(
+                pos,
+                has_sel,
+                l.t("copy.selection"),
+                l.t("copy.whole_message"),
+                c,
+                move |_, app| {
+                    let _ = weak_sel.update(app, |this, cx| {
+                        let copied = this.chat_selection.borrow().copy_selection(&this.copyable_rows());
+                        if let Some(txt) = copied {
+                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        }
+                        this.chat_selection.borrow_mut().close_context_menu();
+                        cx.notify();
+                    });
+                },
+                move |_, app| {
+                    let _ = weak_whole.update(app, |this, cx| {
+                        if let Some(r) = this.copyable_rows().into_iter().find(|r| r.row == row_idx && !r.text.is_empty()) {
+                            cx.write_to_clipboard(ClipboardItem::new_string(r.text));
+                        }
+                        this.chat_selection.borrow_mut().close_context_menu();
+                        cx.notify();
+                    });
+                },
+            )
+        });
+        let middle = div()
+            .id("conversation")
+            .key_context("Chat")
+            .track_focus(&self.chat_focus)
+            .role(Role::Log)
+            .aria_label(l.t("thread.conversation"))
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .on_action(cx.listener(|this, _: &CopyChatSelection, _, cx| {
+                let copied = this.chat_selection.borrow().copy_selection(&this.copyable_rows());
+                if let Some(txt) = copied {
+                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectAllChat, _, cx| {
+                let rows = this.copyable_rows();
+                this.chat_selection.borrow_mut().select_all_visible(&rows);
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                window.focus(&this.chat_focus, cx);
+                if this.chat_selection.borrow_mut().clear() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                let (changed, delta) = {
+                    let mut st = this.chat_selection.borrow_mut();
+                    if !st.is_dragging() {
+                        (false, 0.0)
+                    } else {
+                        let ch = st.hit_test_and_update_drag(ev.position);
+                        let d = st.viewport_auto_scroll_delta(ev.position.y);
+                        (ch, d)
+                    }
+                };
+                if delta != 0.0 {
+                    this.list.scroll_by(px(delta));
+                }
+                if changed || delta != 0.0 {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.chat_selection.borrow_mut().end_drag() {
+                    cx.notify();
+                }
+            }));
         let middle = if self.rows() == 0 {
             middle.flex().items_center().justify_center().p_4().text_color(c.subtle).child(text!(l.t("thread.empty")))
         } else {
@@ -7554,7 +7711,7 @@ impl Shell {
             .size_full()
             .child(header)
             .children(clear_header)
-            .child(middle)
+            .child(middle.children(ctx_menu))
             .children(self.codesweep_banner(l, c, cx))
     }
 
@@ -7927,11 +8084,43 @@ fn code(id: impl Into<ElementId>, shown: String, c: Colors) -> Div {
 }
 
 /// A message, with the parts between ``` lines as code.
-fn message_text(n: usize, message: &str, c: Colors) -> Div {
+fn message_text(
+    n: usize,
+    message: &str,
+    l: Language,
+    c: Colors,
+    sel_state: std::rc::Rc<std::cell::RefCell<crate::selectable_text::ChatSelectionState>>,
+    on_change: crate::selectable_text::SelectionChangeCallback,
+) -> Div {
+    let highlight = crate::selectable_text::selection_highlight_color(c);
     div().children(parts(message).into_iter().enumerate().map(|(p, (is_code, range))| {
         let id = ElementId::Name(format!("text-{n}-{p}").into());
+        let seg_start = range.start;
         let shown = message[range].to_owned();
-        if is_code { code(id, shown, c) } else { div().child(text!(id = id, shown)) }
+        if is_code {
+            crate::selectable_text::code_block_with_copy(
+                id,
+                n,
+                seg_start,
+                shown,
+                l.t("copy.code_block"),
+                c,
+                std::rc::Rc::clone(&sel_state),
+                Some(on_change.clone()),
+            )
+        } else {
+            crate::selectable_text::SelectableSegment::new(
+                id,
+                n,
+                seg_start,
+                shown,
+                highlight,
+                std::rc::Rc::clone(&sel_state),
+            )
+            .with_full_row_text(message.to_owned())
+            .on_selection_change(on_change.clone())
+            .into_any_element()
+        }
     }))
 }
 
