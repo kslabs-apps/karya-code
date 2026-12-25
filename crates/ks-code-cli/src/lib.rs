@@ -15,4 +15,5 @@ pub mod settings;
 pub mod space;
 pub mod strings;
 pub mod updates;
+pub mod view;
 pub mod voice;

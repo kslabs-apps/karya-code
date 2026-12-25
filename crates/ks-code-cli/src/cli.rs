@@ -111,8 +111,12 @@ impl Drop for WaitingNotice {
     }
 }
 
-use ks_code_core::attention::{AttentionHub, now_ms};
-use ks_code_core::ledger::{Body, Key, Ledger, LedgerError, Locked, Mode, ModelRef, Project, Role, Standing, Thread, ThreadId, ToolStatus, TurnOutcome};
+use ks_code_core::attention::{AnswerReply, AttentionHub, Waiting, now_ms};
+use ks_code_core::door::{
+    CommandStatus, DoorAnswerTracker, DoorClient, DoorConversationSummary, DoorDeltaKind,
+    DoorHandler, DoorOwnerKind, DoorServer, DoorServerMsg, DoorSnapshot, new_cmd_id,
+};
+use ks_code_core::ledger::{Body, Key, Ledger, LedgerError, Locked, Mode, ModelRef, Project, ProjectId, Role, Standing, Thread, ThreadId, ToolStatus, TurnOutcome};
 use ks_code_core::provider::{AskKind, Delta, Providers, Reply, Web, plainly, share_terminal};
 use ks_code_core::turn::{Next, Turn};
 
@@ -120,11 +124,12 @@ use crate::handoff;
 use crate::keys::{NoKey, own_models};
 use crate::settings::{APP_NAME, Settings, data_folder};
 use crate::strings::Language;
+use crate::view;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WaitingCmd {
     List,
-    Answer,
+    Answer { target: String, reply: String },
 }
 
 /// What the command was started with.
@@ -137,6 +142,7 @@ pub struct Wish {
     model: Option<ModelRef>,
     question: String,
     waiting: Option<WaitingCmd>,
+    app_path: Option<Option<PathBuf>>,
 }
 
 enum Start {
@@ -198,6 +204,10 @@ fn read_arguments(all: impl Iterator<Item = String>) -> Start {
             _ => words.push(word),
         }
     }
+    if !saw_flag && words.first().map(String::as_str) == Some("app") && words.len() <= 2 {
+        wish.app_path = Some(words.get(1).map(PathBuf::from));
+        return Start::Go(wish);
+    }
     if !saw_flag && words.first().map(String::as_str) == Some("waiting") {
         if words.len() == 1 {
             wish.waiting = Some(WaitingCmd::List);
@@ -208,14 +218,20 @@ fn read_arguments(all: impl Iterator<Item = String>) -> Start {
             if target.parse::<usize>().ok().is_none_or(|n| n == 0) || words.len() < 3 {
                 return Start::Wrong(target.clone());
             }
-            wish.waiting = Some(WaitingCmd::Answer);
+            wish.waiting = Some(WaitingCmd::Answer {
+                target: target.clone(),
+                reply: words[2..].join(" "),
+            });
             return Start::Go(wish);
         }
         if is_waiting_id(target) {
             if words.len() < 3 {
                 return Start::Wrong(target.clone());
             }
-            wish.waiting = Some(WaitingCmd::Answer);
+            wish.waiting = Some(WaitingCmd::Answer {
+                target: target.clone(),
+                reply: words[2..].join(" "),
+            });
             return Start::Go(wish);
         }
     }
@@ -331,9 +347,28 @@ pub fn talk(opened: Opened, wish: Wish, l: Language) -> i32 {
     let data = folder.as_path();
     let here = std::env::current_dir().and_then(std::fs::canonicalize).unwrap_or_default();
     let person = io::stdin().is_terminal();
-    // Ctrl+C then ends the engine's program together with this one.
+    let palette = view::Palette::detect(settings.theme, io::stdout().is_terminal());
+    let width = view::terminal_width();
+    // Ctrl+C ends the engine's program together with this one when running locally.
     share_terminal();
-    let mut talk = Talk { ledger, providers: Providers::of_this_build(data).with_own(own).with_helpers(settings.helpers(data)).with_connectors(settings.connectors).with_kept(data, settings.memory(data)), l, data: data.into(), here, model: settings.model, person, input: io::stdin().lock(), out: io::stdout().lock() };
+    let mut talk = Talk {
+        ledger,
+        providers: Providers::of_this_build(data)
+            .with_own(own)
+            .with_helpers(settings.helpers(data))
+            .with_connectors(settings.connectors)
+            .with_kept(data, settings.memory(data)),
+        l,
+        data: data.into(),
+        here,
+        model: settings.model,
+        person,
+        palette,
+        width,
+        local_notice_shown: false,
+        input: io::stdin().lock(),
+        out: io::stdout().lock(),
+    };
     match talk.run(wish) {
         Ok(code) => code,
         // The other end of a pipe was closed: nobody reads any more.
@@ -381,6 +416,12 @@ struct Talk<I, O> {
     model: Option<ModelRef>,
     /// Someone is there to ask.
     person: bool,
+    /// Terminal color palette (Dark / Light / Plain).
+    palette: view::Palette,
+    /// Terminal column width for clean wrapping and status bar padding.
+    width: usize,
+    /// Whether the once-per-session local-run notice was already printed.
+    local_notice_shown: bool,
     input: I,
     out: O,
 }
@@ -411,6 +452,9 @@ impl<I: BufRead, O: Write> Talk<I, O> {
     }
 
     fn run(&mut self, wish: Wish) -> Done<i32> {
+        if let Some(target) = wish.app_path {
+            return self.open_app_folder(target);
+        }
         if let Some(cmd) = wish.waiting {
             return self.waiting(cmd);
         }
@@ -449,6 +493,66 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         }
         if !self.person {
             return Ok(2);
+        }
+        // Spec 28 §4: if a live door owns a running/waiting conversation, join it instead of colliding.
+        if asked_for
+            && let Some(ref t) = thread
+            && let Ok(mut client) = DoorClient::connect(&self.data, crate::updates::VERSION)
+        {
+            if client.welcome().list_only {
+                if let Some(notice) = client.welcome().notice.clone() {
+                    self.say(&notice)?;
+                }
+                self.print_door_list(&mut client)?;
+                return Ok(0);
+            }
+            if let Ok((convs, _)) = client.list()
+                && let Some(summary) = convs.into_iter().find(|c| c.thread_id == t.id && (c.running || c.waiting_count > 0))
+            {
+                return self.join_door_session(client, summary);
+            }
+        }
+        if !asked_for
+            && let Ok(mut client) = DoorClient::connect(&self.data, crate::updates::VERSION)
+        {
+            if client.welcome().list_only {
+                if let Some(notice) = client.welcome().notice.clone() {
+                    self.say(&notice)?;
+                }
+                self.print_door_list(&mut client)?;
+                return Ok(0);
+            }
+            if let Ok((convs, _)) = client.list() {
+                let mut matching: Vec<DoorConversationSummary> = convs
+                    .into_iter()
+                    .filter(|c| (c.running || c.waiting_count > 0) && c.project_folder.as_deref() == self.here.to_str())
+                    .collect();
+                matching.sort_by_key(|a| std::cmp::Reverse(a.updated_ms));
+                if !matching.is_empty() {
+                    self.say("")?;
+                    for (i, conv) in matching.iter().enumerate() {
+                        writeln!(self.out, "{}", view::format_picker_row(i + 1, conv, self.width, self.palette))?;
+                    }
+                    write!(self.out, "\nEnter joins [1], n starts a new one: ")?;
+                    self.out.flush()?;
+                    let choice = self.line()?.unwrap_or_default();
+                    let trimmed = choice.trim();
+                    if !trimmed.eq_ignore_ascii_case("n") {
+                        let idx = if trimmed.is_empty() {
+                            0
+                        } else {
+                            trimmed.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).unwrap_or(0)
+                        };
+                        if let Some(chosen) = matching.get(idx).cloned() {
+                            return self.join_door_session(client, chosen);
+                        }
+                    }
+                }
+            }
+        }
+        if !self.local_notice_shown {
+            writeln!(self.out, "{}", view::format_notice("Closing this terminal ends the answer.", self.palette))?;
+            self.local_notice_shown = true;
         }
         self.say(&self.l.text("cli.hello"))?;
         if let Some(thread) = &thread {
@@ -515,46 +619,336 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         Ok(())
     }
 
-    fn waiting(&mut self, cmd: WaitingCmd) -> Done<i32> {
-        // D103 / 08:06: `karya waiting` is strictly read-only in 1.6.0.
-        // Never modifies `<data>/attention.sealed` or marks live rows as stopped.
-        let hub = AttentionHub::open_readonly(self.data.clone(), self.ledger.attention_seal());
-        if hub.is_corrupt() {
-            self.say("The waiting queue could not be opened.")?;
+    fn open_app_folder(&mut self, target: Option<PathBuf>) -> Done<i32> {
+        let path = target
+            .map(|p| if p.is_absolute() { p } else { self.here.join(p) })
+            .unwrap_or_else(|| self.here.clone());
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let Ok(mut client) = DoorClient::connect(&self.data, crate::updates::VERSION) else {
+            self.say("Karya Code is not open right now.")?;
+            return Ok(1);
+        };
+        if client.welcome().list_only {
+            if let Some(notice) = client.welcome().notice.clone() {
+                self.say(&notice)?;
+            }
             return Ok(1);
         }
+        match client.open_folder(&new_cmd_id(), &path) {
+            Ok(CommandStatus::Ok | CommandStatus::Duplicate) => {
+                self.say(&format!("Opened {} in Karya Code.", path.display()))?;
+                Ok(0)
+            }
+            Ok(CommandStatus::Refused { reason }) => {
+                self.say(&reason)?;
+                Ok(1)
+            }
+            Ok(other) => {
+                self.say(&format!("Could not open folder: {other:?}"))?;
+                Ok(1)
+            }
+            Err(e) => {
+                self.say(&format!("Could not reach Karya Code: {e}"))?;
+                Ok(1)
+            }
+        }
+    }
+
+    fn print_door_list(&mut self, client: &mut DoorClient) -> Done {
+        let (convs, waiting) = client.list().unwrap_or_default();
+        if convs.is_empty() && waiting.is_empty() {
+            return self.say(&self.l.text("sidebar.no_threads"));
+        }
+        for (i, conv) in convs.iter().enumerate() {
+            writeln!(self.out, "{}", view::format_picker_row(i + 1, conv, self.width, self.palette))?;
+        }
+        if !waiting.is_empty() {
+            let now = now_ms();
+            writeln!(self.out)?;
+            for (i, row) in waiting.iter().enumerate() {
+                let wait = format_wait_duration(now.saturating_sub(row.since_ms) / 1000);
+                writeln!(self.out, "{}", view::format_waiting_row(i + 1, row, row.project.as_str(), &wait, self.palette))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn join_door_session(&mut self, mut client: DoorClient, summary: DoorConversationSummary) -> Done<i32> {
+        let thread_id = summary.thread_id.clone();
+        let project = summary.project_name.clone();
+        let mut model = summary.model.clone().unwrap_or_else(|| "default".into());
+        let mut trust = summary.trust_label.clone();
+        let mut active_waiting: Option<Waiting> = None;
+
+        client.subscribe(&thread_id, 0)?;
+        let header = format!(
+            "{}{}{} · {}",
+            self.palette.bold(),
+            plainly(if summary.title.is_empty() { "Conversation" } else { &summary.title }),
+            self.palette.reset(),
+            view::format_notice("Esc stops · Ctrl+C leaves", self.palette)
+        );
+        writeln!(self.out, "{header}")?;
+        view::print_status_line(&mut self.out, self.palette, &project, &model, &trust, "joined", self.width)?;
+
+        // Wait for initial snapshot and render recent context.
+        if let Ok(Some(DoorServerMsg::Snapshot { snapshot })) = client.next_event(Duration::from_secs(2)) {
+            for line in &snapshot.recent_lines {
+                for w in view::wrap_lines(&plainly(line), self.width) {
+                    writeln!(self.out, "{w}")?;
+                }
+            }
+            if !snapshot.active_text.is_empty() {
+                for w in view::wrap_lines(&plainly(&snapshot.active_text), self.width) {
+                    writeln!(self.out, "{w}")?;
+                }
+            }
+            for w in snapshot.waiting.iter().filter(|w| w.thread == thread_id) {
+                for line in view::format_ask_card(w, self.width, self.palette) {
+                    writeln!(self.out, "{line}")?;
+                }
+                if active_waiting.is_none() {
+                    active_waiting = Some(w.clone());
+                }
+            }
+            view::print_status_line(&mut self.out, self.palette, &project, &model, &trust, "joined", self.width)?;
+        }
+
+        // Interactive command loop: drain events, then handle user line (Esc stops, EOF/Ctrl+C detaches).
+        loop {
+            while let Ok(Some(msg)) = client.next_event(Duration::from_millis(20)) {
+                self.render_door_msg(msg, &project, &mut model, &mut trust, &mut active_waiting)?;
+            }
+            let Some(line) = self.line()? else {
+                writeln!(self.out, "{}", view::format_notice("Left the conversation. It continues in the app.", self.palette))?;
+                return Ok(0);
+            };
+            if line == "\x1b" || line == "/stop" {
+                match client.stop(&new_cmd_id(), &thread_id) {
+                    Ok(CommandStatus::Ok | CommandStatus::Duplicate) => {
+                        writeln!(self.out, "{}", view::format_notice("Stop requested.", self.palette))?;
+                    }
+                    Ok(CommandStatus::Refused { reason }) => {
+                        writeln!(self.out, "{}", view::format_notice(&reason, self.palette))?;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if line == "/leave" || line == "/detach" || line == "/exit" || line == "/quit" {
+                writeln!(self.out, "{}", view::format_notice("Left the conversation. It continues in the app.", self.palette))?;
+                return Ok(0);
+            }
+            if line == "/bypass off" {
+                if let Ok(CommandStatus::Ok) = client.bypass_off(&new_cmd_id(), &thread_id) {
+                    trust = "Ask".into();
+                    view::print_status_line(&mut self.out, self.palette, &project, &model, &trust, "joined", self.width)?;
+                }
+                continue;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(ref w) = active_waiting.clone()
+                && let Some(reply) = parse_waiting_reply(&line, Some(w))
+            {
+                let ask_id = w.ask_id.as_deref().unwrap_or(w.id.as_str());
+                match client.answer(&new_cmd_id(), &thread_id, ask_id, reply) {
+                    Ok(CommandStatus::Ok | CommandStatus::Duplicate) => {
+                        writeln!(self.out, "{}", view::format_notice("Answered.", self.palette))?;
+                        active_waiting = None;
+                    }
+                    Ok(CommandStatus::AlreadyAnswered { message, .. }) => {
+                        writeln!(self.out, "{}", view::format_notice(&message, self.palette))?;
+                        active_waiting = None;
+                    }
+                    Ok(CommandStatus::Refused { reason }) => {
+                        writeln!(self.out, "{}", view::format_notice(&reason, self.palette))?;
+                    }
+                    Ok(CommandStatus::NotFound) => {
+                        writeln!(self.out, "{}", view::format_notice("Question is no longer waiting.", self.palette))?;
+                        active_waiting = None;
+                    }
+                    Err(e) => {
+                        writeln!(self.out, "{}", view::format_notice(&format!("Connection lost: {e}"), self.palette))?;
+                        return Ok(1);
+                    }
+                }
+                continue;
+            }
+            match client.send_text(&new_cmd_id(), &thread_id, &line) {
+                Ok(CommandStatus::Ok | CommandStatus::Duplicate) => {}
+                Ok(CommandStatus::Refused { reason }) => {
+                    writeln!(self.out, "{}", view::format_notice(&reason, self.palette))?;
+                }
+                Ok(other) => {
+                    writeln!(self.out, "{}", view::format_notice(&format!("{other:?}"), self.palette))?;
+                }
+                Err(e) => {
+                    writeln!(self.out, "{}", view::format_notice(&format!("Connection lost: {e}"), self.palette))?;
+                    return Ok(1);
+                }
+            }
+        }
+    }
+
+    fn render_door_msg(
+        &mut self,
+        msg: DoorServerMsg,
+        project: &str,
+        model: &mut String,
+        trust: &mut String,
+        active_waiting: &mut Option<Waiting>,
+    ) -> Done {
+        match msg {
+            DoorServerMsg::Delta { delta } => match delta.kind {
+                DoorDeltaKind::Text { text } => {
+                    write!(self.out, "{}", plainly(&text))?;
+                    self.out.flush()?;
+                }
+                DoorDeltaKind::ToolStarted { name, input, .. } => {
+                    writeln!(self.out, "\n{}", view::format_tool_line(&name, &input, self.width, self.palette))?;
+                }
+                DoorDeltaKind::ToolEnded { good: false, .. } => {
+                    writeln!(self.out, "  {}", self.l.text(&format!("tool.{}", ToolStatus::Failed.word())))?;
+                }
+                DoorDeltaKind::WaitingAdded { waiting } => {
+                    writeln!(self.out)?;
+                    for line in view::format_ask_card(&waiting, self.width, self.palette) {
+                        writeln!(self.out, "{line}")?;
+                    }
+                    *active_waiting = Some(*waiting);
+                }
+                DoorDeltaKind::WaitingAnswered { id, by, .. } => {
+                    if active_waiting.as_ref().is_some_and(|w| w.id == id || w.ask_id.as_deref() == Some(id.as_str())) {
+                        *active_waiting = None;
+                    }
+                    writeln!(self.out, "{}", view::format_notice(&format!("Answered on {}.", by.place()), self.palette))?;
+                }
+                DoorDeltaKind::TurnStarted { model: m, trust_label, .. } => {
+                    if let Some(m) = m {
+                        *model = m;
+                    }
+                    *trust = trust_label;
+                    view::print_status_line(&mut self.out, self.palette, project, model, trust, "joined", self.width)?;
+                }
+                DoorDeltaKind::TrustChanged { trust_label, .. } => {
+                    *trust = trust_label;
+                    view::print_status_line(&mut self.out, self.palette, project, model, trust, "joined", self.width)?;
+                }
+                DoorDeltaKind::TurnEnded { .. } => {
+                    writeln!(self.out)?;
+                    view::print_status_line(&mut self.out, self.palette, project, model, trust, "joined", self.width)?;
+                }
+                _ => {}
+            },
+            DoorServerMsg::Lagged { message, .. } => {
+                writeln!(self.out, "{}", view::format_notice(&message, self.palette))?;
+            }
+            DoorServerMsg::Snapshot { snapshot } => {
+                for line in &snapshot.recent_lines {
+                    for w in view::wrap_lines(&plainly(line), self.width) {
+                        writeln!(self.out, "{w}")?;
+                    }
+                }
+                if !snapshot.active_text.is_empty() {
+                    for w in view::wrap_lines(&plainly(&snapshot.active_text), self.width) {
+                        writeln!(self.out, "{w}")?;
+                    }
+                }
+                view::print_status_line(&mut self.out, self.palette, project, model, trust, "joined", self.width)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn waiting(&mut self, cmd: WaitingCmd) -> Done<i32> {
+        let names: std::collections::HashMap<_, _> = self
+            .ledger
+            .projects()?
+            .into_iter()
+            .map(|p| (p.id, p.name))
+            .collect();
         match cmd {
             WaitingCmd::List => {
-                let pending = hub.pending();
+                let pending = match DoorClient::connect(&self.data, crate::updates::VERSION) {
+                    Ok(mut client) => match client.list() {
+                        Ok((_, rows)) => rows,
+                        Err(_) => {
+                            let hub = AttentionHub::open_readonly(self.data.clone(), self.ledger.attention_seal());
+                            hub.pending()
+                        }
+                    },
+                    Err(_) => {
+                        let hub = AttentionHub::open_readonly(self.data.clone(), self.ledger.attention_seal());
+                        if hub.is_corrupt() {
+                            self.say("The waiting queue could not be opened.")?;
+                            return Ok(1);
+                        }
+                        hub.pending()
+                    }
+                };
                 if pending.is_empty() {
                     self.say("Nothing is waiting for you.")?;
                     return Ok(0);
                 }
-                let names: std::collections::HashMap<_, _> = self
-                    .ledger
-                    .projects()?
-                    .into_iter()
-                    .map(|p| (p.id, p.name))
-                    .collect();
                 let now = now_ms();
                 for (i, row) in pending.iter().enumerate() {
                     let project = names.get(&row.project).map_or(row.project.as_str(), String::as_str);
                     let wait = format_wait_duration(now.saturating_sub(row.since_ms) / 1000);
-                    let stopped = if row.agent_stopped_waiting { " [agent stopped waiting]" } else { "" };
-                    self.say(&format!(
-                        "{}. {} | {} | {} ({}){stopped}",
-                        i + 1,
-                        row.reason.word(),
-                        project,
-                        row.sentence,
-                        wait
-                    ))?;
+                    writeln!(self.out, "{}", view::format_waiting_row(i + 1, row, project, &wait, self.palette))?;
                 }
                 Ok(0)
             }
-            WaitingCmd::Answer => {
-                self.say("Answer in the window.")?;
-                Ok(1)
+            WaitingCmd::Answer { target, reply } => {
+                let Ok(mut client) = DoorClient::connect(&self.data, crate::updates::VERSION) else {
+                    self.say("No running app or terminal owns that question. Open Karya Code to answer.")?;
+                    return Ok(1);
+                };
+                if client.welcome().list_only {
+                    if let Some(notice) = client.welcome().notice.clone() {
+                        self.say(&notice)?;
+                    }
+                    return Ok(1);
+                }
+                let (_, pending) = client.list()?;
+                let row = if is_digits(&target) {
+                    target.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| pending.get(i))
+                } else {
+                    pending.iter().find(|r| r.id == target || r.ask_id.as_deref() == Some(target.as_str()))
+                };
+                let Some(row) = row else {
+                    self.say("No running app or terminal owns that question. Open Karya Code to answer.")?;
+                    return Ok(1);
+                };
+                let Some(parsed_reply) = parse_waiting_reply(&reply, Some(row)) else {
+                    self.say("Unrecognized reply. Use allow, files, deny, approve, not_now, take, settle, or a choice number/text.")?;
+                    return Ok(2);
+                };
+                let ask_id = row.ask_id.as_deref().unwrap_or(row.id.as_str());
+                match client.answer(&new_cmd_id(), &row.thread, ask_id, parsed_reply)? {
+                    CommandStatus::Ok => {
+                        self.say("Answered.")?;
+                        Ok(0)
+                    }
+                    CommandStatus::Duplicate => {
+                        self.say("Already sent.")?;
+                        Ok(0)
+                    }
+                    CommandStatus::AlreadyAnswered { message, .. } => {
+                        self.say(&message)?;
+                        Ok(1)
+                    }
+                    CommandStatus::NotFound => {
+                        self.say("No running app or terminal owns that question. Open Karya Code to answer.")?;
+                        Ok(1)
+                    }
+                    CommandStatus::Refused { reason } => {
+                        self.say(&reason)?;
+                        Ok(1)
+                    }
+                }
             }
         }
     }
@@ -744,8 +1138,32 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             self.ledger.agree(&project, &id)?;
         }
         let _cli_lock = acquire_cli_lock(&self.data);
-        let Some((mut turn, mut next)) = Turn::start(&mut self.ledger, &self.providers, thread, question, model, mode)? else { return Ok(false) };
+        let project_name = self.project()?.map(|p| p.name).unwrap_or_else(|| "project".into());
+        let project_id = self.project()?.map(|p| p.id).unwrap_or_else(|| ProjectId("local".into()));
         let model_label = format!("{}/{}", model.provider, model.model);
+        let hub = Arc::new(AttentionHub::in_memory());
+        let door_state = Arc::new(LocalDoorState {
+            hub: Arc::clone(&hub),
+            tracker: DoorAnswerTracker::new(),
+            thread_id: thread.clone(),
+            project_id,
+            project_name,
+            project_folder: self.here.to_str().map(str::to_owned),
+            model: model_label.clone(),
+            active_text: Mutex::new(String::new()),
+            recent_lines: Mutex::new(Vec::new()),
+            running: Mutex::new(true),
+            stop_requested: Mutex::new(false),
+        });
+        // Host a viewer door when running locally so the desktop app can join this turn live.
+        let door = DoorServer::start(&self.data, DoorOwnerKind::Terminal, crate::updates::VERSION, Arc::clone(&door_state) as Arc<dyn DoorHandler>).ok();
+        if let Some(ref d) = door {
+            d.broadcast_delta(
+                DoorDeltaKind::TurnStarted { thread_id: thread.clone(), model: Some(model_label.clone()), trust_label: "Ask".into() },
+                Some(thread.clone()),
+            );
+        }
+        let Some((mut turn, mut next)) = Turn::start(&mut self.ledger, &self.providers, thread, question, model, mode)? else { return Ok(false) };
         while let Next::Ask(adapter, request) = next {
             let mut waiting = Some(WaitingNotice::start(self.l, model_label.clone(), WAIT_PROGRESS_STEP, io::stderr().is_terminal(), io::stderr()));
             let mut answer = match adapter.ask(&request) {
@@ -759,10 +1177,35 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             turn.listen(answer.replier());
             let mut denied = false;
             next = loop {
+                if *door_state.stop_requested.lock().unwrap_or_else(|e| e.into_inner()) {
+                    if let Some(stopper) = answer.stopper() {
+                        stopper.stop();
+                    }
+                    drop(waiting.take());
+                    break Next::Ended;
+                }
                 match answer.next() {
                     Ok(Some(piece)) => {
                         if matches!(piece, Delta::Text(_) | Delta::ToolStarted { .. } | Delta::Asks(_)) {
                             drop(waiting.take());
+                        }
+                        if let Some(ref d) = door {
+                            match &piece {
+                                Delta::Text(t) => {
+                                    door_state.active_text.lock().unwrap_or_else(|e| e.into_inner()).push_str(t);
+                                    d.broadcast_delta(DoorDeltaKind::Text { text: t.clone() }, Some(thread.clone()));
+                                }
+                                Delta::ToolStarted { id, name, input } => {
+                                    d.broadcast_delta(
+                                        DoorDeltaKind::ToolStarted { id: id.clone(), name: name.clone(), input: input.clone() },
+                                        Some(thread.clone()),
+                                    );
+                                }
+                                Delta::ToolEnded { id, good, .. } => {
+                                    d.broadcast_delta(DoorDeltaKind::ToolEnded { id: id.clone(), good: *good }, Some(thread.clone()));
+                                }
+                                _ => {}
+                            }
                         }
                         // Who said no knows it.
                         if !(std::mem::take(&mut denied) && matches!(piece, Delta::ToolEnded { .. })) {
@@ -794,6 +1237,11 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                 }
             };
         }
+        *door_state.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        if let Some(ref d) = door {
+            d.broadcast_delta(DoorDeltaKind::TurnEnded { thread_id: thread.clone(), outcome: "ended".into() }, Some(thread.clone()));
+        }
+        drop(door);
         self.say("")?;
         let last = self.ledger.entries(thread)?.pop().map(|e| e.body);
         if let Some(Body::TurnEnded { outcome: TurnOutcome::Failed, detail }) = &last {
@@ -862,6 +1310,102 @@ impl<I: BufRead, O: Write> Talk<I, O> {
     }
 }
 
+struct LocalDoorState {
+    hub: Arc<AttentionHub>,
+    tracker: DoorAnswerTracker,
+    thread_id: ThreadId,
+    project_id: ProjectId,
+    project_name: String,
+    project_folder: Option<String>,
+    model: String,
+    active_text: Mutex<String>,
+    recent_lines: Mutex<Vec<String>>,
+    running: Mutex<bool>,
+    stop_requested: Mutex<bool>,
+}
+
+impl DoorHandler for LocalDoorState {
+    fn snapshot(&self, _thread_id: Option<&ThreadId>) -> DoorSnapshot {
+        DoorSnapshot {
+            owner: DoorOwnerKind::Terminal,
+            seq: 0,
+            conversations: vec![DoorConversationSummary {
+                thread_id: self.thread_id.clone(),
+                project_id: self.project_id.clone(),
+                project_name: self.project_name.clone(),
+                project_folder: self.project_folder.clone(),
+                title: String::new(),
+                model: Some(self.model.clone()),
+                trust_label: "Ask".into(),
+                running: *self.running.lock().unwrap_or_else(|e| e.into_inner()),
+                waiting_count: self.hub.total_count(),
+                updated_ms: now_ms(),
+            }],
+            waiting: self.hub.pending(),
+            active_thread: Some(self.thread_id.clone()),
+            active_text: self.active_text.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            active_running: *self.running.lock().unwrap_or_else(|e| e.into_inner()),
+            recent_lines: self.recent_lines.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+
+    fn send(&self, _thread_id: &ThreadId, _text: &str) -> CommandStatus {
+        CommandStatus::Refused { reason: "Wait for the current answer to finish before sending.".into() }
+    }
+
+    fn answer(&self, thread_id: &ThreadId, ask_id: &str, reply: AnswerReply, from: ks_code_core::attention::AnswerFrom) -> CommandStatus {
+        self.tracker.answer_through_hub(&self.hub, thread_id, ask_id, reply, from)
+    }
+
+    fn stop(&self, thread_id: &ThreadId) -> CommandStatus {
+        if thread_id == &self.thread_id {
+            *self.stop_requested.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            CommandStatus::Ok
+        } else {
+            CommandStatus::NotFound
+        }
+    }
+
+    fn bypass_off(&self, _thread_id: &ThreadId) -> CommandStatus {
+        CommandStatus::Ok
+    }
+}
+
+fn parse_waiting_reply(raw: &str, waiting: Option<&Waiting>) -> Option<AnswerReply> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.strip_prefix('/').unwrap_or(trimmed).to_ascii_lowercase();
+    match normalized.as_str() {
+        "y" | "yes" | "allow" | "allow_once" => Some(AnswerReply::AllowOnce),
+        "a" | "files" | "allow_files" => Some(AnswerReply::AllowFiles),
+        "n" | "no" | "deny" => Some(AnswerReply::Deny),
+        "approve" => Some(AnswerReply::Approve),
+        "not_now" | "notnow" => Some(AnswerReply::NotNow),
+        "take" | "take_and_settle" => Some(AnswerReply::TakeAndSettle),
+        "settle" | "settle_without" => Some(AnswerReply::SettleWithout),
+        other => {
+            if let Some(w) = waiting
+                && let Ok(num) = other.parse::<usize>()
+                && let Some(choice) = num.checked_sub(1).and_then(|i| w.choices.get(i))
+            {
+                return match choice.id.as_str() {
+                    "allow_once" => Some(AnswerReply::AllowOnce),
+                    "allow_files" => Some(AnswerReply::AllowFiles),
+                    "deny" => Some(AnswerReply::Deny),
+                    "approve" => Some(AnswerReply::Approve),
+                    "not_now" => Some(AnswerReply::NotNow),
+                    "take_and_settle" => Some(AnswerReply::TakeAndSettle),
+                    "settle_without" => Some(AnswerReply::SettleWithout),
+                    id => Some(AnswerReply::Choice(id.to_owned())),
+                };
+            }
+            Some(AnswerReply::Text(trimmed.to_owned()))
+        }
+    }
+}
+
 fn format_wait_duration(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
@@ -909,7 +1453,7 @@ mod tests {
     fn talk_in(here: &Path, fake: Fake, ledger: Ledger, person: bool, typed: &str, wish: Wish) -> (i32, String, Ledger) {
         let mut talk = Talk {
             ledger, providers: Providers::new(vec![Arc::new(fake)]), l: Language::English, data: "/nowhere".into(), here: here.into(),
-            model: None, person, input: Cursor::new(typed.to_owned()), out: Vec::new(),
+            model: None, person, palette: view::Palette::Plain, width: 80, local_notice_shown: false, input: Cursor::new(typed.to_owned()), out: Vec::new(),
         };
         let Ok(code) = talk.run(wish) else { panic!() };
         (code, String::from_utf8(talk.out).unwrap(), talk.ledger)
@@ -991,7 +1535,7 @@ mod tests {
             assert_eq!(ks_code_core::mcp::enabled(&data).len(), 1, "{command}");
             let mut talk = Talk {
                 ledger: Ledger::in_memory().unwrap(), providers: Providers::new(vec![Arc::new(Fake::instant())]).with_kept(&data, Default::default()), l: Language::English, data: data.clone(), here: "/work/demo".into(),
-                model: None, person: true, input: Cursor::new("y\n".to_owned()), out: Vec::new(),
+                model: None, person: true, palette: view::Palette::Plain, width: 80, local_notice_shown: false, input: Cursor::new("y\n".to_owned()), out: Vec::new(),
             };
             let Ok(code) = talk.run(wish("/server")) else { panic!() };
             let said = String::from_utf8(talk.out).unwrap();
@@ -1122,6 +1666,9 @@ mod tests {
             here: "/work/demo".into(),
             model: None,
             person: false,
+            palette: view::Palette::Plain,
+            width: 80,
+            local_notice_shown: false,
             input: Cursor::new(String::new()),
             out: Vec::new(),
         };
@@ -1140,6 +1687,9 @@ mod tests {
             here: "/work/demo".into(),
             model: None,
             person: false,
+            palette: view::Palette::Plain,
+            width: 80,
+            local_notice_shown: false,
             input: Cursor::new(String::new()),
             out: Vec::new(),
         };
@@ -1178,6 +1728,9 @@ mod tests {
                 here: "/work/ks".into(),
                 model: None,
                 person: false,
+                palette: view::Palette::Plain,
+                width: 80,
+                local_notice_shown: false,
                 input: Cursor::new(String::new()),
                 out: Vec::new(),
             };
@@ -1228,16 +1781,126 @@ mod tests {
         assert!(said.contains("2. Question | KS App | Which build flavor? (10s)"), "{said}");
         assert_eq!(std::fs::read(&sealed_path).unwrap(), before_bytes, "read-only CLI must never modify attention.sealed");
 
-        // Answering in terminal is deferred to 1.7.0 (D103); prints "Answer in the window." and leaves disk untouched.
+        // When no door is running, answering prints the clean owner-absent message and leaves disk untouched.
         let (code, said, ledger) = run_waiting("waiting 1 allow", ledger);
-        assert!(code == 1 && said.contains("Answer in the window."), "{said}");
+        assert!(code == 1 && said.contains("No running app or terminal owns that question. Open Karya Code to answer."), "{said}");
         assert_eq!(std::fs::read(&sealed_path).unwrap(), before_bytes);
 
         let (code, said, _ledger) = run_waiting(&format!("waiting {} deny", perm.id), ledger);
-        assert!(code == 1 && said.contains("Answer in the window."), "{said}");
+        assert!(code == 1 && said.contains("No running app or terminal owns that question. Open Karya Code to answer."), "{said}");
         assert_eq!(std::fs::read(&sealed_path).unwrap(), before_bytes);
 
         let _ = question;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiting_answers_through_live_door_and_app_opens_folder() {
+        use ks_code_core::attention::{AnswerFrom, parse_ask_person};
+        use ks_code_core::provider::Ask;
+
+        struct MockApp {
+            hub: Arc<AttentionHub>,
+            tracker: DoorAnswerTracker,
+            opened: Mutex<Vec<PathBuf>>,
+        }
+        impl DoorHandler for MockApp {
+            fn snapshot(&self, _thread_id: Option<&ThreadId>) -> DoorSnapshot {
+                DoorSnapshot {
+                    owner: DoorOwnerKind::App,
+                    seq: 0,
+                    conversations: vec![DoorConversationSummary {
+                        thread_id: ThreadId("t1".into()),
+                        project_id: ProjectId("p1".into()),
+                        project_name: "KS App".into(),
+                        project_folder: Some("/work/ks".into()),
+                        title: "Live task".into(),
+                        model: Some("fake/wide".into()),
+                        trust_label: "Ask".into(),
+                        running: true,
+                        waiting_count: self.hub.total_count(),
+                        updated_ms: now_ms(),
+                    }],
+                    waiting: self.hub.pending(),
+                    active_thread: Some(ThreadId("t1".into())),
+                    active_text: "Running now".into(),
+                    active_running: true,
+                    recent_lines: vec!["Previous line".into()],
+                }
+            }
+            fn send(&self, _thread_id: &ThreadId, _text: &str) -> CommandStatus {
+                CommandStatus::Ok
+            }
+            fn answer(&self, thread_id: &ThreadId, ask_id: &str, reply: AnswerReply, from: AnswerFrom) -> CommandStatus {
+                self.tracker.answer_through_hub(&self.hub, thread_id, ask_id, reply, from)
+            }
+            fn stop(&self, _thread_id: &ThreadId) -> CommandStatus {
+                CommandStatus::Ok
+            }
+            fn bypass_off(&self, _thread_id: &ThreadId) -> CommandStatus {
+                CommandStatus::Ok
+            }
+            fn open_folder(&self, path: &Path) -> CommandStatus {
+                self.opened.lock().unwrap().push(path.to_path_buf());
+                CommandStatus::Ok
+            }
+        }
+
+        let dir = PathBuf::from("/tmp").join(format!("kc-cli-door-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ks_code_core::link::make_private(&dir).unwrap();
+        let hub = Arc::new(AttentionHub::in_memory());
+        let ask = Ask {
+            id: "ask-42".into(),
+            call: "c1".into(),
+            kind: AskKind::Command,
+            what: "cargo test".into(),
+            also: Vec::new(),
+            detail: String::new(),
+            files: false,
+            server: None,
+        };
+        let _w = hub.push_ask(ProjectId("p1".into()), ThreadId("t1".into()), None, &ask, now_ms()).unwrap();
+        let _q = parse_ask_person(&serde_json::json!({ "kind": "yes_no", "sentence": "Ship it?" })).unwrap();
+        let app = Arc::new(MockApp { hub: Arc::clone(&hub), tracker: DoorAnswerTracker::new(), opened: Mutex::new(Vec::new()) });
+        let mut server = DoorServer::start(&dir, DoorOwnerKind::App, crate::updates::VERSION, Arc::clone(&app) as Arc<dyn DoorHandler>).unwrap();
+
+        let run_cmd = |args: &str, typed: &str| -> (i32, String) {
+            let mut t = Talk {
+                ledger: Ledger::in_memory().unwrap(),
+                providers: Providers::new(vec![Arc::new(Fake::instant())]),
+                l: Language::English,
+                data: dir.clone(),
+                here: "/work/ks".into(),
+                model: None,
+                person: true,
+                palette: view::Palette::Plain,
+                width: 80,
+                local_notice_shown: false,
+                input: Cursor::new(typed.to_owned()),
+                out: Vec::new(),
+            };
+            let code = t.run(wish(args)).unwrap();
+            (code, String::from_utf8(t.out).unwrap())
+        };
+
+        // 1. `karya app` sends OpenFolder over the door.
+        let (code, said) = run_cmd("app", "");
+        assert!(code == 0 && said.contains("Opened"), "{said}");
+        assert_eq!(app.opened.lock().unwrap().len(), 1);
+
+        // 2. `karya waiting` lists from live door and answers through it.
+        let (code, said) = run_cmd("waiting", "");
+        assert!(code == 0 && said.contains("Run command: cargo test"), "{said}");
+        let (code, said) = run_cmd("waiting 1 allow", "");
+        assert!(code == 0 && said.contains("Answered."), "{said}");
+        assert_eq!(hub.total_count(), 0);
+
+        // 3. `karya` with running conversation in project folder shows picker, Enter joins, /leave detaches without Stop.
+        let (code, said) = run_cmd("", "\n/leave\n");
+        assert!(code == 0 && said.contains("Live task") && said.contains("joined") && said.contains("Left the conversation"), "{said}");
+
+        server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
