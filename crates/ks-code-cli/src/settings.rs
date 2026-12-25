@@ -44,6 +44,8 @@ struct File {
     voice: Voice,
     #[serde(skip_serializing_if = "ConnectedSwitch::is_off")]
     connected: ConnectedSwitch,
+    #[serde(default, skip_serializing_if = "CodeSweepSettings::is_default")]
+    codesweep: CodeSweepSettings,
     connectors: Connectors,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     own: Vec<Source>,
@@ -55,6 +57,26 @@ struct File {
     journal_off: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     notices_off: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suggest_next_message: bool,
+    #[serde(default, skip_serializing_if = "AgniTerminalChoice::is_unset")]
+    agni_terminal_choice: AgniTerminalChoice,
+}
+
+/// Remembered answer to the Agni Forge terminal prompt (`Spec 30 §6`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgniTerminalChoice {
+    #[default]
+    Unset,
+    UseDefault,
+    InstallRequested,
+}
+
+impl AgniTerminalChoice {
+    fn is_unset(&self) -> bool {
+        matches!(self, AgniTerminalChoice::Unset)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -79,6 +101,8 @@ pub struct Settings {
     pub voice: Voice,
     /// Connected Computers (`specs/connected-computers.md`): off until the person turns it on.
     pub connected: ConnectedSwitch,
+    /// Karya CodeSweep (`specs/karya-codesweep.md`): on at once after install, with both check and format on.
+    pub codesweep: CodeSweepSettings,
     /// The person's own servers and connectors, for each provider.
     pub connectors: Connectors,
     /// Models that the person added.
@@ -91,6 +115,10 @@ pub struct Settings {
     pub journal_off: bool,
     /// When true, unfocused-window system notices ("Karya Code needs you") are disabled.
     pub notices_off: bool,
+    /// When true, Karya suggests the next message in grey after an answer (`Spec 31`, D109). OFF by default.
+    pub suggest_next_message: bool,
+    /// Remembered choice for the Agni Forge pop-up (`Spec 30 §6`).
+    pub agni_terminal_choice: AgniTerminalChoice,
 }
 
 /// The one word of Connected Computers in `settings.toml`, which the app reads anyway. Whether its program is
@@ -104,6 +132,28 @@ pub struct ConnectedSwitch {
 impl ConnectedSwitch {
     fn is_off(&self) -> bool {
         !self.on
+    }
+}
+
+/// Settings for the optional Karya CodeSweep extension (`specs/karya-codesweep.md`).
+/// Installed state is determined by `<data>/extensions/karya-codesweep` on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodeSweepSettings {
+    pub on: bool,
+    pub check: bool,
+    pub format: bool,
+}
+
+impl Default for CodeSweepSettings {
+    fn default() -> Self {
+        CodeSweepSettings { on: true, check: true, format: true }
+    }
+}
+
+impl CodeSweepSettings {
+    fn is_default(&self) -> bool {
+        *self == CodeSweepSettings::default()
     }
 }
 
@@ -127,12 +177,15 @@ impl Settings {
                 logs: f.logs,
                 voice: f.voice,
                 connected: f.connected,
+                codesweep: f.codesweep,
                 connectors: f.connectors,
                 own: f.own,
                 pinned: f.pinned,
                 fallback: f.fallback,
                 journal_off: f.journal_off,
                 notices_off: f.notices_off,
+                suggest_next_message: f.suggest_next_message,
+                agni_terminal_choice: f.agni_terminal_choice,
             },
             Err(_) => {
                 let _ = std::fs::rename(path, path.with_file_name("settings-unreadable.toml"));
@@ -157,12 +210,15 @@ impl Settings {
             logs: self.logs,
             voice: self.voice,
             connected: self.connected,
+            codesweep: self.codesweep,
             connectors: self.connectors,
             own: self.own.clone(),
             pinned: self.pinned.clone(),
             fallback: self.fallback.clone(),
             journal_off: self.journal_off,
             notices_off: self.notices_off,
+            suggest_next_message: self.suggest_next_message,
+            agni_terminal_choice: self.agni_terminal_choice,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         write_atomic(path, text.as_bytes())
@@ -254,12 +310,15 @@ mod tests {
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true },
+            codesweep: CodeSweepSettings::default(),
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],
             fallback: vec![FallbackEntry::new(ModelRef::new("own-1", "model"), Some(25_000))],
             journal_off: true,
             notices_off: true,
+            suggest_next_message: true,
+            agni_terminal_choice: AgniTerminalChoice::UseDefault,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -368,12 +427,15 @@ mod tests {
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true },
+            codesweep: CodeSweepSettings { on: true, check: true, format: false },
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],
             fallback: Vec::new(),
             journal_off: false,
             notices_off: false,
+            suggest_next_message: false,
+            agni_terminal_choice: AgniTerminalChoice::Unset,
         };
         s.save(&path).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();

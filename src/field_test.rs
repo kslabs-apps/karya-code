@@ -158,3 +158,178 @@ fn a_value_set_through_accessibility_is_written_and_can_be_undone() {
     cx.simulate_keystrokes("cmd-z");
     assert_eq!(text(&mut cx), "old words");
 }
+
+// Spec 31 Test 5: Tab with a suggestion takes it via insert_untyped and sends nothing;
+// without a suggestion Tab moves focus to the next control.
+#[test]
+fn tab_takes_suggestion_via_insert_untyped_without_sending_and_without_suggestion_moves_focus() {
+    use gpui::{EventEmitter, InteractiveElement, ParentElement, actions};
+
+    actions!(spec31_test, [TestFocusNext]);
+
+    struct Harness {
+        field: Entity<Field>,
+        next_focus: FocusHandle,
+        submits: usize,
+        _sub: gpui::Subscription,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context("TestHost")
+                .on_action(cx.listener(|this, _: &TestFocusNext, window, cx| {
+                    let accepted = this.field.focus_handle(cx).is_focused(window)
+                        && this.field.update(cx, |f, cx| f.accept_suggestion(cx));
+                    if !accepted {
+                        window.focus_next(cx);
+                    }
+                    cx.notify();
+                }))
+                .child(self.field.clone())
+                .child(div().id("next-control").track_focus(&self.next_focus))
+        }
+    }
+
+    impl EventEmitter<()> for Harness {}
+
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+    );
+    cx.update(|cx| {
+        bind_keys(cx);
+        cx.bind_keys([KeyBinding::new("tab", TestFocusNext, Some("TestHost"))]);
+        cx.set_global(Look::new(Language::English, false));
+    });
+    let window = cx.open_window(size(px(300.), px(200.)), |window, cx| {
+        let field = cx.new(|cx| Field::new("composer", 4, cx));
+        let next_focus = cx.focus_handle().tab_stop(true);
+        let _sub = cx.subscribe(&field, |this: &mut Harness, _, event: &FieldEvent, _| {
+            if matches!(event, FieldEvent::Submit) {
+                this.submits += 1;
+            }
+        });
+        window.focus(&field.focus_handle(cx), cx);
+        Harness { field, next_focus, submits: 0, _sub }
+    });
+    let mut cx = VisualTestContext::from_window(window.into(), &cx);
+    cx.run_until_parked();
+
+    // 1. With a suggestion (even starting with `!`): Tab takes it via `insert_untyped`, sends nothing, keeps focus.
+    window
+        .update(&mut cx, |h, _, cx| {
+            h.field.update(cx, |f, cx| {
+                f.set_suggestion(
+                    Some("!echo never-run".into()),
+                    "Tab".into(),
+                    "Suggestion: !echo never-run Press Tab to use it.".into(),
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    cx.simulate_keystrokes("tab");
+    window
+        .update(&mut cx, |h, window, cx| {
+            let f = h.field.read(cx);
+            assert_eq!(f.text(), "!echo never-run");
+            assert!(!f.is_strictly_typed(), "must be inserted via insert_untyped");
+            assert!(f.suggestion().is_none(), "suggestion cleared after accepting");
+            assert_eq!(h.submits, 0, "Tab must never send");
+            assert!(h.field.focus_handle(cx).is_focused(window), "focus stays in field");
+        })
+        .unwrap();
+
+    // 2. Without a suggestion (box emptied): Tab moves focus to the next control.
+    window
+        .update(&mut cx, |h, _, cx| {
+            h.field.update(cx, |f, cx| f.set("", cx));
+        })
+        .unwrap();
+    cx.simulate_keystrokes("tab");
+    window
+        .update(&mut cx, |h, window, cx| {
+            assert!(h.next_focus.is_focused(window), "without suggestion Tab must move focus");
+            assert!(!h.field.focus_handle(cx).is_focused(window));
+            assert_eq!(h.submits, 0);
+        })
+        .unwrap();
+
+    // 3. Backoff classification when typing over a shown suggestion vs accepting with Tab (Claude 12:15 point 1).
+    let mut shown: Option<String> = None;
+    let mut backoff = ks_code_core::next_message::BackoffTracker::new();
+    let on_typed = |field: &mut Field, cx: &mut Context<Field>| {
+        // Mirrors `on_composer_typed_for_suggestion`: hides grey text while keeping `shown`.
+        field.clear_suggestion(cx);
+    };
+    let on_send = |shown: &mut Option<String>, backoff: &mut ks_code_core::next_message::BackoffTracker, sent: &str| {
+        if let Some(s) = shown.take() {
+            if ks_code_core::next_message::BackoffTracker::is_taken(sent, &s) {
+                backoff.record_taken();
+            } else {
+                backoff.record_missed();
+            }
+        }
+    };
+
+    // (a) Show suggestion -> type something else -> send -> 1 miss recorded.
+    window
+        .update(&mut cx, |h, window, cx| {
+            window.focus(&h.field.focus_handle(cx), cx);
+            h.field.update(cx, |f, cx| {
+                f.set("", cx);
+                f.set_suggestion(
+                    Some("Run the tests".into()),
+                    "Tab".into(),
+                    "Suggestion: Run the tests Press Tab to use it.".into(),
+                    cx,
+                );
+                shown = Some("Run the tests".into());
+            });
+        })
+        .unwrap();
+    cx.simulate_keystrokes("other");
+    window
+        .update(&mut cx, |h, _, cx| {
+            let sent = h.field.update(cx, |f, cx| {
+                on_typed(f, cx);
+                assert!(f.suggestion().is_none(), "grey text hidden while typing");
+                f.text().to_owned()
+            });
+            on_send(&mut shown, &mut backoff, &sent);
+            assert_eq!(backoff.consecutive_misses(), 1, "typing something else and sending must record 1 miss");
+        })
+        .unwrap();
+
+    // (b) Show suggestion -> take with Tab -> add a word -> send -> taken (misses reset to 0).
+    window
+        .update(&mut cx, |h, window, cx| {
+            window.focus(&h.field.focus_handle(cx), cx);
+            h.field.update(cx, |f, cx| {
+                f.set("", cx);
+                f.set_suggestion(
+                    Some("Run the tests".into()),
+                    "Tab".into(),
+                    "Suggestion: Run the tests Press Tab to use it.".into(),
+                    cx,
+                );
+                shown = Some("Run the tests".into());
+            });
+        })
+        .unwrap();
+    cx.simulate_keystrokes("tab");
+    window
+        .update(&mut cx, |h, window, cx| {
+            let sent = h.field.update(cx, |f, cx| {
+                assert_eq!(f.text(), "Run the tests");
+                f.insert(" now", window, cx);
+                on_typed(f, cx);
+                f.text().to_owned()
+            });
+            on_send(&mut shown, &mut backoff, &sent);
+            assert_eq!(backoff.consecutive_misses(), 0, "taking with Tab, adding a word, and sending must reset misses to 0");
+        })
+        .unwrap();
+}

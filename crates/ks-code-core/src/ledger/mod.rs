@@ -223,6 +223,7 @@ fn attach(path: &Path) -> Result<Connection> {
         let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
     }
     let conn = Connection::open_in_memory()?;
+    conn.set_prepared_statement_cache_capacity(64);
     conn.busy_timeout(PATIENCE)?;
     // Sorting and the like never go to a temporary file.
     conn.pragma_update(None, "temp_store", "MEMORY")?;
@@ -466,6 +467,71 @@ impl Ledger {
     /// A thread-safe sealer bound to this ledger and `thread` for persisting helpers from worker threads.
     pub fn helpers_seal(&self, thread: &str) -> HelpersSeal {
         HelpersSeal { seal: Arc::clone(&self.seal), thread: thread.into() }
+    }
+
+    /// Encrypts the unified "Waiting for you" queue with this ledger's key.
+    pub fn close_attention(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_attention(text)
+    }
+
+    /// None when it was changed or belongs to another ledger.
+    pub fn open_attention(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_attention(record)
+    }
+
+    /// A thread-safe sealer bound to this ledger for `<data>/attention.sealed`.
+    pub fn attention_seal(&self) -> AttentionSeal {
+        AttentionSeal { seal: Arc::clone(&self.seal) }
+    }
+
+    /// A thread-safe sealer bound to this ledger for `<data>/queued_messages.sealed` (Feature A).
+    pub fn queue_seal(&self) -> QueueSeal {
+        QueueSeal { seal: Arc::clone(&self.seal) }
+    }
+
+    /// Encrypts per-project context and area notes with this ledger's key.
+    pub fn close_project(&self, project: &str, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_project(project, text)
+    }
+
+    /// None when it was changed or belongs to another project or ledger.
+    pub fn open_project(&self, project: &str, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_project(project, record)
+    }
+
+    /// A thread-safe sealer bound to this ledger and `project` for `<data>/projects/<project_id>`.
+    pub fn project_seal(&self, project: &str) -> ProjectSeal {
+        ProjectSeal { seal: Arc::clone(&self.seal), project: project.into() }
+    }
+
+    /// Encrypts inter-agent mail files in `<data>/mail/` with this ledger's key.
+    pub fn close_mail(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_mail(text)
+    }
+
+    /// None when it was changed or belongs to another ledger.
+    pub fn open_mail(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_mail(record)
+    }
+
+    /// A thread-safe sealer bound to this ledger for `<data>/mail/`.
+    pub fn mail_seal(&self) -> MailSeal {
+        MailSeal { seal: Arc::clone(&self.seal) }
+    }
+
+    /// Encrypts ordered task chains with this ledger's key, bound to `project`.
+    pub fn close_chain(&self, project: &str, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_chain(project, text)
+    }
+
+    /// None when it was changed or belongs to another project or ledger.
+    pub fn open_chain(&self, project: &str, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_chain(project, record)
+    }
+
+    /// A thread-safe sealer bound to this ledger and `project` for `<data>/chains/<project_id>`.
+    pub fn chain_seal(&self, project: &str) -> ChainSeal {
+        ChainSeal { seal: Arc::clone(&self.seal), project: project.into() }
     }
 
     /// The app's data folder for this ledger; `None` for in-memory ledgers.
@@ -1124,6 +1190,88 @@ impl HelpersSeal {
 
     pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         self.seal.open_helpers(&self.thread, record)
+    }
+}
+
+/// Thread-safe handle to seal and unseal `<data>/attention.sealed` without borrowing [`Ledger`].
+#[derive(Clone)]
+pub struct AttentionSeal {
+    seal: Arc<Seal>,
+}
+
+impl AttentionSeal {
+    pub fn close(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_attention(text)
+    }
+
+    pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_attention(record)
+    }
+}
+
+/// Thread-safe handle to seal and unseal `<data>/queued_messages.sealed` (Feature A).
+#[derive(Clone)]
+pub struct QueueSeal {
+    seal: Arc<Seal>,
+}
+
+impl QueueSeal {
+    pub fn close(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_queue(text)
+    }
+
+    pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_queue(record)
+    }
+}
+
+/// Thread-safe handle to seal and unseal one project's context file without borrowing [`Ledger`].
+#[derive(Clone)]
+pub struct ProjectSeal {
+    seal: Arc<Seal>,
+    project: String,
+}
+
+impl ProjectSeal {
+    pub fn close(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_project(&self.project, text)
+    }
+
+    pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_project(&self.project, record)
+    }
+}
+
+/// Thread-safe handle to seal and unseal inter-agent mail files in `<data>/mail/` without borrowing [`Ledger`].
+#[derive(Clone)]
+pub struct MailSeal {
+    seal: Arc<Seal>,
+}
+
+impl MailSeal {
+    pub fn close(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_mail(text)
+    }
+
+    pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_mail(record)
+    }
+}
+
+/// Thread-safe handle to seal and unseal one project's ordered task chains without borrowing [`Ledger`].
+#[derive(Clone)]
+pub struct ChainSeal {
+    seal: Arc<Seal>,
+    project: String,
+}
+
+impl ChainSeal {
+    pub fn close(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_chain(&self.project, text)
+    }
+
+    pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_chain(&self.project, record)
     }
 }
 

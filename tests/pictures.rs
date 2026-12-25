@@ -51,8 +51,8 @@ fn extensions(base: &std::path::Path, installed: bool) -> Place {
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
         std::fs::write(program, "runs").unwrap();
         std::fs::write(place.of(*kind).join("about.json"), format!("{{\"name\":\"karya-{}\",\"version\":\"1.0.0\"}}", kind.word())).unwrap();
-        // Dictation and Connected Computers have no entry for a model.
-        if !matches!(kind, Kind::Voice | Kind::Connected) {
+        // Dictation, Connected Computers and Karya CodeSweep have no entry for a model.
+        if !matches!(kind, Kind::Voice | Kind::Connected | Kind::CodeSweep) {
             place.enter(*kind).unwrap();
         }
     }

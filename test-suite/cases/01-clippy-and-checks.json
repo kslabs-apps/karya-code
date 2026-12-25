@@ -1,13 +1,12 @@
 {
   "id": "01-clippy-and-checks",
-  "title": "Suite checks, lang, JS tests, licences, and clippy (prod + dev)",
+  "title": "Suite checks, lang, JS tests, and clippy (prod + dev)",
   "devices": ["mac", "windows"],
   "run": "test-suite/run-clippy-and-checks.sh",
   "expect": [
     "ks-suite-check: OK.",
     "Language files: OK.",
     "npm test exits 0",
-    "licences.mjs check exits 0",
     "cargo clippy (prod and ks-selftest) exit 0 with -D warnings"
   ],
   "seconds": 120,

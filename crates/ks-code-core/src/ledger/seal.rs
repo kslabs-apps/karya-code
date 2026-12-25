@@ -260,6 +260,71 @@ impl Seal {
         self.open(record, &self.rules_bound())
     }
 
+    /// Unified "Waiting for you" list (`<data>/attention.sealed`), bound to this ledger.
+    fn attention_bound(&self) -> Vec<u8> {
+        [b"ks-code attention 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_attention(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.attention_bound())
+    }
+
+    pub fn open_attention(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.attention_bound())
+    }
+
+    /// Queued messages written while an answer runs (`<data>/queued_messages.sealed`, Feature A).
+    fn queue_bound(&self) -> Vec<u8> {
+        [b"ks-code queue 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_queue(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.queue_bound())
+    }
+
+    pub fn open_queue(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.queue_bound())
+    }
+
+    /// Per-project context and area notes (`<data>/projects/<project_id>`), bound to this ledger and project id.
+    fn project_bound(&self, project: &str) -> Vec<u8> {
+        [b"ks-code project 1\0", &self.ledger[..], project.as_bytes()].concat()
+    }
+
+    pub fn close_project(&self, project: &str, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.project_bound(project))
+    }
+
+    pub fn open_project(&self, project: &str, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.project_bound(project))
+    }
+
+    /// Inter-agent mail files (`<data>/mail/`), bound to this ledger.
+    fn mail_bound(&self) -> Vec<u8> {
+        [b"ks-code mail 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_mail(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.mail_bound())
+    }
+
+    pub fn open_mail(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.mail_bound())
+    }
+
+    /// Ordered task chains (`<data>/chains/<project_id>`), bound to this ledger and project id.
+    fn chain_bound(&self, project: &str) -> Vec<u8> {
+        [b"ks-code chain 1\0", &self.ledger[..], project.as_bytes()].concat()
+    }
+
+    pub fn close_chain(&self, project: &str, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.chain_bound(project))
+    }
+
+    pub fn open_chain(&self, project: &str, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.chain_bound(project))
+    }
+
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
         self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
     }
@@ -390,6 +455,42 @@ mod tests {
     }
 
     #[test]
+    fn project_opens_only_for_its_project_and_ledger() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let kept = seal.close_project("proj-a", b"project").unwrap();
+        assert_eq!(**seal.open_project("proj-a", &kept).unwrap(), *b"project");
+        assert!(seal.open_project("proj-b", &kept).is_none(), "in another project");
+        assert!(seal.open_helpers("proj-a", &kept).is_none() && seal.open_attention(&kept).is_none() && seal.open_head(&kept).is_none());
+        assert!(seal.open_project("proj-a", &seal.close_helpers("proj-a", b"project").unwrap()).is_none());
+        assert!(Seal::new(&key, [2; 16]).open_project("proj-a", &kept).is_none(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_project("proj-a", &kept).is_none(), "with another key");
+        for at in 0..kept.len() {
+            let mut changed = kept.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_project("proj-a", &changed).is_none() && seal.open_project("proj-a", &kept[..at]).is_none(), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn chain_opens_only_for_its_project_and_ledger() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let kept = seal.close_chain("proj-a", b"chain").unwrap();
+        assert_eq!(**seal.open_chain("proj-a", &kept).unwrap(), *b"chain");
+        assert!(seal.open_chain("proj-b", &kept).is_none(), "in another project");
+        assert!(seal.open_project("proj-a", &kept).is_none() && seal.open_helpers("proj-a", &kept).is_none() && seal.open_head(&kept).is_none());
+        assert!(seal.open_chain("proj-a", &seal.close_project("proj-a", b"chain").unwrap()).is_none());
+        assert!(Seal::new(&key, [2; 16]).open_chain("proj-a", &kept).is_none(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_chain("proj-a", &kept).is_none(), "with another key");
+        for at in 0..kept.len() {
+            let mut changed = kept.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_chain("proj-a", &changed).is_none() && seal.open_chain("proj-a", &kept[..at]).is_none(), "byte {at}");
+        }
+    }
+
+    #[test]
     fn rules_consent_opens_only_in_its_own_ledger() {
         let key = Key::generate().unwrap();
         let seal = Seal::new(&key, [1; 16]);
@@ -403,6 +504,23 @@ mod tests {
             let mut changed = kept.clone();
             changed[at] ^= 1;
             assert!(seal.open_rules(&changed).is_none() && seal.open_rules(&kept[..at]).is_none(), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn mail_opens_only_in_its_own_ledger() {
+        let key = Key::generate().unwrap();
+        let seal = Seal::new(&key, [1; 16]);
+        let kept = seal.close_mail(b"mail").unwrap();
+        assert_eq!(**seal.open_mail(&kept).unwrap(), *b"mail");
+        assert!(seal.open_attention(&kept).is_none() && seal.open_rules(&kept).is_none() && seal.open_words(&kept).is_none() && seal.open_head(&kept).is_none());
+        assert!(seal.open_mail(&seal.close_attention(b"mail").unwrap()).is_none());
+        assert!(Seal::new(&key, [2; 16]).open_mail(&kept).is_none(), "in another ledger");
+        assert!(Seal::new(&Key::generate().unwrap(), [1; 16]).open_mail(&kept).is_none(), "with another key");
+        for at in 0..kept.len() {
+            let mut changed = kept.clone();
+            changed[at] ^= 1;
+            assert!(seal.open_mail(&changed).is_none() && seal.open_mail(&kept[..at]).is_none(), "byte {at}");
         }
     }
 

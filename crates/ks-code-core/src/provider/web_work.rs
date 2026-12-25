@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use super::program::{Running, Shared, end, is_stopped};
 use super::{AskKind, plainly};
+use crate::files::WritePolicy;
 use crate::tools::Tool;
 use crate::workers::may_be_changed;
 use crate::{diff, lookup, spec_file};
@@ -44,6 +45,8 @@ pub(super) const TOOLS: [Tool; 3] = [
 
 /// What is larger is not changed here.
 const LARGEST_FILE: u64 = 4 << 20;
+/// Maximum bytes of output kept from a person-run `!` / `!!` command (valid UTF-8 boundary).
+pub const USER_COMMAND_MAX_BYTES: usize = 32 * 1024;
 /// A change that is longer is not shown, and what is not shown whole is not done.
 const MOST_SHOWN: usize = 400_000;
 /// Windows takes no longer text for a program.
@@ -89,6 +92,8 @@ pub(super) struct Work {
     folder: PathBuf,
     /// What the model knows of each file.
     seen: HashMap<PathBuf, u64>,
+    /// Optional enforcement for `"Only read"` project folders.
+    write_policy: Option<WritePolicy>,
 }
 
 pub(super) fn is_one(name: &str) -> bool {
@@ -97,7 +102,13 @@ pub(super) fn is_one(name: &str) -> bool {
 
 impl Work {
     pub fn new(folder: PathBuf) -> Work {
-        Work { folder, seen: HashMap::new() }
+        Work { folder, seen: HashMap::new(), write_policy: None }
+    }
+
+    /// Attaches an optional [`WritePolicy`] to enforce `"Only read"` project folders.
+    pub fn with_write_policy(mut self, write_policy: Option<WritePolicy>) -> Work {
+        self.write_policy = write_policy;
+        self
     }
 
     /// Looks at a file just before the model is given it: when it changes in between, it counts as changed. Only
@@ -125,6 +136,11 @@ impl Work {
             let command = word("command")?;
             if command.trim().is_empty() || command.len() > LONGEST_COMMAND || command.contains('\0') {
                 return Err(format!("A command has 1 to {LONGEST_COMMAND} bytes."));
+            }
+            if let Some(policy) = &self.write_policy
+                && let Some(matched) = policy.command_targets_readonly(command)
+            {
+                return Err(format!("Blocked: command references an Only read folder ({matched})."));
             }
             let most = Duration::from_secs(input["seconds"].as_u64().unwrap_or(120).clamp(1, 600));
             let shown = Shown { kind: AskKind::Command, what: plainly(command), detail: String::new() };
@@ -183,10 +199,14 @@ impl Work {
         if path.is_empty() || path.contains(['\n', '\t']) || plainly(path) != path {
             return Err(no());
         }
+        let candidate = self.folder.join(path);
+        if let Some(policy) = &self.write_policy {
+            policy.check_write_path(&candidate).map_err(str::to_owned)?;
+        }
         if !may_be_changed(&self.folder, Path::new(path)) {
             return Err(no());
         }
-        let file = self.folder.join(path);
+        let file = candidate;
         let name = |file: &Path| file.file_name().map(|n| n.to_string_lossy().into_owned());
         let is_named = matches!(file.components().next_back(), Some(Component::Normal(_)));
         if !is_named || name(&file).is_none_or(|n| lookup::may_be_secret(&n)) {
@@ -197,6 +217,9 @@ impl Work {
             Ok(about) if about.is_file() => {
                 // As the system itself writes it: it may have been found under another spelling.
                 let file = file.canonicalize().map_err(|e| e.to_string())?;
+                if let Some(policy) = &self.write_policy {
+                    policy.check_write_path(&file).map_err(str::to_owned)?;
+                }
                 if name(&file).is_none_or(|n| lookup::may_be_secret(&n)) { Err(no()) } else { Ok(Some(file)) }
             }
             _ => Err(no()),
@@ -206,7 +229,14 @@ impl Work {
     /// Does what was planned. None: it was stopped. May take as long as the command may.
     pub fn carry_out(&mut self, step: Step, place: &Shared) -> Option<Said> {
         let done = match step {
-            Step::Command { command, most } => return run(&self.folder, &command, most, place),
+            Step::Command { command, most } => {
+                if let Some(policy) = &self.write_policy
+                    && let Some(matched) = policy.command_targets_readonly(&command)
+                {
+                    return Some((false, format!("Blocked: command references an Only read folder ({matched}).")));
+                }
+                return run(&self.folder, &command, most, place);
+            }
             Step::Change { file, path, before, after } => self.change(&file, &path, &before, &after).map(|()| "The file is changed."),
             Step::New { path, text } => self.write(&path, &text).map(|()| "The file is written."),
         };
@@ -357,26 +387,103 @@ impl Output {
     }
 }
 
-fn run(folder: &Path, command: &str, most: Duration, place: &Shared) -> Option<Said> {
-    let started = shell(command).and_then(|mut shell| {
+/// Result of running a person-typed `!` / `!!` command in a project folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserCommandResult {
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stopped: bool,
+    pub truncated: bool,
+}
+
+/// What a command said, capped at [`USER_COMMAND_MAX_BYTES`] on a valid UTF-8 boundary.
+#[derive(Default)]
+struct CappedOutput {
+    text: String,
+    truncated: bool,
+    size: usize,
+    code: Option<i32>,
+    /// Defer trailing blank line(s) until a non-empty line follows so WATCH's separator newline
+    /// right before `karya-exit:` never triggers a spurious truncation.
+    pending_newlines: usize,
+}
+
+impl CappedOutput {
+    fn add(&mut self, line: &str) {
+        if let Some(code) = line.strip_prefix(CODE).and_then(|c| c.parse().ok()) {
+            self.code = Some(code);
+            return;
+        }
+        self.size += line.len() + 1;
+        if self.truncated {
+            return;
+        }
+        if line.is_empty() {
+            self.pending_newlines += 1;
+            return;
+        }
+        if !self.text.is_empty() {
+            let sep = 1 + self.pending_newlines;
+            if self.text.len() + sep > USER_COMMAND_MAX_BYTES {
+                self.truncated = true;
+                return;
+            }
+            for _ in 0..sep {
+                self.text.push('\n');
+            }
+        }
+        self.pending_newlines = 0;
+        let room = USER_COMMAND_MAX_BYTES.saturating_sub(self.text.len());
+        if line.len() <= room {
+            self.text.push_str(line);
+        } else {
+            let cut = line.floor_char_boundary(room);
+            self.text.push_str(&line[..cut]);
+            self.truncated = true;
+        }
+    }
+
+    fn finish(mut self) -> (Option<i32>, String, bool) {
+        if !self.truncated {
+            while self.text.ends_with(['\n', '\r']) {
+                self.text.pop();
+            }
+        }
+        (self.code, self.text, self.truncated)
+    }
+}
+
+enum WaitOutcome<T> {
+    Finished(T),
+    Stopped(Option<T>),
+    TimedOut(Option<T>),
+}
+
+fn start_shell(folder: &Path, command: &str, place: &Shared) -> io::Result<Running> {
+    shell(command).and_then(|mut shell| {
         shell.current_dir(folder).env("GIT_TERMINAL_PROMPT", "0").env("PAGER", "cat").env("GIT_PAGER", "cat");
         Running::start_in(place, &mut shell, String::new(), cfg!(not(windows)))
-    });
-    let mut running = match started {
-        Ok(running) => running,
-        Err(_) if is_stopped(place) => return None,
-        Err(e) => return Some((false, format!("The command could not be started: {e}"))),
-    };
+    })
+}
+
+fn run_shell_with<T: Default + Send + 'static>(
+    folder: &Path,
+    command: &str,
+    timeout: Duration,
+    place: &Shared,
+    mut on_line: impl FnMut(&mut T, &str) -> bool + Send + 'static,
+    should_stop: impl Fn() -> bool,
+) -> io::Result<WaitOutcome<T>> {
+    let mut running = start_shell(folder, command, place)?;
     let (send, done) = channel();
     // True once either side has gone on without the other.
     let parted = Arc::new(AtomicBool::new(false));
     let theirs = parted.clone();
     std::thread::spawn(move || {
-        let mut output = Output::default();
+        let mut acc = T::default();
         while let Ok(Some(line)) = running.line() {
-            output.add(&line);
-            if output.size > MOST_SAID {
-                output.add("[It said too much and was ended.]");
+            if !on_line(&mut acc, &line) {
                 break;
             }
         }
@@ -386,22 +493,114 @@ fn run(folder: &Path, command: &str, most: Duration, place: &Shared) -> Option<S
         } else {
             // Ends what is left of it, before anything else starts in its place.
             drop(running);
-            let _ = send.send(output);
+            let _ = send.send(acc);
         }
     });
-    let until = Instant::now() + most;
-    let (output, too_long) = loop {
+    let until = Instant::now() + timeout;
+    loop {
+        if should_stop() {
+            end(place);
+            let said = done.recv_timeout(GRACE).ok();
+            let said = if said.is_none() && parted.swap(true, Ordering::AcqRel) { done.recv().ok() } else { said };
+            return Ok(WaitOutcome::Stopped(said));
+        }
         match done.recv_timeout(Duration::from_millis(50)) {
-            Ok(output) => break (Some(output), false),
-            Err(RecvTimeoutError::Timeout) if !is_stopped(place) && Instant::now() < until => {}
+            Ok(acc) => return Ok(WaitOutcome::Finished(acc)),
+            Err(RecvTimeoutError::Timeout) if Instant::now() < until => {}
             Err(_) => {
+                let stopped = should_stop();
                 end(place);
                 let said = done.recv_timeout(GRACE).ok();
                 // It may have come to its end in this moment: then it sends.
                 let said = if said.is_none() && parted.swap(true, Ordering::AcqRel) { done.recv().ok() } else { said };
-                break (said, true);
+                return Ok(if stopped { WaitOutcome::Stopped(said) } else { WaitOutcome::TimedOut(said) });
             }
         }
+    }
+}
+
+/// Runs a person-typed `!` / `!!` command in `folder`, reusing the cross-platform shell launcher,
+/// timeout handling, and process-group Stop cancellation used by model commands.
+/// Output is capped at [`USER_COMMAND_MAX_BYTES`] on a valid UTF-8 boundary.
+pub fn run_user_command(folder: &Path, command: &str, timeout: Duration, cancel: Arc<AtomicBool>) -> UserCommandResult {
+    if cancel.load(Ordering::Acquire) {
+        return UserCommandResult {
+            output: String::new(),
+            exit_code: None,
+            timed_out: false,
+            stopped: true,
+            truncated: false,
+        };
+    }
+    let place = Shared::default();
+    let cancel_check = cancel.clone();
+    let outcome = run_shell_with(
+        folder,
+        command,
+        timeout,
+        &place,
+        |output: &mut CappedOutput, line| {
+            output.add(line);
+            if output.size > MOST_SAID {
+                output.truncated = true;
+                return false;
+            }
+            true
+        },
+        move || cancel_check.load(Ordering::Acquire),
+    );
+    match outcome {
+        Err(_) if cancel.load(Ordering::Acquire) => UserCommandResult {
+            output: String::new(),
+            exit_code: None,
+            timed_out: false,
+            stopped: true,
+            truncated: false,
+        },
+        Err(e) => UserCommandResult {
+            output: format!("The command could not be started: {e}"),
+            exit_code: None,
+            timed_out: false,
+            stopped: false,
+            truncated: false,
+        },
+        Ok(WaitOutcome::Finished(output)) => {
+            let (exit_code, output, truncated) = output.finish();
+            UserCommandResult { output, exit_code, timed_out: false, stopped: false, truncated }
+        }
+        Ok(WaitOutcome::Stopped(output)) => {
+            let (exit_code, output, truncated) = output.unwrap_or_default().finish();
+            UserCommandResult { output, exit_code, timed_out: false, stopped: true, truncated }
+        }
+        Ok(WaitOutcome::TimedOut(output)) => {
+            let (exit_code, output, truncated) = output.unwrap_or_default().finish();
+            UserCommandResult { output, exit_code, timed_out: true, stopped: false, truncated }
+        }
+    }
+}
+
+fn run(folder: &Path, command: &str, most: Duration, place: &Shared) -> Option<Said> {
+    let stop_place = place.clone();
+    let (output, too_long) = match run_shell_with(
+        folder,
+        command,
+        most,
+        place,
+        |output: &mut Output, line| {
+            output.add(line);
+            if output.size > MOST_SAID {
+                output.add("[It said too much and was ended.]");
+                return false;
+            }
+            true
+        },
+        move || is_stopped(&stop_place),
+    ) {
+        Err(_) if is_stopped(place) => return None,
+        Err(e) => return Some((false, format!("The command could not be started: {e}"))),
+        Ok(WaitOutcome::Stopped(_)) => return None,
+        Ok(WaitOutcome::Finished(output)) => (Some(output), false),
+        Ok(WaitOutcome::TimedOut(output)) => (output, true),
     };
     if is_stopped(place) {
         return None;

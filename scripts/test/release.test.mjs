@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { allowed, notices, TARGETS } from "../licences.mjs";
+import { allowed, metadataArgs, notices, TARGETS } from "../licences.mjs";
 import { notes } from "../release-notes.mjs";
 import { CRATES, setVersion, versionOf } from "../set-version.mjs";
 
@@ -45,9 +45,21 @@ test("the notes are the tag's section and only its files", () => {
   const log = "# Changelog\r\n\r\n## [Unreleased]\r\n- no\r\n## [macOS 1.1.0] - 2027-01-02\r\n\r\n- new\r\n\r\n## [1.0.0] - 2027-01-01\r\n- first\r\n";
   const mac = notes(log, "mac-v1.1.0");
   assert.ok(mac.startsWith("- new\n\n### Install\n") && mac.includes("ks-code-v1.1.0-macos-arm64.dmg") && !mac.includes(".msi"));
+  assert.ok(mac.includes("Every file has a build provenance attestation:"));
   const all = notes(log, "v1.0.0");
   assert.ok(all.startsWith("- first\n") && all.includes("ks-code-v1.0.0-macos-arm64.dmg") && all.includes("ks-code-v1.0.0-windows-x64.msi"));
   assert.throws(() => notes(log, "windows-v1.1.0"), /no section for Windows 1\.1\.0/);
+
+  // Corrections 2 & 3 (06:54): own-way notes omit GitHub attestation, include ks-utility version & signing lines
+  const own = notes(log, "v1.0.0", {
+    buildPlace: "own",
+    ksUtility: "v0.36.0",
+    signing: "macOS: signed with the suite's own certificate, not by Apple. Windows: not signed.",
+  });
+  assert.ok(!own.includes("build provenance attestation"), "own-way notes must not promise GitHub attestation");
+  assert.match(own, /Built on ks-utility v0\.36\.0\./);
+  assert.ok(own.includes("macOS: signed with the suite's own certificate"));
+  assert.ok(own.includes("Built on our own computers, checked with `SHA256SUMS` and its signature (`SHA256SUMS.sig`)."));
 });
 
 test("licence expressions", () => {
@@ -148,4 +160,71 @@ test("release workflow uses release-proofs gate (3e/D88), omits test jobs, and k
   assert.ok(publish.includes("needs.package-mac.outputs.archives"), "publish must use package-mac archives output");
   assert.ok(publish.includes("needs.package-windows.outputs.archives"), "publish must use package-windows archives output");
   assert.ok(!/needs\.(mac|windows|test-mac|test-windows)\./.test(publish), "publish must not reference old or removed test jobs");
+});
+
+test("licences metadataArgs filters by platform for notices and stays unfiltered for check", () => {
+  assert.deepEqual(metadataArgs(), ["metadata", "--locked", "--format-version", "1"]);
+  assert.deepEqual(metadataArgs(TARGETS.windows), ["metadata", "--locked", "--format-version", "1", "--filter-platform", "x86_64-pc-windows-msvc"]);
+  assert.deepEqual(metadataArgs(TARGETS.macos), ["metadata", "--locked", "--format-version", "1", "--filter-platform", "aarch64-apple-darwin"]);
+});
+
+// Spec 23 §4a: KS_BUILD_PLACE defaults to github (identical to 1.5.0); own skips package jobs, runs verify-windows-own, and uses publish-own.
+test("release workflow supports KS_BUILD_PLACE github (default) and own", () => {
+  const wf = read(".github/workflows/release.yml");
+  for (const name of ["package-mac", "package-windows"]) {
+    const body = jobBlock(wf, name);
+    assert.ok(body.includes("(vars.KS_BUILD_PLACE || 'github') != 'own'"), `${name} must skip when KS_BUILD_PLACE == 'own'`);
+  }
+  const publish = jobBlock(wf, "publish");
+  assert.ok(publish.includes("(vars.KS_BUILD_PLACE || 'github') != 'own'"), "publish must run only for github build place");
+  assert.ok(!/build-place:/m.test(publish), "ks-core v0.36.0 publish workflow does not take build-place input");
+
+  const fetchDraftOwn = jobBlock(wf, "fetch-draft-own");
+  assert.match(fetchDraftOwn, /^    runs-on: ubuntu-24\.04$/m, "fetch-draft-own must run on ubuntu-24.04");
+  assert.match(fetchDraftOwn, /^      contents: write$/m, "fetch-draft-own needs contents: write to see draft releases");
+  assert.ok(!/secrets\./.test(fetchDraftOwn), "fetch-draft-own must not hold secrets");
+  assert.ok(!/^\s+environment:/m.test(fetchDraftOwn), "fetch-draft-own must not enter production environment");
+  assert.ok(fetchDraftOwn.includes("node scripts/release-build.mjs verify-draft"), "fetch-draft-own must verify draft & release-files status");
+  assert.ok(fetchDraftOwn.includes("name: own-draft-files"), "fetch-draft-own must upload own-draft-files artifact");
+
+  const verifyWinOwn = jobBlock(wf, "verify-windows-own");
+  assert.match(verifyWinOwn, /^    needs: \[version, approve, proofs, fetch-draft-own\]$/m, "verify-windows-own must wait for fetch-draft-own");
+  assert.match(verifyWinOwn, /^    runs-on: windows-2025$/m, "verify-windows-own must run on clean windows-2025 runner");
+  assert.match(verifyWinOwn, /^      contents: read$/m, "verify-windows-own must stay contents: read");
+  assert.ok(!/contents:\s*write/.test(verifyWinOwn), "verify-windows-own must NOT hold contents: write");
+  assert.ok(!/secrets\./.test(verifyWinOwn), "verify-windows-own must not hold secrets");
+  assert.ok(!/^\s+environment:/m.test(verifyWinOwn), "verify-windows-own must not enter production environment");
+  assert.ok(verifyWinOwn.includes("name: own-draft-files"), "verify-windows-own must download own-draft-files artifact");
+  assert.ok(verifyWinOwn.includes("node scripts/release-build.mjs verify-draft"), "verify-windows-own must re-verify draft & release-files status");
+  assert.ok(verifyWinOwn.includes("desktop/windows/test-installer.sh"), "verify-windows-own must install, check, and uninstall prod MSI");
+  assert.ok(verifyWinOwn.includes("kslabs-apps/ks-core/.github/actions/verify-installer@release"), "verify-windows-own must run verify-installer");
+
+  const publishOwn = jobBlock(wf, "publish-own");
+  assert.match(publishOwn, /^    needs: \[version, approve, proofs, fetch-draft-own, verify-windows-own\]$/m, "publish-own must wait for fetch-draft-own and verify-windows-own");
+  assert.match(publishOwn, /^    environment: production$/m, "publish-own must run in environment production");
+  assert.ok(publishOwn.includes("(vars.KS_BUILD_PLACE || 'github') == 'own'"), "publish-own must run only when KS_BUILD_PLACE == 'own'");
+  assert.ok(publishOwn.includes("fetch-depth: 0"), "publish-own must fetch full history for same-tree parent lookup");
+  assert.ok(publishOwn.includes("node scripts/release-build.mjs verify-draft"), "publish-own must verify draft files");
+  assert.ok(publishOwn.includes("release-verify.mjs updater"), "publish-own must run updater check");
+  assert.ok(publishOwn.includes("release-verify.mjs baseline"), "publish-own must attach download-baseline.json");
+  assert.ok(publishOwn.includes('--own') && publishOwn.includes('--ks-utility "$KS_UTILITY"'), "publish-own must write own-way notes with ks-utility version");
+  assert.ok(publishOwn.includes("KS_SITE_DISPATCH_TOKEN"), "publish-own must notify site (D95)");
+  const signStep = publishOwn.slice(publishOwn.indexOf("- name: Sign SHA256SUMS"), publishOwn.indexOf("- name: Attach signature"));
+  assert.ok(signStep.includes("KS_UPDATE_KEY"), "signing step must hold KS_UPDATE_KEY");
+  assert.ok(!/GH_TOKEN|github\.token/.test(signStep), "signing step must not hold GH_TOKEN");
+});
+
+// Spec 12 §3f: retry-dropped.yml caller watches completed non-success Release runs with no secrets.
+test("retry-dropped.yml matches ks-core caller template", () => {
+  const wf = read(".github/workflows/retry-dropped.yml");
+  assert.match(wf, /workflow_run:/);
+  assert.match(wf, /workflows: \["Release"\]/);
+  assert.match(wf, /types: \[completed\]/);
+  assert.match(wf, /actions: write/);
+  assert.match(wf, /checks: read/);
+  assert.match(wf, /contents: read/);
+  assert.match(wf, /github\.event\.workflow_run\.conclusion != 'success'/);
+  assert.match(wf, /uses: kslabs-apps\/ks-core\/\.github\/workflows\/retry-dropped\.yml@release/);
+  assert.ok(!/secrets\.|secrets:\s*inherit/.test(wf), "retry-dropped.yml must not pass secrets");
+  assert.ok(!/actions\/checkout/.test(wf), "retry-dropped.yml must not check out the app repo");
 });

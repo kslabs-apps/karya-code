@@ -190,6 +190,8 @@ struct Worker {
     stopped_flag: Arc<AtomicBool>,
     stopped_by_person: bool,
     rate_limit_attempts: u32,
+    work_folder: Option<String>,
+    check_folder: Option<String>,
 }
 
 impl Worker {
@@ -215,6 +217,13 @@ impl Worker {
             state,
             may_change: self.may_change,
             applied: self.helper.applied,
+            review_state: None,
+            second_look: None,
+            settled_at_ms: None,
+            settled_took_changes: None,
+            needs_review: None,
+            work_folder: self.work_folder.clone(),
+            check_folder: self.check_folder.clone(),
         }
     }
 }
@@ -234,6 +243,10 @@ struct State {
     recovery_warnings: Vec<(PathBuf, String)>,
     /// Shared per-provider HTTP 429 backoff waves when running in `/swarm` mode.
     backoff: ProviderBackoff,
+    /// Monotonic counter bumped on helper state changes and `stopped` so `wait` never misses a wakeup.
+    revision: u64,
+    #[cfg(test)]
+    wait_checks: usize,
 }
 
 /// Outcome of automatically handling a helper's `LimitReached` event along a fallback list.
@@ -270,6 +283,8 @@ pub struct Workers {
     swarm: Option<SwarmConfig>,
     /// Approved project/parent rules (placed after memory as untrusted text).
     rules: Vec<RuleDoc>,
+    /// Optional `"Only read"` / fail-closed write policy applied to every spawned helper.
+    write_policy: Option<crate::files::WritePolicy>,
 }
 
 /// What a call of one of the tools needs next.
@@ -288,6 +303,30 @@ fn look(shared: &Shared) -> MutexGuard<'_, State> {
 
 fn lock_store(store: &Arc<Mutex<HelperStore>>) -> MutexGuard<'_, HelperStore> {
     store.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn any_in_mem_running(state: &State, ids: &[String]) -> bool {
+    for req_id in ids {
+        let mut cur = req_id.as_str();
+        let mut hops = 0usize;
+        while hops < MAX_HANDOVER_HOPS {
+            let Some(w) = state.workers.iter().find(|w| w.helper.id == cur) else {
+                break;
+            };
+            match w.helper.state {
+                HelperState::Running => return true,
+                HelperState::HandedOver => match w.helper.handed_over_to.as_deref() {
+                    Some(to) if !to.is_empty() && to != cur => {
+                        cur = to;
+                        hops += 1;
+                    }
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+    }
+    false
 }
 
 const MAX_HANDOVER_HOPS: usize = 32;
@@ -331,12 +370,18 @@ impl Workers {
             fallback_list: Vec::new(),
             swarm: None,
             rules: Vec::new(),
+            write_policy: None,
         }
     }
 
     /// Sets approved project/parent rules to pass to spawned helpers as untrusted text.
     pub fn set_rules(&mut self, rules: Vec<RuleDoc>) {
         self.rules = rules;
+    }
+
+    /// Sets the project's `"Only read"` / fail-closed write policy passed to every helper request.
+    pub fn set_write_policy(&mut self, write_policy: Option<crate::files::WritePolicy>) {
+        self.write_policy = write_policy;
     }
 
     /// Enables or clears `/swarm` mode on this pool.
@@ -373,7 +418,9 @@ impl Workers {
             w.stopped_flag.store(true, Ordering::Release);
             w.report = swarm::STOPPED_BY_PERSON_REPORT.into();
             w.helper.report = swarm::STOPPED_BY_PERSON_REPORT.into();
-            w.stopper.take()
+            let stopper = w.stopper.take();
+            state.revision = state.revision.wrapping_add(1);
+            stopper
         };
         drop(stopper);
         self.shared.1.notify_all();
@@ -529,6 +576,81 @@ impl Workers {
 
     pub fn all(&self) -> Vec<Helper> {
         look(&self.shared).workers.iter().map(|w| w.helper.clone()).collect()
+    }
+
+    /// Starts one step of a `"Tasks in order"` chain (Spec 29 §2) as a helper.
+    /// Uses `CopyPlan::FromBranch` when `from_branch` names a previous step's branch,
+    /// keeps the worktree copy on disk when `keep_work_folder` is true (so checks see
+    /// `node_modules` and ignored files), and reuses `reuse_folder` on retry when present.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_chain_step(
+        &mut self,
+        title: String,
+        task: String,
+        model: &ModelRef,
+        from_branch: Option<(String, Option<String>)>,
+        keep_work_folder: bool,
+        reuse_folder: Option<PathBuf>,
+        providers: &Providers,
+    ) -> Result<String, String> {
+        let (_, about) = providers.find(model).ok_or("There is no such model.")?;
+        if !self.model_agreed(model, providers) {
+            return Err(format!("This project has not been allowed to use provider {}.", model.provider));
+        }
+        let repo_ok = Repository::of(&self.folder).is_ok();
+        let resolved_from = match from_branch {
+            Some((branch, expected_head)) if repo_ok => {
+                let repo = Repository::of(&self.folder).map_err(|e| format!("Cannot read repository: {e}"))?;
+                let actual_head = repo
+                    .verify_branch_at(&branch, expected_head.as_deref())
+                    .map_err(|e| format!("Cannot continue from branch {branch}: {e}"))?;
+                // Reuse the base commit recorded on the helper that owns `branch`, else HEAD.
+                let base = look(&self.shared)
+                    .workers
+                    .iter()
+                    .find(|w| w.helper.branch.as_deref() == Some(branch.as_str()))
+                    .and_then(|w| w.helper.base.clone())
+                    .or_else(|| {
+                        lock_store(&self.store)
+                            .records()
+                            .iter()
+                            .find(|r| r.branch.as_deref() == Some(branch.as_str()))
+                            .and_then(|r| r.base.clone())
+                    })
+                    .unwrap_or_else(|| actual_head.clone());
+                Some((base, branch, Some(actual_head)))
+            }
+            _ => None,
+        };
+        self.spawn_job_with_copy_opts(
+            title,
+            task,
+            Vec::new(),
+            model.clone(),
+            about.max_output,
+            repo_ok,
+            resolved_from,
+            keep_work_folder,
+            reuse_folder,
+            providers,
+        )
+    }
+
+    /// Returns the persisted record for one helper (including its copy folder path when available).
+    pub fn helper_record(&self, id: &str) -> Option<HelperRecord> {
+        self.find_record(id)
+    }
+
+    /// Returns `true` when `folder` is a git repository with at least one commit.
+    pub fn is_git_repo_with_commit(folder: &Path) -> bool {
+        Repository::of(folder).is_ok()
+    }
+
+    /// Removes a kept helper worktree directory belonging to the git repo at `project_folder`.
+    pub fn remove_kept_worktree(project_folder: &Path, work_folder: &Path) -> std::io::Result<()> {
+        let repo = Repository::of(project_folder)?;
+        let root = repo.top_level().to_path_buf();
+        crate::git::remove_worktree_path(&root, work_folder)
     }
 
     /// All persisted helpers for this thread (including earlier turns).
@@ -705,6 +827,7 @@ impl Workers {
             if let Some(at) = find_worker(&state, id) {
                 state.workers[at].helper.state = HelperState::HandedOver;
                 state.workers[at].helper.handed_over_to = Some(new_id.clone());
+                state.revision = state.revision.wrapping_add(1);
             }
         }
         {
@@ -713,6 +836,7 @@ impl Workers {
                 r.state = HelperRecordState::HandedOver { to: new_id.clone() };
             });
         }
+        self.shared.1.notify_all();
         crate::journal::record_handover(&target_model.provider, &target_model.model);
         Ok(new_id)
     }
@@ -798,6 +922,23 @@ impl Workers {
         from_branch: Option<(String, String, Option<String>)>,
         providers: &Providers,
     ) -> Result<String, String> {
+        self.spawn_job_with_copy_opts(title, task, steps, model, max_output, changes, from_branch, false, None, providers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_job_with_copy_opts(
+        &mut self,
+        title: String,
+        task: String,
+        steps: Vec<String>,
+        model: ModelRef,
+        max_output: u32,
+        changes: bool,
+        from_branch: Option<(String, String, Option<String>)>,
+        keep_work_folder: bool,
+        reuse_folder: Option<PathBuf>,
+        providers: &Providers,
+    ) -> Result<String, String> {
         let (adapter, _) = providers.find(&model).ok_or("There is no model for a helper.")?;
         let repository = if changes {
             let found = Repository::of(&self.folder).map_err(|e| format!("A helper can change files only in a git repository with a commit: {e}"))?;
@@ -807,11 +948,21 @@ impl Workers {
         };
         let id = lock_store(&self.store).allocate_id();
         let copy_plan = repository.map(|(repository, room)| {
+            if let (Some(existing), Some((base, from, expected_head))) = (reuse_folder.filter(|p| p.is_dir()), from_branch.as_ref()) {
+                return CopyPlan::Reuse {
+                    repository,
+                    to: existing,
+                    branch: from.clone(),
+                    base: base.clone(),
+                    expected_head: expected_head.clone(),
+                    keep_folder: keep_work_folder,
+                };
+            }
             let to = room.join(&id);
             let branch = format!("karya/{}-{id}", self.name);
             match from_branch {
-                Some((base, from, expected_head)) => CopyPlan::FromBranch { repository, to, branch, from_branch: from, base, expected_head },
-                None => CopyPlan::Fresh { repository, to, branch },
+                Some((base, from, expected_head)) => CopyPlan::FromBranch { repository, to, branch, from_branch: from, base, expected_head, keep_folder: keep_work_folder },
+                None => CopyPlan::Fresh { repository, to, branch, keep_folder: keep_work_folder },
             }
         });
         let is_swarm = self.swarm.is_some();
@@ -851,6 +1002,8 @@ impl Workers {
             stopped_flag: Arc::clone(&stopped_flag),
             stopped_by_person: false,
             rate_limit_attempts: 0,
+            work_folder: None,
+            check_folder: None,
         };
         let record = worker.to_record();
         let mut state = look(&self.shared);
@@ -858,6 +1011,7 @@ impl Workers {
         state.workers.push(worker);
         state.open += 1;
         state.stopped = false;
+        state.revision = state.revision.wrapping_add(1);
         drop(state);
         let _ = lock_store(&self.store).upsert(record);
         let mut tools: Vec<&Tool> = if adapter.reads_with_app() { lookup::FILES.iter().collect() } else { Vec::new() };
@@ -886,6 +1040,7 @@ impl Workers {
                 // Nobody watches a helper: it gets no more than it needs.
                 connectors: false,
                 tools,
+                write_policy: self.write_policy.clone().map(Box::new),
             },
             copy: copy_plan,
             title,
@@ -917,38 +1072,91 @@ impl Workers {
         };
         let (shared, store, call_id) = (self.shared.clone(), self.store.clone(), call.id.clone());
         std::thread::spawn(move || {
-            let (resolved, stopped) = loop {
-                let (stopped, in_mem_recs, in_mem_changes, in_mem_redirects) = {
-                    let state = look(&shared);
-                    let recs: HashMap<String, HelperRecord> = state.workers.iter().map(|w| (w.helper.id.clone(), w.to_record())).collect();
-                    let changes: HashMap<String, Option<String>> = state.workers.iter().map(|w| (w.helper.id.clone(), w.change.as_ref().map(|c| c.files.trim_end().to_owned()))).collect();
-                    let redirects: HashMap<String, Vec<String>> = state.workers.iter().map(|w| (w.helper.id.clone(), w.helper.redirects.clone())).collect();
-                    (state.stopped, recs, changes, redirects)
+            let resolved = loop {
+                // Fast path under lock: check if any requested id (following in-memory handover links)
+                // is still Running in this `Workers` pool. If so, block directly on `shared.1` with
+                // zero polling wakeups, zero `HelperRecord` clones, and without touching `store`.
+                let (stopped, seen_rev, in_mem_recs, mut in_mem_changes, mut in_mem_redirects, mut external_ids) = {
+                    #[cfg_attr(not(test), allow(unused_mut))]
+                    let mut state = look(&shared);
+                    #[cfg(test)]
+                    {
+                        state.wait_checks += 1;
+                    }
+                    if !state.stopped && any_in_mem_running(&state, &ids) {
+                        drop(shared.1.wait(state).unwrap_or_else(PoisonError::into_inner));
+                        continue;
+                    }
+                    let mut recs = HashMap::new();
+                    let mut changes = HashMap::new();
+                    let mut redirects = HashMap::new();
+                    let mut external = Vec::new();
+                    let by_id: HashMap<&str, &Worker> = state.workers.iter().map(|w| (w.helper.id.as_str(), w)).collect();
+                    let mut queue: Vec<String> = ids.clone();
+                    let mut seen = HashSet::new();
+                    while let Some(cur) = queue.pop() {
+                        if !seen.insert(cur.clone()) {
+                            continue;
+                        }
+                        if let Some(w) = by_id.get(cur.as_str()) {
+                            if let Some(to) = w.helper.handed_over_to.as_ref().filter(|t| !t.is_empty()) {
+                                queue.push(to.clone());
+                            }
+                            recs.insert(cur.clone(), w.to_record());
+                            changes.insert(cur.clone(), w.change.as_ref().map(|c| c.files.trim_end().to_owned()));
+                            redirects.insert(cur, w.helper.redirects.clone());
+                        } else {
+                            external.push(cur);
+                        }
+                    }
+                    (state.stopped, state.revision, recs, changes, redirects, external)
                 };
-                let store_recs: HashMap<String, HelperRecord> = {
+                let mut store_recs: HashMap<String, HelperRecord> = HashMap::new();
+                if !external_ids.is_empty() {
                     let s = lock_store(&store);
-                    s.file.records.iter().map(|r| (r.id.clone(), r.clone())).collect()
-                };
+                    let mut seen = HashSet::new();
+                    while let Some(cur) = external_ids.pop() {
+                        if !seen.insert(cur.clone()) || in_mem_recs.contains_key(&cur) {
+                            continue;
+                        }
+                        if let Some(rec) = s.record(&cur).cloned() {
+                            if let HelperRecordState::HandedOver { to } = &rec.state
+                                && !to.is_empty()
+                            {
+                                external_ids.push(to.clone());
+                            }
+                            store_recs.insert(cur, rec);
+                        }
+                    }
+                }
                 let mut resolved = Vec::with_capacity(ids.len());
                 let mut any_running = false;
+                let mut external_running = false;
                 for req_id in &ids {
                     let (final_id, rec, note) = resolve_handover_chain(req_id, &in_mem_recs, &store_recs);
                     if note.is_none() && rec.as_ref().is_some_and(|r| r.state == HelperRecordState::Running) {
                         any_running = true;
+                        if !in_mem_recs.contains_key(&final_id) {
+                            external_running = true;
+                        }
                     }
-                    let change_files = in_mem_changes.get(&final_id).cloned().flatten();
-                    let redirects = in_mem_redirects.get(&final_id).cloned().unwrap_or_default();
+                    let change_files = in_mem_changes.remove(&final_id).flatten();
+                    let redirects = in_mem_redirects.remove(&final_id).unwrap_or_default();
                     resolved.push((req_id.clone(), final_id, rec, note, change_files, redirects));
                 }
                 if stopped || !any_running {
-                    break (resolved, stopped);
+                    break resolved;
                 }
                 let state = look(&shared);
-                if !state.stopped {
-                    let _ = shared.1.wait_timeout(state, std::time::Duration::from_millis(50));
+                if !state.stopped && state.revision == seen_rev {
+                    if external_running {
+                        // Owned by a different `Workers` sharing `store` (different Condvar).
+                        let _ = shared.1.wait_timeout(state, Duration::from_millis(50));
+                    } else {
+                        drop(shared.1.wait(state).unwrap_or_else(PoisonError::into_inner));
+                    }
                 }
             };
-            let _ = stopped;
             let report = resolved
                 .iter()
                 .map(|(req_id, final_id, rec, note, change_files, redirects)| {
@@ -1118,6 +1326,52 @@ impl Workers {
     }
 }
 
+/// Applies a finished helper's git branch into `project_folder` using the real
+/// `Repository::diff_branch` + `Repository::apply` path (`07:59` point 4).
+///
+/// Updates `record.applied = true` ONLY after `Repository::apply` succeeds.
+/// Returns a clear error string on missing branch, stale diff, or merge conflict so
+/// the caller can keep the Review row pending with the reason.
+pub fn apply_helper_branch(
+    project_folder: &Path,
+    helpers_folder: &Path,
+    store: &Arc<Mutex<HelperStore>>,
+    id: &str,
+) -> Result<(), String> {
+    let record = lock_store(store)
+        .record(id)
+        .cloned()
+        .ok_or_else(|| "There is no such helper.".to_owned())?;
+    match &record.state {
+        HelperRecordState::Running => return Err("This helper is not done yet.".into()),
+        HelperRecordState::HandedOver { to } => return Err(format!("This helper was handed over to {to}.")),
+        _ => {}
+    }
+    if record.applied {
+        return Err("This helper has changed nothing, or its changes are in the project already.".into());
+    }
+    let (Some(base), Some(branch)) = (&record.base, &record.branch) else {
+        return Err("This helper has changed nothing, or its changes are in the project already.".into());
+    };
+    let repo = Repository::of(project_folder).map_err(|e| format!("Cannot read repository: {e}"))?;
+    let change = repo
+        .diff_branch(base, branch, record.head_sha.as_deref())
+        .map_err(|e| format!("The branch {branch} could not be read: {e}"))?;
+    if change.diff.is_empty() {
+        return Err("This helper has changed nothing, or its changes are in the project already.".into());
+    }
+    let room = helpers_folder.join(format!("apply-{id}-{}", std::process::id()));
+    std::fs::create_dir_all(&room).map_err(|e| format!("Could not prepare apply folder: {e}"))?;
+    let res = repo.apply(&change, &room);
+    let _ = std::fs::remove_dir_all(&room);
+    res.map_err(|e| format!("The changes do not fit the project's files as they are now, and nothing was changed. They are kept on the branch {branch}.\n{e}"))?;
+    let _ = lock_store(store).update(id, |r| {
+        r.applied = true;
+        r.head_sha = Some(change.head_sha.clone());
+    });
+    Ok(())
+}
+
 /// Sweeps unlocked leftover copy rooms under `helpers_folder`, commits any dirty worktrees,
 /// updates matching persisted records (`base`, `branch`, `head_sha`, `Running` -> `Stopped`),
 /// removes cleanly recovered folders, and prunes stale git worktree entries.
@@ -1199,6 +1453,7 @@ impl Drop for Workers {
     fn drop(&mut self) {
         let mut state = look(&self.shared);
         state.stopped = true;
+        state.revision = state.revision.wrapping_add(1);
         let stoppers: Vec<Stopper> = state.workers.iter_mut().filter_map(|w| w.stopper.take()).collect();
         drop(state);
         self.shared.1.notify_all();
@@ -1262,29 +1517,41 @@ fn handover_prompt(old: &HelperRecord, changed_files: &str) -> String {
 }
 
 enum CopyPlan {
-    Fresh { repository: Repository, to: PathBuf, branch: String },
-    FromBranch { repository: Repository, to: PathBuf, branch: String, from_branch: String, base: String, expected_head: Option<String> },
+    Fresh { repository: Repository, to: PathBuf, branch: String, keep_folder: bool },
+    FromBranch { repository: Repository, to: PathBuf, branch: String, from_branch: String, base: String, expected_head: Option<String>, keep_folder: bool },
+    Reuse { repository: Repository, to: PathBuf, branch: String, base: String, expected_head: Option<String>, keep_folder: bool },
 }
 
 impl CopyPlan {
     fn branch(&self) -> &str {
         match self {
-            CopyPlan::Fresh { branch, .. } | CopyPlan::FromBranch { branch, .. } => branch,
+            CopyPlan::Fresh { branch, .. } | CopyPlan::FromBranch { branch, .. } | CopyPlan::Reuse { branch, .. } => branch,
         }
     }
 
     fn base(&self) -> Option<&str> {
         match self {
             CopyPlan::Fresh { .. } => None,
-            CopyPlan::FromBranch { base, .. } => Some(base),
+            CopyPlan::FromBranch { base, .. } | CopyPlan::Reuse { base, .. } => Some(base),
         }
     }
 
     fn open(self) -> std::io::Result<WorkCopy> {
         match self {
-            CopyPlan::Fresh { repository, to, branch } => repository.copy(&to, &branch),
-            CopyPlan::FromBranch { repository, to, branch, from_branch, base, expected_head } => {
-                repository.copy_from_branch(&to, &branch, &from_branch, &base, expected_head.as_deref())
+            CopyPlan::Fresh { repository, to, branch, keep_folder } => {
+                let mut c = repository.copy(&to, &branch)?;
+                c.keep_folder = keep_folder;
+                Ok(c)
+            }
+            CopyPlan::FromBranch { repository, to, branch, from_branch, base, expected_head, keep_folder } => {
+                let mut c = repository.copy_from_branch(&to, &branch, &from_branch, &base, expected_head.as_deref())?;
+                c.keep_folder = keep_folder;
+                Ok(c)
+            }
+            CopyPlan::Reuse { repository, to, branch, base, expected_head, keep_folder } => {
+                let mut c = repository.reopen_worktree(&to, &branch, &base, expected_head.as_deref())?;
+                c.keep_folder = keep_folder;
+                Ok(c)
             }
         }
     }
@@ -1318,6 +1585,19 @@ impl Job {
                 Ok(copy) => {
                     self.request.folder = Some(copy.folder.clone());
                     self.record_branch(&copy.base, &copy.branch);
+                    if copy.keep_folder {
+                        let wf = copy.whole.to_string_lossy().into_owned();
+                        let cf = copy.folder.to_string_lossy().into_owned();
+                        {
+                            let mut st = look(&self.shared);
+                            st.workers[self.at].work_folder = Some(wf.clone());
+                            st.workers[self.at].check_folder = Some(cf.clone());
+                        }
+                        let _ = lock_store(&self.store).update(&self.id, |r| {
+                            r.work_folder = Some(wf);
+                            r.check_folder = Some(cf);
+                        });
+                    }
                     Some(copy)
                 }
                 Err(e) => {
@@ -1499,6 +1779,7 @@ impl Job {
             worker.change = change;
             let stopper = worker.stopper.take();
             all.open -= 1;
+            all.revision = all.revision.wrapping_add(1);
             stopper
         };
         self.shared.1.notify_all();

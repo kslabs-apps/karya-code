@@ -15,7 +15,7 @@ export function versionOf(tag) {
 }
 
 /** The workspace's own crates: each takes the version of the workspace (scripts/test/release.test.mjs). */
-export const CRATES = ["ks-code", "ks-code-browser", "ks-code-cli", "ks-code-computer", "ks-code-connected", "ks-code-connected-wire", "ks-code-core", "ks-code-logs", "ks-code-voice", "ks-code-voice-wire"];
+export const CRATES = ["ks-code", "ks-code-browser", "ks-code-cli", "ks-code-computer", "ks-code-connected", "ks-code-connected-wire", "ks-code-core", "ks-code-logs", "ks-code-codesweep", "ks-code-voice", "ks-code-voice-wire"];
 
 const PLACES = {
   "Cargo.toml": [/^(\[workspace\.package\]\r?\nversion = ")0\.0\.0(")/m],

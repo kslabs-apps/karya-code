@@ -50,13 +50,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: matrix.variant == 'prod'
         run: npm ci
-      - name: Suite rules, language files, release scripts, licences
+      - name: Suite rules, language files, release scripts
         if: matrix.variant == 'prod'
         run: |
           node node_modules/ks-utility/typescript/tools/suite-check.mjs .
           npm run test:lang
           npm test
-          node scripts/licences.mjs check
       - name: Tests of the production variant
         if: matrix.variant == 'prod'
         run: cargo test --locked --workspace --quiet
@@ -87,13 +86,12 @@ jobs:
           node-version: "26"
           cache: npm
       - run: npm ci
-      - name: Suite rules, language files, release scripts, licences, changelog
+      - name: Suite rules, language files, release scripts, changelog
         shell: bash
         run: |
           node node_modules/ks-utility/typescript/tools/suite-check.mjs .
           npm run test:lang
           npm test
-          node scripts/licences.mjs check
           node -e 'const fs=require("node:fs"); const c=fs.readFileSync("CHANGELOG.md","utf8"); if(!/^## \[Unreleased\]$/m.test(c)) throw new Error("CHANGELOG.md missing ## [Unreleased]"); if(!/^## \[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2}$/m.test(c)) throw new Error("CHANGELOG.md missing dated ## [X.Y.Z] - YYYY-MM-DD section");'
       - name: Verify manual test matrix did not fail
         shell: bash

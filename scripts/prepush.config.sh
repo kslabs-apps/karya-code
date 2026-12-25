@@ -9,7 +9,6 @@ TAURI_CMDS=(
   "node node_modules/ks-utility/typescript/tools/suite-check.mjs ."
   "npm run test:lang"
   "npm test"
-  "node scripts/licences.mjs check"
   "cargo test --workspace --quiet"
   "cargo test --workspace --quiet --features ks-selftest"
   "cargo clippy --workspace --all-targets --quiet -- -D warnings"

@@ -22,7 +22,7 @@ actions!(
     field,
     [
         Backspace, Delete, DeleteWordLeft, DeleteWordRight, DeleteToRowStart, Left, Right, Up, Down, WordLeft, WordRight, RowStart, RowEnd, TextStart, TextEnd, SelectLeft, SelectRight,
-        SelectUp, SelectDown, SelectWordLeft, SelectWordRight, SelectRowStart, SelectRowEnd, SelectTextStart, SelectTextEnd, SelectAll, Cut, Copy, Paste, Undo, Redo, Submit, NewLine,
+        SelectUp, SelectDown, SelectWordLeft, SelectWordRight, SelectRowStart, SelectRowEnd, SelectTextStart, SelectTextEnd, SelectAll, Cut, Copy, Paste, Undo, Redo, Submit, AltSubmit, NewLine,
         Cancel
     ]
 );
@@ -53,7 +53,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(main_key!("shift-z"), Redo, IN),
         KeyBinding::new("enter", Submit, IN),
         KeyBinding::new("shift-enter", NewLine, IN),
-        KeyBinding::new("alt-enter", NewLine, IN),
+        KeyBinding::new("alt-enter", AltSubmit, IN),
         KeyBinding::new("escape", Cancel, IN),
     ]);
     // What each system does with words and lines.
@@ -98,8 +98,12 @@ pub enum FieldEvent {
     Changed,
     /// Enter.
     Submit,
+    /// Alt+Enter (queues for end of answer while running, inserts newline when idle; Feature A).
+    AltSubmit,
     /// Escape.
     Cancel,
+    /// User accepted the grey next-message suggestion (`Tab`, `RightArrow`, or pill click; Spec 31).
+    SuggestionAccepted,
 }
 
 pub struct Field {
@@ -122,6 +126,14 @@ pub struct Field {
     secret: bool,
     /// Kept free at the right end, for a button that lies on the field.
     end_room: Pixels,
+    /// True after a paste or programmatic untyped insertion (Feature D strict typed-only check).
+    has_untyped_insert: bool,
+    /// Optional grey next-message suggestion shown beside/in place of placeholder (`Spec 31`).
+    suggestion: Option<SharedString>,
+    /// Short label for the clickable acceptance pill (`"Tab"`).
+    suggestion_pill: SharedString,
+    /// Screen-reader announcement (`"Suggestion: … Press Tab to use it."`).
+    suggestion_a11y: SharedString,
 }
 
 impl EventEmitter<FieldEvent> for Field {}
@@ -142,7 +154,81 @@ impl Field {
             selecting: false,
             secret: false,
             end_room: px(0.),
+            has_untyped_insert: false,
+            suggestion: None,
+            suggestion_pill: SharedString::default(),
+            suggestion_a11y: SharedString::default(),
         }
+    }
+
+    /// Shows or clears a grey next-message suggestion (`Spec 31`).
+    pub fn set_suggestion(
+        &mut self,
+        text: Option<SharedString>,
+        pill: SharedString,
+        a11y: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        self.suggestion = text.filter(|s| !s.is_empty());
+        self.suggestion_pill = pill;
+        self.suggestion_a11y = a11y;
+        cx.notify();
+    }
+
+    pub fn suggestion(&self) -> Option<&SharedString> {
+        self.suggestion.as_ref()
+    }
+
+    /// True when the field is empty, not IME-composing (e.g. Hindi keyboard), and showing a suggestion.
+    pub fn can_accept_suggestion(&self) -> bool {
+        self.edit.text().is_empty() && self.edit.marked().is_none() && self.suggestion.is_some()
+    }
+
+    /// Hides any active grey suggestion without touching text. Returns `true` if one was hidden.
+    pub fn clear_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.suggestion.take().is_some() {
+            self.suggestion_a11y = SharedString::default();
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Takes the active grey suggestion into the box via [`insert_untyped`](Field::insert_untyped),
+    /// so a leading `!` can never run as a typed command. Never sends anything.
+    pub fn accept_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.can_accept_suggestion() {
+            return false;
+        }
+        let Some(text) = self.suggestion.take() else {
+            return false;
+        };
+        self.suggestion_a11y = SharedString::default();
+        self.insert_untyped(&text, cx);
+        cx.emit(FieldEvent::SuggestionAccepted);
+        true
+    }
+
+    /// True only when the current non-empty text was strictly typed by the person (zero pastes
+    /// or programmatic insertions such as `@` mentions, `"Send to..."`, or diff comments).
+    pub fn is_strictly_typed(&self) -> bool {
+        !self.has_untyped_insert
+    }
+
+    /// Inserts untrusted/non-typed text (e.g. from `@`, `"Send to..."`, or diff comments) so
+    /// a leading `!` will NEVER execute as a typed command (Feature D).
+    pub fn insert_untyped(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.has_untyped_insert = true;
+        self.edit.insert(text);
+        self.column = None;
+        cx.notify();
+    }
+
+    /// Inserts a newline (used when Alt+Enter fires while no answer is running; Feature A).
+    pub fn insert_newline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit.insert("\n");
+        self.changed(window, cx);
     }
 
     /// The text keeps away from the right end, where a button lies on the field.
@@ -171,6 +257,9 @@ impl Field {
     /// Shows another text, without an event and without undo back into the old one.
     pub fn set(&mut self, text: &str, cx: &mut Context<Self>) {
         self.edit.set(text);
+        if text.is_empty() {
+            self.has_untyped_insert = false;
+        }
         self.scroll = Point::default();
         cx.notify();
     }
@@ -304,13 +393,74 @@ impl Render for Field {
         }
         let c = cx.global::<Look>().colors;
         let one_line = self.most_rows == 1;
+        let show_suggestion = self.can_accept_suggestion();
+        let placeholder_for_a11y = if show_suggestion && !self.suggestion_a11y.is_empty() {
+            self.suggestion_a11y.clone()
+        } else {
+            self.placeholder.clone()
+        };
+        let ghost_overlay = show_suggestion.then(|| {
+            let text = self.suggestion.clone().unwrap_or_default();
+            let pill = if self.suggestion_pill.is_empty() {
+                SharedString::from("Tab")
+            } else {
+                self.suggestion_pill.clone()
+            };
+            let a11y = self.suggestion_a11y.clone();
+            div()
+                .id("field-suggestion-overlay")
+                .aria_label(a11y)
+                .absolute()
+                .inset_0()
+                .pl_3()
+                .pr(px(12.) + self.end_room)
+                .py_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .overflow_hidden()
+                .bg(c.surface)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(c.muted)
+                        .line_height(relative(BODY_LINE))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .id("field-suggestion-tab-pill")
+                        .role(Role::Button)
+                        .aria_label(pill.clone())
+                        .flex_none()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(c.border)
+                        .bg(c.raised)
+                        .text_size(px(11.))
+                        .line_height(px(13.))
+                        .text_color(c.muted)
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.accept_suggestion(cx);
+                        }))
+                        .child(pill),
+                )
+        });
         let el = div()
             .id(self.id)
             .key_context("Field")
             .track_focus(&self.focus)
             .role(if one_line { Role::SearchInput } else { Role::MultilineTextInput })
             .aria_label(self.label.clone())
-            .aria_placeholder(self.placeholder.clone())
+            .aria_placeholder(placeholder_for_a11y)
             .aria_value(if self.secret { "*".repeat(self.edit.text().len()) } else { self.edit.text().to_owned() })
             // The system offers to set the value of every field, and a value that nobody takes is lost without a word.
             .on_a11y_action(AccessibleAction::SetValue, {
@@ -344,7 +494,11 @@ impl Render for Field {
                 if !f.edit.selection().is_empty() { f.delete(Move::Left, w, cx) }
             },
             Left => |f, w, cx| f.go(Move::Left, false, w, cx),
-            Right => |f, w, cx| f.go(Move::Right, false, w, cx),
+            Right => |f, w, cx| {
+                if !f.accept_suggestion(cx) {
+                    f.go(Move::Right, false, w, cx);
+                }
+            },
             Up => |f, w, cx| f.go_row(-1, false, w, cx),
             Down => |f, w, cx| f.go_row(1, false, w, cx),
             WordLeft => |f, w, cx| f.go(Move::WordLeft, false, w, cx),
@@ -366,14 +520,17 @@ impl Render for Field {
             SelectAll => |f, w, cx| { f.edit.select_all(); f.moved(w, cx) },
             Cut => |f, w, cx| if f.copy(cx) { f.delete(Move::Left, w, cx) },
             Copy => |f, _, cx| { f.copy(cx); },
-            Paste => |f, w, cx| if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) { f.edit.insert(&text); f.changed(w, cx) },
+            Paste => |f, w, cx| if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) { f.has_untyped_insert = true; f.edit.insert(&text); f.changed(w, cx) },
             Undo => |f, w, cx| { f.edit.undo(); f.changed(w, cx) },
             Redo => |f, w, cx| { f.edit.redo(); f.changed(w, cx) },
             NewLine => |f, w, cx| { f.edit.insert("\n"); f.changed(w, cx) },
             Submit => |_, _, cx| cx.emit(FieldEvent::Submit),
+            AltSubmit => |_, _, cx| cx.emit(FieldEvent::AltSubmit),
             Cancel => |_, _, cx| cx.emit(FieldEvent::Cancel),
         )
+        .relative()
         .child(Text { field: cx.entity() })
+        .children(ghost_overlay)
     }
 }
 

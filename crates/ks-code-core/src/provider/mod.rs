@@ -36,6 +36,7 @@ pub use description::{Model, Provider, Tier};
 pub use gemini::Gemini;
 pub use web::{Kind, More, PRESETS, Secret, Source, Web, Wrong, address};
 pub use web_list::{Offered, offered};
+pub use web_work::{USER_COMMAND_MAX_BYTES, UserCommandResult, run_user_command};
 pub use program::{Stopper, share_terminal};
 pub(crate) use program::{find, no_window};
 #[cfg(any(test, feature = "fake-provider"))]
@@ -78,15 +79,20 @@ pub type Hold = dyn FnOnce(&dyn Fn() -> bool) + Send;
 const OWN: [&str; 4] = [mcp::BROWSER, "karya-computer", "karya computer", "com.ks.code"];
 
 impl Ask {
-    /// A command or a file that names a helper of the app is asked about as the helper's tools are: each time, whatever
-    /// the person allowed. Else a command could use one without the question that each of its calls has. This goes by
-    /// the name alone: what puts the name together as it runs is not found (specs/karya-browser.md).
-    pub(crate) fn guarded(mut self) -> Ask {
+    /// Returns true if this command or file change names one of Karya's own helpers or its data
+    /// folder (`OWN`). Used by `Ask`/`Files` modes (`guarded`) and to refuse `"Always allow this command"`.
+    pub fn is_guarded(&self) -> bool {
         let names = |text: &str| {
             let plain: String = text.chars().filter(|c| !matches!(c, '\'' | '"' | '`' | '\\' | '^' | '\r' | '\n')).flat_map(char::to_lowercase).collect();
             OWN.iter().any(|own| plain.contains(own))
         };
-        if matches!(self.kind, AskKind::Command | AskKind::Change) && [&self.what, &self.detail].into_iter().chain(&self.also).any(|t| names(t)) {
+        [&self.what, &self.detail].into_iter().chain(&self.also).any(|t| names(t))
+    }
+
+    /// A command or a file that names a helper of the app is asked about as the helper's tools are: each time, whatever
+    /// the person allowed under `Ask`/`Files`. Under `Bypass` (`D102`, `08:07`), guarded commands are allowed too.
+    pub(crate) fn guarded(mut self) -> Ask {
+        if matches!(self.kind, AskKind::Command | AskKind::Change) && self.is_guarded() {
             (self.kind, self.files) = (AskKind::Other, false);
         }
         self
@@ -467,6 +473,14 @@ pub trait Answer: Send {
     fn stop_next_round(&self) -> bool {
         false
     }
+    /// Hands off a background waiter for a built-in suggestion (`claude`, `codex`) after the turn ends.
+    fn take_suggestion_waiter(&mut self) -> Option<Box<dyn crate::next_message::SuggestionWaiter>> {
+        None
+    }
+    /// Hands off the exact byte prefix captured from the last `web.rs` request (only when opted in).
+    fn take_whole_snapshot(&mut self) -> Option<crate::next_message::WholeSnapshot> {
+        None
+    }
 }
 
 /// How the app speaks to one provider. It gets the neutral request and nothing else of the ledger.
@@ -491,6 +505,24 @@ pub trait Adapter: Send + Sync {
     }
     /// Sends the request. May wait, so it is called away from the window's thread.
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError>;
+    /// Same as [`ask`](Adapter::ask), opting into a next-message suggestion (`Spec 31`).
+    /// Never called while the user's `"Suggest my next message"` switch is off.
+    fn ask_with_suggestion(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        self.ask(request)
+    }
+    /// Whether this adapter has a built-in suggestion mechanism (`claude`, `codex`).
+    fn has_built_in_suggestion(&self) -> bool {
+        false
+    }
+    /// Sends a cached whole-conversation suggestion request (`web.rs` only). Tool calls are discarded.
+    fn ask_whole_suggestion(
+        &self,
+        _snapshot: &crate::next_message::WholeSnapshot,
+        _last_answer: &str,
+        _cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<crate::next_message::SuggestionResult> {
+        None
+    }
 }
 
 /// The providers this app can use.

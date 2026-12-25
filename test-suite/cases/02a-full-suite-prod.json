@@ -7,7 +7,7 @@
     "cargo test --locked --workspace --quiet exits 0",
     "KS_CHECK_CLEANUP_SPEED=1 solo check of no_more_than_allowed_run_and_all_end_with_the_turn passes under 5s"
   ],
-  "seconds": 480,
+  "seconds": 450,
   "level": "core",
   "paths": [],
   "from": "Spec 12 §3e / D88"

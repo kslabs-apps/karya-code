@@ -683,6 +683,187 @@ pub fn read_for_branch_checked(
     Ok(read_checked(ledger, data, thread)?.and_then(|r| r.if_applicable(branch_at_seq)))
 }
 
+/// Resolves the newest applicable `/clear` or non-empty summary cutoff for `thread` or any
+/// ancestor branch (failing closed on corrupt records or parent thread read errors).
+pub fn resolve_cutoff_for_thread(
+    ledger: &Ledger,
+    data: &Path,
+    thread: &Thread,
+) -> Result<Option<CompactRecord>, String> {
+    resolve_cutoff_with(ledger, data, thread, |id| ledger.thread(id))
+}
+
+/// Like [`resolve_cutoff_for_thread`], with injectable parent-thread lookup for tests.
+pub fn resolve_cutoff_with(
+    ledger: &Ledger,
+    data: &Path,
+    thread: &Thread,
+    mut read_thread: impl FnMut(&ThreadId) -> crate::ledger::Result<Option<Thread>>,
+) -> Result<Option<CompactRecord>, String> {
+    // Always honor the thread's own record when present — even after undoing the first
+    // `/compact` or `/clear` (empty summary, `!is_clear`) — so `suppressed_after_undo` and
+    // `threshold_override` survive and a branch does not fall back to its parent's summary.
+    if let Some(rec) = read_for_branch_checked(ledger, data, &thread.id, None)? {
+        return Ok(Some(rec));
+    }
+    let mut next = thread.branch.clone();
+    let mut effective_at: Option<Seq> = None;
+    let mut seen = std::collections::HashSet::new();
+    while let Some((parent_id, at_seq)) = next {
+        if !seen.insert(parent_id.clone()) || seen.len() > 32 {
+            break;
+        }
+        let bound = effective_at.map_or(at_seq, |prev| prev.min(at_seq));
+        effective_at = Some(bound);
+        if let Some(rec) = read_for_branch_checked(ledger, data, &parent_id, Some(bound))?
+            && (rec.is_clear() || !rec.summary.is_empty())
+        {
+            return Ok(Some(rec));
+        }
+        next = read_thread(&parent_id)
+            .map_err(|e| format!("could not read parent thread {}: {e}", parent_id.as_str()))?
+            .and_then(|t| t.branch);
+    }
+    Ok(None)
+}
+
+const TOOL_SNIPPET_EDGE: usize = 200;
+
+fn shorten_tool_output(out: &str) -> String {
+    let count = out.chars().count();
+    if count <= TOOL_SNIPPET_EDGE * 3 {
+        return out.to_owned();
+    }
+    let at = |n: usize| out.char_indices().nth(n).map_or(out.len(), |(i, _)| i);
+    let head_end = text::snap_to_grapheme_boundary(&out[..at(TOOL_SNIPPET_EDGE + 64)], at(TOOL_SNIPPET_EDGE));
+    let tail_from = at(count - TOOL_SNIPPET_EDGE);
+    let tail_start = tail_from + text::next_grapheme_offset(&out[tail_from..], 0);
+    let gone = out[head_end..tail_start].chars().count();
+    format!("{}\n[… {gone} characters omitted …]\n{}", &out[..head_end], &out[tail_start..])
+}
+
+/// Formats one entry as plain text for the summarizer, optionally shortening long tool outputs.
+pub fn format_summary_entry(entry: &Entry, shorten_tools: bool) -> Option<String> {
+    match &entry.body {
+        Body::Message { role, text, .. } => {
+            let who = if *role == Role::User { "User" } else { "Assistant" };
+            Some(format!("{who}: {text}"))
+        }
+        Body::Tool { name, input, result, .. } => {
+            let raw_out = result.as_ref().map_or("", |(_, o)| o.as_str());
+            let out = if shorten_tools { shorten_tool_output(raw_out) } else { raw_out.to_owned() };
+            if out.is_empty() {
+                Some(format!("Tool {name}({input})"))
+            } else {
+                Some(format!("Tool {name}({input}) -> {out}"))
+            }
+        }
+        Body::Spec { text, .. } => Some(format!("Locked spec: {text}")),
+        _ => None,
+    }
+}
+
+/// Splits `text` at grapheme boundaries into pieces each estimating `<= max_tokens`.
+pub fn slice_to_token_budget(text_in: &str, max_tokens: u32) -> Vec<String> {
+    let limit = max_tokens.max(16);
+    if context::estimate(text_in) <= limit {
+        return vec![text_in.to_owned()];
+    }
+    let mut out = Vec::new();
+    let mut rest = text_in;
+    while !rest.is_empty() {
+        if context::estimate(rest) <= limit {
+            out.push(rest.to_owned());
+            break;
+        }
+        let indices: Vec<usize> = rest.char_indices().map(|(i, _)| i).collect();
+        let (mut low, mut high) = (1usize, indices.len());
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            let cut = indices.get(mid).copied().unwrap_or(rest.len());
+            if context::estimate(&rest[..cut]) <= limit {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let approx = indices.get(low).copied().unwrap_or(rest.len());
+        let mut cut = text::snap_to_grapheme_boundary(rest, approx);
+        if cut == 0 {
+            cut = text::next_grapheme_offset(rest, 0).max(1).min(rest.len());
+        }
+        out.push(rest[..cut].to_owned());
+        rest = &rest[cut..];
+    }
+    out
+}
+
+/// Builds one or more ordered summarization transcripts that each fit inside `input_budget`
+/// after reserving room for `system_prompt` and message framing.
+///
+/// Shortens old tool results first; if still over budget, splits sequentially into chunks that
+/// each fit so the caller can summarize incrementally (rolling summary from chunk 1 -> chunk N).
+pub fn build_summary_chunks(
+    entries: &[&Entry],
+    system_prompt: &str,
+    input_budget: u32,
+) -> Vec<String> {
+    let reserve = context::estimate(system_prompt).saturating_add(32);
+    let max_chunk_tokens = input_budget.saturating_sub(reserve).max(16);
+    let deduped = dedup_file_reads(entries);
+
+    let full_blocks: Vec<String> = deduped
+        .iter()
+        .filter_map(|e| format_summary_entry(e, false))
+        .collect();
+    if full_blocks.is_empty() {
+        return Vec::new();
+    }
+    let full_joined = full_blocks.join("\n\n");
+    if context::estimate(&full_joined) <= max_chunk_tokens {
+        return vec![full_joined];
+    }
+
+    // Shorten old tool outputs first before resorting to multi-chunk rolling summaries.
+    let short_blocks: Vec<String> = deduped
+        .iter()
+        .filter_map(|e| format_summary_entry(e, true))
+        .collect();
+    let short_joined = short_blocks.join("\n\n");
+    if context::estimate(&short_joined) <= max_chunk_tokens {
+        return vec![short_joined];
+    }
+
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for block in short_blocks {
+        let candidate_tokens = if cur.is_empty() {
+            context::estimate(&block)
+        } else {
+            context::estimate(&cur).saturating_add(context::estimate("\n\n")).saturating_add(context::estimate(&block))
+        };
+        if candidate_tokens <= max_chunk_tokens {
+            if !cur.is_empty() {
+                cur.push_str("\n\n");
+            }
+            cur.push_str(&block);
+        } else {
+            if !cur.is_empty() {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            if context::estimate(&block) <= max_chunk_tokens {
+                cur = block;
+            } else {
+                chunks.extend(slice_to_token_budget(&block, max_chunk_tokens));
+            }
+        }
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
 /// Reads and unseals `<data>/compact/<thread>`.
 ///
 /// Missing, unreadable, tampered, or wrong-key/wrong-thread files return `None` without
@@ -1324,5 +1505,110 @@ mod tests {
         assert_eq!(output_of(&entries[3]), "v2 older");
         assert_eq!(output_of(split.kept_tail[1]), "v4 in tail");
         assert_eq!(output_of(split.kept_tail[2]), "v5 in tail");
+    }
+
+    #[test]
+    fn resolve_cutoff_keeps_undone_record_and_blocks_parent_fallback() {
+        let tmp = TempDir::new("resolve-undo");
+        let key = crate::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&tmp.0, &key).unwrap();
+        let proj = ledger.add_project("p", None).unwrap();
+        let parent = ledger.start_thread(&proj, None).unwrap();
+        let t1 = ledger.begin_turn(&parent, "hello", &ModelRef::new("p", "m"), crate::ledger::Mode::Quick).unwrap();
+        ledger.end_turn(&parent, &t1, &ModelRef::new("p", "m"), "world", crate::ledger::TurnOutcome::Done, "").unwrap();
+        let at_seq = ledger.entries(&parent).unwrap().last().unwrap().seq;
+        let child = ledger.branch(&parent, at_seq).unwrap();
+
+        let parent_rec = CompactRecord {
+            up_to_seq: at_seq,
+            summary: "PARENT_SUMMARY".into(),
+            is_clear: false,
+            original_tokens: 1_000,
+            summary_tokens: 50,
+            focus_note: None,
+            threshold_override: Some(CompactThreshold::At50k),
+            suppressed_after_undo: false,
+            retried_too_long: false,
+            previous: None,
+        };
+        save(&ledger, &tmp.0, &parent, &parent_rec).unwrap();
+
+        // Child with no own record inherits parent summary.
+        let child_meta = ledger.thread(&child).unwrap().unwrap();
+        assert_eq!(
+            resolve_cutoff_for_thread(&ledger, &tmp.0, &child_meta).unwrap().unwrap().summary,
+            "PARENT_SUMMARY"
+        );
+
+        // Once child undoes (empty summary, !is_clear, suppressed_after_undo=true, threshold_override=At100k),
+        // child's own record MUST win — never dropped and never falling back to parent's summary!
+        let undone_child = CompactRecord {
+            up_to_seq: 0,
+            summary: String::new(),
+            is_clear: false,
+            original_tokens: 0,
+            summary_tokens: 0,
+            focus_note: None,
+            threshold_override: Some(CompactThreshold::At100k),
+            suppressed_after_undo: true,
+            retried_too_long: false,
+            previous: None,
+        };
+        save(&ledger, &tmp.0, &child, &undone_child).unwrap();
+        let got = resolve_cutoff_for_thread(&ledger, &tmp.0, &child_meta).unwrap().unwrap();
+        assert!(got.suppressed_after_undo, "suppressed_after_undo must survive resolve_cutoff_for_thread");
+        assert_eq!(got.threshold_override, Some(CompactThreshold::At100k));
+        assert!(got.summary.is_empty(), "parent summary must NOT come back after child undo");
+    }
+
+    #[test]
+    fn build_summary_chunks_shortens_tools_and_splits_oversized_history() {
+        let long_tool_out = "log line 1234567890\n".repeat(300); // ~6,000 chars (~2,000 tokens)
+        let tool_entry = Entry {
+            seq: 2,
+            at_ms: 2_000,
+            inherited: false,
+            body: Body::Tool {
+                id: crate::ledger::CallId("c1".into()),
+                name: "bash".into(),
+                input: "{}".into(),
+                result: Some((crate::ledger::ToolStatus::Done, long_tool_out)),
+            },
+        };
+        let entries = [
+            msg(1, Role::User, "check logs"),
+            tool_entry,
+            msg(3, Role::Assistant, "DECISION_A: keep api stable."),
+        ];
+        let refs: Vec<&Entry> = entries.iter().collect();
+        let prompt = build_summary_prompt(None);
+
+        // 1. Tight budget where shortening old tool output alone makes it fit in 1 chunk.
+        let one = build_summary_chunks(&refs, &prompt, 1_200);
+        assert_eq!(one.len(), 1, "expected tool shortening to fit in 1 chunk");
+        assert!(one[0].contains("omitted"), "expected shortened tool output marker");
+        assert!(one[0].contains("DECISION_A"));
+
+        // 2. Oversized history exceeding the budget splits into multiple ordered chunks each within budget.
+        let huge = "detailed context segment. ".repeat(400); // ~10,400 chars (~3,467 tokens)
+        let big_entries = [
+            msg(1, Role::User, &format!("FIRST_PART {huge}")),
+            msg(2, Role::Assistant, &format!("MIDDLE_PART {huge}")),
+            msg(3, Role::User, &format!("TAIL_DECISION {huge}")),
+        ];
+        let big_refs: Vec<&Entry> = big_entries.iter().collect();
+        let budget = 2_000u32;
+        let chunks = build_summary_chunks(&big_refs, &prompt, budget);
+        assert!(chunks.len() > 2, "expected multiple chunks, got {}", chunks.len());
+        let reserve = context::estimate(&prompt) + 32;
+        for (i, ch) in chunks.iter().enumerate() {
+            assert!(
+                context::estimate(ch) + reserve <= budget,
+                "chunk {i} exceeded budget: {} + {reserve} > {budget}",
+                context::estimate(ch)
+            );
+        }
+        assert!(chunks.first().unwrap().contains("FIRST_PART"));
+        assert!(chunks.iter().any(|c| c.contains("TAIL_DECISION")));
     }
 }

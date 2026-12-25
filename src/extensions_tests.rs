@@ -191,7 +191,7 @@ fn installing_turning_on_and_off_and_uninstalling_leaves_the_persons_file_as_it_
     dev_archive(origin.folder.as_ref().unwrap(), Kind::Computer, "1.2.0", b"broken");
     assert_eq!(place.install(Kind::Computer, &origin, &Progress::default()), Err(Trouble::DoesNotRun));
     assert_eq!(place.state(Kind::Computer).version.as_deref(), Some("1.1.0"));
-    assert_eq!(all(&place.data.join("extensions")), ["karya-browser", "karya-computer", "karya-connected", "karya-voice"]);
+    assert_eq!(all(&place.data.join("extensions")), ["karya-browser", "karya-codesweep", "karya-computer", "karya-connected", "karya-voice"]);
 
     for made in [place.log(), place.log().with_extension("old")] {
         std::fs::write(made, "x").unwrap();

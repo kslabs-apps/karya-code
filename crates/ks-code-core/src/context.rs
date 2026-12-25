@@ -25,6 +25,8 @@ pub struct Request {
     pub connectors: bool,
     /// The app's own tools, for a provider whose program can call them.
     pub tools: Vec<&'static Tool>,
+    /// Optional `"Only read"` write policy derived from project context.
+    pub write_policy: Option<Box<crate::files::WritePolicy>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,7 +144,24 @@ enum Saving {
 /// Turns the conversation into a request to `model`. `instructions` is the app's own system text. The
 /// locked spec stands before the last question, whole, whatever is left out.
 pub fn compile(entries: &[Entry], model: &Model, target: &ModelRef, instructions: &str, spec: Option<&str>) -> Result<Compiled, CompileError> {
+    compile_with_summary(entries, model, target, instructions, spec, None)
+}
+
+/// Like [`compile`], counting an optional compacted conversation `summary` inside the token budget
+/// (so trimming and [`CompileError::TooLong`] account for it accurately).
+pub fn compile_with_summary(
+    entries: &[Entry],
+    model: &Model,
+    target: &ModelRef,
+    instructions: &str,
+    spec: Option<&str>,
+    summary: Option<&str>,
+) -> Result<Compiled, CompileError> {
     let spec = spec.map(|text| format!("[The spec I locked, to keep to:]\n{text}\n[End of the spec.]"));
+    let summary_text = summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("Previous conversation summary:\n{s}"));
     let mut exchanges = exchanges(entries);
     if let (Some(spec), Some(last)) = (&spec, exchanges.last_mut().filter(|x| !x.questions.is_empty())) {
         last.questions.insert(0, spec);
@@ -155,6 +174,22 @@ pub fn compile(entries: &[Entry], model: &Model, target: &ModelRef, instructions
     let savings = savings(&exchanges);
     let build = |count: usize| {
         let mut c = render(&exchanges, &savings[..count], model.tools);
+        if let Some(ref text) = summary_text {
+            match c.request.messages.first_mut() {
+                Some(first) if first.role == Role::User => {
+                    first.parts.insert(0, Part::Text(text.clone()));
+                }
+                _ => {
+                    c.request.messages.insert(
+                        0,
+                        Message {
+                            role: Role::User,
+                            parts: vec![Part::Text(text.clone())],
+                        },
+                    );
+                }
+            }
+        }
         c.request.model = target.clone();
         c.request.max_output = model.max_output;
         c.request.system.clone_from(&system);
@@ -334,7 +369,7 @@ fn render(all: &[Exchange<'_>], savings: &[Saving], tools: bool) -> Compiled {
             }
         }
     }
-    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages, folder: None, may_change: false, connectors: false, tools: Vec::new() };
+    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages, folder: None, may_change: false, connectors: false, tools: Vec::new(), write_policy: None };
     Compiled { request, left_out, shortened }
 }
 

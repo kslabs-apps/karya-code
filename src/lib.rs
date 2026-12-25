@@ -8,7 +8,12 @@ macro_rules! main_key {
     };
 }
 
+pub mod agni_popup_view;
 pub mod app;
+pub mod beside_view;
+pub mod birds_view;
+pub mod changes_view;
+pub mod chain_view;
 pub mod cli;
 pub mod compact_view;
 pub mod extensions;
@@ -16,11 +21,16 @@ pub mod field;
 pub use ks_code_cli::handoff;
 mod keys;
 pub use ks_code_cli::logs;
+pub mod mention_view;
 pub mod notice;
+pub mod own_command;
 pub mod place;
+pub mod project_form_view;
+pub mod queue_view;
 pub mod settings;
 pub mod shell;
 pub mod strings;
 pub mod theme;
 mod unpack;
 pub mod updates;
+pub mod wide_view;

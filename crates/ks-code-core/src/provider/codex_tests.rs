@@ -52,7 +52,7 @@ get; say '{{"id":4,"result":{{"turn":{{"id":"u1","status":"inProgress","items":[
 
     fn request(&self, may_change: bool) -> Request {
         let question = Message { role: Role::User, parts: vec![Part::Text("do it".into())] };
-        Request { model: ModelRef::new("codex", "gpt-6.2-sol"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(self.0.join("project")), may_change, connectors: false, tools: vec![&LOOK] }
+        Request { model: ModelRef::new("codex", "gpt-6.2-sol"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(self.0.join("project")), may_change, connectors: false, tools: vec![&LOOK], write_policy: None }
     }
 
     /// Asks and replies; the pieces and how it ended.
@@ -307,9 +307,13 @@ fn a_profile_without_a_sign_in_names_the_command_for_it() {
     let stand = Stand::with("signed-out", r#"{"account":null,"userId":null,"requiresOpenaiAuth":true}"#, LIMITS, DONE);
     let end = stand.run(&stand.request(true), Reply::Deny).1.unwrap_err();
     assert_eq!(end.problem, Problem::SignedOutHere);
-    assert_eq!(end.detail, format!("CODEX_HOME='{}' codex login", stand.0.join("profile").display()));
+    let expected_profile = stand.0.join("profile");
+    assert_eq!(end.detail, sign_in(&expected_profile));
+    assert!(end.detail.starts_with(&format!("CODEX_HOME='{}' ", expected_profile.display())));
+    assert!(end.detail.ends_with(" login"));
     assert_eq!(stand.sent().len(), 3, "nothing of the question was sent");
-    assert_eq!(sign_in(Path::new("/it's")), r"CODEX_HOME='/it'\''s' codex login");
+    let quoted = sign_in(Path::new("/it's"));
+    assert!(quoted.starts_with(r"CODEX_HOME='/it'\''s' ") && quoted.ends_with(" login"), "got: {quoted}");
 }
 
 #[test]

@@ -22,7 +22,7 @@ pub(crate) struct Copy {
     pub branch: String,
     /// The project's folder in the copy.
     pub folder: PathBuf,
-    whole: PathBuf,
+    pub(crate) whole: PathBuf,
     /// Whether this branch has at least one commit beyond `base`.
     pub has_commits: bool,
     /// Keep the worktree folder on drop (e.g. when a final checkpoint commit failed).
@@ -137,6 +137,33 @@ impl Repository {
             keep_folder: false,
         };
         if copy.folder.is_dir() { Ok(copy) } else { Err(io::Error::other("this folder is not in the branch")) }
+    }
+
+    /// Reopens an already-kept worktree directory `to` on `branch`, keeping all ignored files
+    /// (such as `node_modules`) intact for check retries.
+    pub fn reopen_worktree(&self, to: &Path, branch: &str, base: &str, expected_head: Option<&str>) -> io::Result<Copy> {
+        let head = self.verify_branch_at(branch, expected_head)?;
+        let current = git(to, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_owned();
+        if current != branch {
+            return Err(io::Error::other(format!("kept folder is on branch {current}, expected {branch}")));
+        }
+        let range = format!("{base}..{head}");
+        let has_commits = git(&self.root, &["rev-list", "--count", &range])?.trim().parse::<u64>().unwrap_or(0) > 0;
+        let copy = Copy {
+            root: self.root.clone(),
+            base: base.into(),
+            branch: branch.into(),
+            folder: to.join(&self.inside),
+            whole: to.into(),
+            has_commits,
+            keep_folder: true,
+        };
+        if copy.folder.is_dir() { Ok(copy) } else { Err(io::Error::other("this folder is not in the kept worktree")) }
+    }
+
+    /// Top-level git working tree root.
+    pub(crate) fn top_level(&self) -> &Path {
+        &self.root
     }
 
     /// Verifies `branch` still exists and, when `expected_head` is set, still points at that exact commit.
@@ -271,6 +298,12 @@ fn short_sha(sha: &str) -> &str {
 
 /// Bounded retry loop for removing a git worktree so transient open-file locks (e.g. on Windows)
 /// do not lose commits or abort cleanup prematurely.
+/// Removes a kept git worktree folder (retrying briefly for transient open-file locks).
+pub fn remove_worktree_path(root: &Path, whole: &Path) -> io::Result<()> {
+    let _turn = copies();
+    remove_worktree_with_retry(root, whole)
+}
+
 fn remove_worktree_with_retry(root: &Path, whole: &Path) -> io::Result<()> {
     let whole_str = whole.to_string_lossy();
     let mut last = Ok(());

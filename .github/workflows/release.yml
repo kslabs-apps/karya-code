@@ -84,7 +84,7 @@ jobs:
 
   package-mac:
     needs: [version, proofs]
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.version.outputs.platform != 'windows'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (vars.KS_BUILD_PLACE || 'github') != 'own' && needs.version.outputs.platform != 'windows'
     runs-on: macos-15
     environment: ${{ needs.version.outputs.rehearsal != 'true' && 'production' || '' }}
     permissions:
@@ -127,7 +127,7 @@ jobs:
       - name: Build the app and the extensions
         run: |
           cargo build --locked --release $KSC_FEATURES
-          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-voice $KSC_EXTENSION_FEATURES
+          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-codesweep -p ks-code-voice $KSC_EXTENSION_FEATURES
           sh desktop/mac/make-app.sh "${{ needs.version.outputs.variant }}" target/app
       # The only steps that see the signing secrets. No pull request ever runs this workflow, and
       # import-cert.sh refuses a pull request event that has them. Without them (a fork, a DEV
@@ -185,7 +185,7 @@ jobs:
 
   package-windows:
     needs: [version, approve, proofs]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.approve.result == 'success' && needs.proofs.result == 'success' && needs.version.outputs.platform != 'mac' }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (vars.KS_BUILD_PLACE || 'github') != 'own' && needs.approve.result == 'success' && needs.proofs.result == 'success' && needs.version.outputs.platform != 'mac' }}
     runs-on: windows-2025
     permissions:
       contents: read
@@ -230,7 +230,7 @@ jobs:
       - name: Build the installer and the extensions
         run: |
           cargo build --locked --release $KSC_FEATURES
-          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-voice $KSC_EXTENSION_FEATURES
+          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-codesweep -p ks-code-voice $KSC_EXTENSION_FEATURES
           sh desktop/windows/make-msi.sh "${{ needs.version.outputs.variant }}" "release/$KSC_MSI"
       # The optional programs (specs/extensions.md): archives beside the installer, never in it.
       - name: Pack the extensions
@@ -262,6 +262,7 @@ jobs:
     needs: [version, approve, proofs, package-mac, package-windows]
     if: >-
       ${{ !cancelled()
+      && (vars.KS_BUILD_PLACE || 'github') != 'own'
       && needs.version.result == 'success'
       && needs.approve.result == 'success'
       && needs.proofs.result == 'success'
@@ -289,3 +290,312 @@ jobs:
         ${{ needs.package-mac.outputs.archives }} ${{ needs.package-windows.outputs.archives }}
       title: Karya Code ${{ needs.version.outputs.heading }}
       notes: node scripts/release-notes.mjs "$KS_TAG" > notes.md
+
+  # Spec 23 §4a (06:34): GitHub shows draft releases only to a token with contents: write.
+  # A small Linux job (no secrets, no production environment) checks and downloads the draft,
+  # verifies SHA256SUMS + release-files status, and hands the files to verify-windows-own
+  # as an artifact so the Windows job that runs the installer stays strictly contents: read.
+  fetch-draft-own:
+    needs: [version, approve, proofs]
+    if: >-
+      ${{ !cancelled()
+      && github.event_name == 'push'
+      && github.ref_type == 'tag'
+      && needs.version.outputs.rehearsal != 'true'
+      && (vars.KS_BUILD_PLACE || 'github') == 'own'
+      && needs.version.result == 'success'
+      && needs.approve.result == 'success'
+      && needs.proofs.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      statuses: read
+    env:
+      KS_TAG: ${{ needs.version.outputs.tag }}
+      KS_PLATFORM: ${{ needs.version.outputs.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - name: Download the pre-uploaded draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          is_draft=$(gh release view "$KS_TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft')
+          [ "$is_draft" = "true" ] || { echo "::error::$KS_TAG is not a draft release (isDraft=$is_draft): refusing to verify a published release."; exit 1; }
+          mkdir -p "$RUNNER_TEMP/own-draft"
+          gh release download "$KS_TAG" --repo "$GH_REPO" --dir "$RUNNER_TEMP/own-draft"
+      - name: Verify draft files and mandatory release-files status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          node scripts/release-build.mjs verify-draft \
+            --tag "$KS_TAG" \
+            --platform "$KS_PLATFORM" \
+            --files "$RUNNER_TEMP/own-draft" \
+            --repo "$GH_REPO" \
+            --sha "$TARGET_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: own-draft-files
+          path: ${{ runner.temp }}/own-draft
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  # Spec 23 §4a (Point 8): when KS_BUILD_PLACE == 'own', install, start, and uninstall the
+  # production Windows .msi from the draft artifact on a clean windows-2025 runner (never on
+  # Sumit-PC, where the owner's app lives) before publish-own signs and publishes.
+  verify-windows-own:
+    needs: [version, approve, proofs, fetch-draft-own]
+    if: >-
+      ${{ !cancelled()
+      && github.event_name == 'push'
+      && github.ref_type == 'tag'
+      && needs.version.outputs.rehearsal != 'true'
+      && (vars.KS_BUILD_PLACE || 'github') == 'own'
+      && needs.version.result == 'success'
+      && needs.approve.result == 'success'
+      && needs.proofs.result == 'success'
+      && needs.fetch-draft-own.result == 'success'
+      && needs.version.outputs.platform != 'mac' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      statuses: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      KS_TAG: ${{ needs.version.outputs.tag }}
+      KS_VERSION: ${{ needs.version.outputs.version }}
+      KS_PLATFORM: ${{ needs.version.outputs.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - name: Download the draft artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: own-draft-files
+          path: ${{ runner.temp }}/own-draft
+      - name: Verify draft files and mandatory release-files status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          node scripts/release-build.mjs verify-draft \
+            --tag "$KS_TAG" \
+            --platform "$KS_PLATFORM" \
+            --files "$RUNNER_TEMP/own-draft" \
+            --repo "$GH_REPO" \
+            --sha "$TARGET_SHA"
+      - name: Install, look, uninstall
+        run: sh desktop/windows/test-installer.sh "$RUNNER_TEMP/own-draft/ks-code-v${KS_VERSION}-windows-x64.msi" "Karya Code"
+      - name: Verify the installer
+        uses: kslabs-apps/ks-core/.github/actions/verify-installer@release
+        with:
+          file: ${{ runner.temp }}/own-draft/ks-code-v${{ needs.version.outputs.version }}-windows-x64.msi
+          tag: ${{ needs.version.outputs.tag }}
+          version: ${{ needs.version.outputs.version }}
+          variant: prod
+
+  # Spec 23 §4a: when KS_BUILD_PLACE == 'own', macOS and Windows packages were built on our own
+  # computers and uploaded as a draft release. Linux verifies every file against SHA256SUMS,
+  # files-sha256, and mandatory release-files commit status, runs updater check, signs
+  # SHA256SUMS.sig in isolation, publishes the draft, checks published, records
+  # download-baseline.json, and notifies the site (D95).
+  publish-own:
+    needs: [version, approve, proofs, fetch-draft-own, verify-windows-own]
+    if: >-
+      ${{ !cancelled()
+      && github.event_name == 'push'
+      && github.ref_type == 'tag'
+      && needs.version.outputs.rehearsal != 'true'
+      && (vars.KS_BUILD_PLACE || 'github') == 'own'
+      && needs.version.result == 'success'
+      && needs.approve.result == 'success'
+      && needs.proofs.result == 'success'
+      && needs.fetch-draft-own.result == 'success'
+      && (needs.version.outputs.platform == 'mac' || needs.verify-windows-own.result == 'success') }}
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      statuses: read
+    env:
+      KS_TAG: ${{ needs.version.outputs.tag }}
+      KS_VERSION: ${{ needs.version.outputs.version }}
+      KS_PLATFORM: ${{ needs.version.outputs.platform }}
+      KS_UTILITY: ${{ needs.version.outputs.ks-utility }}
+      KS_SITE_REPO: kslabs-apps/kslabs-apps.github.io
+    steps:
+      - name: Check required production secrets
+        env:
+          KS_UPDATE_KEY: ${{ secrets.KS_UPDATE_KEY }}
+        run: |
+          [ -n "$KS_UPDATE_KEY" ] || { echo "::error::Missing secret KS_UPDATE_KEY in environment production: nothing was published."; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - name: Download the pre-uploaded draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          is_draft=$(gh release view "$KS_TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft')
+          [ "$is_draft" = "true" ] || { echo "::error::$KS_TAG is not a draft release (isDraft=$is_draft): refusing to modify a published release."; exit 1; }
+          mkdir -p "$RUNNER_TEMP/own-draft" "$RUNNER_TEMP/own-verify/files" "$RUNNER_TEMP/own-verify/meta"
+          gh release download "$KS_TAG" --repo "$GH_REPO" --dir "$RUNNER_TEMP/own-draft"
+          id="$(gh release view "$KS_TAG" --repo "$GH_REPO" --json databaseId --jq .databaseId)"
+          gh api "repos/$GH_REPO/releases/$id" > "$RUNNER_TEMP/own-verify/meta/release.json"
+          gh api "repos/$GH_REPO/releases?per_page=100" --jq '[.[] | select(.draft | not)]' > "$RUNNER_TEMP/own-verify/meta/releases.json"
+      - name: Verify draft files against SHA256SUMS, files-sha256, and release-files status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          node scripts/release-build.mjs verify-draft \
+            --tag "$KS_TAG" \
+            --platform "$KS_PLATFORM" \
+            --files "$RUNNER_TEMP/own-draft" \
+            --repo "$GH_REPO" \
+            --sha "$TARGET_SHA"
+          cp "$RUNNER_TEMP/own-draft/SHA256SUMS" "$RUNNER_TEMP/own-verify/meta/SHA256SUMS"
+          for f in "$RUNNER_TEMP/own-draft"/*; do
+            base="$(basename "$f")"
+            case "$base" in SHA256SUMS|SHA256SUMS.sig|files-sha256) continue ;; esac
+            cp "$f" "$RUNNER_TEMP/own-verify/files/$base"
+          done
+          rm -rf "$RUNNER_TEMP/ks-rv-ts"
+          cp -R node_modules/ks-utility/typescript "$RUNNER_TEMP/ks-rv-ts"
+          node "$RUNNER_TEMP"/ks-rv-ts/tools/release-verify.mjs updater \
+            --dir "$RUNNER_TEMP/own-verify" --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
+      - name: Write release notes
+        run: |
+          node scripts/release-notes.mjs "$KS_TAG" --own \
+            --ks-utility "$KS_UTILITY" \
+            --signing "macOS: signed with the suite's own certificate, not by Apple. Windows: not signed." \
+            > notes.md
+      - name: Sign SHA256SUMS
+        env:
+          KS_UPDATE_KEY: ${{ secrets.KS_UPDATE_KEY }}
+        run: |
+          node node_modules/ks-utility/typescript/tools/update-sign.mjs sign \
+            "$RUNNER_TEMP/own-draft/SHA256SUMS" \
+            "$RUNNER_TEMP/own-draft/SHA256SUMS.sig"
+      - name: Attach signature and publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release upload "$KS_TAG" "$RUNNER_TEMP/own-draft/SHA256SUMS.sig" --repo "$GH_REPO" --clobber
+          latest=false
+          case "$KS_TAG" in v[0-9]*) latest=true ;; esac
+          gh release edit "$KS_TAG" --repo "$GH_REPO" --draft=false --notes-file notes.md --latest="$latest"
+          node "$RUNNER_TEMP"/ks-rv-ts/tools/release-verify.mjs published \
+            --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
+      - name: Record the download baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          node "$RUNNER_TEMP"/ks-rv-ts/tools/release-verify.mjs baseline \
+            --dir "$RUNNER_TEMP/own-verify" --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
+      - name: Tell the site
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.KS_SITE_DISPATCH_TOKEN }}
+          KS_REPO: ${{ github.repository }}
+        run: |
+          # site script: begin
+          later="the site shows $KS_TAG after its next scheduled run."
+          warn() {
+            echo "::warning::$1"
+            [ -n "${GITHUB_STEP_SUMMARY:-}" ] && printf 'Warning: %s\n' "$1" >> "$GITHUB_STEP_SUMMARY" || true
+          }
+          if [ -z "$GH_TOKEN" ]; then
+            warn "KS_SITE_DISPATCH_TOKEN is not set (organisation secret for public repositories): $later"
+            exit 0
+          fi
+          if ! gh api "repos/$KS_SITE_REPO/dispatches" -f event_type=app-released -f "client_payload[repo]=$KS_REPO" -f "client_payload[tag]=$KS_TAG" > /dev/null; then
+            warn "$KS_SITE_REPO could not be told: $later"
+            exit 0
+          fi
+          echo "Told $KS_SITE_REPO about $KS_REPO $KS_TAG."
+          updates_url="${KS_UPDATES_URL:-https://${KS_SITE_REPO#*/}/updates.json}"
+          app_key="${KS_REPO#*/}"
+          wait_secs="${KS_SITE_WAIT_SECONDS:-300}"
+          poll_secs="${KS_SITE_POLL_INTERVAL:-15}"
+          elapsed=0
+          seen="not fetched"
+          while :; do
+            sep="?"
+            case "$updates_url" in *\?*) sep="&" ;; esac
+            body="$(curl -fsSL -H "Cache-Control: no-cache" "${updates_url}${sep}t=$(date +%s)" 2>/dev/null || true)"
+            if [ -n "$body" ]; then
+              check="$(KS_BODY="$body" KS_APP_KEY="$app_key" KS_CHECK_TAG="$KS_TAG" node -e '
+                const prefixes = { "android-v": "android", "google-tv-v": "google-tv", "mac-v": "macos", "windows-v": "windows", "chrome-v": "chrome" };
+                const tag = process.env.KS_CHECK_TAG || "";
+                const wantedPlat = Object.entries(prefixes).find(([p]) => tag.startsWith(p))?.[1] || null;
+                let data;
+                try { data = JSON.parse(process.env.KS_BODY || ""); } catch { console.log("MISS:invalid-json"); process.exit(0); }
+                const entry = (data && typeof data === "object" ? (data.apps || data) : {})[process.env.KS_APP_KEY || ""];
+                if (!entry || typeof entry !== "object") { console.log("MISS:app-absent"); process.exit(0); }
+                const found = [];
+                let matched = false;
+                for (const [ck, cv] of Object.entries(entry)) {
+                  if (!cv || typeof cv !== "object" || Array.isArray(cv)) continue;
+                  for (const [pk, pv] of Object.entries(cv)) {
+                    if (!pv || typeof pv !== "object" || typeof pv.tag !== "string") continue;
+                    found.push(`${ck}.${pk}=${pv.tag}`);
+                    if (pv.tag === tag && (!wantedPlat || pk === wantedPlat)) matched = true;
+                  }
+                }
+                console.log(matched ? "OK" : `MISS:${found.join(",") || "no-tags"}`);
+              ')"
+              if [ "$check" = "OK" ]; then
+                echo "Verified $updates_url shows $app_key $KS_TAG."
+                exit 0
+              fi
+              seen="${check#MISS:}"
+            else
+              seen="fetch-failed"
+            fi
+            remaining=$((wait_secs - elapsed))
+            if [ "$remaining" -le 0 ]; then
+              warn "$updates_url did not show $app_key $KS_TAG within ${wait_secs}s (last seen: $seen): $later"
+              exit 0
+            fi
+            step="$poll_secs"
+            [ "$step" -gt "$remaining" ] && step="$remaining"
+            sleep "$step"
+            elapsed=$((elapsed + step))
+          done
+          # site script: end

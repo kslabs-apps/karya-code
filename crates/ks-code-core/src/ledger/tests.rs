@@ -287,6 +287,82 @@ fn the_views_are_always_what_the_events_say() {
 }
 
 #[test]
+fn rebuild_matches_extend_tables_and_fts5_search() {
+    let dir = Folder::new("rebuild-vs-extend");
+    let mut writer = dir.open().unwrap();
+    // Reader starts empty and advances strictly through incremental `extend()` (`refresh()`).
+    let mut extended = dir.open().unwrap();
+
+    // Batch 1: projects, threads, messages in English & Hindi (with nukta/accents), tool calls, turns.
+    let p1 = writer.add_project("alpha", Some("/work/alpha")).unwrap();
+    let p2 = writer.add_project("beta", Some("/work/beta")).unwrap();
+    let t1 = writer.start_thread(&p1, Some(a())).unwrap();
+    let t2 = writer.start_thread(&p2, Some(b())).unwrap();
+    let turn1 = writer.begin_turn(&t1, "OldTitleToken फ़ाइल कैसे खोलें?", &a(), Mode::Quick).unwrap();
+    let c1 = writer.call_tool(&t1, &a(), "checking", "read", r#"{"path":"a.rs"}"#).unwrap();
+    writer.finish_tool(&t1, &c1, ToolStatus::Done, "ok").unwrap();
+    writer.end_turn(&t1, &turn1, &a(), "मेन्यू में जाकर Café फाइल खोलें।", TurnOutcome::Done, "").unwrap();
+    let anchor = writer.entries(&t1).unwrap().last().unwrap().seq;
+    assert!(extended.refresh().unwrap());
+
+    // Batch 2: rename twice (must drop RenamedAwayTitle from FTS5 and index NewTitleToken), branch, switch model,
+    // archive/private, notes, agreed provider, spec, and random activity.
+    let t1_branch = writer.branch(&t1, anchor).unwrap();
+    writer.switch_model(&t1_branch, &b()).unwrap();
+    writer.append(&[
+        Event::ThreadRenamed { thread: t1.clone(), title: "RenamedAwayTitle".into() },
+        Event::ThreadRenamed { thread: t1.clone(), title: "NewTitleToken नई फ़ाइल जांच".into() },
+        Event::ThreadArchived { thread: t2.clone(), archived: true },
+        Event::ThreadPrivate { thread: t1_branch.clone(), private: true },
+        Event::ProviderAgreed { project: p1.clone(), provider: "one".into() },
+        Event::NoteAdded { note: NoteId("note-1".into()), thread: t1.clone(), text: "important note".into() },
+        Event::SpecFrozen { thread: t1.clone(), text: "spec body".into(), path: Some("specs/a.md".into()) },
+    ]).unwrap();
+    ask(&mut writer, &t1_branch, "branch question फाइल", "branch answer Café");
+    use_at_random(&mut writer, &mut Dice(42), 80);
+    assert!(extended.refresh().unwrap());
+
+    // Fresh opener builds every view through deferred `views::rebuild`.
+    let rebuilt = dir.open().unwrap();
+
+    // 1. Every SQLite table (including `projects`/`threads` `last_seq` and `search` rowid/body/thread) matches.
+    assert_eq!(views::dump(&rebuilt.conn), views::dump(&extended.conn));
+    rebuilt.conn.execute_batch("INSERT INTO search(search) VALUES('integrity-check')").unwrap();
+    extended.conn.execute_batch("INSERT INTO search(search) VALUES('integrity-check')").unwrap();
+
+    // 2. Project and thread ordering (driven by deferred `last_seq`) matches.
+    assert_eq!(rebuilt.projects().unwrap(), extended.projects().unwrap());
+    for p in rebuilt.projects().unwrap() {
+        assert_eq!(rebuilt.threads(&p.id, false).unwrap(), extended.threads(&p.id, false).unwrap());
+        assert_eq!(rebuilt.threads(&p.id, true).unwrap(), extended.threads(&p.id, true).unwrap());
+    }
+
+    // 3. FTS5 search results (threads, titles, message seqs, excerpts, order) match identically.
+    for query in [
+        "फ़ाइल",
+        "फाइल",
+        "Cafe",
+        "Café",
+        "NewTitleToken",
+        "RenamedAwayTitle",
+        "OldTitleToken",
+        "branch",
+        "सवाल",
+        "question",
+    ] {
+        let r_hits = rebuilt.search(query, 50).unwrap();
+        let e_hits = extended.search(query, 50).unwrap();
+        assert_eq!(r_hits, e_hits, "search mismatch for {query:?}");
+        if query == "RenamedAwayTitle" {
+            assert!(r_hits.is_empty(), "renamed-away title must not match: {r_hits:?}");
+        }
+        if query == "NewTitleToken" {
+            assert!(!r_hits.is_empty(), "renamed title must match new token");
+        }
+    }
+}
+
+#[test]
 fn search_finds_titles_and_messages_in_both_languages() {
     let mut l = Ledger::in_memory().unwrap();
     let p = l.add_project("p", None).unwrap();

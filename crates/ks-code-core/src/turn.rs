@@ -91,6 +91,12 @@ pub struct Turn {
     workers: Option<Workers>,
     /// Calls of the app's own tools that wait for the person, by the id of the question.
     uses: HashMap<String, Use>,
+    /// Live `ask_person` tool calls waiting for the person's reply, keyed by tool call `id`.
+    person_uses: HashMap<String, Use>,
+    /// Formatted project context and area notes loaded at turn start (empty when none exist).
+    project_context_prompt: String,
+    /// Optional `"Only read"` / fail-closed write policy derived from project context.
+    write_policy: Option<crate::files::WritePolicy>,
     /// The name of the browser helper, when this turn has it.
     helper: Option<String>,
     /// External providers agreed for this project when the turn began.
@@ -109,6 +115,10 @@ pub struct Turn {
     /// Handed-over / finished helpers included in the current compiled request, committed to
     /// `ANNOUNCED` only once the request is actually sent (via [`Turn::listen`]).
     pending_announced: Vec<(String, &'static str)>,
+    /// Revoked when Bypass is turned off mid-answer so any unused helper approval is taken back (`08:07`).
+    bypass_revoked: Arc<AtomicBool>,
+    /// Asks put back when Bypass is turned off while a slow `approver` is running (`08:31` point 6).
+    requeue_asks: Arc<Mutex<VecDeque<Ask>>>,
     over: Over,
 }
 
@@ -192,6 +202,26 @@ impl Turn {
             None => None,
         };
         let folder = ledger.projects()?.into_iter().find(|p| Some(&p.id) == project.as_ref()).and_then(|p| p.folder);
+        let (project_context_prompt, write_policy) = match (ledger.data_folder(), project.as_ref()) {
+            (Some(data), Some(proj_id)) => match crate::projects_store::load(ledger, data, proj_id.as_str()) {
+                Ok(file) => {
+                    let mut parts = Vec::new();
+                    let ctx_text = file.context.format_for_prompt();
+                    if !ctx_text.is_empty() {
+                        parts.push(ctx_text);
+                    }
+                    let notes_text = file.format_area_notes();
+                    if !notes_text.is_empty() {
+                        parts.push(notes_text);
+                    }
+                    let policy = (!file.context.readonly_roots().is_empty()).then(|| file.context.write_policy());
+                    (parts.join("\n\n"), policy)
+                }
+                // Fail closed: an unreadable or corrupt project file blocks all writes in this project.
+                Err(_) => (String::new(), Some(crate::files::WritePolicy::deny_all())),
+            },
+            _ => (String::new(), None),
+        };
         let agreed = project.as_ref().map_or(Ok(Vec::new()), |p| ledger.agreed(p))?;
         let memory = providers.memory().snapshot(ledger, thread)?;
         let id = ledger.begin_turn(thread, question, model, mode)?;
@@ -221,6 +251,9 @@ impl Turn {
             replier: None,
             workers: None,
             uses: HashMap::new(),
+            person_uses: HashMap::new(),
+            project_context_prompt,
+            write_policy: write_policy.clone(),
             helper,
             agreed: agreed.clone(),
             project: project.clone().unwrap_or_else(|| ProjectId(String::new())),
@@ -230,6 +263,8 @@ impl Turn {
             usage: None,
             swarm: swarm.clone(),
             pending_announced: Vec::new(),
+            bypass_revoked: Arc::new(AtomicBool::new(false)),
+            requeue_asks: Arc::new(Mutex::new(VecDeque::new())),
             over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
@@ -246,6 +281,9 @@ impl Turn {
             }
             if !approved_rules.is_empty() {
                 w.set_rules(approved_rules);
+            }
+            if write_policy.is_some() {
+                w.set_write_policy(write_policy);
             }
             turn.workers = Some(w);
         }
@@ -278,8 +316,14 @@ impl Turn {
         // Keep `system` static for the whole turn so prompt caching holds across rounds and helper updates.
         let rule_refs: Vec<&RuleDoc> = self.rules.iter().collect();
         let mut system = rules::append_after_memory(&instructions(self.mode, spec.is_some(), file.as_deref()), &self.memory, &rule_refs);
+        if !self.project_context_prompt.is_empty() {
+            system = format!("{system}\n\n{}", self.project_context_prompt);
+        }
         if let Some(workers) = &self.workers {
             system = format!("{system}\n\n{}", workers.limits());
+        }
+        if self.adapter.takes_tools() {
+            system = format!("{system}\n\n{}", crate::attention::LEAD_ASK_PERSON_INSTRUCTION);
         }
         let entries = ledger.entries(&self.thread)?;
         let mut notices = Vec::new();
@@ -295,12 +339,22 @@ impl Turn {
             notices.push(rules::format_subfolder_rules(&self.pending_subfolder_rules));
         }
         let filtered_entries: Vec<Entry>;
+        let compact_summary: Option<&str>;
         let visible_entries: &[Entry] = match &self.clear_cutoff {
             Some(rec) if rec.is_clear() => {
                 filtered_entries = compact::entries_after_cutoff(&entries, rec).into_iter().cloned().collect();
+                compact_summary = None;
                 &filtered_entries
             }
-            _ => &entries,
+            Some(rec) if !rec.summary.is_empty() => {
+                filtered_entries = compact::entries_after_cutoff(&entries, rec).into_iter().cloned().collect();
+                compact_summary = Some(rec.summary.as_str());
+                &filtered_entries
+            }
+            _ => {
+                compact_summary = None;
+                &entries
+            }
         };
         let (compile_entries, continuation) = if self.needs_continuation
             && matches!(visible_entries.last().map(|e| &e.body), Some(Body::Message { role: Role::Assistant, .. } | Body::ModelSwitched { .. }))
@@ -332,7 +386,7 @@ impl Turn {
             (visible_entries, None)
         };
         self.needs_continuation = false;
-        match context::compile(compile_entries, &self.description, &self.model, &system, spec.as_deref()) {
+        match context::compile_with_summary(compile_entries, &self.description, &self.model, &system, spec.as_deref(), compact_summary) {
             Ok(mut compiled) => {
                 if let Some(partial) = continuation {
                     compiled.request.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text(partial)] });
@@ -343,7 +397,7 @@ impl Turn {
                     self.pending_subfolder_rules.clear();
                 }
                 self.last_request_tokens = compiled.request.estimate() as u64;
-                Ok(Next::Ask(self.adapter.clone(), Request { folder: self.folder.clone(), may_change: self.mode.may_change(), connectors: self.providers.connectors().of(&self.model.provider), tools: self.tools(), ..compiled.request }))
+                Ok(Next::Ask(self.adapter.clone(), Request { folder: self.folder.clone(), may_change: self.mode.may_change(), connectors: self.providers.connectors().of(&self.model.provider), tools: self.tools(), write_policy: self.write_policy.clone().map(Box::new), ..compiled.request }))
             }
             Err(e) => {
                 let word = match e {
@@ -364,7 +418,30 @@ impl Turn {
         }
         let files = if self.folder.is_some() { &lookup::FILES[..] } else { &[] };
         let helpers: &[&Tool] = if self.workers.is_some() { &[&workers::SPAWN, &workers::WAIT, &workers::APPLY] } else { &[] };
-        lookup::CHATS.iter().chain(files).chain(helpers.iter().copied()).collect()
+        // `08:31` point 9: offer `ask_person` whenever the adapter takes our tools, even without helpers.
+        // `Spec 14 pt 2`: offer inter-agent mail tools whenever the adapter takes our tools.
+        lookup::CHATS
+            .iter()
+            .chain(files)
+            .chain(helpers.iter().copied())
+            .chain(std::iter::once(&crate::attention::ASK_PERSON))
+            .chain(crate::mail::MAIL_TOOLS.iter().copied())
+            .collect()
+    }
+
+    /// Whether the active answer's provider accepts mid-turn messages (`Feature A`, `Replier::supports_tell`).
+    pub fn supports_tell(&self) -> bool {
+        self.replier.as_ref().is_some_and(Replier::supports_tell)
+    }
+
+    /// Sends a mid-turn message to the active answer's provider if supported (`Feature A`).
+    /// Never touches `self.asks`, never grants permissions, and never stops/restarts the answer.
+    pub fn tell(&mut self, text: &str) -> bool {
+        if let Some(replier) = self.replier.as_ref().filter(|r| r.supports_tell()) {
+            replier.tell(text);
+            return true;
+        }
+        false
     }
 
     /// Who takes replies and results from now on: called after each question to the adapter.
@@ -593,6 +670,20 @@ impl Turn {
             });
             return Ok(());
         }
+        if call.name == crate::attention::ASK_PERSON.name {
+            match crate::attention::parse_ask_person(&call.input) {
+                Ok(_) => {
+                    self.person_uses.insert(call.id.clone(), call);
+                }
+                Err(msg) => self.after(call, Wants::Said(false, msg.into())),
+            }
+            return Ok(());
+        }
+        if crate::mail::MAIL_TOOLS.iter().any(|t| t.name == call.name) {
+            // Handled in `Shell::arrived` where live conversation list, trust, and `MailBox` live.
+            self.person_uses.insert(call.id.clone(), call);
+            return Ok(());
+        }
         let wants = match &mut self.workers {
             Some(workers) if [workers::SPAWN.name, workers::WAIT.name, workers::APPLY.name].contains(&call.name.as_str()) => workers.call(&call, &self.providers, self.replier.as_ref()),
             _ => Wants::Said(false, "There is no such tool.".into()),
@@ -669,8 +760,57 @@ impl Turn {
         self.asks.iter().any(|a| a.id == id && a.kind != AskKind::Other && a.server.is_none()) && self.decide(id, Reply::Allow)
     }
 
+    /// Resolves a waiting `ask_person` tool call with the person's reply text.
+    /// Returns `true` if a matching live call was found and answered.
+    pub fn answer_person_ask(&mut self, call_id: &str, reply_text: &str) -> bool {
+        let Some(call) = self.person_uses.remove(call_id) else {
+            return false;
+        };
+        if let Some(replier) = &self.replier {
+            replier.result(&call.id, true, reply_text);
+        }
+        true
+    }
+
+    /// Denies an incoming provider `Ask` immediately before any trust setting runs (e.g. `"Only read"`).
+    pub fn deny_ask(&mut self, id: &str) -> bool {
+        self.decide(id, Reply::Deny)
+    }
+
+    /// Approves `id` under Bypass (`D102`, `08:07`), including connectors, guarded commands, and
+    /// browser/computer helper calls through the exact same `approver`.
+    /// Turning Bypass off calls [`Turn::revoke_bypass_approvals`] to retract any unused approval.
+    pub fn allow_bypass(&mut self, id: &str) -> bool {
+        if self.bypass_revoked.load(Ordering::Relaxed) {
+            self.bypass_revoked = Arc::new(AtomicBool::new(false));
+        }
+        self.decide_with_cancel(id, Reply::Allow, Some(Arc::clone(&self.bypass_revoked)))
+    }
+
+    /// Retracts any unused Bypass approval issued during this turn (`08:07` point 4).
+    pub fn revoke_bypass_approvals(&mut self) {
+        self.bypass_revoked.store(true, Ordering::Relaxed);
+        self.bypass_revoked = Arc::new(AtomicBool::new(false));
+    }
+
     /// The person has decided about `id`, and whoever waits is told. False when nothing waits under it.
     pub fn decide(&mut self, id: &str, reply: Reply) -> bool {
+        self.decide_with_cancel(id, reply, None)
+    }
+
+    /// Moves any asks put back when Bypass was turned off mid-`approver` back into `self.asks`
+    /// and returns them so the window can re-display them (`08:31` point 6).
+    pub fn drain_requeued_asks(&mut self) -> Vec<Ask> {
+        let mut drained = Vec::new();
+        let mut q = self.requeue_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(ask) = q.pop_front() {
+            self.asks.push_front(ask.clone());
+            drained.push(ask);
+        }
+        drained
+    }
+
+    fn decide_with_cancel(&mut self, id: &str, reply: Reply, extra_cancel: Option<Arc<AtomicBool>>) -> bool {
         let Some(ask) = self.asks.iter().position(|a| a.id == id).and_then(|n| self.asks.remove(n)) else { return false };
         if let Some(call) = self.uses.remove(id) {
             let wants = match &mut self.workers {
@@ -690,15 +830,22 @@ impl Turn {
             (Some(_), Some(approver)) if reply != Reply::Deny && self.is_for_window(&ask) => {
                 let answer = self.id.as_str().to_owned();
                 let over = Arc::clone(&self.over.0);
+                let requeue = Arc::clone(&self.requeue_asks);
+                let ask_for_requeue = ask.clone();
                 std::thread::spawn(move || {
-                    let over = || over.load(Ordering::Relaxed);
-                    let held = ask.server.as_ref().filter(|_| !over()).and_then(|call| approver(&answer, call));
-                    if !over() {
+                    let by_over = || over.load(Ordering::Relaxed);
+                    let by_bypass = || extra_cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+                    let cancelled = || by_over() || by_bypass();
+                    let held = ask.server.as_ref().filter(|_| !cancelled()).and_then(|call| approver(&answer, call));
+                    if !cancelled() {
                         replier.reply(&ask, reply);
+                    } else if by_bypass() && !by_over() {
+                        // Bypass turned off mid-call: put the ask back for the person instead of hanging.
+                        requeue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(ask_for_requeue);
                     }
-                    // Stop takes back what was not used yet.
+                    // Stop or Bypass-off takes back what was not used yet.
                     if let Some(hold) = held {
-                        hold(&over);
+                        hold(&cancelled);
                     }
                 });
             }
@@ -752,28 +899,19 @@ fn resolve_clear_cutoff(ledger: &Ledger, thread: &Thread) -> std::result::Result
     let Some(data) = ledger.data_folder() else {
         return Ok(None);
     };
-    if let Some(rec) = compact::read_for_branch_checked(ledger, data, &thread.id, None)?
-        && rec.is_clear()
-    {
-        return Ok(Some(rec));
-    }
-    let mut next = thread.branch.clone();
-    let mut effective_at: Option<crate::ledger::Seq> = None;
-    let mut seen = HashSet::new();
-    while let Some((parent_id, at_seq)) = next {
-        if !seen.insert(parent_id.clone()) || seen.len() > 32 {
-            break;
-        }
-        let bound = effective_at.map_or(at_seq, |prev| prev.min(at_seq));
-        effective_at = Some(bound);
-        if let Some(rec) = compact::read_for_branch_checked(ledger, data, &parent_id, Some(bound))?
-            && rec.is_clear()
-        {
-            return Ok(Some(rec));
-        }
-        next = ledger.thread(&parent_id).ok().flatten().and_then(|t| t.branch);
-    }
-    Ok(None)
+    compact::resolve_cutoff_for_thread(ledger, data, thread)
+}
+
+#[cfg(test)]
+fn resolve_clear_cutoff_with(
+    ledger: &Ledger,
+    thread: &Thread,
+    read_thread: impl FnMut(&ThreadId) -> Result<Option<Thread>>,
+) -> std::result::Result<Option<CompactRecord>, String> {
+    let Some(data) = ledger.data_folder() else {
+        return Ok(None);
+    };
+    compact::resolve_cutoff_with(ledger, data, thread, read_thread)
 }
 
 fn append_to_last_user_message(messages: &mut Vec<Message>, text: &str) {
@@ -1359,7 +1497,7 @@ mod tests {
         assert!(bodies(&l, &t).contains(&Body::Spec { text: text.clone(), path: Some("specs/dark-mode.md".into()) }));
         let build = turn(&mut l, &providers, &t, "build", &wide, Mode::Build, Reply::Allow);
         assert!(build.may_change && has(&build, &text) && build.system.contains("the spec that the person locked"));
-        assert!(build.system.contains("The locked spec file (`specs/dark-mode.md`) is the source of truth for this task.") && build.system.ends_with("update `specs/dark-mode.md` in the same change so the spec never drifts."));
+        assert!(build.system.contains("The locked spec file (`specs/dark-mode.md`) is the source of truth for this task.") && build.system.contains("update `specs/dark-mode.md` in the same change so the spec never drifts."));
         // The file lives on with the work: who comes next gets it as it is, and the ledger keeps what was locked.
         std::fs::write(place.join("specs/dark-mode.md"), file.replace("# Dark mode", "# Dark mode, kept")).unwrap();
         let review = turn(&mut l, &providers, &t, "review", &fake("narrow"), Mode::Review, Reply::Deny);
@@ -1780,7 +1918,7 @@ mod tests {
         let asked_grandchild = run(&mut ledger, &providers, &grandchild, "CHECK_GRANDCHILD", &wide, usize::MAX);
         assert!(dump_messages(&asked_grandchild[0]).contains("BEFORE_CLEAR_FACT"), "grandchild must keep pre-clear history");
 
-        // Non-clear /compact summary record must be ignored in 1.5.0.
+        // Non-clear /compact summary record replaces pre-compact entries with its summary in 1.6.0.
         let t_compact = ledger.start_thread(&project, None).unwrap();
         run(&mut ledger, &providers, &t_compact, "KEEP_ME_IN_150", &wide, usize::MAX);
         let up_to = ledger.entries(&t_compact).unwrap().last().unwrap().seq;
@@ -1798,7 +1936,9 @@ mod tests {
         };
         crate::compact::save(&ledger, &data, &t_compact, &non_clear).unwrap();
         let asked_compact = run(&mut ledger, &providers, &t_compact, "STILL_HERE", &wide, usize::MAX);
-        assert!(dump_messages(&asked_compact[0]).contains("KEEP_ME_IN_150"), "non-clear /compact must not hide entries in 1.5.0");
+        let compact_dump = dump_messages(&asked_compact[0]);
+        assert!(!compact_dump.contains("KEEP_ME_IN_150"), "real /compact must drop pre-compact entries: {compact_dump}");
+        assert!(compact_dump.contains("OLD_SUMMARY"), "real /compact must include summary: {compact_dump}");
 
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -2045,6 +2185,13 @@ mod tests {
                     may_change: false,
                     applied: false,
                     head_sha: None,
+                    review_state: None,
+                    second_look: None,
+                    settled_at_ms: None,
+                    settled_took_changes: None,
+                    needs_review: None,
+                    work_folder: None,
+                    check_folder: None,
                 }],
                 ..Default::default()
             },
@@ -2066,6 +2213,48 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[test]
+    fn a2_2_compact_cutoff_removes_pre_compact_entries_from_request() {
+        let data = std::env::temp_dir().join(format!("ks-code-a22-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let key = crate::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("p", None).unwrap();
+        let thread = ledger.start_thread(&proj, None).unwrap();
+        let model = fake("wide");
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+
+        let (mut t1, _) = Turn::start(&mut ledger, &providers, &thread, "PRE_COMPACT_SECRET_123", &model, Mode::Quick).unwrap().unwrap();
+        t1.add(&mut ledger, Delta::Text("PRE_COMPACT_ANSWER_456".into())).unwrap();
+        t1.finish(&mut ledger).unwrap();
+        let up_to = ledger.entries(&thread).unwrap().last().unwrap().seq;
+
+        let rec = crate::compact::CompactRecord {
+            up_to_seq: up_to,
+            summary: "Decided option B cleanly.".into(),
+            is_clear: false,
+            original_tokens: 120,
+            summary_tokens: 12,
+            focus_note: Some("keep decision".into()),
+            threshold_override: None,
+            suppressed_after_undo: false,
+            retried_too_long: false,
+            previous: None,
+        };
+        crate::compact::save(&ledger, &data, &thread, &rec).unwrap();
+
+        let (mut t2, Next::Ask(_, req2)) = Turn::start(&mut ledger, &providers, &thread, "POST_COMPACT_QUESTION", &model, Mode::Quick).unwrap().unwrap() else { panic!() };
+        let dump = format!("{:?}", req2.messages);
+        assert!(!dump.contains("PRE_COMPACT_SECRET_123"), "pre-compact question must be cut from Request: {dump}");
+        assert!(!dump.contains("PRE_COMPACT_ANSWER_456"), "pre-compact answer must be cut from Request: {dump}");
+        assert!(dump.contains("Decided option B cleanly."), "compact summary must be present in Request: {dump}");
+        assert!(dump.contains("POST_COMPACT_QUESTION"), "post-compact question must be present in Request: {dump}");
+        t2.finish(&mut ledger).unwrap();
+
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
@@ -2097,5 +2286,131 @@ mod tests {
         assert!(msg.contains("/clear"), "expected clear user-facing /clear error, got: {msg}");
 
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn resolve_clear_cutoff_propagates_parent_thread_read_error() {
+        let data = std::env::temp_dir().join(format!("ks-code-parent-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let key = crate::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("p", None).unwrap();
+        let parent = ledger.start_thread(&proj, None).unwrap();
+        let t1 = ledger.begin_turn(&parent, "hello", &fake("wide"), Mode::Quick).unwrap();
+        ledger.end_turn(&parent, &t1, &fake("wide"), "world", TurnOutcome::Done, "").unwrap();
+        let at_seq = ledger.entries(&parent).unwrap().last().unwrap().seq;
+        let child_id = ledger.branch(&parent, at_seq).unwrap();
+        let child = ledger.thread(&child_id).unwrap().unwrap();
+
+        let err = resolve_clear_cutoff_with(&ledger, &child, |_| Err(LedgerError::Refused("parent lookup failed")))
+            .expect_err("parent thread read error must propagate, not be swallowed");
+        assert!(err.contains("could not read parent thread"), "unexpected error: {err}");
+        assert!(err.contains("parent lookup failed"), "original error must be preserved: {err}");
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn point5_turn_propagates_write_policy_and_corrupt_file_denies_all() {
+        let data = std::env::temp_dir().join(format!("ks-code-pt5-turn-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let work = data.join("work");
+        let ro = work.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+
+        let key = crate::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("pt5-turn", Some(work.to_str().unwrap())).unwrap();
+        let thread = ledger.start_thread(&proj, None).unwrap();
+
+        let mut pctx = crate::projects_store::ProjectContext::default();
+        pctx.set_goal("Only-read enforced in Turn").unwrap();
+        pctx.items.push(crate::projects_store::ContextItem::Folder { path: work.to_string_lossy().into_owned(), writable: true });
+        pctx.items.push(crate::projects_store::ContextItem::Folder { path: ro.to_string_lossy().into_owned(), writable: false });
+        crate::projects_store::save(&ledger, &data, proj.as_str(), &crate::projects_store::ProjectFile { context: pctx, area_notes: Default::default() }).unwrap();
+
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+        let (_, Next::Ask(_, req)) = Turn::start(&mut ledger, &providers, &thread, "check", &fake("wide"), Mode::Build).unwrap().unwrap() else {
+            panic!("expected Next::Ask");
+        };
+        assert!(req.system.contains("Only-read enforced in Turn"), "goal must reach system prompt");
+        let policy = req.write_policy.expect("request must carry write_policy");
+        assert!(policy.has_readonly_inside(&work));
+        assert!(policy.check_write_path(&ro.join("x.txt")).is_err());
+
+        // Corrupt project file -> fail-closed deny_all policy on a new turn.
+        let path = crate::projects_store::file_path(&data, proj.as_str()).unwrap();
+        std::fs::write(&path, b"BAD_SEAL").unwrap();
+        let thread2 = ledger.start_thread(&proj, None).unwrap();
+        let (_, Next::Ask(_, req2)) = Turn::start(&mut ledger, &providers, &thread2, "after corrupt", &fake("wide"), Mode::Build).unwrap().unwrap() else {
+            panic!("expected Next::Ask");
+        };
+        let p2 = req2.write_policy.expect("corrupt project file must attach deny_all write_policy");
+        assert!(p2.deny_all);
+        assert!(p2.check_write_path(&work.join("ok.txt")).is_err());
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn b0_p9_ask_person_is_offered_without_helpers_and_p6_bypass_off_requeues_ask() {
+        let mut ledger = Ledger::in_memory().unwrap();
+        let proj = ledger.add_project("b0-p9", None).unwrap();
+        let thread = ledger.start_thread(&proj, None).unwrap();
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+        let (turn, Next::Ask(_, req)) = Turn::start(&mut ledger, &providers, &thread, "hi", &fake("wide"), Mode::Quick).unwrap().unwrap() else {
+            panic!("expected Next::Ask");
+        };
+        assert!(turn.workers.is_none());
+        assert!(req.tools.iter().any(|t| t.name == crate::attention::ASK_PERSON.name), "ask_person must be offered without helpers");
+
+        // Point 6: simulate slow approver during Bypass-off cancellation.
+        let thread_b = ledger.start_thread(&proj, None).unwrap();
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let gate_bg = Arc::clone(&gate);
+        let approver: Arc<crate::provider::Approver> = Arc::new(move |_, _| {
+            let (m, cv) = &*gate_bg;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            None
+        });
+        let providers_b = Providers::new(vec![Arc::new(Fake::instant())]).with_approver(approver);
+        let (mut turn_b, _) = Turn::start(&mut ledger, &providers_b, &thread_b, "mcp", &fake("wide"), Mode::Quick).unwrap().unwrap();
+        turn_b.helper = Some("karya-browser".into());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        turn_b.listen(Some(crate::provider::Replier::new(move |_said| {
+            let _ = tx.send(true);
+        })));
+        let ask = crate::provider::Ask {
+            id: "slow-1".into(),
+            call: "c-slow".into(),
+            kind: AskKind::Other,
+            what: "click".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: Some(crate::provider::ServerCall { server: "karya-browser".into(), tool: "click".into(), input: serde_json::json!({}) }),
+        };
+        turn_b.add(&mut ledger, Delta::Asks(ask)).unwrap();
+        assert!(turn_b.allow_bypass("slow-1"));
+        turn_b.revoke_bypass_approvals();
+        {
+            let (m, cv) = &*gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut requeued = Vec::new();
+        while std::time::Instant::now() < deadline && requeued.is_empty() {
+            requeued = turn_b.drain_requeued_asks();
+            if requeued.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert_eq!(requeued.len(), 1, "ask must be requeued when Bypass is turned off mid-approver");
+        assert_eq!(turn_b.asked().map(|a| a.id.as_str()), Some("slow-1"));
     }
 }

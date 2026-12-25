@@ -91,6 +91,9 @@ fn servers_in(settings: &Path) -> Map<String, Value> {
     servers
 }
 
+/// Path to Codex CLI bundled inside ChatGPT.app on macOS (`Spec 31`).
+const MAC_CHATGPT_CODEX: &str = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
+
 /// The program itself. npm puts a script in front of it, which needs Node.js and, on Windows, a shell.
 fn find() -> Option<PathBuf> {
     let found = program::find("codex", &[".local/bin", "AppData/Local/Programs/OpenAI/Codex/bin"]).map(|p| p.canonicalize().unwrap_or(p));
@@ -101,6 +104,7 @@ fn find() -> Option<PathBuf> {
             let path = std::env::var_os("PATH").unwrap_or_default();
             std::env::split_paths(&path).filter(|f| f.is_absolute()).find_map(|f| in_package(&f.join("node_modules/@openai/codex")))
         }
+        None if cfg!(target_os = "macos") && Path::new(MAC_CHATGPT_CODEX).is_file() => Some(PathBuf::from(MAC_CHATGPT_CODEX)),
         None => None,
     }
 }
@@ -123,9 +127,12 @@ fn in_package(package: &Path) -> Option<PathBuf> {
 /// What the person runs once in a terminal, so that the app's profile is signed in.
 fn sign_in(profile: &Path) -> String {
     let profile = profile.to_string_lossy();
+    let on_path = program::find("codex", &[".local/bin", "AppData/Local/Programs/OpenAI/Codex/bin"]).is_some();
     if cfg!(windows) {
         // For this one command: a later `codex` in the same window is the person's own again.
         format!("& {{ $old = $env:CODEX_HOME; $env:CODEX_HOME = '{}'; try {{ codex login }} finally {{ $env:CODEX_HOME = $old }} }}", profile.replace('\'', "''"))
+    } else if !on_path && cfg!(target_os = "macos") && Path::new(MAC_CHATGPT_CODEX).is_file() {
+        format!("CODEX_HOME='{}' '{}' login", profile.replace('\'', r"'\''"), MAC_CHATGPT_CODEX)
     } else {
         format!("CODEX_HOME='{}' codex login", profile.replace('\'', r"'\''"))
     }
@@ -149,6 +156,20 @@ impl Adapter for Codex {
     }
 
     fn ask(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        self.ask_inner(request, false)
+    }
+
+    fn ask_with_suggestion(&self, request: &Request) -> Result<Box<dyn Answer>, ProviderError> {
+        self.ask_inner(request, true)
+    }
+
+    fn has_built_in_suggestion(&self) -> bool {
+        true
+    }
+}
+
+impl Codex {
+    fn ask_inner(&self, request: &Request, want_suggestion: bool) -> Result<Box<dyn Answer>, ProviderError> {
         super::folder_is_there(request)?;
         let program = self.program.clone().or_else(find).ok_or_else(|| error(Problem::NoProgram, "codex"))?;
         self.prepare().map_err(|e| error(Problem::NoProgram, e.to_string()))?;
@@ -191,7 +212,7 @@ impl Adapter for Codex {
             begin["environments"] = json!([]);
         }
         Ok(Box::new(Talk {
-            running,
+            running: Some(running),
             input,
             begin: Some((begin, as_text(request))),
             asks,
@@ -201,6 +222,7 @@ impl Adapter for Codex {
             folder,
             sign_in: sign_in(&self.profile),
             thread: String::new(),
+            last_turn_id: None,
             asked: 0,
             ready: VecDeque::new(),
             changes: HashMap::new(),
@@ -208,6 +230,7 @@ impl Adapter for Codex {
             wrote: None,
             told: HashSet::new(),
             waiting: Waiting::default(),
+            want_suggestion,
             over: false,
         }))
     }
@@ -222,7 +245,7 @@ fn described(tool: &Tool) -> Value {
 type Waiting = Arc<Mutex<HashMap<String, (Value, bool)>>>;
 
 struct Talk {
-    running: Running,
+    running: Option<Running>,
     input: Sender<String>,
     /// How the thread starts, and the text of the question, until it is asked.
     begin: Option<(Value, String)>,
@@ -236,6 +259,8 @@ struct Talk {
     folder: PathBuf,
     sign_in: String,
     thread: String,
+    /// Latest turn ID reported by Codex (`turn/started` or `turn/completed`) for `thread/sample`.
+    last_turn_id: Option<String>,
     /// The number of the app's last request.
     asked: u64,
     ready: VecDeque<Delta>,
@@ -247,6 +272,8 @@ struct Talk {
     /// The messages that came in pieces: each comes once more as a whole.
     told: HashSet<String>,
     waiting: Waiting,
+    /// When true, keeps `running` open after `turn/completed` for `thread/sample`.
+    want_suggestion: bool,
     over: bool,
 }
 
@@ -267,7 +294,25 @@ impl Answer for Talk {
     }
 
     fn stopper(&self) -> Option<Stopper> {
-        Some(self.running.stopper())
+        Some(self.running.as_ref()?.stopper())
+    }
+
+    fn take_suggestion_waiter(&mut self) -> Option<Box<dyn crate::next_message::SuggestionWaiter>> {
+        if !self.want_suggestion || !self.over || self.thread.is_empty() {
+            return None;
+        }
+        let expected_turn_id = self.last_turn_id.clone()?;
+        let running = self.running.take()?;
+        let input = self.input.clone();
+        let thread = self.thread.clone();
+        let request_id = self.asked.saturating_add(1);
+        Some(Box::new(CodexSuggestionWaiter {
+            running,
+            input,
+            thread,
+            expected_turn_id,
+            request_id,
+        }))
     }
 
     fn replier(&self) -> Option<Replier> {
@@ -356,13 +401,14 @@ impl Talk {
     }
 
     fn ended(&mut self) -> ProviderError {
-        let complaint = self.running.complaint();
+        let complaint = self.running.as_mut().map(Running::complaint).unwrap_or_default();
         error(Problem::Broken, if complaint.is_empty() { "the program ended without an answer".into() } else { complaint })
     }
 
     /// Reads one line; the result of the app's last request when it is that.
     fn read(&mut self) -> Result<Option<Value>, ProviderError> {
-        let line = self.running.line().map_err(|e| error(Problem::Broken, e.to_string()))?;
+        let Some(running) = self.running.as_mut() else { return Err(self.ended()) };
+        let line = running.line().map_err(|e| error(Problem::Broken, e.to_string()))?;
         let Some(line) = line else { return Err(self.ended()) };
         let Ok(mut said) = serde_json::from_str::<Value>(&line) else { return Ok(None) };
         let Some(method) = said["method"].as_str().map(str::to_owned) else {
@@ -407,11 +453,21 @@ impl Talk {
                     self.ready.push_back(Delta::AskGone(id));
                 }
             }
-            "turn/completed" => match params["turn"]["status"].as_str() {
-                Some("completed") => self.over = true,
-                Some("failed") => return Err(self.problem(&params["turn"]["error"])),
-                other => return Err(error(Problem::Rejected, other.unwrap_or("no status"))),
-            },
+            "turn/started" => {
+                if let Some(tid) = params["turn"]["id"].as_str() {
+                    self.last_turn_id = Some(tid.to_owned());
+                }
+            }
+            "turn/completed" => {
+                if let Some(tid) = params["turn"]["id"].as_str() {
+                    self.last_turn_id = Some(tid.to_owned());
+                }
+                match params["turn"]["status"].as_str() {
+                    Some("completed") => self.over = true,
+                    Some("failed") => return Err(self.problem(&params["turn"]["error"])),
+                    other => return Err(error(Problem::Rejected, other.unwrap_or("no status"))),
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -561,6 +617,97 @@ fn change(changes: &Value) -> Option<(String, Vec<String>, String)> {
     }
     let what = files.remove(0);
     Some((what, files, detail))
+}
+
+struct CodexSuggestionWaiter {
+    running: Running,
+    input: Sender<String>,
+    thread: String,
+    expected_turn_id: String,
+    request_id: u64,
+}
+
+impl crate::next_message::SuggestionWaiter for CodexSuggestionWaiter {
+    fn wait(
+        mut self: Box<Self>,
+        timeout: std::time::Duration,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<crate::next_message::SuggestionResult> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let params = json!({
+            "threadId": self.thread,
+            "expectedTurnId": self.expected_turn_id,
+            "prompt": crate::next_message::SUGGESTION_PROMPT,
+            "effort": "low",
+            "disableMcp": true,
+            "stream": false,
+        });
+        let req = json!({ "id": self.request_id, "method": "thread/sample", "params": params });
+        if self.input.send(format!("{req}\n")).is_err() {
+            return None;
+        }
+        let stopper = Arc::new(self.running.stopper());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_watch = Arc::clone(&done);
+        let cancel_watch = Arc::clone(&cancel);
+        let deadline = Instant::now() + timeout;
+        let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let cancel_input = self.input.clone();
+        let stop_watch = Arc::clone(&stopper);
+        let req_id = self.request_id;
+        std::thread::spawn(move || {
+            let mut left = timeout;
+            loop {
+                if done_watch.load(Ordering::Acquire) {
+                    return;
+                }
+                if cancel_watch.load(Ordering::Acquire) {
+                    let cancel_msg = json!({ "id": req_id.saturating_add(1), "method": "thread/sample/cancel", "params": { "requestId": req_id } });
+                    let _ = cancel_input.send(format!("{cancel_msg}\n"));
+                    stop_watch.stop();
+                    return;
+                }
+                match stop_rx.recv_timeout(std::time::Duration::from_millis(25).min(left)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let now = Instant::now();
+                        if now >= deadline || cancel_watch.load(Ordering::Acquire) {
+                            let cancel_msg = json!({ "id": req_id.saturating_add(1), "method": "thread/sample/cancel", "params": { "requestId": req_id } });
+                            let _ = cancel_input.send(format!("{cancel_msg}\n"));
+                            stop_watch.stop();
+                            return;
+                        }
+                        left = deadline.saturating_duration_since(now);
+                    }
+                }
+            }
+        });
+        let mut out = None;
+        while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+            let Ok(Some(line)) = self.running.line() else { break };
+            let Ok(said) = serde_json::from_str::<Value>(&line) else { continue };
+            if said["id"] == self.request_id {
+                if !said["error"].is_object() {
+                    out = crate::next_message::parse_codex_sample_response(&said["result"]);
+                }
+                break;
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            let cancel_msg = json!({ "id": self.request_id.saturating_add(1), "method": "thread/sample/cancel", "params": { "requestId": self.request_id } });
+            let _ = self.input.send(format!("{cancel_msg}\n"));
+            out = None;
+        }
+        done.store(true, Ordering::Release);
+        let _ = stop_tx.try_send(());
+        stopper.stop();
+        out
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -335,3 +335,167 @@ fn what_leaves_its_group_does_not_hold_the_answer_up() {
     let (_, step) = work.plan(COMMAND, &command("sleep 5; echo whole", 30)).unwrap();
     assert_eq!(work.carry_out(step, &shared).unwrap(), (true, "whole".into()));
 }
+
+#[test]
+fn d101_edit_and_write_inside_readonly_folder_are_refused() {
+    let place = Place::new("d101-ro-edit");
+    let ro = place.0.join("readonly");
+    std::fs::create_dir_all(&ro).unwrap();
+    let target = ro.join("keep.txt");
+    std::fs::write(&target, "untouched\n").unwrap();
+
+    let policy = WritePolicy {
+        writable_roots: vec![place.project()],
+        readonly_roots: vec![ro.clone()],
+        deny_all: false,
+    };
+    let work = Work::new(place.project()).with_write_policy(Some(policy));
+
+    let err_write = work.plan(WRITE, &json!({ "path": target, "content": "overwritten" })).err().unwrap();
+    assert!(err_write.contains("Only read"), "{err_write}");
+    let err_edit = work.plan(EDIT, &edit(&target.to_string_lossy(), "untouched", "hacked")).err().unwrap();
+    assert!(err_edit.contains("Only read"), "{err_edit}");
+    let err_new = work.plan(WRITE, &json!({ "path": ro.join("new.txt"), "content": "nope" })).err().unwrap();
+    assert!(err_new.contains("Only read"), "{err_new}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+    assert!(!ro.join("new.txt").exists());
+}
+
+#[test]
+fn d101_shell_command_referencing_readonly_folder_is_blocked() {
+    let place = Place::new("d101-ro-cmd");
+    let ro = place.0.join("readonly");
+    std::fs::create_dir_all(&ro).unwrap();
+    let target = ro.join("keep.txt");
+    std::fs::write(&target, "untouched\n").unwrap();
+
+    let policy = WritePolicy {
+        writable_roots: vec![place.project()],
+        readonly_roots: vec![ro.clone()],
+        deny_all: false,
+    };
+    assert!(policy.command_targets_readonly(&format!("echo bad > {}", target.display())).is_some());
+
+    let mut work = Work::new(place.project()).with_write_policy(Some(policy));
+    let err = work.plan(COMMAND, &command(&format!("echo bad > \"{}\"", target.display()), 5)).err().unwrap();
+    assert!(err.contains("Only read"), "{err}");
+    // Defense-in-depth: carry_out also refuses a pre-built Step::Command touching readonly.
+    let (good, msg) = work
+        .carry_out(Step::Command { command: format!("rm -f \"{}\"", target.display()), most: Duration::from_secs(5) }, &Shared::default())
+        .unwrap();
+    assert!(!good && msg.contains("Only read"), "{msg}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+    // Unrelated command inside writable folder still succeeds.
+    let ok = done(&mut work, COMMAND, &command("echo ok", 5));
+    assert_eq!(ok, (true, "ok".into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn d101_symlink_in_writable_pointing_to_readonly_is_refused() {
+    use std::os::unix::fs::symlink;
+    let place = Place::new("d101-ro-symlink");
+    let ro = place.0.join("readonly");
+    std::fs::create_dir_all(&ro).unwrap();
+    let target = ro.join("secret.txt");
+    std::fs::write(&target, "untouched\n").unwrap();
+    symlink(&ro, place.project().join("ro_dir_link")).unwrap();
+    symlink(&target, place.project().join("ro_file_link.txt")).unwrap();
+    symlink(ro.join("future.txt"), place.project().join("ro_new_link.txt")).unwrap();
+
+    let policy = WritePolicy {
+        writable_roots: vec![place.project()],
+        readonly_roots: vec![ro.clone()],
+        deny_all: false,
+    };
+    let work = Work::new(place.project()).with_write_policy(Some(policy));
+
+    for path in ["ro_dir_link/secret.txt", "ro_dir_link/created.txt", "ro_file_link.txt", "ro_new_link.txt"] {
+        let err = work.plan(WRITE, &json!({ "path": path, "content": "hacked" })).err().unwrap_or_else(|| panic!("{path} was allowed"));
+        assert!(err.contains("Only read"), "{path}: {err}");
+    }
+    let err = work.plan(EDIT, &edit("ro_file_link.txt", "untouched", "hacked")).err().unwrap();
+    assert!(err.contains("Only read"), "{err}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+    assert!(!ro.join("created.txt").exists());
+    assert!(!ro.join("future.txt").exists());
+}
+
+#[test]
+fn run_user_command_runs_in_folder_caps_at_32kb_and_preserves_utf8() {
+    let place = Place::new("user-cmd");
+    place.put("marker.txt", "नमस्ते\n");
+    let read = if cfg!(windows) { "Get-Content -Encoding UTF8 marker.txt" } else { "cat marker.txt" };
+    let res = run_user_command(&place.project(), read, Duration::from_secs(30), Arc::new(AtomicBool::new(false)));
+    assert_eq!(res.output, "नमस्ते");
+    assert_eq!(res.exit_code, Some(0));
+    assert!(!res.timed_out);
+    assert!(!res.stopped);
+    assert!(!res.truncated);
+
+    // Output larger than 32 KB (multi-byte UTF-8) is capped at <= 32 KB on a valid boundary.
+    let big_cmd = if cfg!(windows) {
+        "[Console]::Out.Write(('अ' * 15000))"
+    } else {
+        "printf 'अ%.0s' $(seq 1 15000)"
+    };
+    let big = run_user_command(&place.project(), big_cmd, Duration::from_secs(30), Arc::new(AtomicBool::new(false)));
+    assert!(big.truncated, "expected truncation, got len={}", big.output.len());
+    assert!(big.output.len() <= USER_COMMAND_MAX_BYTES, "len={}", big.output.len());
+    assert_eq!(big.exit_code, Some(0));
+    assert!(!big.timed_out);
+    assert!(!big.stopped);
+    assert!(big.output.starts_with("अअ"));
+}
+
+#[test]
+fn run_user_command_exact_32kb_not_marked_truncated() {
+    let mut capped = CappedOutput::default();
+    capped.add(&"a".repeat(USER_COMMAND_MAX_BYTES));
+    // Matches WATCH's blank separator line right before `karya-exit:0`.
+    capped.add("");
+    capped.add(&format!("{CODE}0"));
+    let (code, text, truncated) = capped.finish();
+    assert_eq!(code, Some(0));
+    assert_eq!(text.len(), USER_COMMAND_MAX_BYTES);
+    assert!(!truncated);
+}
+
+#[cfg(unix)]
+#[test]
+fn run_user_command_stops_cleanly_on_cancel() {
+    let place = Place::new("user-cmd-cancel");
+    let word = sleep(6);
+    let cmd = format!("echo started; {word}");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = cancel.clone();
+    let folder = place.project();
+    let handle = std::thread::spawn(move || {
+        run_user_command(&folder, &cmd, Duration::from_secs(60), cancel_thread)
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !runs(&word) {
+        assert!(Instant::now() < deadline, "command never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cancel.store(true, Ordering::Release);
+    let res = handle.join().unwrap();
+    assert!(res.stopped, "{res:?}");
+    assert!(!res.timed_out, "{res:?}");
+    assert!(res.output.contains("started"), "{res:?}");
+    gone(&word);
+}
+
+#[cfg(unix)]
+#[test]
+fn run_user_command_respects_timeout() {
+    let place = Place::new("user-cmd-timeout");
+    let word = sleep(7);
+    let started = Instant::now();
+    let res = run_user_command(&place.project(), &format!("echo waiting; {word}"), Duration::from_secs(1), Arc::new(AtomicBool::new(false)));
+    assert!(res.timed_out, "{res:?}");
+    assert!(!res.stopped, "{res:?}");
+    assert!(res.output.contains("waiting"), "{res:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    gone(&word);
+}

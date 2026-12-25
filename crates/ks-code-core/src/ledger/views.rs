@@ -2,6 +2,8 @@
 //! they hold everything in plain text. `apply` is the only code that writes them, both when an event is
 //! added and when all of them are worked out at the start, so the two can never disagree. It also refuses an event that makes no sense, which undoes the whole transaction.
 
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::event::*;
@@ -10,7 +12,7 @@ use super::{LedgerError, schema, search};
 
 const TABLES: &[&str] = &["search", "agreed", "notes", "specs", "turns", "model_switches", "tool_calls", "messages", "threads", "projects"];
 
-const CREATE: &str = "
+const CREATE_TABLES: &str = "
 CREATE TABLE projects (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, folder TEXT,
     created_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL
@@ -22,39 +24,116 @@ CREATE TABLE threads (
     created_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL,
     first_provider TEXT, first_model TEXT, private INTEGER NOT NULL DEFAULT 0
 ) STRICT;
-CREATE INDEX threads_by_project ON threads(project, last_seq);
 CREATE TABLE messages (
     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, thread TEXT NOT NULL REFERENCES threads(id),
     role TEXT NOT NULL, text TEXT NOT NULL, provider TEXT, model TEXT
 ) STRICT;
-CREATE INDEX messages_by_thread ON messages(thread, seq);
 CREATE TABLE tool_calls (
     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, thread TEXT NOT NULL REFERENCES threads(id),
     name TEXT NOT NULL, input TEXT NOT NULL, status TEXT, output TEXT, finished_seq INTEGER
 ) STRICT;
-CREATE INDEX tool_calls_by_thread ON tool_calls(thread, seq);
 CREATE TABLE model_switches (
     seq INTEGER PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id),
     provider TEXT NOT NULL, model TEXT NOT NULL
 ) STRICT;
-CREATE INDEX model_switches_by_thread ON model_switches(thread, seq);
 CREATE TABLE turns (
     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, thread TEXT NOT NULL REFERENCES threads(id),
     provider TEXT NOT NULL, model TEXT NOT NULL, outcome TEXT, detail TEXT, ended_seq INTEGER, mode TEXT NOT NULL
 ) STRICT;
-CREATE INDEX turns_by_thread ON turns(thread, seq);
-CREATE UNIQUE INDEX one_open_turn ON turns(thread) WHERE outcome IS NULL;
 CREATE TABLE specs (
     seq INTEGER PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id), text TEXT NOT NULL, path TEXT
 ) STRICT;
-CREATE INDEX specs_by_thread ON specs(thread, seq);
 CREATE TABLE agreed (project TEXT NOT NULL REFERENCES projects(id), provider TEXT NOT NULL, UNIQUE (project, provider)) STRICT;
 CREATE TABLE notes (
     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, thread TEXT NOT NULL REFERENCES threads(id), text TEXT NOT NULL
-) STRICT;
+) STRICT;";
+
+const CREATE_INDEXES: &str = "
+CREATE INDEX threads_by_project ON threads(project, last_seq);
+CREATE INDEX messages_by_thread ON messages(thread, seq);
+CREATE INDEX tool_calls_by_thread ON tool_calls(thread, seq);
+CREATE INDEX model_switches_by_thread ON model_switches(thread, seq);
+CREATE INDEX turns_by_thread ON turns(thread, seq);
+CREATE UNIQUE INDEX one_open_turn ON turns(thread) WHERE outcome IS NULL;
+CREATE INDEX specs_by_thread ON specs(thread, seq);
 CREATE VIRTUAL TABLE search USING fts5(
     body, thread UNINDEXED, tokenize = \"unicode61 categories 'L* N* Co Mn Mc'\"
 );";
+
+/// Deferred activity timestamps and thread->project mapping collected during full rebuild so
+/// `last_seq` updates happen once per thread/project instead of twice per event.
+#[derive(Default)]
+struct Bulk {
+    thread_project: HashMap<String, String>,
+    thread_last: HashMap<String, Seq>,
+    project_last: HashMap<String, Seq>,
+}
+
+impl Bulk {
+    fn add_project(&mut self, project: &str, seq: Seq) {
+        self.project_last.insert(project.to_owned(), seq);
+    }
+
+    fn touch_project(&mut self, project: &str, seq: Seq) -> Result<(), LedgerError> {
+        let Some(last) = self.project_last.get_mut(project) else {
+            return refuse("no such project");
+        };
+        *last = seq;
+        Ok(())
+    }
+
+    fn add_thread(&mut self, thread: &str, project: &str, seq: Seq) {
+        self.thread_project.insert(thread.to_owned(), project.to_owned());
+        self.thread_last.insert(thread.to_owned(), seq);
+        self.project_last.insert(project.to_owned(), seq);
+    }
+
+    fn touch(&mut self, thread: &str, seq: Seq) -> Result<(), LedgerError> {
+        let Some(project) = self.thread_project.get(thread) else {
+            return refuse("no such thread");
+        };
+        self.thread_last.insert(thread.to_owned(), seq);
+        self.project_last.insert(project.clone(), seq);
+        Ok(())
+    }
+
+    fn flush(self, tx: &Transaction<'_>) -> Result<(), LedgerError> {
+        let mut update_thread = tx.prepare_cached("UPDATE threads SET last_seq = ?1 WHERE id = ?2")?;
+        for (id, seq) in self.thread_last {
+            update_thread.execute(params![seq, id])?;
+        }
+        let mut update_project = tx.prepare_cached("UPDATE projects SET last_seq = ?1 WHERE id = ?2")?;
+        for (id, seq) in self.project_last {
+            update_project.execute(params![seq, id])?;
+        }
+        Ok(())
+    }
+}
+
+fn populate_search(tx: &Transaction<'_>) -> Result<(), LedgerError> {
+    let mut insert_search = tx.prepare_cached("INSERT INTO search(rowid, body, thread) VALUES (?1, ?2, ?3)")?;
+    {
+        let mut threads = tx.prepare_cached("SELECT created_seq, title, id FROM threads")?;
+        let mut rows = threads.query([])?;
+        while let Some(row) = rows.next()? {
+            let seq: Seq = row.get(0)?;
+            let title: String = row.get(1)?;
+            let id: String = row.get(2)?;
+            insert_search.execute(params![seq, search::fold(&title), id])?;
+        }
+    }
+    {
+        let mut messages = tx.prepare_cached("SELECT seq, text, thread FROM messages")?;
+        let mut rows = messages.query([])?;
+        while let Some(row) = rows.next()? {
+            let seq: Seq = row.get(0)?;
+            let text: String = row.get(1)?;
+            let thread: String = row.get(2)?;
+            insert_search.execute(params![seq, search::fold(&text), thread])?;
+        }
+    }
+    Ok(())
+}
 
 /// Makes every view anew from all events, in one transaction, and checks the whole chain up to the
 /// head: an event that was changed or moved, or that is missing, is an error. Returns the last event.
@@ -64,8 +143,19 @@ pub(super) fn rebuild(conn: &mut Connection, seal: &Seal) -> Result<End, LedgerE
         // Only those in memory, whatever someone put into the file.
         tx.execute_batch(&format!("DROP TABLE IF EXISTS main.{table}"))?;
     }
-    tx.execute_batch(CREATE)?;
-    let end = replay(&tx, seal, End::default())?;
+    tx.execute_batch(CREATE_TABLES)?;
+    let mut bulk = Bulk::default();
+    let end = replay_with(&tx, seal, End::default(), Some(&mut bulk))?;
+    bulk.flush(&tx)?;
+    if let Err(e) = tx.execute_batch(CREATE_INDEXES) {
+        return match e {
+            rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::ConstraintViolation => {
+                refuse("the id is taken, or a turn is already running")
+            }
+            other => Err(other.into()),
+        };
+    }
+    populate_search(&tx)?;
     tx.commit()?;
     Ok(end)
 }
@@ -80,6 +170,10 @@ pub(super) fn extend(conn: &mut Connection, seal: &Seal, from: End) -> Result<En
 }
 
 pub(super) fn replay(tx: &Transaction<'_>, seal: &Seal, from: End) -> Result<End, LedgerError> {
+    replay_with(tx, seal, from, None)
+}
+
+fn replay_with(tx: &Transaction<'_>, seal: &Seal, from: End, mut bulk: Option<&mut Bulk>) -> Result<End, LedgerError> {
     let head = schema::head(tx, seal)?;
     let mut end = from;
     let mut later = tx.prepare_cached("SELECT seq, at_ms, version, sealed FROM disk.events WHERE seq > ?1 ORDER BY seq")?;
@@ -88,7 +182,7 @@ pub(super) fn replay(tx: &Transaction<'_>, seal: &Seal, from: End) -> Result<End
         let place = Place { seq: row.get(0)?, at_ms: row.get(1)?, version: row.get(2)? };
         let (payload, next) = seal.open_event(&place, &end, row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?)?;
         let event = Event::decode(place.version, &payload).map_err(|reason| LedgerError::BadEvent { seq: place.seq, reason })?;
-        apply(tx, place.seq, &event)?;
+        apply_with(tx, place.seq, &event, bulk.as_deref_mut())?;
         end = next;
     }
     if end != head {
@@ -133,24 +227,55 @@ fn index(tx: &Transaction<'_>, row: Seq, thread: &ThreadId, body: &str) -> Resul
 }
 
 pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(), LedgerError> {
+    apply_with(tx, seq, event, None)
+}
+
+fn touch_or_defer(tx: &Transaction<'_>, seq: Seq, thread: &ThreadId, bulk: Option<&mut Bulk>) -> Result<(), LedgerError> {
+    match bulk {
+        Some(bulk) => bulk.touch(&thread.0, seq),
+        None => touch(tx, seq, thread),
+    }
+}
+
+fn apply_with(tx: &Transaction<'_>, seq: Seq, event: &Event, bulk: Option<&mut Bulk>) -> Result<(), LedgerError> {
     match event {
-        Event::ProjectAdded { project, name, folder } => insert(
-            tx,
-            "INSERT INTO projects VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![project.0, name, folder, seq],
-        ),
+        Event::ProjectAdded { project, name, folder } => {
+            insert(
+                tx,
+                "INSERT INTO projects VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![project.0, name, folder, seq],
+            )?;
+            if let Some(bulk) = bulk {
+                bulk.add_project(&project.0, seq);
+            }
+            Ok(())
+        }
         Event::ProjectRenamed { project, name } => {
             one(tx, "UPDATE projects SET name = ?1 WHERE id = ?2", params![name, project.0], "no such project")
         }
         Event::ThreadStarted { thread, project, title, model } => {
-            one(tx, "UPDATE projects SET last_seq = ?1 WHERE id = ?2", params![seq, project.0], "no such project")?;
             let (provider, model) = split(model);
-            insert(
-                tx,
-                "INSERT INTO threads VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, 0, ?6, ?6, ?4, ?5, 0)",
-                params![thread.0, project.0, title, provider, model, seq],
-            )?;
-            index(tx, seq, thread, title)
+            match bulk {
+                Some(bulk) => {
+                    bulk.touch_project(&project.0, seq)?;
+                    insert(
+                        tx,
+                        "INSERT INTO threads VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, 0, ?6, ?6, ?4, ?5, 0)",
+                        params![thread.0, project.0, title, provider, model, seq],
+                    )?;
+                    bulk.add_thread(&thread.0, &project.0, seq);
+                    Ok(())
+                }
+                None => {
+                    one(tx, "UPDATE projects SET last_seq = ?1 WHERE id = ?2", params![seq, project.0], "no such project")?;
+                    insert(
+                        tx,
+                        "INSERT INTO threads VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, 0, ?6, ?6, ?4, ?5, 0)",
+                        params![thread.0, project.0, title, provider, model, seq],
+                    )?;
+                    index(tx, seq, thread, title)
+                }
+            }
         }
         Event::ThreadBranched { thread, from, at, title } => {
             if *at >= seq || !entry_in_lineage(tx, from, *at)? {
@@ -163,16 +288,29 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
                 "INSERT INTO threads SELECT ?1, project, ?2, id, ?3, ?4, ?5, 0, ?6, ?6, NULL, NULL, private FROM threads WHERE id = ?7",
                 params![thread.0, title, at, provider, model, seq, from.0],
             )?;
-            touch(tx, seq, thread)?;
-            index(tx, seq, thread, title)
+            match bulk {
+                Some(bulk) => {
+                    let Some(project) = bulk.thread_project.get(&from.0).cloned() else {
+                        return refuse("no such thread");
+                    };
+                    bulk.add_thread(&thread.0, &project, seq);
+                    Ok(())
+                }
+                None => {
+                    touch(tx, seq, thread)?;
+                    index(tx, seq, thread, title)
+                }
+            }
         }
         // A new name or the archive is no activity: the thread keeps its place in the list.
         Event::ThreadRenamed { thread, title } => {
             one(tx, "UPDATE threads SET title = ?1 WHERE id = ?2", params![title, thread.0], "no such thread")?;
-            tx.execute(
-                "UPDATE search SET body = ?1 WHERE rowid = (SELECT created_seq FROM threads WHERE id = ?2)",
-                params![search::fold(title), thread.0],
-            )?;
+            if bulk.is_none() {
+                tx.execute(
+                    "UPDATE search SET body = ?1 WHERE rowid = (SELECT created_seq FROM threads WHERE id = ?2)",
+                    params![search::fold(title), thread.0],
+                )?;
+            }
             Ok(())
         }
         Event::ThreadArchived { thread, archived } => {
@@ -201,7 +339,8 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
             )
         }
         Event::MessageAdded { thread, message, role, text, model } => {
-            touch(tx, seq, thread)?;
+            let is_bulk = bulk.is_some();
+            touch_or_defer(tx, seq, thread, bulk)?;
             if model.is_some() != (*role == Role::Assistant) {
                 return refuse("a model's message names its model, a person's does not");
             }
@@ -211,10 +350,13 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
                 "INSERT INTO messages VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![seq, message.0, thread.0, role.word(), text, provider, model],
             )?;
-            index(tx, seq, thread, text)
+            if !is_bulk {
+                index(tx, seq, thread, text)?;
+            }
+            Ok(())
         }
         Event::ToolCalled { thread, call, name, input } => {
-            touch(tx, seq, thread)?;
+            touch_or_defer(tx, seq, thread, bulk)?;
             insert(
                 tx,
                 "INSERT INTO tool_calls VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL)",
@@ -222,7 +364,7 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
             )
         }
         Event::ToolFinished { thread, call, status, output } => {
-            touch(tx, seq, thread)?;
+            touch_or_defer(tx, seq, thread, bulk)?;
             one(
                 tx,
                 "UPDATE tool_calls SET status = ?1, output = ?2, finished_seq = ?3 WHERE id = ?4 AND thread = ?5 AND status IS NULL",
@@ -231,7 +373,7 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
             )
         }
         Event::TurnStarted { thread, turn, model, mode } => {
-            touch(tx, seq, thread)?;
+            touch_or_defer(tx, seq, thread, bulk)?;
             insert(
                 tx,
                 "INSERT INTO turns VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6)",
@@ -239,11 +381,11 @@ pub(super) fn apply(tx: &Transaction<'_>, seq: Seq, event: &Event) -> Result<(),
             )
         }
         Event::SpecFrozen { thread, text, path } => {
-            touch(tx, seq, thread)?;
+            touch_or_defer(tx, seq, thread, bulk)?;
             insert(tx, "INSERT INTO specs VALUES (?1, ?2, ?3, ?4)", params![seq, thread.0, text, path])
         }
         Event::TurnEnded { thread, turn, outcome, detail } => {
-            touch(tx, seq, thread)?;
+            touch_or_defer(tx, seq, thread, bulk)?;
             one(
                 tx,
                 "UPDATE turns SET outcome = ?1, detail = ?2, ended_seq = ?3 WHERE id = ?4 AND thread = ?5 AND outcome IS NULL",

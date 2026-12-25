@@ -31,7 +31,7 @@ enabled = true
 
 ## The rules
 
-1. **Every call asks,** with the server, the tool and what it is given, in every way of working, also in Plan, Spec and Review, and also with Bypass: the questions are of the kind (`AskKind::Other`) that Bypass never answers. A command that starts a server's program by itself is a command, not a call: with Bypass it does not ask, but for the app's [own helpers](karya-browser.md#a-command-of-the-model), and those only by their names. The browser helper, started so, [does nothing](karya-browser.md#the-persons-yes): it takes only calls that the person allowed in the window, so it cannot be used from the `karya` command.
+1. **Every call asks under "Ask first" and "Allow file changes",** with the server, the tool and what it is given, in every way of working, also in Plan, Spec and Review. With **Bypass** (D102, confirmed in a dialog first), connectors and browser/computer helpers run without asking; the browser helper still passes through the same window `approver` for each call, and its own approval check stays on. A command that starts a server's program by itself is guarded under "Ask first" and "Allow file changes", and allowed under Bypass.
 2. **Only for this turn.** The list is read when a turn starts; the programs end with it. The adapter that the turn asks is a copy with the servers (`with_servers`); the one that helpers are asked through has none, so a helper cannot get one.
 3. **Only those that are on** and whose program is there.
 4. **Not in the project.** A server does not stand in the project's folder: `npx` or `python -m` would run what the project brings. It stands in the person's home folder.

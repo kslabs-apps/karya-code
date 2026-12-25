@@ -777,7 +777,7 @@ get; say '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s","configOptions":[{
 
     fn request(project: &Path, text: &str, may_change: bool) -> Request {
         let question = Message { role: Role::User, parts: vec![Part::Text(text.into())] };
-        Request { model: ModelRef::new("gemini", "default"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(project.to_owned()), may_change, connectors: false, tools: Vec::new() }
+        Request { model: ModelRef::new("gemini", "default"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(project.to_owned()), may_change, connectors: false, tools: Vec::new(), write_policy: None }
     }
 
     fn take(gemini: &Gemini, request: &Request, reply: Reply) -> (Vec<Delta>, Result<(), ProviderError>) {

@@ -39,29 +39,87 @@ pub fn asked_to_show(folder: &Path) -> Option<Option<ThreadId>> {
 
 /// Opens the system's own terminal with the command in this thread.
 pub fn open_terminal(data: &Path, project: Option<&str>, thread: &ThreadId) -> io::Result<()> {
+    open_in_terminal(data, project, thread, None)
+}
+
+/// Opens a specific terminal (Agni Forge first when available) with `karya --resume <id>`.
+pub fn open_in_terminal(data: &Path, project: Option<&str>, thread: &ThreadId, terminal_id: Option<&str>) -> io::Result<()> {
     let program = std::env::current_exe()?;
     let folder = project.map(Path::new).filter(|f| f.is_dir()).unwrap_or(data);
+    let terminals: Vec<_> = ks_code_core::door::available_terminals()
+        .into_iter()
+        .filter(|t| {
+            t.id != "agni-forge"
+                || t.path
+                    .as_deref()
+                    .is_some_and(ks_code_core::door::agni_forge_supports_command)
+        })
+        .collect();
+    let chosen = terminals
+        .iter()
+        .find(|t| terminal_id.is_some_and(|id| t.id == id))
+        .or_else(|| terminals.first())
+        .cloned();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // Windows opens the terminal the person has chosen for a program that needs one.
         const CREATE_NEW_CONSOLE: u32 = 0x10;
         let command = program.with_file_name(format!("{COMMAND}.exe"));
-        std::process::Command::new(command).args(["--resume", thread.as_str()]).current_dir(folder).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
+        if let Some(term) = chosen
+            && let Some(exe) = term.path
+        {
+            let spawned = match term.id {
+                "windows-terminal" => std::process::Command::new(exe)
+                    .args(["-d", &folder.to_string_lossy(), &command.to_string_lossy(), "--resume", thread.as_str()])
+                    .spawn(),
+                "agni-forge" => std::process::Command::new(exe)
+                    .args(["--dir", &folder.to_string_lossy(), "--cmd", &command.to_string_lossy(), "--resume", thread.as_str()])
+                    .spawn(),
+                _ => std::process::Command::new(&command)
+                    .args(["--resume", thread.as_str()])
+                    .current_dir(folder)
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn(),
+            };
+            if spawned.is_ok() {
+                return Ok(());
+            }
+        }
+        std::process::Command::new(command)
+            .args(["--resume", thread.as_str()])
+            .current_dir(folder)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()?;
     }
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Terminal runs a file with this ending. No permission to control Terminal is needed for that.
+        // Write a tiny launcher script so no Automation permission is needed to open Terminal.
         let file = data.join("open.command");
         ks_utility::atomic::write_atomic(&file, script(folder, &program, thread).as_bytes())?;
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700))?;
-        let done = std::process::Command::new("/usr/bin/open").arg(&file).status()?;
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if let Some(term) = chosen
+            && let Some(app_path) = term.path
+        {
+            cmd.arg("-a").arg(app_path);
+        }
+        let done = cmd.arg(&file).status()?;
         if !done.success() {
             return Err(io::Error::other(done.to_string()));
         }
     }
     Ok(())
+}
+
+/// Installs `~/.local/bin/karya` (or `karya-dev`) symlink on macOS without a password.
+pub fn install_mac_cli() -> io::Result<ks_code_core::door::SymlinkInstallResult> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| io::Error::other("no home folder"))?;
+    let target_dir = home.join(".local/bin");
+    ks_code_core::door::install_mac_cli_symlink(&std::env::current_exe()?, &target_dir, COMMAND)
 }
 
 #[cfg_attr(windows, allow(dead_code))]

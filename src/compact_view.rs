@@ -125,10 +125,7 @@ impl SlashPopupState {
     ///
     /// File paths (`/Users/...`), comments (`//...`), and normal prose always close the popup.
     pub fn update_from_input(&mut self, composer_text: &str) {
-        let matches: Vec<&'static MenuItem> = slash::autocomplete(composer_text)
-            .into_iter()
-            .filter(|item| item.kind != CommandKind::Compact)
-            .collect();
+        let matches = slash::autocomplete(composer_text);
         if matches.is_empty() {
             self.dismiss();
             return;
@@ -177,13 +174,9 @@ impl SlashPopupState {
         Some(CompactViewAction::SelectSlash(item.kind))
     }
 
-    /// Parses composer text on Enter; returns `None` for paths (`/Users/...`), comments, prose,
-    /// and `/compact` (disabled until 1.6.0).
+    /// Parses composer text on Enter; returns `None` for paths (`/Users/...`), comments, and prose.
     pub fn parse_on_enter(composer_text: &str) -> Option<Result<CompactViewAction, SlashError>> {
-        match slash::parse(composer_text)? {
-            Ok(SlashCommand::Compact { .. }) => None,
-            res => Some(res.map(CompactViewAction::RunSlash)),
-        }
+        slash::parse(composer_text).map(|res| res.map(CompactViewAction::RunSlash))
     }
 }
 
@@ -640,7 +633,7 @@ where
     let (tone, bar_color) = bar_tone(view.percent, c);
     let frac = (view.percent / 100.0).clamp(0.0, 1.0);
     let close_cb = on_action.clone();
-    let _ = &on_action;
+    let compact_now_cb = on_action.clone();
 
     let mut panel = div()
         .id("context-breakdown-panel")
@@ -723,6 +716,47 @@ where
         );
     }
     panel = panel.child(rows);
+
+    // "Compact at" threshold selector + Compact now.
+    let mut choices = div().flex().flex_wrap().gap_1();
+    for &choice in THRESHOLD_CHOICES {
+        let cb = on_action.clone();
+        let selected = view.threshold == choice;
+        choices = choices.child(
+            chip_button(
+                SharedString::from(format!("compact-at-{}", choice.label_key())),
+                lang.t(choice.label_key()),
+                selected,
+                c,
+            )
+            .on_click(move |_, window, cx| {
+                cb(CompactViewAction::SetCompactThreshold(choice), window, cx)
+            }),
+        );
+    }
+    panel = panel
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pt_1()
+                .border_t_1()
+                .border_color(c.hairline)
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(12. * COMPACT_LINE))
+                        .text_color(c.subtle)
+                        .child(lang.t("compact.view.compact_at")),
+                )
+                .child(choices),
+        )
+        .child(
+            chip_button("compact-now-btn", lang.t("compact.view.compact_now"), false, c).on_click(
+                move |_, window, cx| compact_now_cb(CompactViewAction::CompactNow, window, cx),
+            ),
+        );
 
     // Top 5 largest files and tools.
     if !view.top_files_and_tools.is_empty() {
@@ -855,18 +889,21 @@ mod tests {
         );
         assert!(!popup.open);
 
-        // Filtered "/com" does NOT offer /compact (disabled until 1.6.0).
+        // Filtered "/com" selects /compact.
         popup.update_from_input("/com");
-        assert!(!popup.open);
-        assert!(popup.items.is_empty());
-
-        // Enter does NOT dispatch /compact in 1.5.0.
-        assert_eq!(SlashPopupState::parse_on_enter("/compact keep spec"), None);
-
-        // /clear remains available and dispatches cleanly.
+        assert!(popup.open);
+        assert_eq!(popup.items.len(), 1);
         assert_eq!(
-            SlashPopupState::parse_on_enter("/clear"),
-            Some(Ok(CompactViewAction::RunSlash(SlashCommand::Clear)))
+            popup.accept_selected(),
+            Some(CompactViewAction::SelectSlash(CommandKind::Compact))
+        );
+
+        // Enter parses recognized command into CompactViewAction::RunSlash.
+        assert_eq!(
+            SlashPopupState::parse_on_enter("/compact keep spec"),
+            Some(Ok(CompactViewAction::RunSlash(SlashCommand::Compact {
+                focus: Some("keep spec".into())
+            })))
         );
     }
 

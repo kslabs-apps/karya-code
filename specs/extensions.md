@@ -1,17 +1,17 @@
 ---
 type: Specification
 title: Extensions
-description: The page in Settings that installs, switches, updates and uninstalls the four optional programs, where they come from, what is checked, and how they are packed and released.
+description: The page in Settings that installs, switches, updates and uninstalls the five optional programs, where they come from, what is checked, and how they are packed and released.
 tags: [extension, settings, security, updates, release]
 ---
 
 # Extensions
 
-[karya-browser](karya-browser.md), [karya-computer](karya-computer.md), [karya-voice](karya-voice.md) and karya-connected ([Connected Computers](connected-computers.md)) are programs of their own. This page says how they get onto a computer and off it again; what each does and may do stands in its own page. Code: `src/extensions.rs` (no window), `src/extensions_view.rs` (the cards), `src/settings_view/` (the overview of Extensions and a page for each, [settings](settings.md)), `src/unpack.rs`, `scripts/pack-archives.mjs`. The [log helper](logs.md) comes with the app and has its card in the overview with them.
+[karya-browser](karya-browser.md), [karya-computer](karya-computer.md), [karya-voice](karya-voice.md), karya-connected ([Connected Computers](connected-computers.md)) and [karya-codesweep](karya-codesweep.md) are programs of their own. This page says how they get onto a computer and off it again; what each does and may do stands in its own page. Code: `src/extensions.rs` (no window), `src/extensions_view.rs` (the cards), `src/settings_view/` (the overview of Extensions and a page for each, [settings](settings.md)), `src/unpack.rs`, `scripts/pack-archives.mjs`. The [log helper](logs.md) comes with the app and has its card in the overview with them.
 
 - **Off costs nothing.** They are not in the disk image or the installer. The app's start reads nothing of them. What is on the disk is read when Settings open and after each change, beside the window. Nothing is asked over the network before a click.
-- **The app keeps no list of its own.** *Installed* is that the program and its `about.json` are in `<data>/extensions/<name>`. *On* is `enabled` of the entry in [`mcp.toml`](servers.md); for dictation it is `[voice]` in `settings.toml` and for Connected Computers `[connected]`, as no model gets them.
-- **Every call asks,** also with Bypass, as for every shared server. While an entry's program is in `<data>/extensions`, it is shown under Extensions and not once more under the servers.
+- **The app keeps no list of its own.** *Installed* is that the program and its `about.json` are in `<data>/extensions/<name>`. *On* is `enabled` of the entry in [`mcp.toml`](servers.md); for dictation it is `[voice]` in `settings.toml`, for Connected Computers `[connected]`, and for Karya CodeSweep `[codesweep]`, as no model gets them.
+- **Every call asks under "Ask first" and "Allow file changes".** Under **Bypass** (D102), extension calls and the browser/computer helpers run without asking through the same `approver` (and turning Bypass off takes back unused approvals). While an entry's program is in `<data>/extensions`, it is shown under Extensions and not once more under the servers.
 
 ## Install
 
@@ -21,7 +21,7 @@ One thing at a time, with progress and Stop. An error leaves everything as it wa
 2. The list of checksums and its signature come from the release of **this app's version** (`v…`, else `mac-v…` or `windows-v…`), checked with the suite's keys by the same code as [updates](updates.md). If the release or the archive is not there, the card says that this version does not come with it yet.
 3. There has to be room on the disk: twice the largest archive, 135 MB, and for a speech model what is missing of it and 500 MB more. Then the archive, at most 64 MB, with the system's `curl`, then its SHA-256.
 4. Unpacked beside the place (`src/unpack.rs`): a plain tar without compression, so no package is needed. Only files and folders with simple names; a link, a way out, a name twice, or anything else is refused, and nothing is written over.
-5. Looked at: `about.json` has the name and version; on the Mac the signature is whole, with the extension's own identifier and the certificate that signed the running app (a released app that cannot read its own certificate refuses); then the program is started once and has to answer (30 seconds at most). karya-computer is only asked about a file (`--look-at`): anything else would make macOS start Karya Computer. karya-voice and karya-connected are asked `--check` and answer with their name.
+5. Looked at: `about.json` has the name and version; on the Mac the signature is whole, with the extension's own identifier and the certificate that signed the running app (a released app that cannot read its own certificate refuses); then the program is started once and has to answer (30 seconds at most). karya-computer is only asked about a file (`--look-at`): anything else would make macOS start Karya Computer. karya-voice, karya-connected and karya-codesweep are asked `--check` and answer with their name.
 6. The entry is written, off, also in the place of one that an earlier install left; an update keeps the one that is there. Then the old one is put aside, the new one renamed into its place, and Chrome's file written. Only then the old one is deleted. If the app ends in the middle, the old one is put back when Settings open the next time.
 
 **The file `mcp.toml` is the person's.** Its mode stays, and when it is a link, the file behind it is written. If they take out the entry of an installed extension, its switch writes it again. For dictation the program on the disk decides whether it is installed, not `settings.toml`.
@@ -49,7 +49,7 @@ On the Mac it writes Chrome's file into `<data>/chrome-for-tests`, for a Chrome 
 ## Packing and releasing
 
 ```sh
-cargo build --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-voice --features ks-code-browser/dev,ks-code-computer/dev
+cargo build --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-codesweep -p ks-code-voice --features ks-code-browser/dev,ks-code-computer/dev
 node scripts/pack-archives.mjs dev macos <folder>
 ```
 
@@ -59,7 +59,7 @@ node scripts/pack-archives.mjs dev macos <folder>
 | In it | the program (on the Mac an app bundle for computer and voice; browser and connected are a program signed with its own identifier, `com.ks.code.connected` or `com.ks.code.connected.dev`), `about.json`, the licences of exactly its crates; for the browser `browser-extension/`, the folder that Chrome loads, made by `scripts/pack-extension.mjs`. `Karya Computer.app` is made by `scripts/mac/make-computer-app.sh` |
 | Refused | a browser program of the other variant, a program that needs the Visual C++ runtime |
 
-`release.yml` builds them with the app, before the signing key is there, since a build script of any crate could use it. While it is there they are only signed and packed. It hands their names to the shared publish step, which sums, signs and attests them with the installers. A DEV rehearsal packs all four. **A production release packs only what two lines in `src/extensions.rs` name, `ON_THE_MAC` and `ON_WINDOWS`. On the Mac: browser, voice, computer, connected. On Windows: browser, voice, computer, connected.** The owner decides on more. The script reads the same lines; with none it packs nothing, and the release has the disk image and the installer alone. A test names what has to follow a change there: this page and the changelog.
+`release.yml` builds them with the app, before the signing key is there, since a build script of any crate could use it. While it is there they are only signed and packed. It hands their names to the shared publish step, which sums, signs and attests them with the installers. A DEV rehearsal packs all four. **A production release packs only what two lines in `src/extensions.rs` name, `ON_THE_MAC` and `ON_WINDOWS`. On the Mac: browser, voice, computer, connected, codesweep. On Windows: browser, voice, computer, connected, codesweep.** The owner decides on more. The script reads the same lines; with none it packs nothing, and the release has the disk image and the installer alone. A test names what has to follow a change there: this page and the changelog.
 
 What a release does not offer has no card, and the section does not speak of it. One that is installed from another version keeps its card, with its switch and Uninstall and without Update.
 
@@ -67,3 +67,10 @@ What a release does not offer has no card, and the section does not speak of it.
 
 - **Dictation:** changing a learnt correction on the page (export and import of the dictionary are there since 1.3.0, `src/voice_settings.rs`). Builds by `release.yml` include the speech engine (feature `engine`, needs CMake) on both the Mac and Windows since 1.3.1. An archive packed elsewhere may be without it, and dictation then says that it stopped.
 - **Verified on Windows (1.3.1):** `karya-browser` tests and `--mcp`, the `reg.exe` user-only Chrome Native Messaging registry round (`add`, `query`, `delete`), `karya-voice` with `--features ks-code-voice/engine` (`ggml` present, no `vcruntime*.dll`), and `pack-archives.mjs prod windows`. Still not run end-to-end: downloading from a real release through the card, signature verification with the real suite certificate, and loading the unpacked extension inside a real Chrome on Windows.
+
+## VS Code and Cursor (later)
+
+The five installable optional extensions (`karya-codesweep`, `karya-browser`, `karya-voice`, `karya-computer`, `karya-connected`) are standalone Rust crates with zero dependency on `ks-code-core` or `ks-code-cli`, talking over plain stdio MCP or JSON so they can also ship later as VS Code and Cursor extensions (`.vsix`). **Karya Logs** (`ks-code-logs` in `Cargo.toml`) is a separate crate linked into the app today; it is not an installable extension yet. Nothing for VS Code or Cursor is built in 1.6.0.
+
+- **Karya CodeSweep:** host-agnostic from day one — files and ranges in on stdin, structured JSON findings (with optional 1-based `line`, 1-based UTF-16 `col`/`end_col`, and UTF-8 byte `edit_span`) and edits out on stdout; no Karya paths, config files, or UI text inside the crate. VS Code's own API (`vscode.Position`) counts lines and columns from **0**, so the later VS Code wrapper converts (`line - 1`, `col - 1`).
+- **Karya Browser, Voice, Computer, Connected:** remain standalone stdio binaries; when packaging them for VS Code / Cursor later, host-specific peer/app identifiers (`com.ks.code` checks in `karya-browser` and `karya-computer`) will be generalized to accept the hosting extension's identity.
