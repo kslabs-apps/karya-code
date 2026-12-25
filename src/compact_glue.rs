@@ -133,17 +133,27 @@ impl Shell {
                 self.compact_ui.slash_popup.dismiss();
                 match kind {
                     CommandKind::Clear => self.apply_clear_now(cx),
+                    CommandKind::New => self.new_chat_same_project_and_model(window, cx),
                     CommandKind::Compact => self.apply_compact_now(None, cx),
+                    CommandKind::Archive => {
+                        if let Some(tid) = self.open.as_ref().map(|t| t.id.clone()) {
+                            self.archive_thread_with_undo(&tid, cx);
+                        }
+                    }
+                    CommandKind::Delete => {
+                        if let Some(tid) = self.open.as_ref().map(|t| t.id.clone()) {
+                            self.prompt_delete_thread(&tid, window, cx);
+                        }
+                    }
                     CommandKind::Swarm => {
                         self.composer.update(cx, |f, cx| f.set("/swarm", cx));
                         self.send(window, cx);
                     }
                     CommandKind::Problem => {
-                        self.show_settings_at(Section::Updates, None, window, cx);
+                        self.open_report_problem(window, cx);
                     }
-                    _ => {
-                        let cmd = format!("/{:?}", kind).to_lowercase();
-                        self.composer.update(cx, |f, cx| f.set(&cmd, cx));
+                    CommandKind::Journal => {
+                        self.open_journal_card(None, window, cx);
                     }
                 }
             }
@@ -151,14 +161,28 @@ impl Shell {
                 self.compact_ui.slash_popup.dismiss();
                 match cmd {
                     SlashCommand::Clear => self.apply_clear_now(cx),
+                    SlashCommand::New(_) => self.new_chat_same_project_and_model(window, cx),
                     SlashCommand::Compact { focus } => self.apply_compact_now(focus.as_deref(), cx),
+                    SlashCommand::Archive => {
+                        if let Some(tid) = self.open.as_ref().map(|t| t.id.clone()) {
+                            self.archive_thread_with_undo(&tid, cx);
+                        }
+                    }
+                    SlashCommand::Delete => {
+                        if let Some(tid) = self.open.as_ref().map(|t| t.id.clone()) {
+                            self.prompt_delete_thread(&tid, window, cx);
+                        }
+                    }
                     SlashCommand::Problem { note } => {
                         if let Some(n) = note {
                             self.journal_note.update(cx, |f, cx| f.set(&n, cx));
                         }
-                        self.show_settings_at(Section::Updates, None, window, cx);
+                        self.open_report_problem(window, cx);
                     }
-                    _ => {}
+                    SlashCommand::Journal { sentence } => {
+                        self.open_journal_card(sentence, window, cx);
+                    }
+                    SlashCommand::Swarm { .. } => {}
                 }
             }
             CompactViewAction::UndoClear | CompactViewAction::UndoCompact => {
@@ -213,6 +237,8 @@ impl Shell {
 
     pub(in crate::shell) fn apply_clear_now(&mut self, cx: &mut Context<Self>) {
         if self.open_turn().is_some() {
+            self.error = Some(self.language().t("compact.error.answer_running"));
+            cx.notify();
             return;
         }
         let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
@@ -220,6 +246,15 @@ impl Shell {
         let last_seq = self.entries.last().map_or(0, |e| e.seq);
         let rec = CompactRecord::new_clear(last_seq, self.compact_record.as_ref());
         self.save_compact_for(&thread, &rec);
+        cx.notify();
+    }
+
+    /// Clean hook for `/journal` (and `add_to_journal` once `feat/161-journal` joins).
+    pub(in crate::shell) fn open_journal_card(&mut self, sentence: Option<String>, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = sentence {
+            self.journal_note.update(cx, |f, cx| f.set(&s, cx));
+        }
+        self.error = Some(self.language().t("chats.journal.coming_soon"));
         cx.notify();
     }
 
@@ -619,11 +654,17 @@ impl Shell {
             return false;
         };
         match cmd {
-            SlashCommand::Clear | SlashCommand::Compact { .. } | SlashCommand::Problem { .. } => {
+            SlashCommand::Clear
+            | SlashCommand::New(_)
+            | SlashCommand::Compact { .. }
+            | SlashCommand::Archive
+            | SlashCommand::Delete
+            | SlashCommand::Problem { .. }
+            | SlashCommand::Journal { .. } => {
                 self.handle_compact_action(CompactViewAction::RunSlash(cmd), window, cx);
                 true
             }
-            _ => false,
+            SlashCommand::Swarm { .. } => false,
         }
     }
 

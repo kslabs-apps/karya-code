@@ -5699,3 +5699,81 @@ fn beside_pane_allow_once_deny_and_take_settle_use_real_attention_choices(cx: &m
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn stopped_row_always_allow_from_terminal_is_refused(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-1509-term-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&dir, &key).unwrap();
+    let proj = ledger.add_project("p1509", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, _, cx| {
+        let ask = Ask {
+            id: "stopped-aa".into(),
+            call: "c-stopped-aa".into(),
+            kind: AskKind::Command,
+            what: "echo blocked".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        let row = s.attention.push_ask(proj.clone(), thread.clone(), None, &ask, 1_000).unwrap();
+        let _ = s.attention.mark_thread_process_ended(&thread);
+
+        for from in [
+            ks_code_core::attention::AnswerFrom::Terminal,
+            ks_code_core::attention::AnswerFrom::Phone,
+        ] {
+            let out = s.answer_attention_from_at(
+                &row.id,
+                ks_code_core::attention::AnswerReply::AlwaysAllowCommand,
+                from,
+                2_000,
+                cx,
+            );
+            assert!(out.is_none(), "AlwaysAllowCommand from {from:?} must be refused before stopped-waiting restart");
+        }
+        assert!(s.running.is_empty(), "refused AlwaysAllowCommand must not start a turn");
+        assert!(!s.late_permits.contains_key(thread.as_str()), "refused AlwaysAllowCommand must not install a late permit");
+        let still = s.attention.peek_pending(&row.id).expect("waiting row must remain pending");
+        assert!(still.agent_stopped_waiting);
+        let loaded = ks_code_core::projects_store::load(&s.ledger, &dir, proj.as_str()).unwrap_or_default();
+        assert!(
+            !loaded.context.always_allowed.iter().any(|r| r.command == "echo blocked"),
+            "refused AlwaysAllowCommand must not persist rule"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn clear_during_active_turn_sets_answer_running_error(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-clear-running-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&dir, &key).unwrap();
+    let proj = ledger.add_project("pclear", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, _, cx| {
+        s.open_thread(&thread, cx);
+        assert!(s.begin_on(&thread, "/ask", &ModelRef::new("fake", "wide"), Mode::Build, cx));
+        assert!(s.open_turn().is_some());
+        s.error = None;
+        s.apply_clear_now(cx);
+        assert_eq!(s.error, Some(s.language().t("compact.error.answer_running")));
+        assert!(s.compact_record.is_none());
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+        s.stop_thread(&thread, cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

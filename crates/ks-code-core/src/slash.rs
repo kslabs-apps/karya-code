@@ -33,8 +33,8 @@ pub enum CommandKind {
     Archive,
     Delete,
     Problem,
+    Journal,
     Swarm,
-    Btw,
 }
 
 /// One entry in the composer `/` autocomplete menu.
@@ -142,20 +142,20 @@ pub const MENU: &[MenuItem] = &[
         status: CommandStatus::Available,
     },
     MenuItem {
+        kind: CommandKind::Journal,
+        name: "journal",
+        hint_key: None,
+        description_key: "slash.journal.desc",
+        args: ArgRule::Optional,
+        status: CommandStatus::Available,
+    },
+    MenuItem {
         kind: CommandKind::Swarm,
         name: "swarm",
         hint_key: None,
         description_key: "slash.swarm.desc",
         args: ArgRule::Optional,
         status: CommandStatus::Available,
-    },
-    MenuItem {
-        kind: CommandKind::Btw,
-        name: "btw",
-        hint_key: None,
-        description_key: "slash.btw.desc",
-        args: ArgRule::Optional,
-        status: CommandStatus::Planned,
     },
 ];
 
@@ -170,6 +170,7 @@ pub enum SlashCommand {
     Archive,
     Delete,
     Problem { note: Option<String> },
+    Journal { sentence: Option<String> },
     Swarm { task: Option<String> },
 }
 
@@ -194,8 +195,6 @@ pub enum SlashError {
     UnexpectedArgs { command: &'static str, args: String },
     /// A required argument was omitted (e.g. `/new child` without a title).
     MissingArg { command: &'static str, missing: MissingField },
-    /// The command slot is reserved for a later release.
-    Planned { command: &'static str },
 }
 
 impl SlashError {
@@ -204,7 +203,6 @@ impl SlashError {
         match self {
             SlashError::UnexpectedArgs { .. } => "slash.error.unexpected_args",
             SlashError::MissingArg { .. } => "slash.error.missing_arg",
-            SlashError::Planned { .. } => "slash.error.planned",
         }
     }
 }
@@ -217,9 +215,6 @@ impl fmt::Display for SlashError {
             }
             SlashError::MissingArg { command, missing } => {
                 write!(f, "slash.error.missing_arg:/{command}:{}", missing.key())
-            }
-            SlashError::Planned { command } => {
-                write!(f, "slash.error.planned:/{command}")
             }
         }
     }
@@ -291,9 +286,6 @@ pub fn parse(input: &str) -> Option<Result<SlashCommand, SlashError>> {
         return None;
     }
     let item = find(word)?;
-    if item.status == CommandStatus::Planned {
-        return Some(Err(SlashError::Planned { command: item.name }));
-    }
     let arg = match validate_args(item, tail) {
         Ok(arg) => arg,
         Err(err) => return Some(Err(err)),
@@ -305,8 +297,8 @@ pub fn parse(input: &str) -> Option<Result<SlashCommand, SlashError>> {
         CommandKind::Archive => SlashCommand::Archive,
         CommandKind::Delete => SlashCommand::Delete,
         CommandKind::Problem => SlashCommand::Problem { note: arg },
+        CommandKind::Journal => SlashCommand::Journal { sentence: arg },
         CommandKind::Swarm => SlashCommand::Swarm { task: arg },
-        CommandKind::Btw => return Some(Err(SlashError::Planned { command: item.name })),
     };
     Some(Ok(command))
 }
@@ -377,6 +369,13 @@ mod tests {
                 note: Some("login button clipped".into())
             }))
         );
+        assert_eq!(parse("/journal"), Some(Ok(SlashCommand::Journal { sentence: None })));
+        assert_eq!(
+            parse("/journal Kiran Beam picture stops"),
+            Some(Ok(SlashCommand::Journal {
+                sentence: Some("Kiran Beam picture stops".into())
+            }))
+        );
         assert_eq!(parse("/swarm"), Some(Ok(SlashCommand::Swarm { task: None })));
         assert_eq!(
             parse("/swarm audit tests"),
@@ -384,15 +383,7 @@ mod tests {
                 task: Some("audit tests".into())
             }))
         );
-        assert_eq!(parse("/btw"), Some(Err(SlashError::Planned { command: "btw" })));
-        assert_eq!(
-            parse("/btw quick question"),
-            Some(Err(SlashError::Planned { command: "btw" }))
-        );
-        assert_eq!(
-            SlashError::Planned { command: "btw" }.message_key(),
-            "slash.error.planned"
-        );
+        assert_eq!(parse("/btw"), None);
     }
 
     #[test]
@@ -479,12 +470,9 @@ mod tests {
         assert_eq!(all.len(), 8);
         assert_eq!(
             all.iter().map(|i| i.name).collect::<Vec<_>>(),
-            vec!["clear", "new", "compact", "archive", "delete", "problem", "swarm", "btw"]
+            vec!["clear", "new", "compact", "archive", "delete", "problem", "journal", "swarm"]
         );
-        assert_eq!(
-            all.iter().find(|i| i.name == "btw").unwrap().status,
-            CommandStatus::Planned
-        );
+        assert!(all.iter().all(|i| i.status == CommandStatus::Available));
         assert_eq!(
             all.iter().find(|i| i.name == "compact").unwrap().hint_key,
             Some("slash.compact.hint")

@@ -41,7 +41,7 @@ use crate::settings::{APP_NAME, Settings};
 use crate::strings::{Language, LanguageChoice, Texts};
 use crate::theme::{BODY_LINE, COMPACT_LINE, Colors, code_font, ui_font};
 
-actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose, Dictate]);
+actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, ReportProblem, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose, Dictate]);
 
 pub fn bind_keys(cx: &mut App) {
     let shell = Some("Shell");
@@ -206,6 +206,27 @@ struct Telling {
     handover: Option<HandOverTarget>,
 }
 
+/// Confirmation modal state for deleting one chat or clearing all chats (`Spec 34`).
+#[derive(Debug, Clone)]
+enum DeleteConfirm {
+    All {
+        active_count: usize,
+        archived_count: usize,
+        pinned_count: usize,
+        remove_projects: bool,
+        running_count: usize,
+        lent: bool,
+    },
+    One {
+        thread_id: ThreadId,
+        title: String,
+        child_titles: Vec<String>,
+        pinned_count: usize,
+        running_count: usize,
+        lent: bool,
+    },
+}
+
 pub struct Shell {
     ledger: Ledger,
     providers: Providers,
@@ -213,6 +234,12 @@ pub struct Shell {
     settings_path: Option<PathBuf>,
     system: Language,
     projects: Vec<(Project, Vec<Thread>)>,
+    archived_threads: Vec<Thread>,
+    archived_open: bool,
+    hovered_thread: Option<ThreadId>,
+    archive_undo: Option<(ThreadId, SharedString, Instant)>,
+    delete_confirm: Option<DeleteConfirm>,
+    delete_cancel_focus: FocusHandle,
     open: Option<Thread>,
     /// What the open thread is a branch of.
     parent: Option<SharedString>,
@@ -575,6 +602,12 @@ impl Shell {
             settings_path,
             system,
             projects: Vec::new(),
+            archived_threads: Vec::new(),
+            archived_open: false,
+            hovered_thread: None,
+            archive_undo: None,
+            delete_confirm: None,
+            delete_cancel_focus: cx.focus_handle(),
             open: None,
             parent: None,
             entries: Vec::new(),
@@ -1156,9 +1189,19 @@ impl Shell {
     // ---- Projects and threads ----
 
     fn reload_sidebar(&mut self) {
-        let read = self.ledger.projects().and_then(|projects| projects.into_iter().map(|p| self.ledger.threads(&p.id, false).map(|t| (p, t))).collect());
-        if let Some(projects) = self.ok(read) {
+        let read = self.ledger.projects().and_then(|projects| {
+            let mut archived = Vec::new();
+            let mut grouped = Vec::with_capacity(projects.len());
+            for p in projects {
+                let active = self.ledger.threads(&p.id, false)?;
+                archived.extend(self.ledger.threads(&p.id, true)?);
+                grouped.push((p, active));
+            }
+            Ok((grouped, archived))
+        });
+        if let Some((projects, archived)) = self.ok(read) {
             self.projects = projects;
+            self.archived_threads = archived;
             let listed = |tid: &str| self.projects.iter().any(|(_, threads)| threads.iter().any(|t| t.id.0 == tid));
             if self.telling.as_ref().is_some_and(|t| !listed(&t.thread.0)) {
                 self.telling = None;
@@ -1169,6 +1212,372 @@ impl Shell {
         self.reload_group_files();
         self.read_elsewhere();
         self.door_broadcast(ks_code_core::door::DoorDeltaKind::ConversationsChanged, None);
+    }
+
+    pub(in crate::shell) fn open_report_problem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings_at(Section::Updates, None, window, cx);
+        self.report_open = true;
+        self.report_status = None;
+        self.reload_journal_cache();
+        let handle = self.journal_note.focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn report_problem_action(&mut self, _: &ReportProblem, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_report_problem(window, cx);
+    }
+
+    /// Starts and opens a brand-new chat in the same project and with the same model as the open
+    /// chat (no question, clears and focuses the composer). Used by `/new`.
+    pub(in crate::shell) fn new_chat_same_project_and_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self
+            .open
+            .as_ref()
+            .map(|t| t.project.clone())
+            .or_else(|| self.projects.first().map(|(p, _)| p.id.clone()));
+        let Some(project) = project else {
+            self.open_folder(&OpenFolder, window, cx);
+            return;
+        };
+        if !self.may_write() {
+            return;
+        }
+        let model = self
+            .open
+            .as_ref()
+            .and_then(|t| t.model.clone())
+            .or_else(|| self.default_model());
+        let started = self.ledger.start_thread(&project, model);
+        let Some(id) = self.ok(started) else {
+            cx.notify();
+            return;
+        };
+        self.reload_sidebar();
+        if self.open_thread(&id, cx) {
+            self.composer.update(cx, |f, cx| f.set("", cx));
+            self.set_title(window);
+            let handle = self.composer.focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn total_chat_count(&self) -> usize {
+        self.projects.iter().map(|(_, ts)| ts.len()).sum::<usize>() + self.archived_threads.len()
+    }
+
+    fn all_threads_flat(&self) -> Vec<Thread> {
+        let mut all: Vec<Thread> = self.projects.iter().flat_map(|(_, ts)| ts.iter().cloned()).collect();
+        all.extend(self.archived_threads.iter().cloned());
+        all
+    }
+
+    fn running_count_for_threads(&self, set: &HashSet<ThreadId>) -> usize {
+        let mut count = 0usize;
+        for tid in set {
+            if self.running.contains_key(tid.as_str()) {
+                count += 1;
+            }
+            if let Some(sw) = self.standalone_workers.get(tid.as_str()) {
+                count += sw.all().iter().filter(|h| h.state == HelperState::Running).count();
+            }
+        }
+        count
+    }
+
+    fn pinned_notes_count_for_threads(&self, set: &HashSet<ThreadId>) -> usize {
+        if self.settings.pinned.is_empty() || set.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        for (project, _) in &self.projects {
+            if let Ok(notes) = self.ledger.notes(&project.id) {
+                for note in notes {
+                    if set.contains(&note.thread) && self.settings.pinned.iter().any(|p| p == &note.id.0) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    fn any_thread_lent(&self) -> bool {
+        self.ledger.written_elsewhere().is_ok_and(|v| !v.is_empty())
+    }
+
+    pub(in crate::shell) fn prompt_clear_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_count: usize = self.projects.iter().map(|(_, ts)| ts.len()).sum();
+        let archived_count = self.archived_threads.len();
+        if active_count + archived_count == 0 {
+            return;
+        }
+        let all_set: HashSet<ThreadId> = self.all_threads_flat().into_iter().map(|t| t.id).collect();
+        let pinned_count = self.pinned_notes_count_for_threads(&all_set);
+        let running_count = self.running_count_for_threads(&all_set);
+        let lent = self.any_thread_lent();
+        self.popup = None;
+        self.delete_confirm = Some(DeleteConfirm::All {
+            active_count,
+            archived_count,
+            pinned_count,
+            remove_projects: false,
+            running_count,
+            lent,
+        });
+        window.focus(&self.delete_cancel_focus, cx);
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn prompt_delete_thread(&mut self, tid: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let all = self.all_threads_flat();
+        let Some(target) = all.iter().find(|t| t.id == *tid) else {
+            return;
+        };
+        let title = self.title_of(&target.title).to_string();
+        let warnings = ks_code_core::deleted_store::child_branches(&all, tid, &[]);
+        let child_titles: Vec<String> = warnings
+            .child_threads
+            .iter()
+            .filter_map(|cid| all.iter().find(|t| t.id == *cid).map(|t| self.title_of(&t.title).to_string()))
+            .collect();
+        let mut drop_set = HashSet::new();
+        drop_set.insert(tid.clone());
+        for cid in warnings.child_threads {
+            drop_set.insert(cid);
+        }
+        let pinned_count = self.pinned_notes_count_for_threads(&drop_set);
+        let running_count = self.running_count_for_threads(&drop_set);
+        let lent = self.any_thread_lent();
+        self.popup = None;
+        self.delete_confirm = Some(DeleteConfirm::One {
+            thread_id: tid.clone(),
+            title,
+            child_titles,
+            pinned_count,
+            running_count,
+            lent,
+        });
+        window.focus(&self.delete_cancel_focus, cx);
+        cx.notify();
+    }
+
+    fn execute_delete_confirm(&mut self, stop_first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.delete_confirm.take() else { return };
+        if !self.may_write() {
+            cx.notify();
+            return;
+        }
+        let (seed, remove_projects) = match confirm {
+            DeleteConfirm::All { remove_projects, lent, .. } => {
+                if lent {
+                    self.error = Some(self.language().t("chats.delete.lent"));
+                    cx.notify();
+                    return;
+                }
+                let all: HashSet<ThreadId> = self.all_threads_flat().into_iter().map(|t| t.id).collect();
+                (all, remove_projects)
+            }
+            DeleteConfirm::One { thread_id, lent, .. } => {
+                if lent {
+                    self.error = Some(self.language().t("chats.delete.lent"));
+                    cx.notify();
+                    return;
+                }
+                let all = self.all_threads_flat();
+                let mut set = HashSet::new();
+                set.insert(thread_id.clone());
+                for cid in ks_code_core::deleted_store::child_branches(&all, &thread_id, &[]).child_threads {
+                    set.insert(cid);
+                }
+                (set, false)
+            }
+        };
+
+        if stop_first {
+            let tids: Vec<ThreadId> = seed.iter().cloned().collect();
+            for tid in &tids {
+                self.stop_thread(tid, cx);
+                if let Some(sw) = self.standalone_workers.remove(tid.as_str()) {
+                    let _ = sw;
+                }
+            }
+        }
+
+        let report = match self.ledger.rewrite_deleting(&seed, remove_projects) {
+            Ok(report) => report,
+            Err(ks_code_core::ledger::LedgerError::HeldElsewhere) => {
+                self.error = Some(self.language().t("chats.delete.lent"));
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.error = Some(self.language().with("chats.delete.error", "reason", &e.to_string()));
+                cx.notify();
+                return;
+            }
+        };
+
+        if let Some(data) = self.data_folder() {
+            let _ = ks_code_core::ledger::cleanup_deleted_thread_files(
+                &self.ledger,
+                &data,
+                &report.dropped_threads,
+                remove_projects,
+            );
+        }
+
+        let dropped_set: HashSet<String> = report.dropped_threads.iter().map(|t| t.0.clone()).collect();
+        if remove_projects {
+            let _ = self.message_queue.drain_all();
+        } else {
+            for tid in &report.dropped_threads {
+                let _ = self.message_queue.drain_thread(tid.as_str());
+            }
+        }
+        for tid in &report.dropped_threads {
+            let _ = self.attention.remove_for_thread(tid);
+        }
+        self.helper_stores.retain(|k, _| !dropped_set.contains(k));
+        self.standalone_workers.retain(|k, _| !dropped_set.contains(k));
+        self.drafts.retain(|k, _| !dropped_set.contains(k));
+        self.modes.retain(|k, _| !dropped_set.contains(k));
+        self.trusts.retain(|k, _| !dropped_set.contains(k));
+        self.late_permits.retain(|k, _| !dropped_set.contains(k));
+        self.queued_late_answers.retain(|(id, _, _)| self.attention.peek_pending(id).is_some());
+        self.fallback_states.retain(|k, _| !dropped_set.contains(k));
+        self.fallback_overrides.retain(|k, _| !dropped_set.contains(k));
+        self.fallback_notices.retain(|k, _| !dropped_set.contains(k));
+        self.pending_fallback_usage.retain(|k, _| !dropped_set.contains(k));
+        self.compact_override.retain(|k, _| !dropped_set.contains(k));
+        self.compact_running.retain(|k, _| !dropped_set.contains(k));
+        self.compact_gen.retain(|k, _| !dropped_set.contains(k));
+        self.local_command_output.retain(|k, _| !dropped_set.contains(k));
+        self.pending_own_command.retain(|k, _| !dropped_set.contains(k));
+        self.running_own_command.retain(|k, _| !dropped_set.contains(k));
+        if self.archive_undo.as_ref().is_some_and(|(tid, _, _)| dropped_set.contains(tid.as_str())) {
+            self.archive_undo = None;
+        }
+        if self.hovered_thread.as_ref().is_some_and(|tid| dropped_set.contains(tid.as_str())) {
+            self.hovered_thread = None;
+        }
+
+        // Prune pinned notes belonging to deleted chats.
+        if remove_projects {
+            self.settings.pinned.clear();
+        } else if !report.dropped_notes.is_empty() {
+            let dropped_notes: HashSet<&str> = report.dropped_notes.iter().map(|n| n.as_str()).collect();
+            self.settings.pinned.retain(|p| !dropped_notes.contains(p.as_str()));
+        }
+
+        // Clear open/beside state when deleted (Clear all opens NO new chat).
+        if remove_projects || self.open.as_ref().is_some_and(|t| dropped_set.contains(t.id.as_str())) {
+            self.open = None;
+            self.parent = None;
+            self.entries.clear();
+            self.standing = Standing::default();
+            self.compact_record = None;
+            self.list.reset(0);
+            self.settings.thread = None;
+        }
+        if remove_projects || self.beside_thread_id.as_ref().is_some_and(|t| dropped_set.contains(t.as_str())) {
+            self.beside_view = None;
+            self.beside_thread_id = None;
+        }
+        if remove_projects {
+            self.group_files.clear();
+            self.chain_stores.clear();
+            self.chain_view = None;
+            self.changes_view = None;
+        }
+
+        self.save_settings();
+        self.reload_sidebar();
+        self.refresh_needs_you_badge();
+        self.set_title(window);
+        self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn archive_thread_with_undo(&mut self, tid: &ThreadId, cx: &mut Context<Self>) {
+        if !self.may_write() {
+            return;
+        }
+        let title = self
+            .ledger
+            .thread(tid)
+            .ok()
+            .flatten()
+            .map(|t| self.title_of(&t.title))
+            .unwrap_or_else(|| self.language().t("thread.untitled"));
+        let ev = ks_code_core::deleted_store::archive_event(tid);
+        let res = self.ledger.append(&[ev]);
+        if self.ok(res).is_none() {
+            cx.notify();
+            return;
+        }
+        if self.open.as_ref().is_some_and(|t| t.id == *tid) {
+            self.open = None;
+            self.parent = None;
+            self.entries.clear();
+            self.standing = Standing::default();
+            self.compact_record = None;
+            self.list.reset(0);
+            self.settings.thread = None;
+            self.save_settings();
+        }
+        if self.beside_thread_id.as_ref() == Some(tid) {
+            self.beside_view = None;
+            self.beside_thread_id = None;
+        }
+        let started = Instant::now();
+        self.archive_undo = Some((tid.clone(), title, started));
+        let undo_tid = tid.clone();
+        let secs = ks_code_core::deleted_store::ARCHIVE_UNDO_SECS as u64;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(secs)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.archive_undo.as_ref().is_some_and(|(id, _, at)| *id == undo_tid && *at == started) {
+                    this.archive_undo = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        self.reload_sidebar();
+        self.refresh_needs_you_badge();
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn undo_archive(&mut self, cx: &mut Context<Self>) {
+        let Some((tid, _, started)) = self.archive_undo.take() else { return };
+        let secs = ks_code_core::deleted_store::ARCHIVE_UNDO_SECS as u64;
+        if started.elapsed() > Duration::from_secs(secs) || !self.may_write() {
+            cx.notify();
+            return;
+        }
+        let ev = ks_code_core::deleted_store::unarchive_event(&tid);
+        let res = self.ledger.append(&[ev]);
+        if self.ok(res).is_some() {
+            self.reload_sidebar();
+        }
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn unarchive_thread(&mut self, tid: &ThreadId, cx: &mut Context<Self>) {
+        if !self.may_write() {
+            return;
+        }
+        let ev = ks_code_core::deleted_store::unarchive_event(tid);
+        let res = self.ledger.append(&[ev]);
+        if self.ok(res).is_some() {
+            self.reload_sidebar();
+            if self.is_open(tid) {
+                self.reload_thread();
+            }
+            cx.notify();
+        }
     }
 
     /// Returns the single shared `HelperStore` for `thread`, opening it once from disk if needed.
@@ -1463,7 +1872,9 @@ impl Shell {
     }
 
     fn can_send(&self, cx: &App) -> bool {
-        self.open.is_some() && self.model().is_some() && !self.composer.read(cx).text().trim().is_empty()
+        self.open.as_ref().is_some_and(ks_code_core::deleted_store::allow_new_question)
+            && self.model().is_some()
+            && !self.composer.read(cx).text().trim().is_empty()
     }
 
     /// Queues or immediately delivers a message written while an answer runs (`Feature A`, `08:27`).
@@ -4256,6 +4667,11 @@ impl Shell {
         at_ms: u64,
         cx: &mut Context<Self>,
     ) -> Option<AnswerOutcome> {
+        if matches!(reply, AnswerReply::AlwaysAllowCommand)
+            && matches!(from, AnswerFrom::Terminal | AnswerFrom::Phone)
+        {
+            return None;
+        }
         if let Some(pending) = self.attention.peek_pending(id) {
             // Point 3: never drop a stopped-waiting row before restart succeeds.
             if pending.agent_stopped_waiting && matches!(pending.reason, Reason::Permission | Reason::Question | Reason::Release) {
@@ -4746,7 +5162,10 @@ impl Shell {
 
     /// Escape: closes the topmost thing, or stops the answer.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dismiss_focused_suggestion(window, cx) {
+        if self.delete_confirm.take().is_some() {
+            self.focus_main(window, cx);
+            cx.notify();
+        } else if self.dismiss_focused_suggestion(window, cx) {
             cx.notify();
         } else if self.agni_popup.is_some() {
             self.settings.agni_terminal_choice = crate::settings::AgniTerminalChoice::UseDefault;
@@ -5266,9 +5685,26 @@ impl Shell {
                     };
                     let move_open = self.group_move_for.as_ref().is_some_and(|(p, t)| p == project_id && t == &thread.id);
                     let tid_str = thread.id.0.clone();
+                    let row_open = open == Some(&thread.id);
+                    let row_hovered = self.hovered_thread.as_ref() == Some(&thread.id);
+                    let show_row_actions = row_open || row_hovered;
+                    let id_hover = thread.id.clone();
+                    let id_archive = thread.id.clone();
+                    let id_delete = thread.id.clone();
                     rows.push(
-                        row(ElementId::Name(format!("thread-{}", thread.id.as_str()).into()), label, open == Some(&thread.id), c)
+                        row(ElementId::Name(format!("thread-{}", thread.id.as_str()).into()), label, row_open, c)
                             .when(busy, |d| d.aria_description(l.t(if waits { "turn.asks" } else { "turn.waiting" })))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if this.hovered_thread.as_ref() != Some(&id_hover) {
+                                        this.hovered_thread = Some(id_hover.clone());
+                                        cx.notify();
+                                    }
+                                } else if this.hovered_thread.as_ref() == Some(&id_hover) {
+                                    this.hovered_thread = None;
+                                    cx.notify();
+                                }
+                            }))
                             .on_click(cx.listener(move |this, _, window, cx| this.show(&id, window, cx)))
                             .child(
                                 div()
@@ -5278,6 +5714,28 @@ impl Shell {
                                     .child(div().flex_1().min_w_0().truncate().child(title))
                                     .when(busy, |d| d.child(div().size(px(8.)).rounded_full().bg(if waits { c.warning } else { c.accent })))
                                     .children(elsewhere)
+                                    .when(show_row_actions, |d| {
+                                        d.child(
+                                            button(ElementId::Name(format!("archive-row-{tid_str}").into()), "⊟".into(), c)
+                                                .aria_label(l.t("chats.archive"))
+                                                .px_1()
+                                                .py_0p5()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.archive_thread_with_undo(&id_archive, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            button(ElementId::Name(format!("delete-row-{tid_str}").into()), "🗑".into(), c)
+                                                .aria_label(l.t("chats.row.delete"))
+                                                .px_1()
+                                                .py_0p5()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.prompt_delete_thread(&id_delete, window, cx);
+                                                })),
+                                        )
+                                    })
                                     .when(!groups.is_empty(), |d| {
                                         d.child(
                                             button(ElementId::Name(format!("grp-mv-{tid_str}").into()), "⇄".into(), c)
@@ -5434,7 +5892,69 @@ impl Shell {
                 rows.extend(there);
             }
             rows.extend(self.there_groups(l, c, cx));
+            if !self.archived_threads.is_empty() {
+                let count = self.archived_threads.len();
+                let arrow = if self.archived_open { "▾" } else { "▸" };
+                let heading = format!("{arrow} {}", l.with("chats.archived.heading", "count", &count.to_string()));
+                rows.push(
+                    div()
+                        .pt_3()
+                        .child(
+                            button("archived-toggle", SharedString::from(heading), c)
+                                .w_full()
+                                .text_size(px(12.))
+                                .text_color(c.subtle)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.archived_open = !this.archived_open;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                );
+                if self.archived_open {
+                    for thread in &self.archived_threads {
+                        let tid_open = thread.id.clone();
+                        let tid_restore = thread.id.clone();
+                        let tid_del = thread.id.clone();
+                        let tid_str = thread.id.0.clone();
+                        let title = self.title_of(&thread.title);
+                        rows.push(
+                            row(ElementId::Name(format!("archived-{tid_str}").into()), title.clone(), open == Some(&thread.id), c)
+                                .on_click(cx.listener(move |this, _, window, cx| this.show(&tid_open, window, cx)))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(div().flex_1().min_w_0().truncate().text_color(c.subtle).child(title))
+                                        .child(
+                                            button(ElementId::Name(format!("restore-{tid_str}").into()), l.t("chats.archived.bring_back"), c)
+                                                .text_size(px(11.))
+                                                .px_1()
+                                                .py_0p5()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.unarchive_thread(&tid_restore, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            button(ElementId::Name(format!("del-arch-{tid_str}").into()), l.t("chats.row.delete"), c)
+                                                .text_size(px(11.))
+                                                .px_1()
+                                                .py_0p5()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.prompt_delete_thread(&tid_del, window, cx);
+                                                })),
+                                        ),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
         }
+        let total_chats = self.total_chat_count();
         div()
             .flex()
             .flex_col()
@@ -5444,7 +5964,26 @@ impl Shell {
             .border_r_1()
             .border_color(c.hairline)
             .bg(c.surface)
-            .child(div().p_2().child(self.search.clone()))
+            .child(
+                div()
+                    .p_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().child(self.search.clone()))
+                    .when(total_chats > 0, |d| {
+                        d.child(
+                            button("clear-all-chats", SharedString::from(format!("🗑 {}", l.t("chats.clear_all"))), c)
+                                .aria_label(l.t("chats.clear_all.label"))
+                                .text_size(px(11.))
+                                .px_1()
+                                .py_1()
+                                .border_color(c.border)
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _, window, cx| this.prompt_clear_all(window, cx))),
+                        )
+                    }),
+            )
             .children(self.files_switch(l, c, cx))
             .child(
                 div()
@@ -5467,7 +6006,18 @@ impl Shell {
                     .border_color(c.hairline)
                     .child(button("new-project", l.t("sidebar.new_project"), c).on_click(cx.listener(|this, _, window, cx| this.open_project_form(window, cx))))
                     .child(button("open-folder", l.t("sidebar.open_folder"), c).on_click(cx.listener(|this, _, window, cx| this.open_folder(&OpenFolder, window, cx))))
-                    .children(self.logs_button(l, c, cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(self.logs_button(l, c, cx))
+                            .child(
+                                button("sidebar-report-problem", l.t("problem_report.title"), c)
+                                    .text_size(px(12.))
+                                    .on_click(cx.listener(|this, _, window, cx| this.open_report_problem(window, cx))),
+                            ),
+                    ),
             )
     }
 
@@ -5986,6 +6536,184 @@ impl Shell {
             )
             .with_priority(4)
             .into_any_element(),
+        )
+    }
+
+    fn delete_confirm_panel(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
+        let confirm = self.delete_confirm.as_ref()?;
+        let mut details: Vec<SharedString> = Vec::new();
+        let (title, confirm_label, lent, running_count, show_remove_projects, remove_projects) = match confirm {
+            DeleteConfirm::All {
+                active_count,
+                archived_count,
+                pinned_count,
+                remove_projects,
+                running_count,
+                lent,
+            } => {
+                let total = active_count + archived_count;
+                let msg = if *archived_count > 0 {
+                    l.with("chats.clear_all.title_with_archived", "count", &total.to_string())
+                        .replace("{active}", &active_count.to_string())
+                        .replace("{archived}", &archived_count.to_string())
+                        .into()
+                } else {
+                    l.with("chats.clear_all.title", "count", &total.to_string())
+                };
+                if *pinned_count > 0 {
+                    details.push(l.with("chats.delete.pinned_note", "count", &pinned_count.to_string()));
+                }
+                (msg, l.t("chats.clear_all.confirm"), *lent, *running_count, true, *remove_projects)
+            }
+            DeleteConfirm::One {
+                title,
+                child_titles,
+                pinned_count,
+                running_count,
+                lent,
+                ..
+            } => {
+                let msg = l.with("chats.delete.title", "title", title);
+                if !child_titles.is_empty() {
+                    details.push(
+                        l.with("chats.delete.branches_note", "count", &child_titles.len().to_string())
+                            .replace("{names}", &child_titles.join(", "))
+                            .into(),
+                    );
+                }
+                if *pinned_count > 0 {
+                    details.push(l.with("chats.delete.pinned_note", "count", &pinned_count.to_string()));
+                }
+                (msg, l.t("chats.delete.confirm"), *lent, *running_count, false, false)
+            }
+        };
+
+        let cancel = button("delete-cancel", l.t("chats.delete.cancel"), c)
+            .track_focus(&self.delete_cancel_focus)
+            .border_color(c.border)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.delete_confirm = None;
+                this.focus_main(window, cx);
+                cx.notify();
+            }));
+
+        let action = if lent {
+            None
+        } else if running_count > 0 {
+            Some(
+                button("delete-stop-and-go", l.t("chats.delete.stop_and_delete"), c)
+                    .border_color(c.warning)
+                    .text_color(c.warning)
+                    .on_click(cx.listener(|this, _, window, cx| this.execute_delete_confirm(true, window, cx))),
+            )
+        } else {
+            Some(
+                button("delete-confirm", confirm_label, c)
+                    .border_color(c.warning)
+                    .text_color(c.warning)
+                    .on_click(cx.listener(|this, _, window, cx| this.execute_delete_confirm(false, window, cx))),
+            )
+        };
+
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::hsla(0., 0., 0., 0.45))
+                    .occlude()
+                    .child(
+                        div()
+                            .id("delete-confirm-dialog")
+                            .role(Role::AlertDialog)
+                            .aria_label(title.clone())
+                            .w(px(460.))
+                            .p_5()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(c.warning)
+                            .bg(c.raised)
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text).child(title))
+                            .children(details.into_iter().map(|d| div().text_size(px(13.)).text_color(c.subtle).child(d)))
+                            .when(show_remove_projects && !lent, |d| {
+                                let label = l.t("chats.clear_all.remove_projects");
+                                let mark = if remove_projects { "☑" } else { "☐" };
+                                d.child(
+                                    div()
+                                        .id("clear-all-remove-projects")
+                                        .role(Role::CheckBox)
+                                        .aria_label(label.clone())
+                                        .aria_toggled(gpui::Toggled::from(remove_projects))
+                                        .focusable()
+                                        .tab_stop(true)
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(DeleteConfirm::All { remove_projects, .. }) = &mut this.delete_confirm {
+                                                *remove_projects = !*remove_projects;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(div().text_size(px(14.)).child(mark))
+                                        .child(div().text_size(px(13.)).text_color(c.text).child(label)),
+                                )
+                            })
+                            .when(lent, |d| {
+                                d.child(div().text_size(px(13.)).text_color(c.warning).child(l.t("chats.delete.lent")))
+                            })
+                            .when(!lent && running_count > 0, |d| {
+                                d.child(div().text_size(px(13.)).text_color(c.warning).child(l.t("chats.delete.running")))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(cancel)
+                                    .children(action),
+                            ),
+                    ),
+            )
+            .with_priority(4)
+            .into_any_element(),
+        )
+    }
+
+    fn archive_undo_banner(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let (_, title, started) = self.archive_undo.as_ref()?;
+        if started.elapsed() > Duration::from_secs(ks_code_core::deleted_store::ARCHIVE_UNDO_SECS as u64) {
+            return None;
+        }
+        let msg = l.with("chats.archived.undo_banner", "title", title);
+        Some(
+            div()
+                .id("archive-undo-banner")
+                .role(Role::Status)
+                .aria_label(msg.clone())
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(c.border)
+                .bg(c.raised)
+                .child(div().text_size(px(13.)).child(text!(msg)))
+                .child(
+                    button("archive-undo-btn", l.t("chats.archived.undo"), c)
+                        .border_color(c.border)
+                        .on_click(cx.listener(|this, _, _, cx| this.undo_archive(cx))),
+                ),
         )
     }
 
@@ -6605,6 +7333,32 @@ impl Shell {
                     .child(self.settings_button(l, c, cx)),
             )
             .children(self.parent.as_ref().map(|p| div().truncate().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("thread.branch", "title", p)))))
+            .when(thread.archived, |d| {
+                let tid_restore = thread.id.clone();
+                let banner = l.t("chats.archived.banner");
+                d.child(
+                    div()
+                        .id("archived-thread-banner")
+                        .role(Role::Status)
+                        .aria_label(banner.clone())
+                        .mt_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(c.border)
+                        .bg(c.raised)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_size(px(13.)).child(text!(banner)))
+                        .child(
+                            primary("archived-bring-back", l.t("chats.archived.bring_back"), c)
+                                .on_click(cx.listener(move |this, _, _, cx| this.unarchive_thread(&tid_restore, cx))),
+                        ),
+                )
+            })
             // What came of "Continue here" or a copy, with the thread it is about.
             .children(self.connected.note.as_ref().filter(|(t, _)| *t == thread.id).map(|(_, said)| div().id("thread-note").role(Role::Status).aria_label(said.clone()).text_size(px(13.)).text_color(c.subtle).child(text!(said.clone()))));
         let middle = div().id("conversation").role(Role::Log).aria_label(l.t("thread.conversation")).flex_1().min_h_0();
@@ -7272,6 +8026,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::show_settings))
+            .on_action(cx.listener(Self::report_problem_action))
             .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::stop))
             .on_action(cx.listener(Self::dictate))
@@ -7297,10 +8052,21 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| if this.updating.popup { this.step_update_focus(2, window, cx) } else { window.focus_prev(cx) }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .child(self.sidebar(l, c, cx))
-            .child(div().flex().flex_col().flex_1().min_w_0().h_full().children(error).child(div().flex_1().min_h_0().child(main)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .children(error)
+                    .children(self.archive_undo_banner(l, c, cx))
+                    .child(div().flex_1().min_h_0().child(main)),
+            )
             .children(self.agents_pane(viewport_w, c, window, cx))
             .children(self.quit_prompt_panel(l, c, cx))
             .children(self.bypass_confirm_panel(l, c, cx))
+            .children(self.delete_confirm_panel(l, c, cx))
             .children(self.summary_modal_element(l, c, cx).map(|m| deferred(div().absolute().inset_0().flex().items_center().justify_center().occlude().child(m)).with_priority(3)))
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
             .children(self.agni_popup.as_ref().map(|p| deferred(p.clone()).with_priority(4)))

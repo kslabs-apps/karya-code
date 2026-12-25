@@ -1,0 +1,1266 @@
+//! Crash-safe ledger rewrite for permanent deletion and "Clear all chats" (`09a` §§5–7).
+//!
+//! Writes a fresh SQLite ledger file (`conversations.db.rewriting`) with the **exact same
+//! `ledger` UUID and `key` id** so `model-keys.json` and every other sealed side file remain
+//! readable, preserves original `seq` numbers, anchors the tail so `seq` never goes backwards,
+//! verifies the rewritten file read-only before swapping, and swaps atomically with crash
+//! recovery on startup (`recover_rewrite_files`).
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde_json::Value;
+
+use super::event::{EVENT_VERSION, Event, NoteId, ProjectId, Seq, ThreadId};
+use super::leases::{BEFORE_FIRST, Leases, Stored, read_event};
+use super::seal::{End, Place, Seal};
+use super::{FILE, Ledger, LedgerError, Locked, MEMORY, Result, attach, pen, schema, views};
+
+const REWRITING_SUFFIX: &str = ".rewriting";
+const OLD_SUFFIX: &str = ".old";
+const WAL_SUFFIX: &str = "-wal";
+const SHM_SUFFIX: &str = "-shm";
+const RENAME_RETRIES: usize = 10;
+const RENAME_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Summary returned by [`Ledger::rewrite_deleting`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RewriteReport {
+    /// Every deleted thread, including transitively branched descendants.
+    pub dropped_threads: Vec<ThreadId>,
+    /// Every note belonging to a deleted thread (used to prune `settings.pinned`).
+    pub dropped_notes: Vec<NoteId>,
+}
+
+type ThreadRow = (String, String, String, Option<String>, Option<Seq>, Option<String>, Option<String>, bool, bool);
+type MessageRow = (Seq, String, String, String, String, Option<String>, Option<String>);
+type ToolCallRow = (Seq, String, String, String, String, Option<String>, Option<String>, Option<Seq>);
+type TurnRow = (Seq, String, String, String, String, Option<String>, Option<String>, Option<Seq>, String);
+
+/// Snapshot of surviving views used to verify `.rewriting` matches pre-rewrite state identically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SurvivingSnapshot {
+    projects: Vec<(String, String, Option<String>)>,
+    threads: Vec<ThreadRow>,
+    messages: Vec<MessageRow>,
+    tool_calls: Vec<ToolCallRow>,
+    model_switches: Vec<(Seq, String, String, String)>,
+    turns: Vec<TurnRow>,
+    specs: Vec<(Seq, String, String, Option<String>)>,
+    notes: Vec<(Seq, String, String, String)>,
+    agreed: Vec<(String, String)>,
+}
+
+fn side_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(LedgerError::File(e)),
+    }
+}
+
+fn remove_wal_shm(base: &Path) -> Result<()> {
+    remove_if_exists(&side_path(base, WAL_SUFFIX))?;
+    remove_if_exists(&side_path(base, SHM_SUFFIX))?;
+    Ok(())
+}
+
+fn sync_file(path: &Path) -> Result<()> {
+    let file = fs::File::open(path).map_err(LedgerError::File)?;
+    file.sync_all().map_err(LedgerError::File)
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir).and_then(|f| f.sync_all()).map_err(LedgerError::File)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..RENAME_RETRIES {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = cfg!(windows) || matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock);
+                if !retryable || attempt + 1 == RENAME_RETRIES {
+                    return Err(LedgerError::File(e));
+                }
+                last_err = Some(e);
+                thread::sleep(RENAME_RETRY_DELAY);
+            }
+        }
+    }
+    Err(LedgerError::File(last_err.unwrap_or_else(|| io::Error::other("rename failed"))))
+}
+
+fn create_private_file(path: &Path) -> Result<()> {
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).map(|_| ()).map_err(LedgerError::File)
+}
+
+/// Light structural validity check for crash recovery (header, application_id, user_version, schema).
+fn db_looks_valid(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else { return false };
+    if meta.len() < 100 {
+        return false;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = Connection::open_with_flags(path, flags) else { return false };
+    let Ok(app_id) = conn.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0)) else { return false };
+    let Ok(version) = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)) else { return false };
+    let newest = schema::STEPS.len() as i64 + 1;
+    if app_id != i64::from(schema::APPLICATION_ID) || version < 2 || version > newest {
+        return false;
+    }
+    let tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('events', 'ledger_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if tables != 2 {
+        return false;
+    }
+    conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
+        .is_ok_and(|res| res == "ok")
+}
+
+/// Recovers any half-finished rewrite swap for one database file (`conversations.db` or
+/// `conversations.before-connected.db`).
+fn recover_single_db(db: &Path) -> Result<bool> {
+    let rewriting = side_path(db, REWRITING_SUFFIX);
+    let old = side_path(db, OLD_SUFFIX);
+    let mut changed = false;
+
+    for stray in [
+        side_path(&old, WAL_SUFFIX),
+        side_path(&old, SHM_SUFFIX),
+        side_path(&rewriting, WAL_SUFFIX),
+        side_path(&rewriting, SHM_SUFFIX),
+    ] {
+        if stray.exists() {
+            remove_if_exists(&stray)?;
+            changed = true;
+        }
+    }
+
+    let has_db = db.exists();
+    let has_rewriting = rewriting.exists();
+    let has_old = old.exists();
+
+    match (has_db, has_old, has_rewriting) {
+        // State 1: crash before swap (`db` + `.rewriting`).
+        (true, false, true) => {
+            remove_if_exists(&rewriting)?;
+            changed = true;
+        }
+        // State 2: crash mid-swap (`.old` present, `db` missing, with or without `.rewriting`).
+        (false, true, _) => {
+            remove_wal_shm(db)?;
+            rename_with_retry(&old, db)?;
+            if has_rewriting {
+                remove_if_exists(&rewriting)?;
+            }
+            changed = true;
+        }
+        // States 3 & 4: `db` + `.old` both exist (with or without stray `.rewriting`).
+        (true, true, _) => {
+            if has_rewriting {
+                remove_if_exists(&rewriting)?;
+                changed = true;
+            }
+            if db_looks_valid(db) {
+                // State 3: valid `db` + leftover `.old`.
+                remove_if_exists(&old)?;
+                changed = true;
+            } else if db_looks_valid(&old) {
+                // State 4: corrupt `db` + valid `.old`.
+                remove_wal_shm(db)?;
+                remove_if_exists(db)?;
+                rename_with_retry(&old, db)?;
+                changed = true;
+            }
+        }
+        _ => {}
+    }
+
+    Ok(changed)
+}
+
+/// Completes or rolls back any interrupted ledger rewrite in `folder`.
+///
+/// MUST be called before opening/attaching `conversations.db`.
+pub fn recover_rewrite_files(folder: &Path) -> Result<()> {
+    let mut changed = recover_single_db(&folder.join(FILE))?;
+    changed |= recover_single_db(&folder.join(BEFORE_FIRST))?;
+    if changed {
+        sync_dir(folder)?;
+    }
+    Ok(())
+}
+
+/// Transitively expands `seed` with every descendant `ThreadBranched` thread.
+fn expand_drop_threads(conn: &Connection, seed: &HashSet<ThreadId>) -> Result<HashSet<ThreadId>> {
+    let mut q = conn.prepare("SELECT id, parent FROM threads")?;
+    let rows: Vec<(String, Option<String>)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut dropped: HashSet<ThreadId> = seed.clone();
+    loop {
+        let mut added = false;
+        for (id, parent) in &rows {
+            if let Some(p) = parent
+                && dropped.contains(&ThreadId(p.clone()))
+                && dropped.insert(ThreadId(id.clone()))
+            {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    Ok(dropped)
+}
+
+fn decode_all_events(conn: &Connection, seal: &Seal, expected_end: End) -> Result<Vec<Stored>> {
+    let mut out = Vec::new();
+    let mut end = End::default();
+    let mut q = conn.prepare("SELECT seq, at_ms, version, sealed FROM disk.events ORDER BY seq")?;
+    let mut rows = q.query([])?;
+    while let Some(row) = rows.next()? {
+        let place = Place { seq: row.get(0)?, at_ms: row.get(1)?, version: row.get(2)? };
+        let blob = row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?;
+        let (payload, next) = seal.open_event(&place, &end, blob)?;
+        out.push(read_event(place, &payload)?);
+        end = next;
+    }
+    if end != expected_end {
+        return Err(LedgerError::BadEvent { seq: expected_end.seq, reason: "events are missing at the end".into() });
+    }
+    Ok(out)
+}
+
+fn snapshot_surviving(conn: &Connection, dropped: &HashSet<ThreadId>, remove_all_projects: bool) -> Result<SurvivingSnapshot> {
+    let keep_thread = |id: &str| !remove_all_projects && !dropped.contains(&ThreadId(id.to_owned()));
+
+    let projects = if remove_all_projects {
+        Vec::new()
+    } else {
+        let mut q = conn.prepare("SELECT id, name, folder FROM projects ORDER BY id")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+
+    let threads = {
+        let mut q = conn.prepare(
+            "SELECT id, project, title, parent, branch_seq, provider, model, archived, private FROM threads ORDER BY id",
+        )?;
+        let rows: Vec<_> = q
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.into_iter().filter(|r| keep_thread(&r.0)).collect()
+    };
+
+    let messages = {
+        let mut q = conn.prepare("SELECT seq, id, thread, role, text, provider, model FROM messages ORDER BY seq")?;
+        let rows: Vec<_> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.into_iter().filter(|r| keep_thread(&r.2)).collect()
+    };
+
+    let tool_calls = {
+        let mut q = conn.prepare(
+            "SELECT seq, id, thread, name, input, status, output, finished_seq FROM tool_calls ORDER BY seq",
+        )?;
+        let rows: Vec<_> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.into_iter().filter(|r| keep_thread(&r.2)).collect()
+    };
+
+    let model_switches = {
+        let mut q = conn.prepare("SELECT seq, thread, provider, model FROM model_switches ORDER BY seq")?;
+        let rows: Vec<_> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.into_iter().filter(|r| keep_thread(&r.1)).collect()
+    };
+
+    let turns = {
+        let mut q = conn.prepare(
+            "SELECT seq, id, thread, provider, model, outcome, detail, ended_seq, mode FROM turns ORDER BY seq",
+        )?;
+        let rows: Vec<_> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.into_iter().filter(|r| keep_thread(&r.2)).collect()
+    };
+
+    let specs = {
+        let mut q = conn.prepare("SELECT seq, thread, text, path FROM specs ORDER BY seq")?;
+        let rows: Vec<_> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.into_iter().filter(|r| keep_thread(&r.1)).collect()
+    };
+
+    let notes = {
+        let mut q = conn.prepare("SELECT seq, id, thread, text FROM notes ORDER BY seq")?;
+        let rows: Vec<_> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.into_iter().filter(|r| keep_thread(&r.2)).collect()
+    };
+
+    let agreed = if remove_all_projects {
+        Vec::new()
+    } else {
+        let mut q = conn.prepare("SELECT project, provider FROM agreed ORDER BY project, provider")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+
+    Ok(SurvivingSnapshot { projects, threads, messages, tool_calls, model_switches, turns, specs, notes, agreed })
+}
+
+struct FilteredEvents {
+    kept: Vec<Stored>,
+    dropped_notes: Vec<NoteId>,
+}
+
+fn filter_events(
+    events: Vec<Stored>,
+    dropped: &HashSet<ThreadId>,
+    remove_all_projects: bool,
+    old_end_seq: Seq,
+    anchor_thread: Option<(ThreadId, bool)>,
+    anchor_project: Option<(ProjectId, String)>,
+    now_ms: i64,
+) -> FilteredEvents {
+    if remove_all_projects {
+        let mut dropped_notes = Vec::new();
+        let mut seen = HashSet::new();
+        for stored in &events {
+            if let Event::NoteAdded { note, .. } = &stored.event
+                && seen.insert(note.clone())
+            {
+                dropped_notes.push(note.clone());
+            }
+        }
+        return FilteredEvents { kept: Vec::new(), dropped_notes };
+    }
+
+    let mut note_thread: HashMap<NoteId, ThreadId> = HashMap::new();
+    let mut dropped_notes = Vec::new();
+    let mut seen_notes = HashSet::new();
+    let mut kept = Vec::with_capacity(events.len());
+
+    for stored in events {
+        if let Event::NoteAdded { note, thread, .. } = &stored.event {
+            note_thread.insert(note.clone(), thread.clone());
+        }
+        let drop_it = match &stored.event {
+            Event::NoteRemoved { note } => note_thread.get(note).is_some_and(|t| dropped.contains(t)),
+            event => event.thread().is_some_and(|t| dropped.contains(t)),
+        };
+        if drop_it {
+            if let Event::NoteAdded { note, .. } = &stored.event
+                && seen_notes.insert(note.clone())
+            {
+                dropped_notes.push(note.clone());
+            }
+            continue;
+        }
+        kept.push(stored);
+    }
+
+    // Never let `end.seq` move backwards when kept events remain: append one idempotent anchor
+    // event at `old_end_seq` so future events get `old_end_seq + 1`.
+    if let Some(last) = kept.last()
+        && last.seq < old_end_seq
+    {
+        let anchor = if let Some((thread, archived)) = anchor_thread {
+            Some(Event::ThreadArchived { thread, archived })
+        } else {
+            anchor_project.map(|(project, name)| Event::ProjectRenamed { project, name })
+        };
+        if let Some(event) = anchor {
+            kept.push(Stored { seq: old_end_seq, at_ms: now_ms, event });
+        }
+    }
+
+    FilteredEvents { kept, dropped_notes }
+}
+
+fn write_rewritten_conn(
+    conn: &mut Connection,
+    seal: &Seal,
+    key_id_bytes: &[u8],
+    new_owner: i64,
+    leases: Option<&Leases>,
+    kept: &[Stored],
+) -> Result<End> {
+    let ledger_id = seal.ledger_id();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for step in schema::STEPS {
+        step(&tx)?;
+    }
+    tx.execute(
+        "INSERT INTO disk.ledger_meta VALUES ('ledger', ?1), ('key', ?2)",
+        params![ledger_id, key_id_bytes],
+    )?;
+    schema::set_owner(&tx, new_owner)?;
+    if let Some(leases) = leases {
+        leases.write_to(&tx, seal)?;
+    }
+
+    let mut end = End::default();
+    for stored in kept {
+        let payload = stored.event.encode().map_err(|reason| LedgerError::BadEvent { seq: stored.seq, reason })?;
+        let place = Place { seq: stored.seq, at_ms: stored.at_ms, version: EVENT_VERSION };
+        let (record, next) = seal.close_event(&place, &end, &payload)?;
+        super::leases::insert(&tx, &place, &record)?;
+        end = next;
+    }
+
+    schema::set_head(&tx, seal, &end)?;
+    tx.pragma_update(Some("disk"), "application_id", schema::APPLICATION_ID)?;
+    tx.pragma_update(Some("disk"), "user_version", schema::STEPS.len() as i64 + 1)?;
+    tx.commit()?;
+    Ok(end)
+}
+
+/// Opens `path` read-only with an in-memory main database for verification.
+fn attach_readonly(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "trusted_schema", false)?;
+    let path_str = path.to_str().ok_or(LedgerError::Refused("the folder's name is no Unicode text"))?;
+    let uri = format!("file:{}?mode=ro", path_str.replace('%', "%25").replace('?', "%3f").replace('#', "%23"));
+    conn.execute("ATTACH ?1 AS disk", [uri])?;
+    Ok(conn)
+}
+
+fn verify_rewritten_conn(
+    conn: &mut Connection,
+    seal: &Seal,
+    expected_key_id: &[u8],
+    expected_end_floor: Option<Seq>,
+    dropped: &HashSet<ThreadId>,
+    expected_snapshot: &SurvivingSnapshot,
+    remove_all_projects: bool,
+) -> Result<End> {
+    schema::check(conn, schema::STEPS.len())?;
+    let got_ledger: Vec<u8> = conn
+        .query_row("SELECT value FROM disk.ledger_meta WHERE key = 'ledger'", [], |r| r.get(0))
+        .optional()?
+        .ok_or(LedgerError::NotALedger)?;
+    if got_ledger.as_slice() != seal.ledger_id() {
+        return Err(LedgerError::Refused("rewritten ledger UUID mismatch"));
+    }
+    let got_key: Vec<u8> = conn
+        .query_row("SELECT value FROM disk.ledger_meta WHERE key = 'key'", [], |r| r.get(0))
+        .optional()?
+        .ok_or(LedgerError::NotALedger)?;
+    if got_key.as_slice() != expected_key_id {
+        return Err(LedgerError::Refused("rewritten key id mismatch"));
+    }
+    let new_end = views::rebuild(conn, seal)?;
+    if let Some(floor) = expected_end_floor {
+        if new_end.seq < floor {
+            return Err(LedgerError::Refused("rewritten ledger seq ceiling went backwards"));
+        }
+    } else if new_end != End::default() {
+        return Err(LedgerError::Refused("empty rewritten ledger must reset head to default"));
+    }
+
+    // Confirm zero events remain for any dropped thread.
+    let decoded = decode_all_events(conn, seal, new_end)?;
+    for stored in &decoded {
+        if let Some(t) = stored.event.thread()
+            && (remove_all_projects || dropped.contains(t))
+        {
+            return Err(LedgerError::Refused("dropped thread event survived rewrite"));
+        }
+    }
+
+    let got_snapshot = snapshot_surviving(conn, &HashSet::new(), false)?;
+    if got_snapshot != *expected_snapshot {
+        return Err(LedgerError::Refused("surviving ledger state changed during rewrite"));
+    }
+    Ok(new_end)
+}
+
+enum BackupPlan {
+    None,
+    Remove,
+    Replace { rewriting: PathBuf, target: PathBuf },
+}
+
+fn prepare_before_connected(
+    folder: &Path,
+    seal: &Seal,
+    dropped: &HashSet<ThreadId>,
+    remove_all_projects: bool,
+    now_ms: i64,
+) -> Result<BackupPlan> {
+    let backup = folder.join(BEFORE_FIRST);
+    if !backup.exists() {
+        return Ok(BackupPlan::None);
+    }
+    let mut src = attach_readonly(&backup)?;
+    schema::check(&src, schema::STEPS.len())?;
+    let src_ledger: Vec<u8> = src
+        .query_row("SELECT value FROM disk.ledger_meta WHERE key = 'ledger'", [], |r| r.get(0))
+        .optional()?
+        .ok_or(LedgerError::NotALedger)?;
+    if src_ledger.as_slice() != seal.ledger_id() {
+        return Err(LedgerError::Refused("before-connected backup belongs to another ledger"));
+    }
+    let src_key: Vec<u8> = src
+        .query_row("SELECT value FROM disk.ledger_meta WHERE key = 'key'", [], |r| r.get(0))
+        .optional()?
+        .ok_or(LedgerError::NotALedger)?;
+    let old_owner = schema::owner(&src)?;
+    let old_leases = Leases::read(&src, seal)?;
+    let old_end = views::rebuild(&mut src, seal)?;
+    let events = decode_all_events(&src, seal, old_end)?;
+    let backup_dropped = expand_drop_threads(&src, dropped)?;
+    let expected = snapshot_surviving(&src, &backup_dropped, remove_all_projects)?;
+    let anchor_thread = expected.threads.first().map(|t| (ThreadId(t.0.clone()), t.7));
+    let anchor_project = expected.projects.first().map(|p| (ProjectId(p.0.clone()), p.1.clone()));
+    let filtered = filter_events(events, &backup_dropped, remove_all_projects, old_end.seq, anchor_thread, anchor_project, now_ms);
+    let _ = src.close();
+
+    if filtered.kept.is_empty() {
+        return Ok(BackupPlan::Remove);
+    }
+
+    let rewriting = side_path(&backup, REWRITING_SUFFIX);
+    remove_if_exists(&rewriting)?;
+    remove_wal_shm(&rewriting)?;
+    create_private_file(&rewriting)?;
+
+    let res = (|| {
+        let mut dst = attach(&rewriting)?;
+        let mut pruned_leases = old_leases;
+        if let Some(l) = &mut pruned_leases {
+            l.remove_threads(&backup_dropped);
+        }
+        write_rewritten_conn(&mut dst, seal, &src_key, old_owner + 1, pruned_leases.as_ref(), &filtered.kept)?;
+        dst.close().map_err(|(_, e)| LedgerError::Sqlite(e))?;
+        sync_file(&rewriting)?;
+
+        let mut check = attach_readonly(&rewriting)?;
+        verify_rewritten_conn(
+            &mut check,
+            seal,
+            &src_key,
+            Some(old_end.seq),
+            &backup_dropped,
+            &expected,
+            remove_all_projects,
+        )?;
+        let _ = check.close();
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        let _ = remove_if_exists(&rewriting);
+        let _ = remove_wal_shm(&rewriting);
+        return Err(e);
+    }
+
+    Ok(BackupPlan::Replace { rewriting, target: backup })
+}
+
+fn swap_file(target: &Path, rewriting: &Path) -> Result<()> {
+    let old = side_path(target, OLD_SUFFIX);
+    remove_if_exists(&old)?;
+    remove_wal_shm(&old)?;
+    remove_wal_shm(target)?;
+    rename_with_retry(target, &old)?;
+    if let Some(parent) = target.parent() {
+        sync_dir(parent)?;
+    }
+    rename_with_retry(rewriting, target)?;
+    if let Some(parent) = target.parent() {
+        sync_dir(parent)?;
+    }
+    remove_if_exists(&old)?;
+    remove_wal_shm(&old)?;
+    if let Some(parent) = target.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+impl Ledger {
+    /// Rewrites this ledger dropping `drop_threads` (and any transitively branched child threads),
+    /// or dropping every project and thread when `remove_all_projects` is true.
+    ///
+    /// Preserves the exact `ledger` UUID and `key` id so `model-keys.json` and sealed side files
+    /// continue to open. Refuses while not owner, in a replica, while any turn is running, or
+    /// while any thread is lent to another computer.
+    pub fn rewrite_deleting(
+        &mut self,
+        drop_threads: &HashSet<ThreadId>,
+        remove_all_projects: bool,
+    ) -> Result<RewriteReport> {
+        if !self.is_owner() {
+            return Err(LedgerError::NotOwner);
+        }
+        if self.replica {
+            return Err(LedgerError::Refused("nobody writes in a replica"));
+        }
+        if self.open_turn()? {
+            return Err(LedgerError::Refused("an answer is running"));
+        }
+        if !self.written_elsewhere()?.is_empty() {
+            return Err(LedgerError::HeldElsewhere);
+        }
+
+        let dropped = if remove_all_projects {
+            let mut q = self.conn.prepare("SELECT id FROM threads")?;
+            q.query_map([], |r| r.get::<_, String>(0).map(ThreadId))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?
+        } else {
+            expand_drop_threads(&self.conn, drop_threads)?
+        };
+
+        let old_end = self.end;
+        let old_owner = schema::owner(&self.conn)?;
+        let new_owner = old_owner + 1;
+        let key_id_bytes: Vec<u8> = self
+            .conn
+            .query_row("SELECT value FROM disk.ledger_meta WHERE key = 'key'", [], |r| r.get(0))
+            .optional()?
+            .ok_or(LedgerError::NotALedger)?;
+        let mut pruned_leases = Leases::read(&self.conn, &self.seal)?;
+        if let Some(leases) = &mut pruned_leases {
+            leases.remove_threads(&dropped);
+        }
+
+        let expected = snapshot_surviving(&self.conn, &dropped, remove_all_projects)?;
+        let anchor_thread = expected.threads.first().map(|t| (ThreadId(t.0.clone()), t.7));
+        let anchor_project = expected.projects.first().map(|p| (ProjectId(p.0.clone()), p.1.clone()));
+        let events = decode_all_events(&self.conn, &self.seal, old_end)?;
+        let filtered = filter_events(
+            events,
+            &dropped,
+            remove_all_projects,
+            old_end.seq,
+            anchor_thread,
+            anchor_project,
+            (self.clock)(),
+        );
+        let expected_end_floor = (!filtered.kept.is_empty()).then_some(old_end.seq);
+
+        let mut report = RewriteReport {
+            dropped_threads: dropped.iter().cloned().collect(),
+            dropped_notes: filtered.dropped_notes,
+        };
+        report.dropped_threads.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // In-memory ledger path (unit and GPUI tests).
+        let Some(folder) = self.folder.clone() else {
+            let mut new_conn = attach(Path::new(MEMORY))?;
+            write_rewritten_conn(&mut new_conn, &self.seal, &key_id_bytes, new_owner, pruned_leases.as_ref(), &filtered.kept)?;
+            let new_end = verify_rewritten_conn(
+                &mut new_conn,
+                &self.seal,
+                &key_id_bytes,
+                expected_end_floor,
+                &dropped,
+                &expected,
+                remove_all_projects,
+            )?;
+            self.conn = new_conn;
+            self.end = new_end;
+            self.number = Some(new_owner);
+            self.seen = schema::pragma(&self.conn, "data_version")?;
+            return Ok(report);
+        };
+
+        let db_path = folder.join(FILE);
+        let rewriting = side_path(&db_path, REWRITING_SUFFIX);
+        remove_if_exists(&rewriting)?;
+        remove_wal_shm(&rewriting)?;
+        create_private_file(&rewriting)?;
+
+        // Write & verify `.rewriting` and optional `conversations.before-connected.db`.
+        let prepare_result = (|| {
+            let mut dst = attach(&rewriting)?;
+            write_rewritten_conn(&mut dst, &self.seal, &key_id_bytes, new_owner, pruned_leases.as_ref(), &filtered.kept)?;
+            dst.close().map_err(|(_, e)| LedgerError::Sqlite(e))?;
+            sync_file(&rewriting)?;
+
+            let mut check = attach_readonly(&rewriting)?;
+            verify_rewritten_conn(
+                &mut check,
+                &self.seal,
+                &key_id_bytes,
+                expected_end_floor,
+                &dropped,
+                &expected,
+                remove_all_projects,
+            )?;
+            let _ = check.close();
+
+            let backup_plan = prepare_before_connected(&folder, &self.seal, &dropped, remove_all_projects, (self.clock)())?;
+            Ok(backup_plan)
+        })();
+
+        let backup_plan = match prepare_result {
+            Ok(plan) => plan,
+            Err(e) => {
+                let _ = remove_if_exists(&rewriting);
+                let _ = remove_wal_shm(&rewriting);
+                return Err(e);
+            }
+        };
+
+        // Checkpoint before dropping handles so SQLite flushes all WAL frames cleanly.
+        if let Err(e) = self.conn.execute_batch("PRAGMA disk.wal_checkpoint(TRUNCATE)") {
+            let _ = remove_if_exists(&rewriting);
+            if let BackupPlan::Replace { rewriting: ref b_rw, .. } = backup_plan {
+                let _ = remove_if_exists(b_rw);
+            }
+            return Err(e.into());
+        }
+
+        // Replace `self.conn` with an empty in-memory connection so the disk file handle closes
+        // completely before rename (mandatory on Windows).
+        let old_conn = std::mem::replace(&mut self.conn, Connection::open_in_memory()?);
+        let _ = old_conn.close();
+
+        if let Err(e) = swap_file(&db_path, &rewriting) {
+            if let BackupPlan::Replace { rewriting: ref b_rw, .. } = backup_plan {
+                let _ = remove_if_exists(b_rw);
+            }
+            return Err(e);
+        }
+
+        match backup_plan {
+            BackupPlan::None => {}
+            BackupPlan::Remove => {
+                let backup = folder.join(BEFORE_FIRST);
+                remove_wal_shm(&backup)?;
+                remove_if_exists(&backup)?;
+                sync_dir(&folder)?;
+            }
+            BackupPlan::Replace { rewriting: b_rw, target: b_target } => {
+                swap_file(&b_target, &b_rw)?;
+            }
+        }
+
+        let mut new_conn = attach(&db_path)?;
+        Locked::prepare(&new_conn)?;
+        let new_end = views::rebuild(&mut new_conn, &self.seal)?;
+        self.conn = new_conn;
+        self.end = new_end;
+        self.seen = schema::pragma(&self.conn, "data_version")?;
+        self.number = Some(new_owner);
+        self.pen = pen(Some(&folder), new_owner)?;
+
+        Ok(report)
+    }
+}
+
+fn remove_path_any(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path).map_err(LedgerError::File),
+        Ok(_) => fs::remove_file(path).map_err(LedgerError::File),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(LedgerError::File(e)),
+    }
+}
+
+fn safe_child_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..")
+}
+
+/// Removes companion side files belonging to deleted threads.
+///
+/// Deletes `<data>/helpers/<tid>`, `<data>/compact/<tid>`, `<data>/undo/<tid>`, unreferenced
+/// `<data>/pictures/<id>`, prunes dropped threads from `deleted.sealed`, `attention.sealed`, and
+/// `mail`, and removes `<data>/projects/` and `<data>/chains/` when `remove_all_projects` is
+/// true. **Never touches `model-keys.json` or any user project folder.**
+pub fn cleanup_deleted_thread_files(
+    ledger: &Ledger,
+    data: &Path,
+    dropped_threads: &[ThreadId],
+    remove_all_projects: bool,
+) -> Result<()> {
+    let dropped_set: HashSet<ThreadId> = dropped_threads.iter().cloned().collect();
+
+    for tid in dropped_threads {
+        if !safe_child_id(tid.as_str()) {
+            continue;
+        }
+        remove_path_any(&data.join("helpers").join(tid.as_str()))?;
+        remove_path_any(&data.join("compact").join(tid.as_str()))?;
+        remove_path_any(&data.join("undo").join(tid.as_str()))?;
+    }
+
+    if remove_all_projects {
+        remove_path_any(&data.join("helpers"))?;
+        remove_path_any(&data.join("compact"))?;
+        remove_path_any(&data.join("undo"))?;
+        remove_path_any(&data.join("projects"))?;
+        remove_path_any(&data.join("chains"))?;
+    }
+
+    // Remove unreferenced pictures.
+    let pictures_dir = data.join("pictures");
+    if pictures_dir.is_dir() {
+        let mut surviving_text = String::new();
+        if !remove_all_projects
+            && let Ok(projects) = ledger.projects()
+        {
+            for proj in projects {
+                for archived in [false, true] {
+                    if let Ok(threads) = ledger.threads(&proj.id, archived) {
+                        for t in threads {
+                            if dropped_set.contains(&t.id) {
+                                continue;
+                            }
+                            if let Ok(entries) = ledger.entries(&t.id) {
+                                for e in entries {
+                                    if let super::Body::Message { text, .. } = e.body {
+                                        surviving_text.push_str(&text);
+                                        surviving_text.push('\n');
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&pictures_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if remove_all_projects || !surviving_text.contains(&name) {
+                    let _ = remove_path_any(&entry.path());
+                }
+            }
+        }
+    }
+
+    // Prune deleted.sealed.
+    if let Some(mut store) = crate::deleted_store::load_checked(ledger, data) {
+        let mut changed = false;
+        for tid in dropped_threads {
+            changed |= store.restore(tid);
+        }
+        if remove_all_projects && !store.entries.is_empty() {
+            store.entries.clear();
+            changed = true;
+        }
+        if changed {
+            let _ = crate::deleted_store::save(ledger, data, &store);
+        }
+    }
+
+    // Prune attention.sealed.
+    let attention = crate::attention::AttentionHub::open(data.to_path_buf(), ledger.attention_seal());
+    for tid in dropped_threads {
+        let _ = attention.remove_for_thread(tid);
+    }
+
+    // Prune mail messages referencing dropped threads.
+    let mail_dir = data.join("mail");
+    if remove_all_projects {
+        remove_path_any(&mail_dir)?;
+    } else if !dropped_set.is_empty() {
+        let messages_dir = mail_dir.join("messages");
+        if messages_dir.is_dir() {
+            let seal = ledger.mail_seal();
+            if let Ok(entries) = fs::read_dir(&messages_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(raw) = fs::read(&path) else { continue };
+                    let Some(plain) = seal.open(&raw) else { continue };
+                    let Ok(val) = serde_json::from_slice::<Value>(&plain) else { continue };
+                    let hit = ["from_thread", "to_thread", "origin_thread"]
+                        .iter()
+                        .filter_map(|k| val.get(*k).and_then(Value::as_str))
+                        .any(|tid| dropped_set.contains(&ThreadId(tid.to_owned())));
+                    if hit {
+                        let _ = remove_if_exists(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    // Clean leftover queued_messages.sealed entries referencing dropped threads if present.
+    let queue_path = data.join("queued_messages.sealed");
+    if remove_all_projects {
+        remove_if_exists(&queue_path)?;
+    } else if !dropped_set.is_empty() && queue_path.exists() {
+        let seal = ledger.queue_seal();
+        if let Ok(raw) = fs::read(&queue_path)
+            && let Some(plain) = seal.open(&raw)
+            && let Ok(mut val) = serde_json::from_slice::<Value>(&plain)
+            && let Some(items) = val.get_mut("items").and_then(Value::as_array_mut)
+        {
+            let before = items.len();
+            items.retain(|item| {
+                item.get("thread")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| !dropped_set.contains(&ThreadId(t.to_owned())))
+            });
+            if items.len() != before
+                && let Ok(encoded) = serde_json::to_vec(&val)
+                && let Ok(sealed) = seal.close(&encoded)
+            {
+                let _ = crate::compact::write_atomic_0600(&queue_path, &sealed);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Counts total bytes of `needle` inside every non-lock file under `dir` (test helper).
+#[cfg(test)]
+fn count_bytes_in_dir(dir: &Path, needle: &[u8]) -> usize {
+    let mut count = 0;
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            count += count_bytes_in_dir(&path, needle);
+        } else if path.extension().is_none_or(|e| e != "lock")
+            && let Ok(bytes) = fs::read(&path)
+        {
+            count += bytes.windows(needle.len()).filter(|w| *w == needle).count();
+        }
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::{Body, Key, Mode, ModelRef, TurnOutcome};
+    use ks_code_connected_wire::{Bytes32, Mark};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ks-code-rewrite-{name}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn key() -> Key {
+        Key::new("rewrite-test", &[9; 32]).unwrap()
+    }
+
+    fn model() -> ModelRef {
+        ModelRef::new("fake", "one")
+    }
+
+    fn ask(ledger: &mut Ledger, thread: &ThreadId, q: &str, a: &str) {
+        let turn = ledger.begin_turn(thread, q, &model(), Mode::Quick).unwrap();
+        ledger.end_turn(thread, &turn, &model(), a, TurnOutcome::Done, "").unwrap();
+    }
+
+    #[test]
+    fn clear_all_keeps_projects_and_model_key_across_restart() {
+        let dir = TempDir::new("clear-all");
+        let k = key();
+        let sealed_key;
+        let (p1, p2);
+        let all_threads: Vec<ThreadId>;
+        {
+            let mut l = Ledger::open(&dir.0, &k).unwrap();
+            p1 = l.add_project("One", None).unwrap();
+            p2 = l.add_project("Two", None).unwrap();
+            let t1 = l.start_thread(&p1, Some(model())).unwrap();
+            let t2 = l.start_thread(&p1, Some(model())).unwrap();
+            let t3 = l.start_thread(&p2, Some(model())).unwrap();
+            ask(&mut l, &t1, "q1", "a1");
+            ask(&mut l, &t2, "q2", "a2");
+            ask(&mut l, &t3, "q3", "a3");
+            sealed_key = l.close_secret("own-1", "https://example.test", "sk-secret-value").unwrap();
+            // Simulate model-keys.json staying untouched.
+            fs::write(dir.0.join("model-keys.json"), b"{\"keep\":true}").unwrap();
+            all_threads = vec![t1, t2, t3];
+            let drop_set: HashSet<ThreadId> = all_threads.iter().cloned().collect();
+            let report = l.rewrite_deleting(&drop_set, false).unwrap();
+            assert_eq!(report.dropped_threads.len(), 3);
+            cleanup_deleted_thread_files(&l, &dir.0, &report.dropped_threads, false).unwrap();
+
+            assert_eq!(l.projects().unwrap().len(), 2);
+            assert!(l.threads(&p1, false).unwrap().is_empty());
+            assert!(l.threads(&p2, false).unwrap().is_empty());
+            assert_eq!(
+                l.open_secret("own-1", "https://example.test", &sealed_key).as_deref().map(Vec::as_slice),
+                Some(b"sk-secret-value".as_slice())
+            );
+        }
+
+        // Restart and verify everything still holds.
+        let l = Ledger::reopen_owned(&dir.0, &k);
+        assert_eq!(l.projects().unwrap().len(), 2);
+        assert!(l.threads(&p1, false).unwrap().is_empty());
+        assert!(l.threads(&p2, false).unwrap().is_empty());
+        assert_eq!(
+            l.open_secret("own-1", "https://example.test", &sealed_key).as_deref().map(Vec::as_slice),
+            Some(b"sk-secret-value".as_slice())
+        );
+        assert_eq!(fs::read(dir.0.join("model-keys.json")).unwrap(), b"{\"keep\":true}");
+    }
+
+    #[test]
+    fn delete_one_highest_seq_leaves_others_intact_no_seq_reuse_and_zero_residual_bytes() {
+        let dir = TempDir::new("delete-one");
+        let k = key();
+        let secret_sentence = "UNIQUE-CANARY-SENTENCE-994812";
+        let (t1, t2, t3, old_end_seq, sealed_key);
+        let p;
+        {
+            let mut l = Ledger::open(&dir.0, &k).unwrap();
+            p = l.add_project("App", None).unwrap();
+            t1 = l.start_thread(&p, Some(model())).unwrap();
+            t2 = l.start_thread(&p, Some(model())).unwrap();
+            ask(&mut l, &t1, "first question", "first answer");
+            ask(&mut l, &t2, "second question", "second answer");
+            // Create a `conversations.before-connected.db` copy with t3 as well so we prove backup rewriting.
+            t3 = l.start_thread(&p, Some(model())).unwrap();
+            ask(&mut l, &t3, secret_sentence, "deleted answer");
+            let backup_entry = vec![(t3.clone(), super::super::leases::Entry::Here { number: 2 })];
+            l.pass(&backup_entry, &[]).unwrap();
+            assert!(dir.0.join(BEFORE_FIRST).exists());
+
+            sealed_key = l.close_secret("own-1", "https://example.test", "sk-keep").unwrap();
+            old_end_seq = l.last().seq;
+
+            // Create companion files for t3 and a surviving picture referenced by t1.
+            fs::create_dir_all(dir.0.join("helpers").join(t3.as_str())).unwrap();
+            fs::write(dir.0.join("helpers").join(t3.as_str()).join("state"), b"helper").unwrap();
+            fs::create_dir_all(dir.0.join("compact")).unwrap();
+            fs::write(dir.0.join("compact").join(t3.as_str()), b"compact").unwrap();
+            fs::create_dir_all(dir.0.join("undo")).unwrap();
+            fs::write(dir.0.join("undo").join(t3.as_str()), b"undo").unwrap();
+            fs::create_dir_all(dir.0.join("pictures")).unwrap();
+            fs::write(dir.0.join("pictures").join("orphan.png"), b"png").unwrap();
+
+            let mut drop_set = HashSet::new();
+            drop_set.insert(t3.clone());
+            let report = l.rewrite_deleting(&drop_set, false).unwrap();
+            assert_eq!(report.dropped_threads, vec![t3.clone()]);
+            cleanup_deleted_thread_files(&l, &dir.0, &report.dropped_threads, false).unwrap();
+
+            // `new_end.seq` did NOT go backwards thanks to the idempotent anchor event.
+            assert!(l.last().seq >= old_end_seq, "new_end {} < old_end {}", l.last().seq, old_end_seq);
+            let next_seqs = l.append(&[Event::ThreadArchived { thread: t1.clone(), archived: false }]).unwrap();
+            assert_eq!(next_seqs[0], old_end_seq + 1, "must never reuse deleted seq");
+
+            // Companion files removed.
+            assert!(!dir.0.join("helpers").join(t3.as_str()).exists());
+            assert!(!dir.0.join("compact").join(t3.as_str()).exists());
+            assert!(!dir.0.join("undo").join(t3.as_str()).exists());
+            assert!(!dir.0.join("pictures").join("orphan.png").exists());
+
+            // event_at walks across gaps cleanly.
+            let stored = l.event_at(old_end_seq).unwrap();
+            assert_eq!(stored.seq, old_end_seq);
+
+            // Surviving chats & model key untouched.
+            assert!(l.thread(&t3).unwrap().is_none());
+            assert_eq!(l.entries(&t1).unwrap().len(), 2);
+            assert_eq!(l.entries(&t2).unwrap().len(), 2);
+            assert_eq!(
+                l.open_secret("own-1", "https://example.test", &sealed_key).as_deref().map(Vec::as_slice),
+                Some(b"sk-keep".as_slice())
+            );
+            assert_eq!(count_bytes_in_dir(&dir.0, secret_sentence.as_bytes()), 0);
+        }
+
+        let reopened = Ledger::reopen_owned(&dir.0, &k);
+        assert!(reopened.thread(&t3).unwrap().is_none());
+        assert_eq!(reopened.entries(&t1).unwrap().len(), 2);
+        assert_eq!(reopened.entries(&t2).unwrap().len(), 2);
+        assert_eq!(
+            reopened.entries(&t1).unwrap().into_iter().find_map(|e| match e.body { Body::Message { text, .. } => Some(text), _ => None }),
+            Some("first question".into())
+        );
+        assert_eq!(reopened.threads(&p, false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn crash_recovery_handles_all_four_states_and_stray_side_files() {
+        let k = key();
+
+        // Helper to build a valid ledger file at `path`.
+        let make_valid = |dir: &Path, marker: &str| {
+            let mut l = Ledger::open(dir, &k).unwrap();
+            let p = l.add_project(marker, None).unwrap();
+            let _ = l.start_thread(&p, None).unwrap();
+        };
+
+        // State 1: db + .rewriting (+ stray side files) -> keep db, delete .rewriting & strays.
+        {
+            let dir = TempDir::new("crash-1");
+            make_valid(&dir.0, "orig");
+            fs::write(dir.0.join("conversations.db.rewriting"), b"partial").unwrap();
+            fs::write(dir.0.join("conversations.db.rewriting-wal"), b"wal").unwrap();
+            fs::write(dir.0.join("conversations.db.old-shm"), b"shm").unwrap();
+            recover_rewrite_files(&dir.0).unwrap();
+            assert!(dir.0.join(FILE).exists());
+            assert!(!dir.0.join("conversations.db.rewriting").exists());
+            assert!(!dir.0.join("conversations.db.rewriting-wal").exists());
+            assert!(!dir.0.join("conversations.db.old-shm").exists());
+            let l = Ledger::reopen_owned(&dir.0, &k);
+            assert_eq!(l.projects().unwrap()[0].name, "orig");
+        }
+
+        // State 2: .old + .rewriting, db missing -> restore .old -> db, delete .rewriting.
+        {
+            let dir = TempDir::new("crash-2");
+            make_valid(&dir.0, "restored");
+            fs::rename(dir.0.join(FILE), dir.0.join("conversations.db.old")).unwrap();
+            fs::write(dir.0.join("conversations.db.rewriting"), b"half").unwrap();
+            recover_rewrite_files(&dir.0).unwrap();
+            assert!(dir.0.join(FILE).exists());
+            assert!(!dir.0.join("conversations.db.old").exists());
+            assert!(!dir.0.join("conversations.db.rewriting").exists());
+            let l = Ledger::reopen_owned(&dir.0, &k);
+            assert_eq!(l.projects().unwrap()[0].name, "restored");
+        }
+
+        // State 3: valid db + .old -> keep db, delete .old.
+        {
+            let dir = TempDir::new("crash-3");
+            let other = TempDir::new("crash-3-old");
+            make_valid(&dir.0, "new-good");
+            make_valid(&other.0, "old-copy");
+            fs::copy(other.0.join(FILE), dir.0.join("conversations.db.old")).unwrap();
+            recover_rewrite_files(&dir.0).unwrap();
+            assert!(dir.0.join(FILE).exists());
+            assert!(!dir.0.join("conversations.db.old").exists());
+            let l = Ledger::reopen_owned(&dir.0, &k);
+            assert_eq!(l.projects().unwrap()[0].name, "new-good");
+        }
+
+        // State 4: corrupt db + valid .old -> restore .old -> db.
+        {
+            let dir = TempDir::new("crash-4");
+            make_valid(&dir.0, "old-good");
+            fs::rename(dir.0.join(FILE), dir.0.join("conversations.db.old")).unwrap();
+            fs::write(dir.0.join(FILE), b"corrupt-bytes-not-sqlite").unwrap();
+            recover_rewrite_files(&dir.0).unwrap();
+            assert!(dir.0.join(FILE).exists());
+            assert!(!dir.0.join("conversations.db.old").exists());
+            let l = Ledger::reopen_owned(&dir.0, &k);
+            assert_eq!(l.projects().unwrap()[0].name, "old-good");
+        }
+    }
+
+    #[test]
+    fn refuses_open_turn_and_lent_thread_and_drops_branches_transitively() {
+        let mut l = Ledger::in_memory().unwrap();
+        let p = l.add_project("App", None).unwrap();
+        let root = l.start_thread(&p, Some(model())).unwrap();
+        let other = l.start_thread(&p, Some(model())).unwrap();
+        ask(&mut l, &root, "q1", "a1");
+        let at = l.entries(&root).unwrap()[0].seq;
+        let child = l.branch(&root, at).unwrap();
+        let note_text = "keep-track-of-note";
+        l.add_note(&root, note_text).unwrap();
+
+        // Refuse while an answer is running.
+        let turn = l.begin_turn(&other, "running", &model(), Mode::Quick).unwrap();
+        let err = l.rewrite_deleting(&HashSet::from([root.clone()]), false).unwrap_err();
+        assert!(matches!(err, LedgerError::Refused("an answer is running")));
+        l.end_turn(&other, &turn, &model(), "done", TurnOutcome::Done, "").unwrap();
+
+        // Refuse while any thread is lent.
+        let remote = Bytes32([42; 32]);
+        let end_mark = Mark::START;
+        l.pass(
+            &[(other.clone(), super::super::leases::Entry::Given { number: 2, to: remote, end: end_mark })],
+            &[],
+        )
+        .unwrap();
+        let err = l.rewrite_deleting(&HashSet::from([root.clone()]), false).unwrap_err();
+        assert!(matches!(err, LedgerError::HeldElsewhere));
+
+        // Return the lent thread, then deleting root drops child transitively and reports dropped note.
+        l.pass(
+            &[(other.clone(), super::super::leases::Entry::Here { number: 3 })],
+            &[],
+        )
+        .unwrap();
+        let report = l.rewrite_deleting(&HashSet::from([root.clone()]), false).unwrap();
+        assert!(report.dropped_threads.contains(&root));
+        assert!(report.dropped_threads.contains(&child));
+        assert_eq!(report.dropped_notes.len(), 1);
+        assert!(l.thread(&root).unwrap().is_none());
+        assert!(l.thread(&child).unwrap().is_none());
+        assert!(l.thread(&other).unwrap().is_some());
+    }
+
+    #[test]
+    fn remove_all_projects_resets_ledger_to_empty() {
+        let dir = TempDir::new("remove-all");
+        let k = key();
+        let mut l = Ledger::open(&dir.0, &k).unwrap();
+        let p = l.add_project("App", None).unwrap();
+        let t = l.start_thread(&p, Some(model())).unwrap();
+        ask(&mut l, &t, "hi", "hello");
+        fs::create_dir_all(dir.0.join("projects")).unwrap();
+        fs::write(dir.0.join("projects").join(p.as_str()), b"proj").unwrap();
+
+        let report = l.rewrite_deleting(&HashSet::new(), true).unwrap();
+        assert_eq!(report.dropped_threads, vec![t]);
+        cleanup_deleted_thread_files(&l, &dir.0, &report.dropped_threads, true).unwrap();
+        assert!(l.projects().unwrap().is_empty());
+        assert_eq!(l.last(), End::default());
+        assert!(!dir.0.join("projects").exists());
+    }
+}

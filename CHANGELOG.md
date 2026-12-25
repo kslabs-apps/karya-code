@@ -4,11 +4,23 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-25
+
+### Added
+- **Clear all chats, Archive, and permanent Delete:** delete all chats at once with **Clear all** beside search (optional tick box to remove projects too; models, keys, and settings stay), archive or delete any chat from its row or with `/archive` and `/delete`, undo archiving for 5 seconds, and restore or delete chats from the collapsible **Archived** section. Uses a crash-safe ledger rewrite preserving the ledger UUID and model keys.
+- **Working `/new` and `/journal` slash commands:** `/new` starts a new chat in the same project and model immediately, `/archive` and `/delete` act on the open chat, `/journal` opens the journal card hook, and `/btw` (planned) is removed so every command in the `/` menu works.
+- **Help menu:** added **Help → Report a problem** on macOS and a **Report a problem** button in the sidebar footer for Windows.
+
+### Fixed
+- **`/clear` while an answer runs:** now shows `Wait for the current answer to finish before clearing` instead of doing nothing silently.
+- **Late `Always allow` from Terminal/Phone:** rejected immediately at entry to `answer_attention_from_at`, before stopped-waiting restart handling.
+- **Release workflow:** passed `--dir "$RUNNER_TEMP/own-verify"` to `release-verify.mjs published`.
+
 ## [1.6.0] - 2026-12-25
 
 ### Added
 - **Model-written `/compact`:** summarizes older messages off the window thread with a visible **Stop** button, Undo, post-`/clear` safety, token-budget chunking, provider consent check, and optional automatic compacting when a conversation fills up.
-- **Question before quitting & `"Needs you"` count:** warns before closing or quitting while a conversation or helper is working, shows how many conversations wait for your reply in the window title and Dock badge, and shows a 3-level cached Agents pane with a 3-column wide view (`This project` / `All projects`) and repeat notices.
+- **Question before quitting & `"Needs you"` count:** warns before closing or quitting while a conversation or helper is working, shows how many conversations wait for your reply in the window title, and shows a 3-level cached Agents pane with a 3-column wide view (`This project` / `All projects`) and repeat notices.
 - **Three ways to allow & `ask_person` (D102 / D103):** exact `(folder, command)` `"Always allow this command"` persisted per project, confirmed **Bypass** mode (amber pill to turn off mid-answer; choices still wait), read-only `karya waiting` CLI command, and structured `ask_person` choices/text input for models that support tools (Claude, Codex, Web models; honest note for Antigravity).
 - **Write while the agent works:** queue follow-up messages during a running answer (sealed across restarts; Edit/Remove bar; Stop restores queued text in order without auto-sending).
 - **`@` mentions & `"Send to…"`:** reference another non-private conversation's last answer in the same project (capped at 2,000 tokens, untyped) or send an answer straight to another chat's composer.

@@ -286,6 +286,9 @@ pub fn set_menus(language: Language, cx: &App) {
             MenuItem::separator(),
             item("menu.stop", Box::new(shell::Stop)),
         ]),
+        Menu::new(language.t("menu.help")).items([
+            item("problem_report.title", Box::new(shell::ReportProblem)),
+        ]),
     ]);
 }
 

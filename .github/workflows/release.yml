@@ -520,7 +520,7 @@ jobs:
           case "$KS_TAG" in v[0-9]*) latest=true ;; esac
           gh release edit "$KS_TAG" --repo "$GH_REPO" --draft=false --notes-file notes.md --latest="$latest"
           node "$RUNNER_TEMP"/ks-rv-ts/tools/release-verify.mjs published \
-            --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
+            --dir "$RUNNER_TEMP/own-verify" --repo "$GH_REPO" --tag "$KS_TAG" --version "$KS_VERSION"
       - name: Record the download baseline
         env:
           GH_TOKEN: ${{ github.token }}

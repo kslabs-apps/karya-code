@@ -879,9 +879,13 @@ mod tests {
         assert_eq!(popup.selected, 0);
         popup.move_up();
         assert_eq!(popup.selected, popup.items.len() - 1);
-        // Last item is /btw (planned) — Enter skips it cleanly.
-        assert_eq!(popup.accept_selected(), None);
-        popup.move_down();
+        // Every item in the menu is available (no planned slots left).
+        assert_eq!(
+            popup.accept_selected(),
+            Some(CompactViewAction::SelectSlash(CommandKind::Swarm))
+        );
+        popup.update_from_input("/");
+        assert!(popup.open);
         assert_eq!(popup.selected, 0);
         assert_eq!(
             popup.accept_selected(),

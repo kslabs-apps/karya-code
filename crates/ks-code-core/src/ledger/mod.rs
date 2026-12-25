@@ -10,6 +10,7 @@ pub(crate) mod crash;
 mod event;
 mod leases;
 mod plain;
+mod rewrite;
 mod schema;
 mod seal;
 mod search;
@@ -25,6 +26,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavio
 
 pub use event::{CallId, EVENT_VERSION, Event, MessageId, Mode, ModelRef, NoteId, ProjectId, Role, Seq, ThreadId, ToolStatus, TurnId, TurnOutcome};
 pub use leases::BEFORE_FIRST;
+pub use rewrite::{RewriteReport, cleanup_deleted_thread_files, recover_rewrite_files};
 pub(crate) use leases::{Entry as LeaseEntry, FIRST as FIRST_LEASE, Stored};
 pub use schema::APPLICATION_ID;
 pub(crate) use seal::End;
@@ -298,6 +300,7 @@ impl Locked {
     }
 
     fn open_with(folder: &Path, clock: fn() -> i64, steps: &'static [schema::Step]) -> Result<Locked> {
+        rewrite::recover_rewrite_files(folder)?;
         let conn = attach(&folder.join(FILE))?;
         schema::check(&conn, steps.len())?;
         let lock = take_lock(folder)?;
