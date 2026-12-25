@@ -167,16 +167,28 @@ test("release workflow supports KS_BUILD_PLACE github (default) and own", () => 
   assert.ok(publish.includes("(vars.KS_BUILD_PLACE || 'github') != 'own'"), "publish must run only for github build place");
   assert.ok(!/build-place:/m.test(publish), "ks-core v0.36.0 publish workflow does not take build-place input");
 
+  const fetchDraftOwn = jobBlock(wf, "fetch-draft-own");
+  assert.match(fetchDraftOwn, /^    runs-on: ubuntu-24\.04$/m, "fetch-draft-own must run on ubuntu-24.04");
+  assert.match(fetchDraftOwn, /^      contents: write$/m, "fetch-draft-own needs contents: write to see draft releases");
+  assert.ok(!/secrets\./.test(fetchDraftOwn), "fetch-draft-own must not hold secrets");
+  assert.ok(!/^\s+environment:/m.test(fetchDraftOwn), "fetch-draft-own must not enter production environment");
+  assert.ok(fetchDraftOwn.includes("node scripts/release-build.mjs verify-draft"), "fetch-draft-own must verify draft & release-files status");
+  assert.ok(fetchDraftOwn.includes("name: own-draft-files"), "fetch-draft-own must upload own-draft-files artifact");
+
   const verifyWinOwn = jobBlock(wf, "verify-windows-own");
+  assert.match(verifyWinOwn, /^    needs: \[version, approve, proofs, fetch-draft-own\]$/m, "verify-windows-own must wait for fetch-draft-own");
   assert.match(verifyWinOwn, /^    runs-on: windows-2025$/m, "verify-windows-own must run on clean windows-2025 runner");
+  assert.match(verifyWinOwn, /^      contents: read$/m, "verify-windows-own must stay contents: read");
+  assert.ok(!/contents:\s*write/.test(verifyWinOwn), "verify-windows-own must NOT hold contents: write");
   assert.ok(!/secrets\./.test(verifyWinOwn), "verify-windows-own must not hold secrets");
   assert.ok(!/^\s+environment:/m.test(verifyWinOwn), "verify-windows-own must not enter production environment");
-  assert.ok(verifyWinOwn.includes("node scripts/release-build.mjs verify-draft"), "verify-windows-own must verify draft & release-files status");
+  assert.ok(verifyWinOwn.includes("name: own-draft-files"), "verify-windows-own must download own-draft-files artifact");
+  assert.ok(verifyWinOwn.includes("node scripts/release-build.mjs verify-draft"), "verify-windows-own must re-verify draft & release-files status");
   assert.ok(verifyWinOwn.includes("desktop/windows/test-installer.sh"), "verify-windows-own must install, check, and uninstall prod MSI");
   assert.ok(verifyWinOwn.includes("kslabs-apps/ks-core/.github/actions/verify-installer@release"), "verify-windows-own must run verify-installer");
 
   const publishOwn = jobBlock(wf, "publish-own");
-  assert.match(publishOwn, /^    needs: \[version, approve, proofs, verify-windows-own\]$/m, "publish-own must wait for verify-windows-own");
+  assert.match(publishOwn, /^    needs: \[version, approve, proofs, fetch-draft-own, verify-windows-own\]$/m, "publish-own must wait for fetch-draft-own and verify-windows-own");
   assert.match(publishOwn, /^    environment: production$/m, "publish-own must run in environment production");
   assert.ok(publishOwn.includes("(vars.KS_BUILD_PLACE || 'github') == 'own'"), "publish-own must run only when KS_BUILD_PLACE == 'own'");
   assert.ok(publishOwn.includes("fetch-depth: 0"), "publish-own must fetch full history for same-tree parent lookup");

@@ -291,10 +291,11 @@ jobs:
       title: Karya Code ${{ needs.version.outputs.heading }}
       notes: node scripts/release-notes.mjs "$KS_TAG" > notes.md
 
-  # Spec 23 §4a (Point 8): when KS_BUILD_PLACE == 'own', install, start, and uninstall the
-  # production Windows .msi from the draft on a clean windows-2025 runner (never on Sumit-PC,
-  # where the owner's app lives) before publish-own signs and publishes.
-  verify-windows-own:
+  # Spec 23 §4a (06:34): GitHub shows draft releases only to a token with contents: write.
+  # A small Linux job (no secrets, no production environment) checks and downloads the draft,
+  # verifies SHA256SUMS + release-files status, and hands the files to verify-windows-own
+  # as an artifact so the Windows job that runs the installer stays strictly contents: read.
+  fetch-draft-own:
     needs: [version, approve, proofs]
     if: >-
       ${{ !cancelled()
@@ -304,19 +305,14 @@ jobs:
       && (vars.KS_BUILD_PLACE || 'github') == 'own'
       && needs.version.result == 'success'
       && needs.approve.result == 'success'
-      && needs.proofs.result == 'success'
-      && needs.version.outputs.platform != 'mac' }}
-    runs-on: windows-2025
-    timeout-minutes: 15
+      && needs.proofs.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write
       statuses: read
-    defaults:
-      run:
-        shell: bash
     env:
       KS_TAG: ${{ needs.version.outputs.tag }}
-      KS_VERSION: ${{ needs.version.outputs.version }}
       KS_PLATFORM: ${{ needs.version.outputs.platform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -349,6 +345,69 @@ jobs:
             --files "$RUNNER_TEMP/own-draft" \
             --repo "$GH_REPO" \
             --sha "$TARGET_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: own-draft-files
+          path: ${{ runner.temp }}/own-draft
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  # Spec 23 §4a (Point 8): when KS_BUILD_PLACE == 'own', install, start, and uninstall the
+  # production Windows .msi from the draft artifact on a clean windows-2025 runner (never on
+  # Sumit-PC, where the owner's app lives) before publish-own signs and publishes.
+  verify-windows-own:
+    needs: [version, approve, proofs, fetch-draft-own]
+    if: >-
+      ${{ !cancelled()
+      && github.event_name == 'push'
+      && github.ref_type == 'tag'
+      && needs.version.outputs.rehearsal != 'true'
+      && (vars.KS_BUILD_PLACE || 'github') == 'own'
+      && needs.version.result == 'success'
+      && needs.approve.result == 'success'
+      && needs.proofs.result == 'success'
+      && needs.fetch-draft-own.result == 'success'
+      && needs.version.outputs.platform != 'mac' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      statuses: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      KS_TAG: ${{ needs.version.outputs.tag }}
+      KS_VERSION: ${{ needs.version.outputs.version }}
+      KS_PLATFORM: ${{ needs.version.outputs.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - name: Download the draft artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: own-draft-files
+          path: ${{ runner.temp }}/own-draft
+      - name: Verify draft files and mandatory release-files status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          node scripts/release-build.mjs verify-draft \
+            --tag "$KS_TAG" \
+            --platform "$KS_PLATFORM" \
+            --files "$RUNNER_TEMP/own-draft" \
+            --repo "$GH_REPO" \
+            --sha "$TARGET_SHA"
       - name: Install, look, uninstall
         run: sh desktop/windows/test-installer.sh "$RUNNER_TEMP/own-draft/ks-code-v${KS_VERSION}-windows-x64.msi" "Karya Code"
       - name: Verify the installer
@@ -365,7 +424,7 @@ jobs:
   # SHA256SUMS.sig in isolation, publishes the draft, checks published, records
   # download-baseline.json, and notifies the site (D95).
   publish-own:
-    needs: [version, approve, proofs, verify-windows-own]
+    needs: [version, approve, proofs, fetch-draft-own, verify-windows-own]
     if: >-
       ${{ !cancelled()
       && github.event_name == 'push'
@@ -375,6 +434,7 @@ jobs:
       && needs.version.result == 'success'
       && needs.approve.result == 'success'
       && needs.proofs.result == 'success'
+      && needs.fetch-draft-own.result == 'success'
       && (needs.version.outputs.platform == 'mac' || needs.verify-windows-own.result == 'success') }}
     runs-on: ubuntu-24.04
     environment: production
