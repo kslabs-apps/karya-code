@@ -44,6 +44,8 @@ struct File {
     voice: Voice,
     #[serde(skip_serializing_if = "ConnectedSwitch::is_off")]
     connected: ConnectedSwitch,
+    #[serde(default, skip_serializing_if = "CodeSweepSettings::is_default")]
+    codesweep: CodeSweepSettings,
     connectors: Connectors,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     own: Vec<Source>,
@@ -97,6 +99,8 @@ pub struct Settings {
     pub voice: Voice,
     /// Connected Computers (`specs/connected-computers.md`): off until the person turns it on.
     pub connected: ConnectedSwitch,
+    /// Karya CodeSweep (`specs/karya-codesweep.md`): on at once after install, with both check and format on.
+    pub codesweep: CodeSweepSettings,
     /// The person's own servers and connectors, for each provider.
     pub connectors: Connectors,
     /// Models that the person added.
@@ -127,6 +131,28 @@ impl ConnectedSwitch {
     }
 }
 
+/// Settings for the optional Karya CodeSweep extension (`specs/karya-codesweep.md`).
+/// Installed state is determined by `<data>/extensions/karya-codesweep` on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodeSweepSettings {
+    pub on: bool,
+    pub check: bool,
+    pub format: bool,
+}
+
+impl Default for CodeSweepSettings {
+    fn default() -> Self {
+        CodeSweepSettings { on: true, check: true, format: true }
+    }
+}
+
+impl CodeSweepSettings {
+    fn is_default(&self) -> bool {
+        *self == CodeSweepSettings::default()
+    }
+}
+
 impl Settings {
     /// Reads the file. Without one, the starting values; one that cannot be read is put aside under
     /// another name, so nothing a person wrote in it is lost.
@@ -147,6 +173,7 @@ impl Settings {
                 logs: f.logs,
                 voice: f.voice,
                 connected: f.connected,
+                codesweep: f.codesweep,
                 connectors: f.connectors,
                 own: f.own,
                 pinned: f.pinned,
@@ -178,6 +205,7 @@ impl Settings {
             logs: self.logs,
             voice: self.voice,
             connected: self.connected,
+            codesweep: self.codesweep,
             connectors: self.connectors,
             own: self.own.clone(),
             pinned: self.pinned.clone(),
@@ -276,6 +304,7 @@ mod tests {
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true },
+            codesweep: CodeSweepSettings::default(),
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],
@@ -391,6 +420,7 @@ mod tests {
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true },
+            codesweep: CodeSweepSettings { on: true, check: true, format: false },
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
             pinned: vec!["n1".into()],

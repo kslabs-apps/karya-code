@@ -855,5 +855,18 @@
   "group.cancel": "Cancel",
   "group.ungrouped": "Ungrouped",
   "beside.open": "Open beside",
-  "project_form.edit_title": "Project context"
+  "project_form.edit_title": "Project context",
+  "extensions.codesweep": "Karya CodeSweep",
+  "extensions.codesweep.about": "Checks your code for unused functions, variables, imports, and common mistakes, and keeps spacing clean. Runs only when needed and stops right after.",
+  "extensions.codesweep.check": "Check code",
+  "extensions.codesweep.format": "Format code",
+  "extensions.codesweep.external_formatter": "This project uses Prettier, ESLint, or Biome, so Karya CodeSweep leaves formatting to it. Checks still run.",
+  "codesweep.unused_function": "The function `{name}` is never used. Remove it, or call it.",
+  "codesweep.unused_variable": "`{name}` gets a value, but nothing reads it.",
+  "codesweep.unused_import": "`{name}` is imported, but not used.",
+  "codesweep.let_never_reassigned": "`{name}` never changes. Use `const`.",
+  "codesweep.no_var": "Use `let` or `const` instead of `var`.",
+  "codesweep.unreachable": "This line can never run.",
+  "codesweep.unused_export": "Nothing in this project uses `{name}`. If it is meant for others, leave it.",
+  "codesweep.syntax_error": "This file has a mistake near line {line}."
 }

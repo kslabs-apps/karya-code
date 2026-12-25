@@ -1,8 +1,8 @@
 // Packs the optional programs (specs/extensions.md), each as one archive for one system, beside the disk image and
 // the installer and never in them. The programs are built before:
 //
-//   cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-voice [--features ks-code-browser/dev,ks-code-computer/dev]
-//   node scripts/pack-archives.mjs prod|dev macos|windows <folder> [--sign <identity>] [--only browser,voice,connected]
+//   cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-codesweep -p ks-code-voice [--features ks-code-browser/dev,ks-code-computer/dev]
+//   node scripts/pack-archives.mjs prod|dev macos|windows <folder> [--sign <identity>] [--only browser,voice,connected,codesweep]
 //
 // It prints the names of the archives. A DEV run packs all and writes SHA256SUMS beside them: that folder's files go
 // into `archives` in the DEV app's data folder. A production run packs what src/extensions.rs
@@ -17,7 +17,7 @@ import { TARGETS, notices } from "./licences.mjs";
 import { pack as packChrome } from "./pack-extension.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const ALL = ["browser", "computer", "voice", "connected"];
+const ALL = ["browser", "computer", "voice", "connected", "codesweep"];
 /** What a release offers: the two lines of the app, which says why (src/extensions.rs). */
 const offered = (line) => {
   const [, list] = new RegExp(`^pub const ${line}: &\\[Kind\\] = &\\[(.*)\\];$`, "m").exec(readFileSync(join(root, "src/extensions.rs"), "utf8"));
