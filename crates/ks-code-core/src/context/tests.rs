@@ -62,7 +62,7 @@ fn whole_conversations() {
             "a model without tools reads them",
             vec![user("q"), tool("read", Some("out")), says(other(), "a"), user("r")],
             false,
-            "user: q\nassistant: [I called the tool read with {\"x\": 1}]\nuser: [Result of the tool read (done)]\nout\nassistant: a\nuser: r",
+            "user: q\nassistant: (Historical note — earlier action already completed: read; input: {\"x\": 1}. Do not write tool calls as text.)\nuser: (Historical note — recorded outcome of read, status: done)\nout\nassistant: a\nuser: r",
         ),
         ("a result to answer is a question too", vec![user("q"), tool("read", Some("out"))], true, "user: q\nassistant: <call read {\"x\": 1}>\nuser: <result done out>"),
         (
@@ -292,6 +292,7 @@ fn the_rules_hold_for_any_conversation() {
         }
         let text = text_of(r);
         assert!(!text.contains("SECRET") && !text.contains("provider-own-id"), "seed {seed}");
+        assert!(!text.contains("[I called the tool") && !text.contains("[Result of the tool"), "seed {seed}: non-tool text must never be imitable");
         let marks: Vec<i64> = all.iter().filter(|e| mark(e).is_some_and(|m| text.contains(&m))).map(|e| e.seq).collect();
         let places: Vec<usize> = all.iter().filter_map(mark).filter_map(|m| text.find(&m)).collect();
         assert!(places.is_sorted(), "seed {seed}: in the order of the conversation");
