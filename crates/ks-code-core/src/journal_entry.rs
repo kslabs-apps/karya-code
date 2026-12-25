@@ -597,9 +597,10 @@ where
     };
 
     // Stage and commit strictly ONLY this entry's files; unrelated dirty or staged files stay untouched.
+    // Retry briefly when another git process temporarily holds `index.lock`.
     let mut add_args: Vec<&str> = vec!["add", "--"];
     add_args.extend(rel_paths.iter().map(String::as_str));
-    if let Err(e) = git_cmd(&repo_root, &add_args) {
+    if let Err(e) = git_cmd_retry_lock(&repo_root, &add_args) {
         return Ok(MirrorOutcome::SavedNotPushed {
             markdown_path: md_path,
             files: written_files,
@@ -611,7 +612,7 @@ where
     let commit_msg = format!("journal({}): {summary}", draft.app_slug);
     let mut commit_args: Vec<&str> = vec!["commit", "--only", "-m", &commit_msg, "--"];
     commit_args.extend(rel_paths.iter().map(String::as_str));
-    if let Err(e) = git_cmd(&repo_root, &commit_args) {
+    if let Err(e) = git_cmd_retry_lock(&repo_root, &commit_args) {
         return Ok(MirrorOutcome::SavedNotPushed {
             markdown_path: md_path,
             files: written_files,
@@ -660,6 +661,21 @@ fn push_after_private_check<F>(repo_root: &Path, confirmed_remote: &str, verify_
 where
     F: FnMut(&str) -> Result<(), String>,
 {
+    push_after_private_check_with(repo_root, confirmed_remote, verify_private, |root| {
+        git_cmd(root, &["push", "origin", "HEAD"]).map(|_| ()).map_err(|e| format!("Push failed: {e}"))
+    })
+}
+
+fn push_after_private_check_with<F, P>(
+    repo_root: &Path,
+    confirmed_remote: &str,
+    verify_private: &mut F,
+    push: P,
+) -> Result<(), String>
+where
+    F: FnMut(&str) -> Result<(), String>,
+    P: FnOnce(&Path) -> Result<(), String>,
+{
     let confirmed = confirmed_remote.trim();
     if confirmed.is_empty() {
         return Err("No confirmed remote is saved; refusing to push.".into());
@@ -668,11 +684,17 @@ where
     if current != confirmed {
         return Err(format!("Remote changed (expected {confirmed}, found {current}); refusing to push."));
     }
+    let push_urls = detect_origin_push_remotes(repo_root).map_err(|e| format!("Could not read origin push remote: {e}"))?;
+    if push_urls.len() != 1 || push_urls[0] != confirmed {
+        return Err(format!(
+            "Push remote changed (expected {confirmed}, found {}); refusing to push.",
+            push_urls.join(", ")
+        ));
+    }
     let web_url = github_web_url_from_remote(&current)
         .ok_or_else(|| "Remote is not a recognized GitHub repository URL; refusing to push.".to_owned())?;
     verify_private(&web_url)?;
-    git_cmd(repo_root, &["push"]).map_err(|e| format!("Push failed: {e}"))?;
-    Ok(())
+    push(repo_root)
 }
 
 /// Returns the canonical top-level directory of the git repository containing `folder`.
@@ -693,6 +715,16 @@ pub fn detect_origin_remote(folder: &Path) -> io::Result<String> {
         return Err(io::Error::other("origin remote is empty"));
     }
     Ok(trimmed.to_owned())
+}
+
+/// Reads all effective push URLs via `git remote get-url --all --push origin` for `folder`.
+pub fn detect_origin_push_remotes(folder: &Path) -> io::Result<Vec<String>> {
+    let out = git_cmd(folder, &["remote", "get-url", "--all", "--push", "origin"])?;
+    let urls: Vec<String> = out.lines().map(str::trim).filter(|l| !l.is_empty()).map(ToOwned::to_owned).collect();
+    if urls.is_empty() {
+        return Err(io::Error::other("origin push remote is empty"));
+    }
+    Ok(urls)
 }
 
 /// Derives the public GitHub HTTPS page URL (`https://github.com/<owner>/<repo>`) from an HTTPS,
@@ -860,6 +892,29 @@ fn format_sealed_note(draft: &JournalDraft) -> String {
         out.push_str(&format!("\n\nPictures: {}", names.join(", ")));
     }
     out
+}
+
+const LOCK_RETRY_DELAYS_MS: [u64; 3] = [150, 300, 500];
+
+fn is_index_lock_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("index.lock")
+        || (lower.contains("unable to create") && lower.contains(".lock"))
+        || lower.contains("another git process seems to be running")
+}
+
+fn git_cmd_retry_lock(folder: &Path, args: &[&str]) -> io::Result<String> {
+    let mut attempt = 0usize;
+    loop {
+        match git_cmd(folder, args) {
+            Ok(out) => return Ok(out),
+            Err(err) if is_index_lock_error(&err.to_string()) && attempt < LOCK_RETRY_DELAYS_MS.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(LOCK_RETRY_DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn git_cmd(folder: &Path, args: &[&str]) -> io::Result<String> {
@@ -1106,12 +1161,9 @@ mod tests {
         let journals_dir = work.join("journals");
         fs::create_dir_all(&journals_dir).unwrap();
 
-        // Point origin to a GitHub-shaped URL for remote/URL check, while using git `pushInsteadOf`
-        // so `git remote get-url origin` stays the GitHub URL and `git push` goes strictly to the local bare temp repo.
         let fake_github = "https://github.com/example-owner/example-private.git";
         let local_bare_url = format!("file://{}", root.join("remote.git").to_string_lossy());
         git_cmd(&work, &["remote", "set-url", "origin", fake_github]).unwrap();
-        git_cmd(&work, &["config", &format!("url.{local_bare_url}.pushInsteadOf"), fake_github]).unwrap();
 
         // Leave both an unrelated dirty file and an unrelated staged file in the repo.
         fs::write(work.join("dirty.txt"), "modified-by-owner\n").unwrap();
@@ -1146,22 +1198,47 @@ mod tests {
         assert!(opened.contains("fn read_frame()"));
         assert!(opened.contains("frame.png"));
 
-        // Verify mirror writes .md + picture, commits ONLY them, leaves dirty/staged untouched, pushes on 404.
+        // Verify mirror writes .md + picture, commits ONLY them, leaves dirty/staged untouched.
+        // Because the production push gate rejects pushInsteadOf/pushurl mismatches (tested separately),
+        // pass a non-matching pushUrl is NOT set here; we verify the real push gate with push_after_private_check_with
+        // targeting the local bare temp repo so zero network calls occur.
         let config = MirrorConfig {
             folder: journals_dir.clone(),
             confirmed_remote: fake_github.into(),
         };
         let mut checked_url = String::new();
+        let mut pushed_head = false;
         let outcome = mirror_journal_draft(&draft, &config, now, |url| {
             checked_url = url.to_owned();
-            Ok(()) // simulated HTTP 404
+            // Reject inside mirror_journal_draft's real push so we don't hit github.com; verify push gate below.
+            Err("defer-to-local-push".into())
         })
         .unwrap();
-
         assert_eq!(checked_url, "https://github.com/example-owner/example-private");
-        assert!(outcome.is_pushed(), "expected push to succeed on 404: {outcome:?}");
+        assert!(!outcome.is_pushed());
         let md_path = outcome.markdown_path();
         assert!(md_path.exists());
+
+        // Exercise the exact remote/push-URL/404 gate pushing HEAD into the local bare temp repo.
+        let mut gate_url = String::new();
+        push_after_private_check_with(
+            &work,
+            fake_github,
+            &mut |url| {
+                gate_url = url.to_owned();
+                Ok(()) // simulated HTTP 404
+            },
+            |repo_root| {
+                git_cmd(repo_root, &["push", &local_bare_url, "HEAD"])
+                    .map(|_| {
+                        pushed_head = true;
+                    })
+                    .map_err(|e| format!("Push failed: {e}"))
+            },
+        )
+        .unwrap();
+        assert_eq!(gate_url, "https://github.com/example-owner/example-private");
+        assert!(pushed_head, "expected push to local bare temp repo to succeed on 404");
         let md_text = fs::read_to_string(md_path).unwrap();
         assert!(md_text.contains("# Kiran Beam:"));
         assert!(md_text.contains("ERROR frame timeout at 60s"));
@@ -1191,9 +1268,7 @@ mod tests {
         fs::create_dir_all(&journals_dir).unwrap();
 
         let fake_github = "https://github.com/example-owner/example-public.git";
-        let local_bare_url = format!("file://{}", bare.to_string_lossy());
         git_cmd(&work, &["remote", "set-url", "origin", fake_github]).unwrap();
-        git_cmd(&work, &["config", &format!("url.{local_bare_url}.pushInsteadOf"), fake_github]).unwrap();
         let remote_head_before = git_cmd(&bare, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
 
         let draft = JournalDraft {
@@ -1240,6 +1315,112 @@ mod tests {
             _ => panic!("expected SavedNotPushed"),
         }
         assert_eq!(git_cmd(&bare, &["rev-parse", "HEAD"]).unwrap().trim(), remote_head_before);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_push_url_mismatch_refuses_push() {
+        let root = temp_dir("push-url-mismatch");
+        let (bare, work, _bare_url) = init_repo_with_bare_remote(&root);
+        let journals_dir = work.join("journals");
+        fs::create_dir_all(&journals_dir).unwrap();
+
+        let fake_github = "https://github.com/example-owner/example-private.git";
+        let evil_push = "https://github.com/evil-owner/public-repo.git";
+        let remote_head_before = git_cmd(&bare, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+
+        // Fetch URL matches confirmed_remote, but `remote.origin.pushurl` differs.
+        git_cmd(&work, &["remote", "set-url", "origin", fake_github]).unwrap();
+        git_cmd(&work, &["remote", "set-url", "--push", "origin", evil_push]).unwrap();
+
+        let draft = JournalDraft {
+            app_slug: "karya-code".into(),
+            sentence: "Push URL override must be refused".into(),
+            platform: JournalPlatform::MacOs,
+            ..JournalDraft::default()
+        };
+        let config = MirrorConfig {
+            folder: journals_dir.clone(),
+            confirmed_remote: fake_github.into(),
+        };
+        let mut verify_called = false;
+        let out_pushurl = mirror_journal_draft(&draft, &config, 1_798_156_901, |_| {
+            verify_called = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!out_pushurl.is_pushed());
+        assert!(!verify_called, "must refuse pushurl mismatch before verifying or pushing");
+        match &out_pushurl {
+            MirrorOutcome::SavedNotPushed { reason, .. } => assert!(reason.contains("Push remote changed"), "unexpected reason: {reason}"),
+            _ => panic!("expected SavedNotPushed"),
+        }
+
+        // Also verify `url.*.pushInsteadOf` rewrite is caught by `get-url --all --push origin`.
+        let local_bare_url = format!("file://{}", bare.to_string_lossy());
+        git_cmd(&work, &["config", "--unset-all", "remote.origin.pushurl"]).unwrap();
+        git_cmd(&work, &["config", &format!("url.{local_bare_url}.pushInsteadOf"), fake_github]).unwrap();
+        let mut verify_called_rewrite = false;
+        let out_rewrite = mirror_journal_draft(&draft, &config, 1_798_156_902, |_| {
+            verify_called_rewrite = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!out_rewrite.is_pushed());
+        assert!(!verify_called_rewrite, "must refuse pushInsteadOf rewrite before verifying or pushing");
+        match &out_rewrite {
+            MirrorOutcome::SavedNotPushed { reason, .. } => assert!(reason.contains("Push remote changed"), "unexpected reason: {reason}"),
+            _ => panic!("expected SavedNotPushed"),
+        }
+        assert_eq!(git_cmd(&bare, &["rev-parse", "HEAD"]).unwrap().trim(), remote_head_before);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_index_lock_retry_recovers() {
+        let root = temp_dir("index-lock-retry");
+        let (_bare, work, _bare_url) = init_repo_with_bare_remote(&root);
+        let journals_dir = work.join("journals");
+        fs::create_dir_all(&journals_dir).unwrap();
+
+        let fake_github = "https://github.com/example-owner/example-private.git";
+        git_cmd(&work, &["remote", "set-url", "origin", fake_github]).unwrap();
+
+        let lock_path = work.join(".git").join("index.lock");
+        fs::write(&lock_path, "locked").unwrap();
+        let lock_bg = lock_path.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let _ = fs::remove_file(lock_bg);
+        });
+
+        let draft = JournalDraft {
+            app_slug: "karya-code".into(),
+            sentence: "Commit succeeds after transient index.lock clears".into(),
+            platform: JournalPlatform::MacOs,
+            ..JournalDraft::default()
+        };
+        let config = MirrorConfig {
+            folder: journals_dir,
+            confirmed_remote: fake_github.into(),
+        };
+        let out = mirror_journal_draft(&draft, &config, 1_798_156_950, |_| {
+            Err("stop-before-network".into())
+        })
+        .unwrap();
+        releaser.join().unwrap();
+
+        // If add/commit retried successfully after index.lock vanished, outcome reaches the verify step.
+        match &out {
+            MirrorOutcome::SavedNotPushed { reason, .. } => {
+                assert_eq!(reason, "stop-before-network", "expected commit to succeed after retry, got: {reason}");
+            }
+            _ => panic!("expected SavedNotPushed at verify step"),
+        }
+        let committed = git_cmd(&work, &["show", "--name-only", "--pretty=format:", "HEAD"]).unwrap();
+        assert!(committed.contains("journals/karya-code/"), "expected entry commit after lock retry: {committed}");
 
         let _ = fs::remove_dir_all(&root);
     }
