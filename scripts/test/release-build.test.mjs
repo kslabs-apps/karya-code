@@ -562,24 +562,24 @@ test("buildPlan uses D45 isolated caches, --locked, cert check after compile, an
 
   const mac = buildPlan({ version: "1.6.0", commit: "a".repeat(40), os: "macos", variant: "prod", workRoot: "/tmp/ks-d45" });
   const names = mac.steps.map((s) => s.name);
-  assert.ok(names.indexOf("cargo-build-all") < names.indexOf("verify-mac-cert-match"));
-  assert.ok(!names.includes("cargo-build-app"));
-  assert.ok(!names.includes("cargo-build-extensions"));
+  // Default is split (Spec 43 §2 step 3: combined build unified curve25519-dalek/precomputed-tables into ks-code.exe).
+  assert.ok(names.includes("cargo-build-app"));
+  assert.ok(names.includes("cargo-build-extensions"));
+  assert.ok(names.indexOf("cargo-build-extensions") < names.indexOf("verify-mac-cert-match"));
   assert.ok(names.indexOf("verify-mac-cert-match") < names.indexOf("sign-app"));
   assert.ok(names.indexOf("sign-app") < names.indexOf("check-app-version"));
   assert.ok(names.indexOf("make-dmg") < names.indexOf("verify-dmg-identity"));
   assert.ok(mac.steps.find((s) => s.name === "make-dmg").cmd[3].endsWith(".dmg"));
-  assert.deepEqual(mac.steps.find((s) => s.name === "cargo-build-all").cmd, ["cargo", ...cargoBuildAllArgs("prod")]);
-  assert.ok(mac.steps.find((s) => s.name === "cargo-build-all").cmd.includes("--locked"));
+  assert.ok(mac.steps.find((s) => s.name === "cargo-build-app").cmd.includes("--locked"));
 
-  const splitMac = buildPlan({ version: "1.6.0", commit: "a".repeat(40), os: "macos", variant: "prod", workRoot: "/tmp/ks-d45", splitCargoBuild: true });
-  assert.ok(splitMac.steps.some((s) => s.name === "cargo-build-app"));
-  assert.ok(splitMac.steps.some((s) => s.name === "cargo-build-extensions"));
+  const combinedMac = buildPlan({ version: "1.6.0", commit: "a".repeat(40), os: "macos", variant: "prod", workRoot: "/tmp/ks-d45", splitCargoBuild: false });
+  assert.deepEqual(combinedMac.steps.find((s) => s.name === "cargo-build-all").cmd, ["cargo", ...cargoBuildAllArgs("prod")]);
+  assert.ok(!combinedMac.steps.some((s) => s.name === "cargo-build-app"));
 
   const win = buildPlan({ version: "1.6.0", commit: "a".repeat(40), os: "windows", variant: "prod", workRoot: "/tmp/ks-d45" });
   assert.equal(win.steps.find((s) => s.name === "make-msi").cmd[0], "C:\\Program Files\\Git\\bin\\bash.exe");
   assert.ok(win.steps.some((s) => s.name === "verify-msi-identity"));
-  assert.ok(win.steps.some((s) => s.name === "cargo-build-all"));
+  assert.ok(win.steps.some((s) => s.name === "cargo-build-app"));
 });
 
 test("release-build dry-run CLI passes all 9 self-checks", () => {
@@ -709,14 +709,25 @@ test("Spec 43: buildWindowsRemoteScript uses persistent target cache, cleans all
   for (const crate of WORKSPACE_CRATES) {
     assert.ok(cached.includes(`-p ${crate}`), `clean list must include ${crate}`);
   }
-  assert.ok(cached.includes("cargo_build_all"));
-  assert.ok(!cached.includes("cargo_build_app"));
+  assert.ok(cached.includes("cargo_build_app"));
+  assert.ok(cached.includes("cargo_build_ext"));
   assert.ok(cached.includes("check-production.mjs"));
-  assert.ok(cached.includes("karya-voice.exe missing ggml"));
+  assert.ok(cached.includes("whisper_init_from_file"));
+  assert.ok(cached.includes("ggml_backend"));
   assert.ok(cached.includes("cleanup_junction"));
   assert.ok(cached.includes("win-metrics.json"));
   assert.ok(cached.includes("prune-target-cache"));
   assert.equal(spawnSync("bash", ["-n"], { input: cached, encoding: "utf8" }).status, 0);
+
+  const combined = buildWindowsRemoteScript({
+    remoteBase: "C:/ks-release-build/karya-prod-1.6.2-abcdef123456-1700000000000",
+    version: "1.6.2",
+    variant: "prod",
+    splitCargoBuild: false,
+  });
+  assert.ok(combined.includes("cargo_build_all"));
+  assert.ok(!combined.includes("cargo_build_app"));
+  assert.equal(spawnSync("bash", ["-n"], { input: combined, encoding: "utf8" }).status, 0);
 
   const fromZero = buildWindowsRemoteScript({
     remoteBase: "C:/ks-release-build/karya-prod-1.6.2-abcdef123456-1700000000000",
@@ -736,7 +747,8 @@ test("Spec 43: buildWindowsRemoteScript uses persistent target cache, cleans all
   });
   assert.ok(!warm.includes("make-msi.sh"));
   assert.ok(!warm.includes("pack-archives.mjs"));
-  assert.ok(warm.includes("cargo_build_all"));
+  assert.ok(warm.includes("npm ci"));
+  assert.ok(warm.includes("cargo_build_app"));
   assert.equal(spawnSync("bash", ["-n"], { input: warm, encoding: "utf8" }).status, 0);
 });
 

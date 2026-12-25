@@ -3,8 +3,8 @@
 // (Spec 23 §4 pts 1-3, 6 & §4a). Pure Node standard library + ks-core's parseSums.
 //
 //   node scripts/release-build.mjs preflight [--repo <dir>] [--commit <sha>] [--win-host win-test]
-//   node scripts/release-build.mjs build --version <X.Y.Z> --commit <sha> --platform macos|windows|all --variant prod|dev [--work <dir>] [--win-host win-test] [--keychain ks-release] [--ref-app "/Applications/Karya Code.app"] [--repo owner/repo] [--cargo-home <dir>] [--win-cargo-home <dir>] [--win-target-cache <dir>] [--no-target-cache] [--split-cargo-build]
-//   node scripts/release-build.mjs warm-cache --platform windows --variant prod|dev [--commit <sha>] [--win-host win-test] [--win-cargo-home <dir>] [--win-target-cache <dir>] [--repo-dir <dir>]
+//   node scripts/release-build.mjs build --version <X.Y.Z> --commit <sha> --platform macos|windows|all --variant prod|dev [--work <dir>] [--win-host win-test] [--keychain ks-release] [--ref-app "/Applications/Karya Code.app"] [--repo owner/repo] [--cargo-home <dir>] [--win-cargo-home <dir>] [--win-target-cache <dir>] [--no-target-cache] [--combined-cargo-build]
+//   node scripts/release-build.mjs warm-cache --platform windows --variant prod|dev [--commit <sha>] [--win-host win-test] [--win-cargo-home <dir>] [--win-target-cache <dir>] [--repo-dir <dir>] [--combined-cargo-build]
 //   node scripts/release-build.mjs target-cache-key --variant prod|dev --features <list> --lock <Cargo.lock> --cargo-toml <Cargo.toml> [--config <.cargo/config.toml>]
 //   node scripts/release-build.mjs prune-target-cache --cache-root <dir> --variant prod|dev [--keep 2] [--active <name>]
 //   node scripts/release-build.mjs record-device-round --repo <owner/repo> --commit <sha> --results <mac=pass,windows=pass> [--tree <40hex>] [--url <url>] [--repo-dir <dir>] [--dry-run]
@@ -1235,7 +1235,7 @@ export function buildPlan({
   variant = "prod",
   workRoot,
   cargoHome = null,
-  splitCargoBuild = false,
+  splitCargoBuild = true,
   keychainName = "ks-release",
   refApp = "/Applications/Karya Code.app",
 }) {
@@ -1312,7 +1312,7 @@ export function buildWindowsRemoteScript({
   winCargoHome = DEFAULT_WIN_CARGO_HOME,
   winTargetCacheRoot = DEFAULT_WIN_TARGET_CACHE_ROOT,
   useTargetCache = true,
-  splitCargoBuild = false,
+  splitCargoBuild = true,
   warmOnly = false,
   version,
   variant = "prod",
@@ -1379,7 +1379,7 @@ export function buildWindowsRemoteScript({
     ? [
       'step check_prod_app node scripts/check-production.mjs "$CARGO_TARGET_DIR/release/ks-code.exe"',
       'step check_prod_cli node scripts/check-production.mjs "$CARGO_TARGET_DIR/release/karya.exe"',
-      'node -e \'const fs=require("fs");const app=fs.readFileSync(process.argv[1]);const voice=fs.readFileSync(process.argv[2]);if(app.includes("ggml")){console.error("ks-code.exe unexpectedly contains ggml");process.exit(1);}if(!voice.includes("ggml")){console.error("karya-voice.exe missing ggml");process.exit(1);}console.log("[win] feature isolation OK (no ggml in ks-code.exe, ggml in karya-voice.exe)");\' "$CARGO_TARGET_DIR/release/ks-code.exe" "$CARGO_TARGET_DIR/release/karya-voice.exe"',
+      'node -e \'const fs=require("fs");const app=fs.readFileSync(process.argv[1]);const voice=fs.readFileSync(process.argv[2]);for(const sym of ["ggml_backend","whisper_init_from_file","whisper_full"]){if(app.includes(sym)){console.error("ks-code.exe unexpectedly contains "+sym);process.exit(1);}if(!voice.includes(sym)){console.error("karya-voice.exe missing "+sym);process.exit(1);}}console.log("[win] feature isolation OK (no whisper/ggml engine in ks-code.exe, present in karya-voice.exe)");\' "$CARGO_TARGET_DIR/release/ks-code.exe" "$CARGO_TARGET_DIR/release/karya-voice.exe"',
     ]
     : [];
   const packageLines = warmOnly
@@ -1479,8 +1479,8 @@ function prepareMacCargoCache({ repoDir, commit, platform, macCargoHome, tempRoo
     ).secs;
   }
 
-  rmSync(join(macCargoHome, "registry", "src"), { recursive: true, force: true });
-  rmSync(join(macCargoHome, "git", "checkouts"), { recursive: true, force: true });
+  rmSync(join(macCargoHome, "registry", "src"), { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+  rmSync(join(macCargoHome, "git", "checkouts"), { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
   const lockText = readFileSync(join(srcDir, "Cargo.lock"), "utf8");
   const check = verifyCargoCrateCache(macCargoHome, lockText, { pruneStale: true });
   if (!check.ok) {
@@ -1517,7 +1517,7 @@ function runLocalMacBuild({
   variant,
   workRoot,
   cargoHome,
-  splitCargoBuild = false,
+  splitCargoBuild = true,
   keychainName,
   refApp,
   repo,
@@ -1527,8 +1527,8 @@ function runLocalMacBuild({
   const plan = buildPlan({ version, commit, os: "macos", variant, workRoot, cargoHome, splitCargoBuild, keychainName, refApp });
   const iso = plan.isolated;
   rmSync(workRoot, { recursive: true, force: true });
-  rmSync(join(iso.cargoHome, "registry", "src"), { recursive: true, force: true });
-  rmSync(join(iso.cargoHome, "git", "checkouts"), { recursive: true, force: true });
+  rmSync(join(iso.cargoHome, "registry", "src"), { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+  rmSync(join(iso.cargoHome, "git", "checkouts"), { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
   mkdirSync(iso.outDir, { recursive: true });
   timings.mac_extract = timedStep("extract", () => extractCleanArchive(repoDir, commit, iso.sourceDir)).secs;
 
@@ -1639,7 +1639,7 @@ function runRemoteWindowsBuild({
   winCargoHome,
   winTargetCacheRoot = DEFAULT_WIN_TARGET_CACHE_ROOT,
   useTargetCache = true,
-  splitCargoBuild = false,
+  splitCargoBuild = true,
   warmOnly = false,
   cacheTar,
   repo,
@@ -2056,7 +2056,7 @@ async function main(argv) {
     const macCargoHome = o["cargo-home"] || DEFAULT_MAC_CARGO_HOME;
     const winCargoHome = o["win-cargo-home"] || DEFAULT_WIN_CARGO_HOME;
     const winTargetCacheRoot = o["win-target-cache"] || DEFAULT_WIN_TARGET_CACHE_ROOT;
-    const splitCargoBuild = Boolean(o["split-cargo-build"]);
+    const splitCargoBuild = !o["combined-cargo-build"];
     if (platform !== "windows" || !["prod", "dev"].includes(variant)) {
       console.error("usage: release-build.mjs warm-cache --platform windows --variant prod|dev [--commit <sha>] [--win-host win-test]");
       return 2;
@@ -2130,10 +2130,10 @@ async function main(argv) {
     const winCargoHome = o["win-cargo-home"] || DEFAULT_WIN_CARGO_HOME;
     const winTargetCacheRoot = o["win-target-cache"] || DEFAULT_WIN_TARGET_CACHE_ROOT;
     const useTargetCache = !o["no-target-cache"];
-    const splitCargoBuild = Boolean(o["split-cargo-build"]);
+    const splitCargoBuild = !o["combined-cargo-build"];
 
     if (!/^\d+\.\d+\.\d+$/.test(version ?? "") || !["macos", "windows", "all"].includes(platform) || !["prod", "dev"].includes(variant)) {
-      console.error("usage: release-build.mjs build --version <X.Y.Z> --commit <sha> --platform macos|windows|all --variant prod|dev [--no-target-cache] [--split-cargo-build]");
+      console.error("usage: release-build.mjs build --version <X.Y.Z> --commit <sha> --platform macos|windows|all --variant prod|dev [--no-target-cache] [--combined-cargo-build]");
       return 2;
     }
     const pf = runPreflight({ repoDir, commit });
