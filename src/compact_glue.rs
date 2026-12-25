@@ -276,6 +276,7 @@ impl Shell {
             return;
         }
         self.stop_compact(&thread, cx);
+        self.error = None;
         self.show_earlier_cleared = false;
         self.chat_selection.borrow_mut().clear();
         let rec = CompactRecord::new_clear(last_seq, self.compact_record.as_ref());

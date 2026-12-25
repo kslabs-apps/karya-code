@@ -114,6 +114,7 @@ enum Popup {
     Mode,
     Trust,
     Model,
+    PeerReviewer,
     HandOver,
     FallbackModel,
     Language,
@@ -182,6 +183,15 @@ struct Running {
     /// Turn user-message seq and project folder captured by `undo_store::snapshot_before_turn`.
     undo_ctx: Option<(Seq, PathBuf)>,
     _task: Task<()>,
+}
+
+#[derive(Default)]
+struct PeerReviewState {
+    machine: ks_code_core::peer_review::PeerReviewMachine,
+    main_model: Option<ModelRef>,
+    reviewer_model: Option<ModelRef>,
+    pending_from_swarm: bool,
+    unavailable_notice: Option<(String, Option<String>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -453,6 +463,12 @@ pub struct Shell {
     next_message: next_message_glue::NextMessageState,
     /// Last time `look_around` ran, used to detect UI stalls >= `FREEZE_SECS` (`journal::record_freeze`).
     last_tick: Instant,
+    /// Per-thread Spec 40 automated peer-review state machine & metadata.
+    peer_review: HashMap<String, PeerReviewState>,
+    /// User-role ledger messages initiated automatically by Karya (rendered with `"Started by Karya"`).
+    karya_started_messages: HashSet<(String, Seq)>,
+    /// Threads running an Antigravity native `/swarm` turn with start time for the single Agents row.
+    antigravity_swarm_threads: HashMap<String, Instant>,
     #[cfg(test)]
     render_count: std::cell::Cell<usize>,
     _subscriptions: Vec<Subscription>,
@@ -811,6 +827,9 @@ impl Shell {
             pre_answer_snapshots: HashMap::new(),
             next_message: next_message_glue::NextMessageState::default(),
             last_tick: Instant::now(),
+            peer_review: HashMap::new(),
+            karya_started_messages: HashSet::new(),
+            antigravity_swarm_threads: HashMap::new(),
             #[cfg(test)]
             render_count: std::cell::Cell::new(0),
             _subscriptions: subscriptions,
@@ -2396,6 +2415,9 @@ impl Shell {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let question = self.composer.read(cx).text().to_owned();
+        if let Some(tid) = self.open.as_ref().map(|t| t.id.clone()) {
+            self.interrupt_peer_review(&tid);
+        }
         if self.open.is_none() && self.may_write() && !self.projects.is_empty() {
             let strictly_typed = self.composer.read(cx).is_strictly_typed();
             if let Some(cmd) = crate::own_command::parse_typed_command(&question, strictly_typed) {
@@ -3983,6 +4005,8 @@ impl Shell {
             cx.notify();
             return false;
         }
+        let mut effective_question = question.to_owned();
+        let mut from_agy_swarm = false;
         let swarm_cfg = if self.swarm_ui.bar_open {
             let cfg = self.swarm_ui.current_config(Some(model));
             if let Some(c) = &cfg {
@@ -3996,6 +4020,10 @@ impl Shell {
                     return false;
                 }
                 self.swarm_ui.error = None;
+                if swarm::is_antigravity_native_swarm(c) {
+                    effective_question = ks_code_core::peer_review::swarm_antigravity_prompt(question);
+                    from_agy_swarm = true;
+                }
             }
             cfg
         } else {
@@ -4030,7 +4058,8 @@ impl Shell {
             self.pre_answer_snapshots.remove(thread.as_str());
             false
         };
-        let started = Turn::start_full(&mut self.ledger, &providers, thread, question, model, mode, shared_store, swarm_cfg, approved_rules);
+        let peer_note = self.peer_note_for_model(thread, model);
+        let started = Turn::start_full_with_peer(&mut self.ledger, &providers, thread, &effective_question, model, mode, shared_store, swarm_cfg.clone(), approved_rules, peer_note);
         let Some(Some((mut turn, next))) = self.ok(started) else {
             if took_snapshot {
                 self.pre_answer_snapshots.remove(thread.as_str());
@@ -4038,6 +4067,11 @@ impl Shell {
             cx.notify();
             return false;
         };
+        if from_agy_swarm {
+            self.antigravity_swarm_threads.insert(thread.0.clone(), Instant::now());
+        } else if swarm_cfg.is_some() {
+            self.peer_review.entry(thread.0.clone()).or_default().pending_from_swarm = true;
+        }
         turn.set_fallback_list(fb_list);
         self.fallback_states.entry(thread.0.clone()).or_default().begin_answer();
         self.fallback_notices.remove(thread.as_str());
@@ -4262,6 +4296,239 @@ impl Shell {
         let (Some(model), None) = (self.reviewer(), self.open_turn()) else { return };
         let question = self.language().t("review.question");
         self.begin(&question, &model, Mode::Review, window, cx);
+    }
+
+    fn peer_note_for_model(&self, thread: &ThreadId, model: &ModelRef) -> Option<String> {
+        let rev = self.settings.peer_reviewer.as_ref()?;
+        if let Some(st) = self.peer_review.get(thread.as_str())
+            && st.machine.is_active()
+            && let (Some(main), Some(r)) = (&st.main_model, &st.reviewer_model)
+        {
+            let other = if model == r { main } else { r };
+            if other != model {
+                return Some(ks_code_core::peer_review::peer_note(self.model_name(other).as_ref()));
+            }
+        }
+        if rev != model {
+            Some(ks_code_core::peer_review::peer_note(self.model_name(rev).as_ref()))
+        } else {
+            None
+        }
+    }
+
+    fn interrupt_peer_review(&mut self, thread: &ThreadId) {
+        if let Some(st) = self.peer_review.get_mut(thread.as_str()) {
+            st.machine.on_human_message();
+            st.pending_from_swarm = false;
+            st.unavailable_notice = None;
+        }
+    }
+
+    fn stop_peer_review(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        if let Some(st) = self.peer_review.get_mut(thread.as_str()) {
+            st.machine.on_stop();
+            st.pending_from_swarm = false;
+        }
+        self.stop_thread(&thread, cx);
+        cx.notify();
+    }
+
+    fn turn_changed_files_heuristic(&self, thread: &ThreadId) -> bool {
+        let Ok(entries) = self.ledger.entries(thread) else { return false };
+        for e in entries.iter().rev() {
+            match &e.body {
+                Body::Message { role: Writer::User, .. } => break,
+                Body::Tool { .. } => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn last_assistant_text(&self, thread: &ThreadId) -> String {
+        self.ledger
+            .entries(thread)
+            .ok()
+            .and_then(|es| {
+                es.into_iter().rev().find_map(|e| match e.body {
+                    Body::Message { role: Writer::Assistant, text, .. } => Some(text),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn mark_last_user_karya_started(&mut self, thread: &ThreadId) {
+        if let Some(seq) = self.ledger.entries(thread).ok().and_then(|es| {
+            es.into_iter().rev().find_map(|e| match e.body {
+                Body::Message { role: Writer::User, .. } => Some(e.seq),
+                _ => None,
+            })
+        }) {
+            self.karya_started_messages.insert((thread.0.clone(), seq));
+        }
+    }
+
+    fn advance_peer_review(&mut self, thread: &ThreadId, finished_model: &ModelRef, was_agy_swarm: bool, cx: &mut Context<Self>) -> bool {
+        use ks_code_core::peer_review::{ReviewAction, ReviewPhase};
+        let active_phase = self.peer_review.get(thread.as_str()).map(|s| s.machine.phase().clone()).unwrap_or(ReviewPhase::Idle);
+        match active_phase {
+            ReviewPhase::Reviewing { .. } => {
+                let text = self.last_assistant_text(thread);
+                let rev_name = self.model_name(finished_model).to_string();
+                let action = self.peer_review.entry(thread.0.clone()).or_default().machine.on_review_finished(&text, &rev_name);
+                match action {
+                    ReviewAction::StartMainResponse { prompt, .. } => {
+                        let main = self.peer_review.get(thread.as_str()).and_then(|s| s.main_model.clone()).unwrap_or_else(|| finished_model.clone());
+                        if self.begin_on(thread, &prompt, &main, Mode::Build, cx) {
+                            self.mark_last_user_karya_started(thread);
+                            return true;
+                        }
+                    }
+                    ReviewAction::NeedsYouCard { review_text, main_response_text, .. } => {
+                        let project = self.ledger.thread(thread).ok().flatten().map(|t| t.project).unwrap_or_else(|| ProjectId(String::new()));
+                        let mut detail = review_text;
+                        if let Some(resp) = main_response_text.filter(|s| !s.trim().is_empty()) {
+                            detail.push_str("\n\n---\n\n");
+                            detail.push_str(&resp);
+                        }
+                        let _ = self.attention.push_review(
+                            project,
+                            thread.clone(),
+                            format!("peer-review-{}", ks_code_core::attention::now_ms()),
+                            "Peer review has open items — needs you".into(),
+                            detail,
+                            ks_code_core::attention::now_ms(),
+                        );
+                        self.refresh_needs_you_badge();
+                    }
+                    _ => {}
+                }
+                false
+            }
+            ReviewPhase::MainResponding { .. } => {
+                let text = self.last_assistant_text(thread);
+                let main_name = self.model_name(finished_model).to_string();
+                let (action, rev_model) = {
+                    let st = self.peer_review.entry(thread.0.clone()).or_default();
+                    (st.machine.on_main_response_finished(&text, &main_name), st.reviewer_model.clone())
+                };
+                if let ReviewAction::StartReview { prompt, .. } = action {
+                    let Some(rev) = rev_model else { return false };
+                    let rev_name = self.model_name(&rev).to_string();
+                    if self.providers.find(&rev).is_none() || !self.providers.is_ready(&rev) {
+                        if let Some(st) = self.peer_review.get_mut(thread.as_str()) {
+                            st.machine.on_reviewer_unavailable(&rev_name, None);
+                            st.unavailable_notice = Some((rev_name, None));
+                        }
+                        return false;
+                    }
+                    if self.begin_on(thread, &prompt, &rev, Mode::Review, cx) {
+                        self.mark_last_user_karya_started(thread);
+                        return true;
+                    }
+                }
+                false
+            }
+            ReviewPhase::Idle => {
+                let from_swarm = was_agy_swarm || self.peer_review.get_mut(thread.as_str()).is_some_and(|s| std::mem::take(&mut s.pending_from_swarm));
+                let Some(rev) = self.settings.peer_reviewer.clone() else { return false };
+                if &rev == finished_model {
+                    return false;
+                }
+                let changed_files = self.turn_changed_files_heuristic(thread);
+                let main_name = self.model_name(finished_model).to_string();
+                let action = {
+                    let st = self.peer_review.entry(thread.0.clone()).or_default();
+                    st.unavailable_notice = None;
+                    st.main_model = Some(finished_model.clone());
+                    st.reviewer_model = Some(rev.clone());
+                    st.machine.start_if_due(changed_files, from_swarm, &main_name)
+                };
+                if let ReviewAction::StartReview { prompt, .. } = action {
+                    let rev_name = self.model_name(&rev).to_string();
+                    if self.providers.find(&rev).is_none() || !self.providers.is_ready(&rev) {
+                        if let Some(st) = self.peer_review.get_mut(thread.as_str()) {
+                            st.machine.on_reviewer_unavailable(&rev_name, None);
+                            st.unavailable_notice = Some((rev_name, None));
+                        }
+                        return false;
+                    }
+                    if self.begin_on(thread, &prompt, &rev, Mode::Review, cx) {
+                        self.mark_last_user_karya_started(thread);
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn peer_review_banner(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
+        let open = self.open.as_ref()?;
+        if let Some(started_at) = self.antigravity_swarm_threads.get(open.id.as_str()) {
+            let secs = started_at.elapsed().as_secs();
+            let text = SharedString::from(format!("{} · {secs}s", crate::peer_review_view::antigravity_own_agents_label(l)));
+            return Some(
+                div()
+                    .id("swarm-antigravity-running")
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.surface)
+                    .text_size(px(13.))
+                    .text_color(c.subtle)
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
+        let st = self.peer_review.get(open.id.as_str())?;
+        if let Some((name, reason)) = &st.unavailable_notice {
+            return Some(crate::peer_review_view::unavailable_notice_line("peer-review-unavailable", name, reason.as_deref(), l, c).into_any_element());
+        }
+        use ks_code_core::peer_review::{MAX_REVIEWS, ReviewPhase};
+        match st.machine.phase() {
+            ReviewPhase::Idle => None,
+            ReviewPhase::Reviewing { round } => {
+                let name = st.reviewer_model.as_ref().map_or_else(String::new, |m| self.model_name(m).to_string());
+                Some(
+                    crate::peer_review_view::peer_review_status_bar(
+                        "peer-review-status",
+                        &name,
+                        *round,
+                        MAX_REVIEWS,
+                        crate::peer_review_view::PeerReviewPhase::Reviewing,
+                        l,
+                        c,
+                        cx.listener(|this, _, _, cx| this.stop_peer_review(cx)),
+                    )
+                    .into_any_element(),
+                )
+            }
+            ReviewPhase::MainResponding { round } => {
+                let name = st.main_model.as_ref().map_or_else(String::new, |m| self.model_name(m).to_string());
+                Some(
+                    crate::peer_review_view::peer_review_status_bar(
+                        "peer-review-status",
+                        &name,
+                        *round,
+                        MAX_REVIEWS,
+                        crate::peer_review_view::PeerReviewPhase::Responding,
+                        l,
+                        c,
+                        cx.listener(|this, _, _, cx| this.stop_peer_review(cx)),
+                    )
+                    .into_any_element(),
+                )
+            }
+        }
     }
 
     /// The person decides what the open thread's program asked. `id` is the question they saw.
@@ -4905,7 +5172,7 @@ impl Shell {
         if let Some((used, limit)) = cap_hit
             && !list.is_empty()
         {
-            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
+            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model: model.clone(), used, limit });
             if let Some(Next::Ask(..)) = &next {
                 // Paid response finished; refuse sending any follow-up request / tool round.
                 if let Some(mut running) = self.running.remove(thread.as_str()) {
@@ -4918,6 +5185,7 @@ impl Shell {
                 return None;
             }
         }
+        let model_for_review = model.clone();
         if next.is_none() {
             self.stream_coalescer.reset();
             self.flush_fallback_usage(thread);
@@ -4926,6 +5194,7 @@ impl Shell {
             }
             let undo_ctx = self.running.remove(thread.as_str()).and_then(|r| r.undo_ctx);
             self.take_undo_snapshot_after(thread, undo_ctx, cx);
+            let was_agy_swarm = self.antigravity_swarm_threads.remove(thread.as_str()).is_some();
             self.late_permits.remove(thread.as_str());
             let _ = self.attention.mark_thread_process_ended(thread);
             self.invalidate_agents_pane();
@@ -4947,7 +5216,9 @@ impl Shell {
                 self.drain_queue_to_composer(thread, cx);
             } else {
                 self.restore_unread_tells(thread, cx);
-                if !self.unrestored_queue_threads.contains(thread.as_str())
+                if self.advance_peer_review(thread, &model_for_review, was_agy_swarm, cx) {
+                    started_queued = true;
+                } else if !self.unrestored_queue_threads.contains(thread.as_str())
                     && let Some(queued) = self
                         .message_queue
                         .for_thread(thread.as_str())
@@ -5043,7 +5314,7 @@ impl Shell {
                         return None;
                     }
                     FallbackDecision::TokenLimitReached { next: model, used, limit } => {
-                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
+                        self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model: model.clone(), used, limit });
                     }
                     FallbackDecision::Exhausted { .. } => {
                         self.fallback_notices.insert(thread.0.clone(), FallbackNotice::Exhausted);
@@ -5058,7 +5329,7 @@ impl Shell {
             && !list.is_empty()
             && let Some(model) = self.running.get(thread.as_str()).map(|r| r.turn.model.clone())
         {
-            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model, used, limit });
+            self.fallback_notices.insert(thread.0.clone(), FallbackNotice::TokenLimitReached { model: model.clone(), used, limit });
         }
         self.stream_coalescer.reset();
         let is_too_long = error.detail.contains(ks_code_core::turn::TOO_LONG)
@@ -5106,6 +5377,8 @@ impl Shell {
 
     /// Stops the answer of a thread: Stop here, or the computer that reads it asked for it.
     fn stop_thread(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        self.interrupt_peer_review(thread);
+        self.antigravity_swarm_threads.remove(thread.as_str());
         if let Some(cancel) = self.codesweep_cancel.take() {
             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -5864,6 +6137,15 @@ impl Shell {
                 let now = self.model();
                 self.ordered_models().into_iter().map(|(m, d)| (SharedString::from(d.name.clone()), Some(&m) == now.as_ref())).collect()
             }
+            Popup::PeerReviewer => {
+                let mut list = vec![(l.t("peer_reviewer.off"), self.settings.peer_reviewer.is_none())];
+                list.extend(
+                    self.ordered_models()
+                        .into_iter()
+                        .map(|(m, d)| (SharedString::from(d.name.clone()), self.settings.peer_reviewer.as_ref() == Some(&m))),
+                );
+                list
+            }
             Popup::HandOver => {
                 self.ordered_models().into_iter().map(|(_, d)| (SharedString::from(d.name.clone()), false)).collect()
             }
@@ -5904,7 +6186,7 @@ impl Shell {
                     .collect()
             }
             Popup::SwarmReviewer => {
-                let mut list = vec![(l.t("peer_reviewer.auto"), self.settings.peer_reviewer.is_none())];
+                let mut list = vec![(l.t("peer_reviewer.off"), self.settings.peer_reviewer.is_none())];
                 list.extend(
                     self.ordered_models()
                         .into_iter()
@@ -5969,6 +6251,13 @@ impl Shell {
             Popup::Model => {
                 let model = self.ordered_models().into_iter().nth(at).map(|(m, _)| m);
                 if let Some(model) = model {
+                    // Spec 40 §1: picking the current reviewer as main model swaps places.
+                    let prev_main = self.model();
+                    self.settings.peer_reviewer = ks_code_core::peer_review::swap_on_main_change(
+                        prev_main.as_ref(),
+                        self.settings.peer_reviewer.as_ref(),
+                        &model,
+                    );
                     // The thread's own model changes now; a running answer ends with the old one.
                     if let Some(thread) = self.open.as_ref().map(|t| t.id.clone())
                         && self.may_write()
@@ -5980,6 +6269,21 @@ impl Shell {
                         self.reload_thread();
                     }
                     self.settings.model = Some(model);
+                }
+            }
+            Popup::PeerReviewer => {
+                let chosen = if at == 0 {
+                    None
+                } else {
+                    self.ordered_models().into_iter().nth(at - 1).map(|(m, _)| m)
+                };
+                if let (Some(target), Some(main)) = (&chosen, self.model())
+                    && target == &main
+                {
+                    // Same model cannot be both main and reviewer.
+                    self.settings.peer_reviewer = None;
+                } else {
+                    self.settings.peer_reviewer = chosen;
                 }
             }
             Popup::HandOver => {
@@ -6132,6 +6436,7 @@ impl Shell {
             Popup::Mode => ("mode", l.t("composer.mode"), true),
             Popup::Trust => ("trust", l.t("composer.trust"), true),
             Popup::Model => ("model", l.t("composer.model"), true),
+            Popup::PeerReviewer => ("peer-reviewer", l.t("swarm.bar.reviewer"), true),
             Popup::HandOver => ("handover", l.t("handover.go_on"), true),
             Popup::FallbackModel => ("fallback-add", l.t("fallback.add"), false),
             Popup::Language => ("language", l.t("settings.language"), false),
@@ -7640,10 +7945,24 @@ impl Shell {
             Some(entry) => match &entry.body {
                 Body::Message { role, text, model, .. } => {
                     let (copied, at, mine) = (text.clone(), entry.seq, *role == Writer::User);
+                    let karya_started = mine
+                        && self
+                            .open
+                            .as_ref()
+                            .is_some_and(|t| self.karya_started_messages.contains(&(t.id.0.clone(), at)));
                     let name = if mine { l.t("message.you") } else { model.as_ref().map(|m| self.model_name(m)).unwrap_or_default() };
                     div()
                         .when(mine, |d| d.px_3().py_2().rounded(px(8.)).bg(c.raised))
-                        .child(who(name, c))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(who(name, c))
+                                .when(karya_started, |d| {
+                                    d.child(crate::peer_review_view::started_by_karya_pill(("karya-started", n), l, c))
+                                }),
+                        )
                         .child(message_text(n, text, l, c, sel_state, on_sel_change))
                         .child(
                             div()
@@ -8304,13 +8623,21 @@ impl Shell {
                 cx.notify();
             }))
             .child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.mail_waiting_card(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children((self.entries.is_empty() && !self.has_hidden_clear_header()).then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.mention_popup.clone()).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).children(cannot_see_banner).child(pictures_strip).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.peer_review_banner(l, c, cx)).children(self.mail_waiting_card(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children((self.entries.is_empty() && !self.has_hidden_clear_header()).then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.mention_popup.clone()).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).children(cannot_see_banner).child(pictures_strip).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(self.drop_down(Popup::Model, name, cx))
+                    .child(self.drop_down(
+                        Popup::PeerReviewer,
+                        crate::peer_review_view::reviewer_pill_label(
+                            self.settings.peer_reviewer.as_ref().map(|m| self.model_name(m)).as_deref(),
+                            l,
+                        ),
+                        cx,
+                    ))
                     .child(self.drop_down(Popup::Mode, l.t(&format!("mode.{}", mode.word())), cx))
                     .children(trust)
                     .children(bypass_pill)

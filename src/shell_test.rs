@@ -530,8 +530,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, clear all, chats, files, new group, project context, new thread, one thread, archive, delete, open beside, new project, open folder, logs, report problem, private, agents, tasks in order, settings, copy/send-to/branch/undo, composer, add picture, model, mode, trust, review, send.
-    assert_eq!(stops, 31);
+    // Search, clear all, chats, files, new group, project context, new thread, one thread, archive, delete, open beside, new project, open folder, logs, report problem, private, agents, tasks in order, settings, copy/send-to/branch/undo, composer, add picture, model, peer reviewer, mode, trust, review, send.
+    assert_eq!(stops, 32);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }

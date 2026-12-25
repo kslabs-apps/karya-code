@@ -97,6 +97,8 @@ pub struct Turn {
     project_context_prompt: String,
     /// Optional `"Only read"` / fail-closed write policy derived from project context.
     write_policy: Option<crate::files::WritePolicy>,
+    /// Optional Spec 40 §3 peer-review system note injected statically for this turn.
+    peer_note: Option<String>,
     /// The name of the browser helper, when this turn has it.
     helper: Option<String>,
     /// External providers agreed for this project when the turn began.
@@ -190,6 +192,23 @@ impl Turn {
         swarm: Option<SwarmConfig>,
         approved_rules: Vec<RuleDoc>,
     ) -> Result<Option<(Turn, Next)>> {
+        Self::start_full_with_peer(ledger, providers, thread, question, model, mode, shared_store, swarm, approved_rules, None)
+    }
+
+    /// Full turn entry point with an optional static Spec 40 §3 peer-review system note.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_full_with_peer(
+        ledger: &mut Ledger,
+        providers: &Providers,
+        thread: &ThreadId,
+        question: &str,
+        model: &ModelRef,
+        mode: Mode,
+        shared_store: Option<Arc<Mutex<HelperStore>>>,
+        swarm: Option<SwarmConfig>,
+        approved_rules: Vec<RuleDoc>,
+        peer_note: Option<String>,
+    ) -> Result<Option<(Turn, Next)>> {
         let Some((adapter, description)) = providers.find(model) else { return Ok(None) };
         if question.trim().is_empty() {
             return Err(LedgerError::Refused("an empty question"));
@@ -254,6 +273,7 @@ impl Turn {
             person_uses: HashMap::new(),
             project_context_prompt,
             write_policy: write_policy.clone(),
+            peer_note,
             helper,
             agreed: agreed.clone(),
             project: project.clone().unwrap_or_else(|| ProjectId(String::new())),
@@ -318,6 +338,9 @@ impl Turn {
         let mut system = rules::append_after_memory(&instructions(self.mode, spec.is_some(), file.as_deref()), &self.memory, &rule_refs);
         if !self.project_context_prompt.is_empty() {
             system = format!("{system}\n\n{}", self.project_context_prompt);
+        }
+        if let Some(peer_note) = self.peer_note.as_deref().filter(|s| !s.trim().is_empty()) {
+            system = format!("{system}\n\n{peer_note}");
         }
         if let Some(workers) = &self.workers {
             system = format!("{system}\n\n{}", workers.limits());

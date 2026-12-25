@@ -249,7 +249,8 @@ impl Shell {
             .settings
             .peer_reviewer
             .as_ref()
-            .map_or_else(|| l.t("peer_reviewer.auto"), |m| self.model_name(m));
+            .map_or_else(|| l.t("peer_reviewer.off"), |m| self.model_name(m));
+        let is_agy_leader = leader.as_ref().is_some_and(|m| m.provider == "gemini");
         let limit_label: SharedString = match self.swarm_ui.budget.symbol() {
             Some(sym) => sym.into(),
             None => l.t("swarm.budget.off"),
@@ -290,9 +291,16 @@ impl Shell {
                         .gap_3()
                         .child(div().font_weight(gpui::FontWeight::MEDIUM).text_size(px(13.)).child(l.t("swarm.bar.title")))
                         .child(field("swarm.bar.leader", self.drop_down(Popup::SwarmLeader, leader_name, cx)))
-                        .child(field("swarm.bar.helper", self.drop_down(Popup::SwarmHelper, helper_name, cx)))
+                        .when(!is_agy_leader, |d| {
+                            d.child(field("swarm.bar.helper", self.drop_down(Popup::SwarmHelper, helper_name, cx)))
+                        })
+                        .when(is_agy_leader, |d| {
+                            d.child(crate::peer_review_view::antigravity_own_agents_badge("swarm-antigravity-own", l, c))
+                        })
                         .child(field("swarm.bar.reviewer", self.drop_down(Popup::SwarmReviewer, reviewer_label, cx)))
-                        .child(field("swarm.bar.at_once", self.drop_down(Popup::SwarmAtOnce, self.swarm_ui.at_once.to_string().into(), cx)))
+                        .when(!is_agy_leader, |d| {
+                            d.child(field("swarm.bar.at_once", self.drop_down(Popup::SwarmAtOnce, self.swarm_ui.at_once.to_string().into(), cx)))
+                        })
                         .child(field("swarm.bar.limit", self.drop_down(Popup::SwarmLimit, limit_label, cx)))
                         .child(
                             div()
@@ -1055,7 +1063,7 @@ impl Shell {
                     .collect(),
             ),
             Popup::SwarmReviewer => {
-                let mut list = vec![(l.t("peer_reviewer.auto"), None, 0)];
+                let mut list = vec![(l.t("peer_reviewer.off"), None, 0)];
                 list.extend(
                     self.ordered_models()
                         .into_iter()
