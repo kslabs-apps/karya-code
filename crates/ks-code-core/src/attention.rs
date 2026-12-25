@@ -137,6 +137,8 @@ impl AnswerFrom {
 pub enum AnswerReply {
     AllowOnce,
     AllowFiles,
+    /// Permanently allows an exact command in this project folder (`D102`). Never from terminal/phone.
+    AlwaysAllowCommand,
     Deny,
     Choice(String),
     Text(String),
@@ -466,6 +468,19 @@ impl AttentionHub {
         ask: &Ask,
         since_ms: u64,
     ) -> io::Result<Waiting> {
+        self.push_ask_with_options(project, thread, task, ask, since_ms, ask.kind == AskKind::Command && ask.server.is_none() && !ask.is_guarded())
+    }
+
+    /// Adds a live provider `Ask`, controlling whether `"Always allow this command"` is offered (`D102`).
+    pub fn push_ask_with_options(
+        &self,
+        project: ProjectId,
+        thread: ThreadId,
+        task: Option<String>,
+        ask: &Ask,
+        since_ms: u64,
+        allow_always_command: bool,
+    ) -> io::Result<Waiting> {
         let reason = match ask.kind {
             AskKind::TakeOver => Reason::Review,
             AskKind::Command | AskKind::Change | AskKind::Other | AskKind::Helper => Reason::Permission,
@@ -482,6 +497,9 @@ impl AttentionHub {
                 let mut v = vec![WaitingChoice { id: "allow_once".into(), label: "Allow once".into() }];
                 if ask.files {
                     v.push(WaitingChoice { id: "allow_files".into(), label: "Allow all file changes in this answer".into() });
+                }
+                if allow_always_command && ask.kind == AskKind::Command && ask.server.is_none() && !ask.is_guarded() {
+                    v.push(WaitingChoice { id: "always_allow".into(), label: "Always allow this command".into() });
                 }
                 v.push(WaitingChoice { id: "deny".into(), label: "Don't allow".into() });
                 v
@@ -741,6 +759,12 @@ impl AttentionHub {
     /// Like [`AttentionHub::answer`], taking an explicit timestamp (ms) so late-answer tests
     /// can advance the clock without sleeping.
     pub fn answer_at(&self, id: &str, reply: AnswerReply, from: AnswerFrom, at_ms: u64) -> io::Result<AnswerOutcome> {
+        if matches!(reply, AnswerReply::AlwaysAllowCommand) && matches!(from, AnswerFrom::Terminal | AnswerFrom::Phone) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Always allow this command can only be set in the app.",
+            ));
+        }
         let mut inner = self.lock();
         prune_answered(&mut inner.file, at_ms);
         if let Some(prev) = inner.file.answered.get(id) {

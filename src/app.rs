@@ -3,7 +3,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext, AsyncApp, Context, GraphicalEnvironment, KeyBinding, Menu, MenuItem, OsAction, QuitMode, Render, TitlebarOptions, Window, WindowOptions, WindowingRequest, actions, div, prelude::*, px, relative, size};
 use ks_code_core::ledger::{self, Ledger, Locked};
@@ -27,7 +28,20 @@ struct Only(#[allow(dead_code)] Option<std::fs::File>);
 
 impl gpui::Global for Only {}
 
+static PROGRAM_START: OnceLock<Instant> = OnceLock::new();
+
+/// Records the program start timestamp once at entry (`07:59` small point).
+pub fn mark_start() {
+    let _ = PROGRAM_START.set(Instant::now());
+}
+
+/// Elapsed seconds since [`mark_start`] (or 0.0 if called before `mark_start`).
+pub fn start_elapsed_secs() -> f64 {
+    PROGRAM_START.get().map_or(0.0, |t| t.elapsed().as_secs_f64())
+}
+
 pub fn run() {
+    mark_start();
     // An update that was just installed is told that its app has started.
     confirm::on_start();
     #[cfg(feature = "ks-selftest")]

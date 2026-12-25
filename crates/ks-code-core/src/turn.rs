@@ -115,6 +115,8 @@ pub struct Turn {
     /// Handed-over / finished helpers included in the current compiled request, committed to
     /// `ANNOUNCED` only once the request is actually sent (via [`Turn::listen`]).
     pending_announced: Vec<(String, &'static str)>,
+    /// Revoked when Bypass is turned off mid-answer so any unused helper approval is taken back (`08:07`).
+    bypass_revoked: Arc<AtomicBool>,
     over: Over,
 }
 
@@ -259,6 +261,7 @@ impl Turn {
             usage: None,
             swarm: swarm.clone(),
             pending_announced: Vec::new(),
+            bypass_revoked: Arc::new(AtomicBool::new(false)),
             over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
@@ -740,8 +743,28 @@ impl Turn {
         self.decide(id, Reply::Deny)
     }
 
+    /// Approves `id` under Bypass (`D102`, `08:07`), including connectors, guarded commands, and
+    /// browser/computer helper calls through the exact same `approver`.
+    /// Turning Bypass off calls [`Turn::revoke_bypass_approvals`] to retract any unused approval.
+    pub fn allow_bypass(&mut self, id: &str) -> bool {
+        if self.bypass_revoked.load(Ordering::Relaxed) {
+            self.bypass_revoked = Arc::new(AtomicBool::new(false));
+        }
+        self.decide_with_cancel(id, Reply::Allow, Some(Arc::clone(&self.bypass_revoked)))
+    }
+
+    /// Retracts any unused Bypass approval issued during this turn (`08:07` point 4).
+    pub fn revoke_bypass_approvals(&mut self) {
+        self.bypass_revoked.store(true, Ordering::Relaxed);
+        self.bypass_revoked = Arc::new(AtomicBool::new(false));
+    }
+
     /// The person has decided about `id`, and whoever waits is told. False when nothing waits under it.
     pub fn decide(&mut self, id: &str, reply: Reply) -> bool {
+        self.decide_with_cancel(id, reply, None)
+    }
+
+    fn decide_with_cancel(&mut self, id: &str, reply: Reply, extra_cancel: Option<Arc<AtomicBool>>) -> bool {
         let Some(ask) = self.asks.iter().position(|a| a.id == id).and_then(|n| self.asks.remove(n)) else { return false };
         if let Some(call) = self.uses.remove(id) {
             let wants = match &mut self.workers {
@@ -762,14 +785,14 @@ impl Turn {
                 let answer = self.id.as_str().to_owned();
                 let over = Arc::clone(&self.over.0);
                 std::thread::spawn(move || {
-                    let over = || over.load(Ordering::Relaxed);
-                    let held = ask.server.as_ref().filter(|_| !over()).and_then(|call| approver(&answer, call));
-                    if !over() {
+                    let cancelled = || over.load(Ordering::Relaxed) || extra_cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+                    let held = ask.server.as_ref().filter(|_| !cancelled()).and_then(|call| approver(&answer, call));
+                    if !cancelled() {
                         replier.reply(&ask, reply);
                     }
-                    // Stop takes back what was not used yet.
+                    // Stop or Bypass-off takes back what was not used yet.
                     if let Some(hold) = held {
-                        hold(&over);
+                        hold(&cancelled);
                     }
                 });
             }

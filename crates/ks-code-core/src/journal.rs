@@ -487,6 +487,18 @@ pub fn record_late_answer_restart(worked: bool) {
     }
 }
 
+/// Records a fixed permission mode word (`bypass-on`, `bypass-off`, or `always-allowed`).
+/// Never writes commands, paths, or free text (`D102`).
+pub fn record_permission_event(word: &str) {
+    let allowed = match word {
+        "bypass-on" | "bypass-off" | "always-allowed" => word,
+        _ => return,
+    };
+    if let Some(dir) = configured_data_dir() {
+        record_attention_in(&dir, Kind::WaitingAnswered, Some(allowed), None, now_secs());
+    }
+}
+
 /// Records the app's startup duration (numbers only).
 pub fn record_app_start(seconds: f64) {
     if let Some(dir) = configured_data_dir() {

@@ -78,15 +78,20 @@ pub type Hold = dyn FnOnce(&dyn Fn() -> bool) + Send;
 const OWN: [&str; 4] = [mcp::BROWSER, "karya-computer", "karya computer", "com.ks.code"];
 
 impl Ask {
-    /// A command or a file that names a helper of the app is asked about as the helper's tools are: each time, whatever
-    /// the person allowed. Else a command could use one without the question that each of its calls has. This goes by
-    /// the name alone: what puts the name together as it runs is not found (specs/karya-browser.md).
-    pub(crate) fn guarded(mut self) -> Ask {
+    /// Returns true if this command or file change names one of Karya's own helpers or its data
+    /// folder (`OWN`). Used by `Ask`/`Files` modes (`guarded`) and to refuse `"Always allow this command"`.
+    pub fn is_guarded(&self) -> bool {
         let names = |text: &str| {
             let plain: String = text.chars().filter(|c| !matches!(c, '\'' | '"' | '`' | '\\' | '^' | '\r' | '\n')).flat_map(char::to_lowercase).collect();
             OWN.iter().any(|own| plain.contains(own))
         };
-        if matches!(self.kind, AskKind::Command | AskKind::Change) && [&self.what, &self.detail].into_iter().chain(&self.also).any(|t| names(t)) {
+        [&self.what, &self.detail].into_iter().chain(&self.also).any(|t| names(t))
+    }
+
+    /// A command or a file that names a helper of the app is asked about as the helper's tools are: each time, whatever
+    /// the person allowed under `Ask`/`Files`. Under `Bypass` (`D102`, `08:07`), guarded commands are allowed too.
+    pub(crate) fn guarded(mut self) -> Ask {
+        if matches!(self.kind, AskKind::Command | AskKind::Change) && self.is_guarded() {
             (self.kind, self.files) = (AskKind::Other, false);
         }
         self

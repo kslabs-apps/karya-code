@@ -84,6 +84,8 @@ pub struct ProjectFormDraft {
     pub agent_model: String,
     pub at_once: usize,
     pub second_look: bool,
+    /// Exact commands permanently allowed in this project (`D102`).
+    pub always_allowed: Vec<String>,
 }
 
 impl ProjectFormDraft {
@@ -100,6 +102,7 @@ impl ProjectFormDraft {
             agent_model: AGENT_MODELS[0].to_string(),
             at_once: 5,
             second_look: true,
+            always_allowed: Vec::new(),
         }
     }
 
@@ -212,6 +215,14 @@ impl ProjectFormDraft {
         }
     }
 
+    pub fn remove_always_allowed(&mut self, index: usize) -> Option<String> {
+        if index < self.always_allowed.len() {
+            Some(self.always_allowed.remove(index))
+        } else {
+            None
+        }
+    }
+
     pub fn toggle_writable(&mut self, index: usize) {
         if let Some(item) = self.items.get_mut(index)
             && item.kind == FormItemKind::Folder
@@ -242,6 +253,7 @@ pub enum ProjectFormEvent {
     PickFiles,
     ItemAdded(FormItem),
     ItemRemoved(FormItem),
+    AlwaysAllowedRemoved(String),
     ValidationError(String),
 }
 
@@ -508,6 +520,51 @@ impl ProjectFormView {
                     .child("Remove"),
             );
             list = list.child(row);
+        }
+        if !self.draft.always_allowed.is_empty() {
+            list = list.child(
+                div()
+                    .pt_3()
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c.text)
+                    .child("Always allowed"),
+            );
+            for (idx, cmd) in self.draft.always_allowed.iter().enumerate() {
+                let cmd_label: SharedString = cmd.clone().into();
+                let rm_aria: SharedString = format!("Remove always allowed command {cmd}").into();
+                list = list.child(
+                    div()
+                        .id(("form-always-allowed", idx))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(c.hairline)
+                        .child(div().flex_1().min_w_0().text_size(px(13.0)).text_color(c.text).child(cmd_label))
+                        .child(
+                            div()
+                                .id(("form-always-allowed-remove", idx))
+                                .role(Role::Button)
+                                .aria_label(rm_aria)
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .text_size(px(13.0))
+                                .text_color(c.subtle)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c.raised).text_color(c.text))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(removed) = this.draft.remove_always_allowed(idx) {
+                                        this.emit_event(ProjectFormEvent::AlwaysAllowedRemoved(removed), cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Remove"),
+                        ),
+                );
+            }
         }
         list
     }

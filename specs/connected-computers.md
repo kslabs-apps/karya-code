@@ -125,7 +125,7 @@ The model runs on the computer that holds the lease, with the sign-ins there. If
 
 **Built last, and a switch of its own, off.** Turned on at the computer that will run them, for one named computer and chosen project folders; it ends when Karya Code closes there.
 
-- **Every command asks** on the computer in front of the person, with the computer's name, the folder and the whole command. **Bypass never answers for it,** as for [servers](servers.md#the-rules), and there is no "always allow".
+- **Later (when commands on another computer are built, D102 / `08:18`):** Bypass belongs to the chat, so a chat in Bypass asks for no question per command on another computer either. The other computer keeps its own switch (off at first, turned on once there for this computer and chosen folders), its line with the running command, Stop, and the log. `"Continue here"` on another computer carries Bypass along only when that switch is on there; otherwise the chat starts there with `"Ask first"` and says so. There is no `"always allow"` for another computer.
 - **The running computer cannot prove that the other one asked.** Who controls the paired computer can run anything as the user. The switch says exactly that. The folder is where a command starts, not a wall.
 - The running computer shows a line with the name, the command and Stop, and keeps a log.
 - The same runner and limits as [here](cloud-tools.md#commands). The network goes away, or Stop: the command is ended.

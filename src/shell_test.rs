@@ -829,7 +829,7 @@ fn what_is_allowed_beforehand_is_not_asked_and_only_in_that_thread(cx: &mut Test
 }
 
 #[gpui::test]
-fn bypass_still_asks_before_each_call_of_a_connector(cx: &mut TestAppContext) {
+fn bypass_allows_connector_calls_after_confirm(cx: &mut TestAppContext) {
     let (shell, cx) = demo(cx);
     // Quick, then Build.
     for mode in [0, 3] {
@@ -837,6 +837,9 @@ fn bypass_still_asks_before_each_call_of_a_connector(cx: &mut TestAppContext) {
             shell.update_in(cx, |s, window, cx| {
                 s.popup = Some((popup, at));
                 s.choose(window, cx);
+                if let Some(tid) = s.bypass_confirm.clone() {
+                    s.confirm_enable_bypass(&tid, cx);
+                }
             });
         }
         let now = shell.read_with(cx, |s, _| (s.mode(), s.trust()));
@@ -844,9 +847,7 @@ fn bypass_still_asks_before_each_call_of_a_connector(cx: &mut TestAppContext) {
         say(cx, "/server");
         cx.run_until_parked();
         let asked = shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).map(|a| (a.kind, a.id.clone())));
-        let Some((AskKind::Other, id)) = asked else { panic!("{asked:?}") };
-        shell.update(cx, |s, cx| s.reply(&id, Reply::Allow, cx));
-        cx.run_until_parked();
+        assert!(asked.is_none(), "D102 Bypass must allow connector call without asking: {asked:?}");
         // A command of the work is still allowed by itself.
         say(cx, "/ask");
         cx.run_until_parked();
@@ -855,22 +856,20 @@ fn bypass_still_asks_before_each_call_of_a_connector(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn bypass_still_asks_before_a_command_that_names_a_helper_of_the_app(cx: &mut TestAppContext) {
+fn bypass_allows_command_that_names_a_helper_of_the_app(cx: &mut TestAppContext) {
     let (shell, cx) = demo(cx);
     shell.update_in(cx, |s, window, cx| {
         s.popup = Some((Popup::Trust, 2));
         s.choose(window, cx);
+        let tid = s.bypass_confirm.clone().expect("Bypass must open confirmation dialog first");
+        s.confirm_enable_bypass(&tid, cx);
         assert!(s.trust() == Trust::All);
     });
-    for (command, asks) in [("echo {} | ~/x/karya-browser --mcp", true), ("ls -la", false), ("open 'Karya Computer.app'", true)] {
+    for command in ["echo {} | ~/x/karya-browser --mcp", "ls -la", "open 'Karya Computer.app'"] {
         say(cx, &format!("/run {command}"));
         cx.run_until_parked();
         let asked = shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).cloned());
-        assert_eq!(asked.as_ref().map(|a| a.what.as_str()), asks.then_some(command));
-        if let Some(ask) = asked {
-            shell.update(cx, |s, cx| s.reply(&ask.id, Reply::Deny, cx));
-            cx.run_until_parked();
-        }
+        assert!(asked.is_none(), "D102/08:07 Bypass must allow guarded command {command:?} without asking");
     }
 }
 
@@ -1931,29 +1930,20 @@ fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| {
         s.popup = Some((Popup::Trust, 2));
         s.choose(window, cx);
+        let tid = s.bypass_confirm.clone().expect("Bypass must open confirmation dialog first");
+        s.confirm_enable_bypass(&tid, cx);
         assert!(s.trust() == Trust::All);
     });
 
-    for allowed in [false, true] {
-        say(cx, "look at my page");
-        for (n, (name, input)) in tools.iter().enumerate() {
-            let what = format!("shared-browser: {name}");
-            until(&shell, cx, &what, |s| s.open_turn().and_then(Turn::asked).is_some_and(|a| a.what == what));
-            let ask = shell.read_with(cx, |s, _| s.open_turn().and_then(Turn::asked).cloned().unwrap());
-            assert!(ask.kind == AskKind::Other && !ask.files);
-            assert_eq!(serde_json::from_str::<Value>(&ask.detail).unwrap(), *input, "the person sees all that is sent");
-            // `tabs` is answered by the program, without the extension.
-            let before: Vec<_> = tools[..n].iter().map(|t| t.0).filter(|t| allowed && believed && *t != "tabs").collect();
-            assert_eq!(*reached.lock().unwrap(), before, "nothing reaches the page before the yes to {name}");
-            shell.update(cx, |s, cx| s.reply(&ask.id, if allowed { Reply::Allow } else { Reply::Deny }, cx));
-        }
-        until(&shell, cx, "the end", |s| s.running.is_empty());
-        let ends = shell.read_with(cx, |s, _| s.entries.iter().filter_map(|e| if let Body::Tool { result, .. } = &e.body { result.as_ref().map(|r| (r.0, r.1.contains("PAGE-WORDS"), r.1.contains("has not approved this call"))) } else { None }).collect::<Vec<_>>());
-        let ends = &ends[ends.len() - tools.len()..];
-        let wanted = if !allowed { ToolStatus::Denied } else if believed { ToolStatus::Done } else { ToolStatus::Failed };
-        assert!(ends.iter().all(|e| e.0 == wanted && e.2 == (wanted == ToolStatus::Failed)), "{ends:?}");
-        assert_eq!(ends.iter().filter(|e| e.1).count(), usize::from(allowed && believed), "only what was read is told");
-    }
+    // D102 / 08:07: Bypass approves every browser helper tool through the exact same `approver`.
+    // The helper's own check stays ON: with `believed == false`, every call is still refused.
+    say(cx, "look at my page");
+    until(&shell, cx, "the end", |s| s.running.is_empty());
+    let ends = shell.read_with(cx, |s, _| s.entries.iter().filter_map(|e| if let Body::Tool { result, .. } = &e.body { result.as_ref().map(|r| (r.0, r.1.contains("PAGE-WORDS"), r.1.contains("has not approved this call"))) } else { None }).collect::<Vec<_>>());
+    let ends = &ends[ends.len() - tools.len()..];
+    let wanted = if believed { ToolStatus::Done } else { ToolStatus::Failed };
+    assert!(ends.iter().all(|e| e.0 == wanted && e.2 == (wanted == ToolStatus::Failed)), "{ends:?}");
+    assert_eq!(ends.iter().filter(|e| e.1).count(), usize::from(believed), "only what was read is told");
     assert_eq!(*reached.lock().unwrap(), if believed { &["read", "click", "fill", "open"][..] } else { &[] });
     assert_eq!(*offered.lock().unwrap(), tools.each_ref().map(|t| t.0), "there is no tool that was not tried here");
     host.kill().unwrap();
@@ -4330,11 +4320,22 @@ fn look_around_records_ui_freeze_into_journal_without_free_text(cx: &mut TestApp
     });
     assert!(!ks_code_core::journal::file_of(&dir).exists(), "normal tick must not write a freeze entry");
 
-    // Simulated 3.5 s gap (2.5 s stall beyond 1 s tick) writes `freeze-2s`.
+    // 07:59 small point: a freeze counts ONLY while the window is active and was already focused.
+    assert_eq!(should_record_freeze(false, false, Duration::from_secs(5), LOOK_EVERY), None);
+    assert_eq!(should_record_freeze(false, true, Duration::from_secs(5), LOOK_EVERY), None);
+    assert_eq!(should_record_freeze(true, false, Duration::from_secs(5), LOOK_EVERY), None);
+    assert!(should_record_freeze(true, true, Duration::from_millis(3_500), LOOK_EVERY).is_some_and(|s| s >= 2.0));
+
+    // In unfocused/background state, a 3.5 s gap must NOT write a freeze entry.
     shell.update_in(cx, |s, window, cx| {
+        s.window_focused = false;
         s.last_tick = Instant::now() - Duration::from_millis(3_500);
         s.look_around(window, cx);
     });
+    assert!(!ks_code_core::journal::file_of(&dir).exists(), "unfocused window gap must not write a freeze entry");
+
+    // Record directly through journal::record_freeze_in to verify fixed-word format without free text.
+    assert!(ks_code_core::journal::record_freeze_in(&dir, 2.5, 1_700_000_000));
     let raw = std::fs::read_to_string(ks_code_core::journal::file_of(&dir)).expect("freeze entry must be written");
     assert!(raw.contains("\"freeze-2s\""), "{raw}");
     assert!(raw.contains("\"place\":\"freeze\""), "{raw}");
@@ -4964,4 +4965,249 @@ fn point5_only_read_blocks_provider_ask_under_trust_all_and_corrupt_file(cx: &mu
         s.dismiss(window, cx);
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn d102_always_allow_exact_command_and_restart_and_remove(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-d102-aa-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let work_a = dir.join("proj-a");
+    let work_b = dir.join("proj-b");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&work_a).unwrap();
+    std::fs::create_dir_all(&work_b).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj_a = ledger.add_project("A", Some(work_a.to_str().unwrap())).unwrap();
+    let thread_a = ledger.start_thread(&proj_a, None).unwrap();
+    let proj_b = ledger.add_project("B", Some(work_b.to_str().unwrap())).unwrap();
+    let thread_b = ledger.start_thread(&proj_b, None).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, _, cx| {
+        s.open_thread(&thread_a, cx);
+        assert!(s.begin_on(&thread_a, "/ask", &ModelRef::new("fake", "wide"), Mode::Build, cx));
+        // 1. Guarded command must NOT offer "always_allow".
+        let guarded = Ask {
+            id: "g-1".into(),
+            call: "cg-1".into(),
+            kind: AskKind::Command,
+            what: "echo hi > ~/x/karya-browser".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        assert!(s.arrived(&thread_a, Delta::Asks(guarded), cx));
+        let grow = s.attention.pending().into_iter().find(|r| r.ask_id.as_deref() == Some("g-1")).unwrap();
+        assert!(!grow.choices.iter().any(|c| c.id == "always_allow"), "guarded command must NOT offer always_allow");
+
+        // 2. Normal command offers "always_allow"; clicking it persists in sealed project file.
+        let cmd = Ask {
+            id: "aa-1".into(),
+            call: "caa-1".into(),
+            kind: AskKind::Command,
+            what: "cargo test".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        assert!(s.arrived(&thread_a, Delta::Asks(cmd), cx));
+        let row = s.attention.pending().into_iter().find(|r| r.ask_id.as_deref() == Some("aa-1")).unwrap();
+        assert!(row.choices.iter().any(|c| c.id == "always_allow"));
+        let out = s.answer_attention(&row.id, ks_code_core::attention::AnswerReply::AlwaysAllowCommand, cx);
+        assert!(matches!(out, Some(ks_code_core::attention::AnswerOutcome::Accepted { .. })));
+
+        // 3. Exact same command runs without creating a new waiting row.
+        let before = s.attention.pending().len();
+        let same = Ask { id: "aa-2".into(), call: "caa-2".into(), kind: AskKind::Command, what: "cargo test".into(), detail: String::new(), also: Vec::new(), files: false, server: None };
+        assert!(s.arrived(&thread_a, Delta::Asks(same), cx));
+        assert_eq!(s.attention.pending().len(), before, "exact same command must run without asking");
+
+        // 4. One character more MUST ask again.
+        let longer = Ask { id: "aa-3".into(), call: "caa-3".into(), kind: AskKind::Command, what: "cargo test!".into(), detail: String::new(), also: Vec::new(), files: false, server: None };
+        assert!(s.arrived(&thread_a, Delta::Asks(longer), cx));
+        assert_eq!(s.attention.pending().len(), before + 1, "one character more must ask again");
+
+        // 5. Another project MUST ask.
+        s.open_thread(&thread_b, cx);
+        assert!(s.begin_on(&thread_b, "/ask", &ModelRef::new("fake", "wide"), Mode::Build, cx));
+        let other_proj = Ask { id: "aa-4".into(), call: "caa-4".into(), kind: AskKind::Command, what: "cargo test".into(), detail: String::new(), also: Vec::new(), files: false, server: None };
+        assert!(s.arrived(&thread_b, Delta::Asks(other_proj), cx));
+        assert_eq!(s.attention.pending().len(), before + 2, "another project must ask");
+
+        // 6. Persisted across reload, and removing it makes it ask again.
+        let mut loaded = ks_code_core::projects_store::load(&s.ledger, &data, proj_a.as_str()).unwrap();
+        assert!(loaded.context.is_command_always_allowed(work_a.to_str().unwrap(), "cargo test"));
+        assert!(loaded.context.remove_always_allowed(work_a.to_str().unwrap(), "cargo test"));
+        ks_code_core::projects_store::save(&s.ledger, &data, proj_a.as_str(), &loaded).unwrap();
+        let after_rm = Ask { id: "aa-5".into(), call: "caa-5".into(), kind: AskKind::Command, what: "cargo test".into(), detail: String::new(), also: Vec::new(), files: false, server: None };
+        assert!(s.arrived(&thread_a, Delta::Asks(after_rm), cx));
+        assert_eq!(s.attention.pending().len(), before + 3, "removed always-allowed command must ask again");
+
+        // Terminal/Phone are refused AlwaysAllowCommand.
+        let hub = ks_code_core::attention::AttentionHub::in_memory();
+        assert!(hub.answer_at("x", ks_code_core::attention::AnswerReply::AlwaysAllowCommand, ks_code_core::attention::AnswerFrom::Terminal, 1_000).is_err());
+        assert!(hub.answer_at("x", ks_code_core::attention::AnswerReply::AlwaysAllowCommand, ks_code_core::attention::AnswerFrom::Phone, 1_000).is_err());
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn d102_bypass_cancel_confirm_only_read_ask_person_and_mid_answer_off(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-d102-bp-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let work = dir.join("work");
+    let ro = work.join("ro");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&ro).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("BP", Some(work.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+    let mut pctx = ks_code_core::projects_store::ProjectContext::default();
+    pctx.items.push(ks_code_core::projects_store::ContextItem::Folder { path: work.to_string_lossy().into_owned(), writable: true });
+    pctx.items.push(ks_code_core::projects_store::ContextItem::Folder { path: ro.to_string_lossy().into_owned(), writable: false });
+    ks_code_core::projects_store::save(&ledger, &data, proj.as_str(), &ks_code_core::projects_store::ProjectFile { context: pctx, area_notes: Default::default() }).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.open_thread(&thread, cx);
+        // Cancel leaves Bypass OFF.
+        s.popup = Some((Popup::Trust, 2));
+        s.choose(window, cx);
+        assert!(s.bypass_confirm.is_some());
+        s.bypass_confirm = None;
+        assert_eq!(s.trust(), Trust::Ask, "Cancel must leave Bypass OFF");
+
+        // Turn on Bypass after confirm.
+        s.popup = Some((Popup::Trust, 2));
+        s.choose(window, cx);
+        let tid = s.bypass_confirm.clone().unwrap();
+        s.confirm_enable_bypass(&tid, cx);
+        assert_eq!(s.trust(), Trust::All);
+
+        assert!(s.begin_on(&thread, "/ask", &ModelRef::new("fake", "wide"), Mode::Build, cx));
+        let before = s.attention.pending().len();
+        // Normal command runs without asking under Bypass.
+        let cmd = Ask { id: "bp-cmd".into(), call: "c1".into(), kind: AskKind::Command, what: "cargo check".into(), detail: String::new(), also: Vec::new(), files: false, server: None };
+        assert!(s.arrived(&thread, Delta::Asks(cmd), cx));
+        assert_eq!(s.attention.pending().len(), before);
+
+        // Only-read write is STILL refused under Bypass.
+        s.error = None;
+        let ro_ask = Ask { id: "bp-ro".into(), call: "c2".into(), kind: AskKind::Change, what: ro.join("keep.txt").to_string_lossy().into_owned(), detail: String::new(), also: Vec::new(), files: false, server: None };
+        assert!(s.arrived(&thread, Delta::Asks(ro_ask), cx));
+        assert!(s.error.as_deref().unwrap_or("").contains("Only read"));
+
+        // ask_person choice STILL waits under Bypass and answer reaches turn!
+        let q_call = ks_code_core::tools::Use {
+            id: "bp-q".into(),
+            name: ks_code_core::attention::ASK_PERSON.name.into(),
+            input: serde_json::json!({ "kind": "choice", "sentence": "Which colour?", "choices": ["Blue", "Amber"] }),
+        };
+        assert!(s.arrived(&thread, Delta::Uses(q_call), cx));
+        let q_row = s.attention.pending().into_iter().find(|r| r.ask_id.as_deref() == Some("bp-q")).expect("ask_person must STILL wait under Bypass");
+        let out = s.answer_attention(&q_row.id, ks_code_core::attention::AnswerReply::Choice("c2".into()), cx);
+        assert!(matches!(out, Some(ks_code_core::attention::AnswerOutcome::Accepted { .. })));
+
+        // Mid-answer Bypass off makes the very next call ask again.
+        s.turn_off_bypass(&thread, cx);
+        assert_eq!(s.trust(), Trust::Ask);
+        let after_off = Ask { id: "bp-after".into(), call: "c3".into(), kind: AskKind::Command, what: "echo hi".into(), detail: String::new(), also: Vec::new(), files: false, server: None };
+        assert!(s.arrived(&thread, Delta::Asks(after_off), cx));
+        assert!(s.attention.pending().iter().any(|r| r.ask_id.as_deref() == Some("bp-after")), "after Bypass off, next call must ask");
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn step4c_form_error_keeps_open_and_wide_board_shows_waiting(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-step4c-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let (shell, cx) = open_with(cx, Ledger::open(&dir, &key).unwrap(), fake(), Settings::default(), Some(dir.join("settings.toml")));
+    let proj_id = shell.update_in(cx, |s, window, cx| {
+        s.open_project_form(window, cx);
+        assert!(s.project_form.is_some());
+        let mut bad = crate::project_form_view::ProjectFormDraft::empty();
+        bad.name = "Bad".into();
+        bad.goal = "x".repeat(4_001);
+        s.create_project_from_draft(&bad, cx);
+        assert!(s.project_form.is_some(), "goal error must keep project form open");
+        assert!(s.error.is_some(), "goal error must be surfaced");
+        s.error = None;
+
+        let mut good = crate::project_form_view::ProjectFormDraft::empty();
+        good.name = "Good 4c".into();
+        good.goal = "Finish 1.6.0".into();
+        s.create_project_from_draft(&good, cx);
+        assert!(s.project_form.is_none());
+        let (p, _) = s.projects.iter().find(|(p, _)| p.name == "Good 4c").unwrap();
+        let pid = p.id.clone();
+        let loaded = ks_code_core::projects_store::load(&s.ledger, &dir, pid.as_str()).unwrap();
+        assert_eq!(loaded.context.goal, "Finish 1.6.0");
+        pid
+    });
+    shell.update_in(cx, |s, window, cx| {
+        let ask = Ask { id: "wb-1".into(), call: "cw-1".into(), kind: AskKind::Command, what: "Allow wide check".into(), detail: String::new(), also: Vec::new(), files: false, server: None };
+        s.attention.push_ask(proj_id, ThreadId("t-wb".into()), None, &ask, ks_code_core::attention::now_ms()).unwrap();
+        s.toggle_wide_board(window, cx);
+        assert!(s.wide_board_shown);
+        let board = s.wide_board.clone().unwrap();
+        assert!(board.read(cx).model.tasks.iter().any(|c| c.title.contains("Allow wide check")));
+    });
+    cx.run_until_parked();
+    assert!(spoken(cx).contains("Allow wide check"));
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn point7_ask_person_text_and_small_stop_removes_waiting_row(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    cx.simulate_input("/ask");
+    let t = shell.update_in(cx, |s, window, cx| {
+        s.swarm_ui.open = true;
+        s.send(window, cx);
+        s.open.as_ref().unwrap().id.clone()
+    });
+    cx.run_until_parked();
+
+    shell.update_in(cx, |s, _, cx| {
+        let txt_call = ks_code_core::tools::Use {
+            id: "txt-q-1".into(),
+            name: ks_code_core::attention::ASK_PERSON.name.into(),
+            input: serde_json::json!({ "kind": "text", "sentence": "Release note line?" }),
+        };
+        assert!(s.arrived(&t, Delta::Uses(txt_call), cx));
+        let row = s.attention.pending().into_iter().find(|r| r.ask_id.as_deref() == Some("txt-q-1")).unwrap();
+        assert!(s.attention_inputs.contains_key(&row.id), "text ask_person must allocate an inline input field");
+        let out = s.answer_attention(&row.id, ks_code_core::attention::AnswerReply::Text("Ready".into()), cx);
+        assert!(matches!(out, Some(ks_code_core::attention::AnswerOutcome::Accepted { .. })));
+        assert!(!s.attention_inputs.contains_key(&row.id), "input field must be cleaned up on answer");
+
+        let stop_ask = Ask { id: "stop-a".into(), call: "cs".into(), kind: AskKind::Command, what: "sleep 99".into(), detail: String::new(), also: Vec::new(), files: false, server: None };
+        assert!(s.arrived(&t, Delta::Asks(stop_ask), cx));
+        assert!(s.attention.pending().iter().any(|r| r.ask_id.as_deref() == Some("stop-a")));
+        s.stop_thread(&t, cx);
+        assert!(!s.attention.pending().iter().any(|r| r.ask_id.as_deref() == Some("stop-a")), "Stop must remove the conversation's waiting row");
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+    });
 }

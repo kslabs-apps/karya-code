@@ -42,6 +42,14 @@ pub enum ContextItem {
     File { path: String },
 }
 
+/// An exact command permanently allowed within a single project folder (`D102`).
+/// Both `folder` and `command` must match character-for-character (no prefix matching).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlwaysAllowedCommand {
+    pub folder: String,
+    pub command: String,
+}
+
 /// Per-project context and defaults stored in `<data>/projects/<project_id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectContext {
@@ -57,6 +65,9 @@ pub struct ProjectContext {
     pub at_once: Option<usize>,
     #[serde(default = "default_true")]
     pub second_look: bool,
+    /// Exact commands permanently allowed in this project folder (`D102`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always_allowed: Vec<AlwaysAllowedCommand>,
 }
 
 impl Default for ProjectContext {
@@ -68,6 +79,7 @@ impl Default for ProjectContext {
             helper_model: None,
             at_once: None,
             second_look: true,
+            always_allowed: Vec::new(),
         }
     }
 }
@@ -166,6 +178,30 @@ impl ProjectContext {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Exact match check for `"Always allow this command"` (`D102`).
+    /// Every character of both `folder` and `command` must match identically.
+    pub fn is_command_always_allowed(&self, folder: &str, command: &str) -> bool {
+        self.always_allowed.iter().any(|e| e.folder == folder && e.command == command)
+    }
+
+    /// Adds an exact `(folder, command)` rule if not already present. Returns `true` if added.
+    pub fn add_always_allowed(&mut self, folder: impl Into<String>, command: impl Into<String>) -> bool {
+        let folder = folder.into();
+        let command = command.into();
+        if command.is_empty() || self.is_command_always_allowed(&folder, &command) {
+            return false;
+        }
+        self.always_allowed.push(AlwaysAllowedCommand { folder, command });
+        true
+    }
+
+    /// Removes an exact `(folder, command)` rule. Returns `true` if removed.
+    pub fn remove_always_allowed(&mut self, folder: &str, command: &str) -> bool {
+        let before = self.always_allowed.len();
+        self.always_allowed.retain(|e| !(e.folder == folder && e.command == command));
+        self.always_allowed.len() != before
     }
 
     /// Derives a [`WritePolicy`] enforcing `"Only read"` folders for this project.

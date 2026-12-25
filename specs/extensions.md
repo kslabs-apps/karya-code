@@ -11,7 +11,7 @@ tags: [extension, settings, security, updates, release]
 
 - **Off costs nothing.** They are not in the disk image or the installer. The app's start reads nothing of them. What is on the disk is read when Settings open and after each change, beside the window. Nothing is asked over the network before a click.
 - **The app keeps no list of its own.** *Installed* is that the program and its `about.json` are in `<data>/extensions/<name>`. *On* is `enabled` of the entry in [`mcp.toml`](servers.md); for dictation it is `[voice]` in `settings.toml` and for Connected Computers `[connected]`, as no model gets them.
-- **Every call asks,** also with Bypass, as for every shared server. While an entry's program is in `<data>/extensions`, it is shown under Extensions and not once more under the servers.
+- **Every call asks under "Ask first" and "Allow file changes".** Under **Bypass** (D102), extension calls and the browser/computer helpers run without asking through the same `approver` (and turning Bypass off takes back unused approvals). While an entry's program is in `<data>/extensions`, it is shown under Extensions and not once more under the servers.
 
 ## Install
 

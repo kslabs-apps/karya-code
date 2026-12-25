@@ -378,6 +378,7 @@ impl Shell {
         let pane_w = self.agents_pane_width(viewport_w);
         let helpers = self.current_helpers();
         let shell_wide = shell.clone();
+        let shell_board = shell.clone();
         let shell_close = shell.clone();
 
         let header = div()
@@ -390,6 +391,11 @@ impl Shell {
             .border_b_1()
             .border_color(c.hairline)
             .child(div().flex_1().min_w_0().font_weight(gpui::FontWeight::MEDIUM).child(l.t("swarm.pane.title")))
+            .child(pane_button("agents-wide-board", l.t("attention.wide_view"), c).text_size(px(12.)).border_color(c.border).on_click(move |_, window, cx| {
+                shell_board.update(cx, |this, cx| {
+                    this.toggle_wide_board(window, cx);
+                });
+            }))
             .when(!narrow, |d| {
                 let label = l.t(if self.swarm_ui.wide { "swarm.pane.narrow" } else { "swarm.pane.wide" });
                 d.child(pane_button("agents-wide", label, c).text_size(px(12.)).border_color(c.border).on_click(move |_, _, cx| {
@@ -602,6 +608,7 @@ impl Shell {
             }
             Reason::Permission => {
                 let has_files = w.choices.iter().any(|ch| ch.id == "allow_files");
+                let has_always = w.choices.iter().any(|ch| ch.id == "always_allow");
                 let (s1, w1) = (shell.clone(), wid.clone());
                 let (s3, w3) = (shell.clone(), wid.clone());
                 actions_row = actions_row.child(
@@ -613,6 +620,19 @@ impl Shell {
                             });
                         }),
                 );
+                if has_always {
+                    let (sa, wa) = (shell.clone(), wid.clone());
+                    actions_row = actions_row.child(
+                        pane_button(ElementId::Name(format!("att-always-{id_short}").into()), l.t("attention.action.always_allow"), c)
+                            .text_size(px(12.))
+                            .border_color(c.border)
+                            .on_click(move |_, _, cx| {
+                                sa.update(cx, |this, cx| {
+                                    this.answer_attention(&wa, ks_code_core::attention::AnswerReply::AlwaysAllowCommand, cx);
+                                });
+                            }),
+                    );
+                }
                 if has_files {
                     let (s2, w2) = (shell.clone(), wid.clone());
                     actions_row = actions_row.child(
@@ -638,22 +658,42 @@ impl Shell {
                 );
             }
             Reason::Question => {
-                for choice in &w.choices {
-                    let (sc, wc, cid) = (shell.clone(), wid.clone(), choice.id.clone());
-                    actions_row = actions_row.child(
-                        pane_button(
-                            ElementId::Name(format!("att-choice-{id_short}-{cid}").into()),
-                            plainly(&choice.label).into(),
-                            c,
-                        )
-                        .text_size(px(12.))
-                        .border_color(c.border)
-                        .on_click(move |_, _, cx| {
-                            sc.update(cx, |this, cx| {
-                                this.answer_attention(&wc, ks_code_core::attention::AnswerReply::Choice(cid.clone()), cx);
-                            });
-                        }),
-                    );
+                if w.choices.is_empty() {
+                    if let Some(field) = self.attention_inputs.get(&wid).cloned() {
+                        let (ss, ws, f_read) = (shell.clone(), wid.clone(), field.clone());
+                        actions_row = actions_row
+                            .child(div().flex_1().min_w(px(120.)).child(field))
+                            .child(
+                                pane_primary(ElementId::Name(format!("att-send-{id_short}").into()), l.t("attention.action.send"), c)
+                                    .text_size(px(12.))
+                                    .on_click(move |_, _, cx| {
+                                        let value = f_read.read(cx).text().trim().to_owned();
+                                        if !value.is_empty() {
+                                            ss.update(cx, |this, cx| {
+                                                this.answer_attention(&ws, ks_code_core::attention::AnswerReply::Text(value), cx);
+                                            });
+                                        }
+                                    }),
+                            );
+                    }
+                } else {
+                    for choice in &w.choices {
+                        let (sc, wc, cid) = (shell.clone(), wid.clone(), choice.id.clone());
+                        actions_row = actions_row.child(
+                            pane_button(
+                                ElementId::Name(format!("att-choice-{id_short}-{cid}").into()),
+                                plainly(&choice.label).into(),
+                                c,
+                            )
+                            .text_size(px(12.))
+                            .border_color(c.border)
+                            .on_click(move |_, _, cx| {
+                                sc.update(cx, |this, cx| {
+                                    this.answer_attention(&wc, ks_code_core::attention::AnswerReply::Choice(cid.clone()), cx);
+                                });
+                            }),
+                        );
+                    }
                 }
             }
             Reason::Review => {

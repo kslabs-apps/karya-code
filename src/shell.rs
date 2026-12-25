@@ -88,6 +88,13 @@ pub fn system_is_dark(window: &Window) -> bool {
 
 /// Returns `Some(stall_secs)` when the interval since the previous UI tick exceeded
 /// `expected + journal::FREEZE_SECS` (indicating the window thread stalled).
+fn should_record_freeze(is_active: bool, was_focused: bool, elapsed: Duration, expected: Duration) -> Option<f64> {
+    if !is_active || !was_focused {
+        return None;
+    }
+    detect_ui_freeze(elapsed, expected)
+}
+
 fn detect_ui_freeze(elapsed: Duration, expected: Duration) -> Option<f64> {
     let stall = elapsed.checked_sub(expected)?;
     let secs = stall.as_secs_f64();
@@ -307,6 +314,15 @@ pub struct Shell {
     last_titled_badge: usize,
     /// Active quit confirmation dialog `(running_answers, running_helpers)` when closing with work in flight.
     quit_prompt: Option<(usize, usize)>,
+    /// Active Bypass confirmation dialog for a thread (`D102`).
+    bypass_confirm: Option<ThreadId>,
+    /// Per-row text/number inputs for free-form `ask_person` questions (`07:59` point 7).
+    attention_inputs: HashMap<String, Entity<Field>>,
+    /// Active New Project / Edit Context form (`Step 4c`).
+    project_form: Option<Entity<crate::project_form_view::ProjectFormView>>,
+    /// Whether the 3-column wide board view is currently shown (`Step 4c`).
+    wide_board_shown: bool,
+    wide_board: Option<Entity<crate::wide_view::WideBoardView>>,
     /// 30 ms streaming text delta coalescer to avoid redrawing on every token chunk.
     stream_coalescer: StreamCoalescer,
     compact_ui: crate::compact_view::CompactViewState,
@@ -338,7 +354,6 @@ pub struct Shell {
 impl Shell {
     #[allow(clippy::too_many_arguments)]
     pub fn new(ledger: Ledger, providers: Providers, updater: Updater, settings: Settings, settings_path: Option<PathBuf>, system: Language, window: &mut Window, cx: &mut Context<Self>) -> Shell {
-        let startup_t0 = Instant::now();
         // The fields read the look when they are drawn, so it is there before them.
         cx.set_global(Look::new(settings.language.language(system), false));
         let attention = match ledger.data_folder() {
@@ -492,6 +507,11 @@ impl Shell {
             last_badge: 0,
             last_titled_badge: 0,
             quit_prompt: None,
+            bypass_confirm: None,
+            attention_inputs: HashMap::new(),
+            project_form: None,
+            wide_board_shown: false,
+            wide_board: None,
             stream_coalescer: StreamCoalescer::default(),
             compact_ui: crate::compact_view::CompactViewState::default(),
             compact_record: None,
@@ -551,7 +571,7 @@ impl Shell {
         })
         .detach();
         shell.refresh_needs_you_badge();
-        ks_code_core::journal::record_app_start(startup_t0.elapsed().as_secs_f64());
+        ks_code_core::journal::record_app_start(crate::app::start_elapsed_secs());
         shell
     }
 
@@ -644,9 +664,11 @@ impl Shell {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
-        if let Some(stall_secs) = detect_ui_freeze(elapsed, LOOK_EVERY) {
+        let is_active = window.is_window_active();
+        if let Some(stall_secs) = should_record_freeze(is_active, self.window_focused, elapsed, LOOK_EVERY) {
             ks_code_core::journal::record_freeze(stall_secs);
         }
+        self.window_focused = is_active;
         self.notify_attention_if_due();
         if window.is_window_active() || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
             self.skipped = 0;
@@ -1409,8 +1431,42 @@ impl Shell {
         }
     }
 
-    /// Allows what the person allowed beforehand for this thread.
-    /// Enforces `"Only read"` / fail-closed write policy FIRST before any trust setting runs.
+    fn project_always_allows(&self, project: &ProjectId, folder: &str, command: &str) -> bool {
+        let Some(data) = self.ledger.data_folder() else { return false };
+        match ks_code_core::projects_store::load(&self.ledger, data, project.as_str()) {
+            Ok(file) => file.context.is_command_always_allowed(folder, command),
+            // Unreadable project file means: ask (never auto-allow).
+            Err(_) => false,
+        }
+    }
+
+    fn project_file_readable(&self, project: &ProjectId) -> bool {
+        let Some(data) = self.ledger.data_folder() else { return false };
+        ks_code_core::projects_store::load(&self.ledger, data, project.as_str()).is_ok()
+    }
+
+    fn save_always_allowed(&mut self, project: &ProjectId, folder: &str, command: &str) -> bool {
+        let Some(data) = self.ledger.data_folder().map(Path::to_path_buf) else {
+            return false;
+        };
+        let Ok(mut file) = ks_code_core::projects_store::load(&self.ledger, &data, project.as_str()) else {
+            return false;
+        };
+        file.context.add_always_allowed(folder, command);
+        if let Err(e) = ks_code_core::projects_store::save(&self.ledger, &data, project.as_str(), &file) {
+            self.error = Some(e.to_string().into());
+            return false;
+        }
+        ks_code_core::journal::record_permission_event("always-allowed");
+        true
+    }
+
+    /// Unified permission check order for all agents (`D102`, `08:01`, `08:06`, `08:07`):
+    /// 1. `"Only read"` / corrupt project file -> refuse immediately (even under Bypass).
+    /// 2. Bypass (`Trust::All`) -> allow permissions including connectors, guarded, and helpers (via `approver`).
+    /// 3. Always allowed -> exact `(folder, command)` match from project's sealed file (unguarded non-connector commands only).
+    /// 4. One-shot late-answer permit -> consume exact `(thread, kind, what, detail)` match.
+    /// 5. Ask the person.
     fn allow_trusted(&mut self, thread: &ThreadId) {
         let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
         let Some(project) = self.running.get(thread.as_str()).map(|r| r.turn.project().clone()) else {
@@ -1418,35 +1474,79 @@ impl Shell {
         };
         let policy = self.project_write_policy(&project);
         let working_root = self.project_folder_of(&project);
+        let folder_str = working_root.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let blocks_allow_files = match (&policy, &working_root) {
             (Some(p), Some(root)) => p.has_readonly_inside(root),
             (Some(p), None) => p.deny_all,
             _ => false,
         };
-        let Some(running) = self.running.get_mut(thread.as_str()) else { return };
-        while let Some(ask) = running.turn.asked().cloned() {
+        loop {
+            let Some(ask) = self.running.get(thread.as_str()).and_then(|r| r.turn.asked().cloned()) else {
+                break;
+            };
+            // 1. Only read / corrupt project file always refuses first.
             if let Some(p) = &policy
                 && let Err(reason) = p.check_ask(working_root.as_deref(), &ask)
             {
-                let _ = running.turn.deny_ask(&ask.id);
+                if let Some(running) = self.running.get_mut(thread.as_str()) {
+                    let _ = running.turn.deny_ask(&ask.id);
+                }
                 self.error = Some(reason.into());
                 continue;
             }
+            // 2. Bypass skips all permission asks (connectors, guarded, browser/computer via approver).
+            if trust == Trust::All {
+                let approved = self
+                    .running
+                    .get_mut(thread.as_str())
+                    .is_some_and(|r| r.turn.allow_bypass(&ask.id));
+                if approved {
+                    // Drop any matching live pending row created before Bypass was turned on.
+                    let stale_ids: Vec<String> = self
+                        .attention
+                        .pending()
+                        .into_iter()
+                        .filter(|w| &w.thread == thread && w.reason == Reason::Permission && !w.agent_stopped_waiting && w.ask_id.as_deref() == Some(ask.id.as_str()))
+                        .map(|w| w.id)
+                        .collect();
+                    for sid in stale_ids {
+                        let _ = self.attention.drop_pending(&sid);
+                    }
+                    continue;
+                }
+                break;
+            }
+            // 3. Always allowed exact command (never guarded, never connector).
+            if ask.kind == AskKind::Command
+                && ask.server.is_none()
+                && !ask.is_guarded()
+                && !folder_str.is_empty()
+                && self.project_always_allows(&project, &folder_str, &ask.what)
+            {
+                if let Some(running) = self.running.get_mut(thread.as_str()) {
+                    let _ = running.turn.decide(&ask.id, Reply::Allow);
+                }
+                continue;
+            }
+            // 4. One-shot late-answer permit.
             if let Some(permit) = self.late_permits.get(thread.as_str())
                 && permit.0 == Self::ask_kind_word(ask.kind)
                 && permit.1 == ask.what
                 && permit.2 == ask.detail
             {
                 let (_, _, _, reply) = self.late_permits.remove(thread.as_str()).unwrap();
-                let _ = running.turn.decide(&ask.id, reply);
+                if let Some(running) = self.running.get_mut(thread.as_str()) {
+                    let _ = running.turn.decide(&ask.id, reply);
+                }
                 continue;
             }
+            // 5. Trust::Files (only when no Only-read root lies inside the working folder).
             let effective_trust = if blocks_allow_files && trust == Trust::Files { Trust::Ask } else { trust };
             if !effective_trust.allows(&ask) {
                 break;
             }
-            if !running.turn.allow_beforehand(&ask.id) {
-                break; // it waits for the person
+            if !self.running.get_mut(thread.as_str()).is_some_and(|r| r.turn.allow_beforehand(&ask.id)) {
+                break;
             }
         }
     }
@@ -1555,11 +1655,19 @@ impl Shell {
             Delta::AskGone(id) => Some(id.clone()),
             _ => None,
         };
+        let ask_person_snapshot = match &piece {
+            Delta::Uses(call) if call.name == ks_code_core::attention::ASK_PERSON.name => {
+                ks_code_core::attention::parse_ask_person(&call.input).ok().map(|parsed| (call.id.clone(), parsed))
+            }
+            _ => None,
+        };
         let added = running.turn.add(&mut self.ledger, piece);
         let good = self.ok(added).is_some();
         let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
         let policy = self.project_write_policy(&project);
         let working_root = self.project_folder_of(&project);
+        let folder_str = working_root.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let project_readable = self.project_file_readable(&project);
         let blocks_allow_files = match (&policy, &working_root) {
             (Some(p), Some(root)) => p.has_readonly_inside(root),
             (Some(p), None) => p.deny_all,
@@ -1576,6 +1684,27 @@ impl Shell {
                         let _ = running.turn.deny_ask(&ask.id);
                     }
                     self.error = Some(reason.into());
+                    ask_already_handled = true;
+                } else if trust == Trust::All {
+                    if let Some(running) = self.running.get_mut(thread.as_str()) {
+                        let _ = running.turn.allow_bypass(&ask.id);
+                        if let Some(waker) = running.decided.take() {
+                            waker.wake();
+                        }
+                    }
+                    ask_already_handled = true;
+                } else if ask.kind == AskKind::Command
+                    && ask.server.is_none()
+                    && !ask.is_guarded()
+                    && !folder_str.is_empty()
+                    && self.project_always_allows(&project, &folder_str, &ask.what)
+                {
+                    if let Some(running) = self.running.get_mut(thread.as_str()) {
+                        let _ = running.turn.decide(&ask.id, Reply::Allow);
+                        if let Some(waker) = running.decided.take() {
+                            waker.wake();
+                        }
+                    }
                     ask_already_handled = true;
                 } else {
                     let consumed_permit = self
@@ -1598,16 +1727,19 @@ impl Shell {
                             if blocks_allow_files {
                                 ask.files = false;
                             }
-                            let _ = self.attention.push_ask(
-                                project,
+                            let allow_always = project_readable && ask.kind == AskKind::Command && ask.server.is_none() && !ask.is_guarded();
+                            let _ = self.attention.push_ask_with_options(
+                                project.clone(),
                                 thread.clone(),
                                 None,
                                 &ask,
                                 ks_code_core::attention::now_ms(),
+                                allow_always,
                             );
                             self.invalidate_agents_pane();
                             self.notify_attention_if_due();
                             self.refresh_needs_you_badge();
+                            self.refresh_wide_board_if_open(cx);
                         }
                     }
                 }
@@ -1620,6 +1752,26 @@ impl Shell {
                 let _ = self.attention.mark_ask_gone(thread, &gone_id);
                 self.invalidate_agents_pane();
                 self.refresh_needs_you_badge();
+                self.refresh_wide_board_if_open(cx);
+            }
+            if let Some((call_id, parsed)) = ask_person_snapshot {
+                if let Ok(row) = self.attention.push_ask_person_with_call(
+                    project,
+                    thread.clone(),
+                    None,
+                    &parsed,
+                    Some(call_id),
+                    ks_code_core::attention::now_ms(),
+                )
+                    && parsed.choices.is_empty()
+                {
+                    let field = cx.new(|cx| Field::new("attention-input", 1, cx));
+                    self.attention_inputs.insert(row.id, field);
+                }
+                self.invalidate_agents_pane();
+                self.notify_attention_if_due();
+                self.refresh_needs_you_badge();
+                self.refresh_wide_board_if_open(cx);
             }
         } else {
             self.running.remove(thread.as_str());
@@ -1912,7 +2064,9 @@ impl Shell {
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.cancel(&mut self.ledger);
             self.ok(written);
-            let _ = self.attention.mark_thread_process_ended(thread);
+            // 07:59 small point: pressing Stop removes that conversation's waiting questions
+            // instead of marking them "the agent stopped waiting".
+            let _ = self.attention.remove_for_thread(thread);
             self.invalidate_agents_pane();
             self.after_turn(thread, cx);
         }
@@ -2064,6 +2218,7 @@ impl Shell {
                 let answer_word = match &reply {
                     AnswerReply::AllowOnce => "allow once",
                     AnswerReply::AllowFiles => "allow files",
+                    AnswerReply::AlwaysAllowCommand => "always allow",
                     AnswerReply::Approve => "approve",
                     AnswerReply::NotNow => "not now",
                     AnswerReply::Deny => "deny",
@@ -2126,8 +2281,10 @@ impl Shell {
             }
             AnswerOutcome::NotFound => {}
         }
+        self.attention_inputs.remove(id);
         self.invalidate_agents_pane();
         self.refresh_needs_you_badge();
+        self.refresh_wide_board_if_open(cx);
         cx.notify();
         Some(outcome)
     }
@@ -2135,8 +2292,15 @@ impl Shell {
     fn apply_attention_reply(&mut self, waiting: &Waiting, reply: &AnswerReply, cx: &mut Context<Self>) {
         match waiting.reason {
             Reason::Permission => {
+                if matches!(reply, AnswerReply::AlwaysAllowCommand)
+                    && let Some(cmd) = waiting.ask_what.as_deref()
+                    && let Some(folder) = self.project_folder_of(&waiting.project)
+                {
+                    let folder_str = folder.to_string_lossy();
+                    let _ = self.save_always_allowed(&waiting.project, &folder_str, cmd);
+                }
                 let provider_reply = match reply {
-                    AnswerReply::AllowOnce | AnswerReply::Approve => Reply::Allow,
+                    AnswerReply::AllowOnce | AnswerReply::AlwaysAllowCommand | AnswerReply::Approve => Reply::Allow,
                     AnswerReply::AllowFiles => Reply::AllowFiles,
                     _ => Reply::Deny,
                 };
@@ -2207,9 +2371,25 @@ impl Shell {
                 }
             }
             Reason::Release | Reason::Question => {
+                let reply_text = match reply {
+                    AnswerReply::Choice(s) | AnswerReply::Text(s) | AnswerReply::SendBack(s) => s.clone(),
+                    AnswerReply::Approve => "approve".into(),
+                    AnswerReply::NotNow => "not now".into(),
+                    AnswerReply::AllowOnce | AnswerReply::AlwaysAllowCommand => "allow once".into(),
+                    AnswerReply::AllowFiles => "allow files".into(),
+                    AnswerReply::Deny => "deny".into(),
+                    AnswerReply::TakeAndSettle => "take and settle".into(),
+                    AnswerReply::SettleWithout => "settle without".into(),
+                };
                 if let Some(ask_id) = waiting.ask_id.as_deref()
                     && let Some(running) = self.running.get_mut(waiting.thread.as_str())
                 {
+                    if running.turn.answer_person_ask(ask_id, &reply_text) {
+                        if let Some(waker) = running.decided.take() {
+                            waker.wake();
+                        }
+                        return;
+                    }
                     let provider_reply = match reply {
                         AnswerReply::Approve | AnswerReply::AllowOnce => Reply::Allow,
                         AnswerReply::NotNow | AnswerReply::Deny => Reply::Deny,
@@ -2610,10 +2790,26 @@ impl Shell {
             }
             Popup::Trust => {
                 if let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) {
-                    self.trusts.insert(thread.0.clone(), Trust::ALL[at]);
-                    // What waits now may be allowed by this.
-                    if let Some(waker) = self.running.get_mut(thread.as_str()).and_then(|r| r.decided.take()) {
-                        waker.wake();
+                    let chosen = Trust::ALL[at];
+                    let prev = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
+                    if chosen == Trust::All && prev != Trust::All {
+                        // D102: always confirm before turning Bypass on.
+                        self.bypass_confirm = Some(thread);
+                    } else {
+                        self.bypass_confirm = None;
+                        self.trusts.insert(thread.0.clone(), chosen);
+                        if prev == Trust::All && chosen != Trust::All {
+                            ks_code_core::journal::record_permission_event("bypass-off");
+                            if let Some(running) = self.running.get_mut(thread.as_str()) {
+                                running.turn.revoke_bypass_approvals();
+                            }
+                        }
+                        if self.running.contains_key(thread.as_str()) {
+                            self.allow_trusted(&thread);
+                            if let Some(waker) = self.running.get_mut(thread.as_str()).and_then(|r| r.decided.take()) {
+                                waker.wake();
+                            }
+                        }
                     }
                 }
             }
@@ -2924,9 +3120,311 @@ impl Shell {
                     .p_2()
                     .border_t_1()
                     .border_color(c.hairline)
+                    .child(button("new-project", l.t("sidebar.new_project"), c).on_click(cx.listener(|this, _, window, cx| this.open_project_form(window, cx))))
                     .child(button("open-folder", l.t("sidebar.open_folder"), c).on_click(cx.listener(|this, _, window, cx| this.open_folder(&OpenFolder, window, cx))))
                     .children(self.logs_button(l, c, cx)),
             )
+    }
+
+    fn open_project_form(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        let mut draft = crate::project_form_view::ProjectFormDraft::empty();
+        if let Some(proj) = self.open.as_ref().map(|t| t.project.clone())
+            && let Some(data) = self.ledger.data_folder()
+            && let Ok(file) = ks_code_core::projects_store::load(&self.ledger, data, proj.as_str())
+        {
+            draft.always_allowed = file.context.always_allowed.iter().map(|e| e.command.clone()).collect();
+        }
+        let view = cx.new(|_| crate::project_form_view::ProjectFormView::new(draft, dark));
+        let sub = cx.subscribe(&view, |this, _, event, cx| match event {
+            crate::project_form_view::ProjectFormEvent::Create(draft) => {
+                this.create_project_from_draft(draft, cx);
+            }
+            crate::project_form_view::ProjectFormEvent::AlwaysAllowedRemoved(cmd) => {
+                if let Some(proj) = this.open.as_ref().map(|t| t.project.clone())
+                    && let Some(folder) = this.project_folder_of(&proj)
+                    && let Some(data) = this.ledger.data_folder().map(Path::to_path_buf)
+                    && let Ok(mut file) = ks_code_core::projects_store::load(&this.ledger, &data, proj.as_str())
+                {
+                    let folder_str = folder.to_string_lossy();
+                    if file.context.remove_always_allowed(&folder_str, cmd) {
+                        if let Err(e) = ks_code_core::projects_store::save(&this.ledger, &data, proj.as_str(), &file) {
+                            this.error = Some(e.to_string().into());
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {}
+        });
+        self._subscriptions.push(sub);
+        self.project_form = Some(view);
+        self.wide_board_shown = false;
+        self.settings_shown = false;
+        self.logs_page.shown = false;
+        cx.notify();
+    }
+
+    fn create_project_from_draft(&mut self, draft: &crate::project_form_view::ProjectFormDraft, cx: &mut Context<Self>) {
+        let name = draft.name.trim();
+        if name.is_empty() {
+            return;
+        }
+        // Point 5: validate goal and build ProjectContext BEFORE creating project;
+        // surface any error and keep the form open on failure.
+        let mut pctx = ks_code_core::projects_store::ProjectContext {
+            at_once: Some(draft.at_once),
+            second_look: draft.second_look,
+            ..Default::default()
+        };
+        if let Err(msg) = pctx.set_goal(&draft.goal) {
+            self.error = Some(msg.into());
+            cx.notify();
+            return;
+        }
+        for it in &draft.items {
+            let item = match it.kind {
+                crate::project_form_view::FormItemKind::Folder => ks_code_core::projects_store::ContextItem::Folder { path: it.value.clone(), writable: it.writable },
+                crate::project_form_view::FormItemKind::Github => ks_code_core::projects_store::ContextItem::GithubLink { url: it.value.clone() },
+                crate::project_form_view::FormItemKind::Link => ks_code_core::projects_store::ContextItem::Link { url: it.value.clone() },
+                crate::project_form_view::FormItemKind::File => ks_code_core::projects_store::ContextItem::File { path: it.value.clone() },
+            };
+            pctx.items.push(item);
+        }
+        let first_folder = draft
+            .items
+            .iter()
+            .find(|it| it.kind == crate::project_form_view::FormItemKind::Folder && it.writable)
+            .or_else(|| draft.items.iter().find(|it| it.kind == crate::project_form_view::FormItemKind::Folder))
+            .map(|it| it.value.as_str());
+        let added = self.ledger.add_project(name, first_folder);
+        let Some(project_id) = self.ok(added) else {
+            return;
+        };
+        if let Some(data_dir) = self.ledger.data_folder().map(Path::to_path_buf) {
+            let file = ks_code_core::projects_store::ProjectFile { context: pctx, area_notes: Default::default() };
+            if let Err(e) = ks_code_core::projects_store::save(&self.ledger, &data_dir, project_id.as_str(), &file) {
+                self.error = Some(e.to_string().into());
+                cx.notify();
+                return;
+            }
+        }
+        self.project_form = None;
+        self.reload_sidebar();
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn toggle_wide_board(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.wide_board_shown = !self.wide_board_shown;
+        self.project_form = None;
+        if self.wide_board_shown {
+            let dark = self.settings.theme.is_dark(system_is_dark(window));
+            let _ = self.build_wide_board(dark, cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh_wide_board_if_open(&mut self, cx: &mut Context<Self>) {
+        if self.wide_board_shown && let Some(existing) = self.wide_board.clone() {
+            let model = self.wide_board_model();
+            existing.update(cx, |v, cx| {
+                v.model = model;
+                cx.notify();
+            });
+        }
+    }
+
+    fn wide_board_model(&self) -> crate::wide_view::WideBoardModel {
+        use crate::birds_view::AreaKind;
+        use crate::wide_view::{WideBoardModel, WideBucket, WideReason, WideTaskCard};
+
+        let mut cards = Vec::new();
+        let mut next_id = 1u64;
+        for w in self.attention.pending() {
+            let reason = match w.reason {
+                ks_code_core::attention::Reason::Release => WideReason::Release,
+                ks_code_core::attention::Reason::Permission => WideReason::Permission,
+                ks_code_core::attention::Reason::Question => WideReason::Question,
+                ks_code_core::attention::Reason::Review => WideReason::Review,
+            };
+            cards.push(WideTaskCard {
+                id: next_id,
+                area: AreaKind::Lead,
+                title: w.sentence.clone(),
+                model: w.task.clone().unwrap_or_default(),
+                bucket: WideBucket::Waiting,
+                reason: Some(reason),
+                wait_minutes: 0,
+                step_done: 0,
+                step_total: 0,
+                now_doing: None,
+                ask: Some(w.sentence),
+                summary: (!w.detail.is_empty()).then_some(w.detail),
+                elapsed: None,
+            });
+            next_id += 1;
+        }
+        for h in self.current_helpers() {
+            let rec = self.thread_helper_records.iter().find(|r| r.id == h.id);
+            if rec.and_then(|r| r.review_state.as_deref()) == Some("settled") {
+                cards.push(WideTaskCard {
+                    id: next_id,
+                    area: AreaKind::Tests,
+                    title: h.title,
+                    model: self.model_name(&h.model).to_string(),
+                    bucket: WideBucket::Settled,
+                    reason: None,
+                    wait_minutes: 0,
+                    step_done: h.steps.len(),
+                    step_total: h.steps.len(),
+                    now_doing: None,
+                    ask: None,
+                    summary: (!h.report.is_empty()).then_some(h.report),
+                    elapsed: None,
+                });
+                next_id += 1;
+            } else if h.state == HelperState::Running {
+                let done = h.steps.iter().filter(|(_, d)| *d).count();
+                cards.push(WideTaskCard {
+                    id: next_id,
+                    area: AreaKind::Player,
+                    title: h.title,
+                    model: self.model_name(&h.model).to_string(),
+                    bucket: WideBucket::Running,
+                    reason: None,
+                    wait_minutes: 0,
+                    step_done: done,
+                    step_total: h.steps.len(),
+                    now_doing: (!h.current_action.is_empty()).then_some(h.current_action),
+                    ask: None,
+                    summary: None,
+                    elapsed: None,
+                });
+                next_id += 1;
+            }
+        }
+        let project_name = self
+            .open
+            .as_ref()
+            .and_then(|t| self.projects.iter().find(|(p, _)| p.id == t.project))
+            .map(|(p, _)| p.name.clone())
+            .unwrap_or_else(|| "Karya Code".into());
+        WideBoardModel {
+            project_name: project_name.clone(),
+            goal: project_name,
+            queued_count: 0,
+            thread_count: self.projects.iter().map(|(_, ts)| ts.len()).sum(),
+            tasks: cards,
+        }
+    }
+
+    fn build_wide_board(&mut self, dark: bool, cx: &mut Context<Self>) -> Entity<crate::wide_view::WideBoardView> {
+        let model = self.wide_board_model();
+        match self.wide_board.clone() {
+            Some(existing) => {
+                existing.update(cx, |v, cx| {
+                    v.model = model;
+                    v.dark = dark;
+                    cx.notify();
+                });
+                existing
+            }
+            None => {
+                let created = cx.new(|_| crate::wide_view::WideBoardView::new(model, dark));
+                let sub = cx.subscribe(&created, |this, _, event: &crate::wide_view::WideBoardEvent, cx| {
+                    let crate::wide_view::WideBoardEvent::OpenCard(_) = event;
+                    this.wide_board_shown = false;
+                    this.swarm_ui.open = true;
+                    this.invalidate_agents_pane();
+                    cx.notify();
+                });
+                self._subscriptions.push(sub);
+                self.wide_board = Some(created.clone());
+                created
+            }
+        }
+    }
+
+    fn turn_off_bypass(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        self.trusts.insert(thread.0.clone(), Trust::Ask);
+        ks_code_core::journal::record_permission_event("bypass-off");
+        if let Some(running) = self.running.get_mut(thread.as_str()) {
+            running.turn.revoke_bypass_approvals();
+        }
+        cx.notify();
+    }
+
+    fn confirm_enable_bypass(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        self.bypass_confirm = None;
+        self.trusts.insert(thread.0.clone(), Trust::All);
+        ks_code_core::journal::record_permission_event("bypass-on");
+        if self.running.contains_key(thread.as_str()) {
+            self.allow_trusted(thread);
+            if let Some(waker) = self.running.get_mut(thread.as_str()).and_then(|r| r.decided.take()) {
+                waker.wake();
+            }
+        }
+        self.invalidate_agents_pane();
+        self.refresh_needs_you_badge();
+        cx.notify();
+    }
+
+    fn bypass_confirm_panel(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
+        let thread = self.bypass_confirm.clone()?;
+        let title = l.t("trust.bypass.title");
+        let body = l.t("trust.bypass.confirm");
+        let thread_yes = thread.clone();
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::hsla(0., 0., 0., 0.45))
+                    .occlude()
+                    .child(
+                        div()
+                            .id("bypass-confirm-dialog")
+                            .role(Role::AlertDialog)
+                            .aria_label(format!("{title}. {body}"))
+                            .w(px(460.))
+                            .p_5()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(c.warning)
+                            .bg(c.raised)
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text).child(title))
+                            .child(div().text_size(px(14.)).text_color(c.text).child(body))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        primary("bypass-cancel", l.t("trust.bypass.cancel"), c).on_click(cx.listener(|this, _, _, cx| {
+                                            this.bypass_confirm = None;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        button("bypass-enable", l.t("trust.bypass.enable"), c)
+                                            .border_color(c.warning)
+                                            .text_color(c.warning)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_enable_bypass(&thread_yes, cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .with_priority(4)
+            .into_any_element(),
+        )
     }
 
     pub(super) fn settings_button(&self, l: Language, c: Colors, cx: &Context<Self>) -> Stateful<Div> {
@@ -3539,6 +4037,18 @@ impl Shell {
         let mode = self.mode();
         let asks = self.model().is_some();
         let trust = asks.then(|| self.drop_down(Popup::Trust, l.t(&format!("trust.{}", self.trust().word())), cx));
+        let bypass_pill = (asks && self.trust() == Trust::All).then(|| {
+            let open_tid = self.open.as_ref().map(|t| t.id.clone());
+            button("bypass-on-toggle", l.t("trust.bypass.active"), c)
+                .border_color(c.warning)
+                .bg(c.warning)
+                .text_color(gpui::hsla(0.11, 1., 0.06, 1.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(tid) = &open_tid {
+                        this.turn_off_bypass(tid, cx);
+                    }
+                }))
+        });
         // Only when nothing runs: the command would have to cut it off. A thread without a question is still empty.
         let terminal = (self.open_turn().is_none() && !self.entries.is_empty() && self.settings_path.is_some())
             .then(|| button("terminal", l.t("terminal.button"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))));
@@ -3559,6 +4069,7 @@ impl Shell {
                     .child(self.drop_down(Popup::Model, name, cx))
                     .child(self.drop_down(Popup::Mode, l.t(&format!("mode.{}", mode.word())), cx))
                     .children(trust)
+                    .children(bypass_pill)
                     .child(ctx_pill)
                     // The hint is whole or not there: where it does not fit beside the first, empty part it goes
                     // to a second line, which is not seen.
@@ -3593,6 +4104,10 @@ impl Shell {
                     _ => false,
                 }
             });
+            let can_always_allow = open_thread.is_some_and(|(_, proj)| self.project_file_readable(proj))
+                && ask.kind == AskKind::Command
+                && ask.server.is_none()
+                && !ask.is_guarded();
             let waiting_id = open_thread.and_then(|(tid, _)| {
                 self.attention
                     .pending()
@@ -3600,22 +4115,33 @@ impl Shell {
                     .find(|w| &w.thread == tid && w.ask_id.as_deref() == Some(ask.id.as_str()) && !w.agent_stopped_waiting)
                     .map(|w| w.id)
             });
-            let act = |id: &'static str, text: SharedString, reply: Reply| {
+            let act_att = |id: &'static str, text: SharedString, att_reply: AnswerReply, fallback_reply: Reply| {
                 let ask = ask.id.clone();
                 let wid = waiting_id.clone();
+                button(id, text, c).border_color(c.border).on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(wid) = wid.as_deref() {
+                        this.answer_attention(wid, att_reply.clone(), cx);
+                    } else {
+                        if matches!(att_reply, AnswerReply::AlwaysAllowCommand)
+                            && let Some(t) = this.open.clone()
+                            && let Some(folder) = this.project_folder_of(&t.project)
+                            && let Some(cmd) = this.open_turn().and_then(Turn::asked).map(|a| a.what.clone())
+                        {
+                            let folder_str = folder.to_string_lossy();
+                            let _ = this.save_always_allowed(&t.project, &folder_str, &cmd);
+                        }
+                        this.reply(&ask, fallback_reply, cx);
+                    }
+                    this.focus_main(window, cx);
+                }))
+            };
+            let act = |id: &'static str, text: SharedString, reply: Reply| {
                 let att_reply = match reply {
                     Reply::Allow => AnswerReply::AllowOnce,
                     Reply::AllowFiles => AnswerReply::AllowFiles,
                     Reply::Deny => AnswerReply::Deny,
                 };
-                button(id, text, c).border_color(c.border).on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(wid) = wid.as_deref() {
-                        this.answer_attention(wid, att_reply.clone(), cx);
-                    } else {
-                        this.reply(&ask, reply, cx);
-                    }
-                    this.focus_main(window, cx);
-                }))
+                act_att(id, text, att_reply, reply)
             };
             return Some(
                 panel("asks", question.clone())
@@ -3631,6 +4157,7 @@ impl Shell {
                     .child(
                         row()
                             .child(act("allow", l.t("ask.allow"), Reply::Allow))
+                            .when(can_always_allow, |d| d.child(act_att("always-allow", l.t("ask.always_allow"), AnswerReply::AlwaysAllowCommand, Reply::Allow)))
                             .when(ask.files && !blocks_allow_files, |d| d.child(act("allow-files", l.t("ask.allow_files"), Reply::AllowFiles)))
                             .child(act("deny", l.t("ask.deny"), Reply::Deny)),
                     ),
@@ -3909,6 +4436,51 @@ impl Render for Shell {
             self.settings_page(settings_view::nav::is_narrow(f32::from(window.viewport_size().width)), l, c, cx)
         } else if self.logs_page.shown {
             div().size_full().child(self.logs_page(l, c, cx))
+        } else if let Some(form) = self.project_form.clone() {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(c.hairline)
+                        .child(button("project-form-back", l.t("attention.back_to_chat"), c).on_click(cx.listener(|this, _, _, cx| {
+                            this.project_form = None;
+                            cx.notify();
+                        }))),
+                )
+                .child(div().id("project-form-scroll").flex_1().min_h_0().overflow_y_scroll().child(form))
+        } else if self.wide_board_shown
+            && let Some(board) = self.wide_board.clone()
+        {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(c.hairline)
+                        .child(button("wide-board-back", l.t("attention.back_to_chat"), c).on_click(cx.listener(|this, _, _, cx| {
+                            this.wide_board_shown = false;
+                            this.wide_board = None;
+                            cx.notify();
+                        }))),
+                )
+                .child(div().id("wide-board-scroll").flex_1().min_h_0().overflow_y_scroll().child(board))
         } else {
             let top = match (&self.open, &self.connected.viewing) {
                 (None, Some(viewing)) => self.thread_there_page(viewing, l, c, cx),
@@ -3994,6 +4566,7 @@ impl Render for Shell {
             .child(div().flex().flex_col().flex_1().min_w_0().h_full().children(error).child(div().flex_1().min_h_0().child(main)))
             .children(self.agents_pane(viewport_w, c, window, cx))
             .children(self.quit_prompt_panel(l, c, cx))
+            .children(self.bypass_confirm_panel(l, c, cx))
             .children(self.summary_modal_element(l, c, cx).map(|m| deferred(div().absolute().inset_0().flex().items_center().justify_center().occlude().child(m)).with_priority(3)))
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
             // Under an open list: a click beside it only closes it.
