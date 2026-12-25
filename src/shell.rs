@@ -323,8 +323,9 @@ pub struct Shell {
     /// Whether the 3-column wide board view is currently shown (`Step 4c`).
     wide_board_shown: bool,
     wide_board: Option<Entity<crate::wide_view::WideView>>,
-    /// Block 1D (`!command` & `!!command`): ephemeral local output & pending next-message output.
+    /// Block 1D (`!command` & `!!command`): ephemeral local output, running cancel handles, & pending next-message output.
     pending_own_command: HashMap<String, String>,
+    running_own_command: HashMap<String, (String, Arc<std::sync::atomic::AtomicBool>)>,
     local_command_output: HashMap<String, crate::own_command::LocalCommandOutput>,
     own_command_notice: crate::own_command::ShareNoticeState,
     own_command_show_notice: bool,
@@ -335,13 +336,21 @@ pub struct Shell {
     changes_view: Option<Entity<crate::changes_view::ChangesView>>,
     /// Block 2 (Spec 28 local viewer door for live `karya` terminal attachment).
     door_server: Option<ks_code_core::door::DoorServer>,
-    door_snapshot: Arc<Mutex<ks_code_core::door::DoorSnapshot>>,
+    door_snapshot: Arc<Mutex<DoorSnapshotState>>,
     door_rx: std::sync::mpsc::Receiver<DoorCmd>,
+    door_wake: Arc<DoorWake>,
     /// Block 3 (Spec 14 part 2 inter-agent mail + `08:39` rights check).
     mailbox: ks_code_core::mail::MailBox,
+    /// Mail message ids sent to a working conversation that couldn't take `tell` (auto-deliver in `after_turn`).
+    queued_mail_after_turn: HashSet<String>,
+    /// Pending `wait_chat` calls: `(sender_thread, call_id, target_thread, deadline_ms)`.
+    pending_mail_waits: Vec<(ThreadId, String, ThreadId, u64)>,
+    /// Status feedback under Settings -> General -> "Install CLI command".
+    cli_install_status: Option<SharedString>,
     /// Block 4 (Spec 29 §2 tasks in order).
     chain_view: Option<Entity<crate::chain_view::ChainView>>,
     chain_stores: HashMap<String, ks_code_core::chain::ChainStore>,
+    active_chains: HashMap<String, ActiveChainRun>,
     /// Block 5 (Spec 29 §3 conversation groups & two side by side).
     group_files: HashMap<String, ks_code_core::projects_store::ProjectFile>,
     group_new_for: Option<ProjectId>,
@@ -376,8 +385,12 @@ pub struct Shell {
     queued_late_answers: Vec<(String, AnswerReply, AnswerFrom)>,
     /// Sealed queue of messages written while an answer runs (`Feature A`, `08:27`).
     message_queue: crate::queue_view::QueueStore,
-    /// True after restart until persisted queued messages have been placed back into their box.
-    queue_restore_pending: bool,
+    /// Mid-turn `tell` messages not yet followed by any provider delta (restored if the turn ends before reading them).
+    in_flight_tells: HashMap<String, Vec<String>>,
+    /// Monotonic counter for mid-turn `MessageAdded` ids (no new ledger event).
+    next_tell_id: u64,
+    /// Project created by the currently open New Project form whose context save failed (safe to retry).
+    pending_created_project: Option<(String, ProjectId)>,
     /// Last time `look_around` ran, used to detect UI stalls >= `FREEZE_SECS` (`journal::record_freeze`).
     last_tick: Instant,
     #[cfg(test)]
@@ -394,10 +407,23 @@ impl Shell {
             Some(dir) => AttentionHub::open(dir.to_path_buf(), ledger.attention_seal()),
             None => AttentionHub::in_memory(),
         };
-        let (message_queue, queue_restore_pending) = match ledger.data_folder() {
-            Some(dir) => (crate::queue_view::QueueStore::open(dir.to_path_buf(), ledger.queue_seal()), true),
-            None => (crate::queue_view::QueueStore::in_memory(), false),
+        let message_queue = match ledger.data_folder() {
+            Some(dir) => crate::queue_view::QueueStore::open(dir.to_path_buf(), ledger.queue_seal()),
+            None => crate::queue_view::QueueStore::in_memory(),
         };
+        let mut initial_drafts: HashMap<String, String> = HashMap::new();
+        if let Ok(all_queued) = message_queue.drain_all() {
+            let mut by_thread: HashMap<String, Vec<crate::queue_view::QueuedMessage>> = HashMap::new();
+            for item in all_queued {
+                by_thread.entry(item.thread.clone()).or_default().push(item);
+            }
+            for (tid, items) in by_thread {
+                let restored = crate::queue_view::restore_to_composer(&items, "");
+                if !restored.is_empty() {
+                    initial_drafts.insert(tid, restored);
+                }
+            }
+        }
         let shell_entity = cx.entity().clone();
         let agents_view = cx.new(|cx| swarm_view::AgentsPaneView::new(&shell_entity, cx));
         let composer = cx.new(|cx| Field::new("composer", 10, cx).with_end_room(voice_view::MIC_ROOM));
@@ -485,21 +511,26 @@ impl Shell {
                 FieldEvent::Cancel => this.dismiss(window, cx),
             })
         }));
-        let door_snapshot = Arc::new(Mutex::new(ks_code_core::door::DoorSnapshot {
-            owner: ks_code_core::door::DoorOwnerKind::App,
-            seq: 0,
-            conversations: Vec::new(),
-            waiting: Vec::new(),
-            active_thread: None,
-            active_text: String::new(),
-            active_running: false,
-            recent_lines: Vec::new(),
+        let door_snapshot = Arc::new(Mutex::new(DoorSnapshotState {
+            base: ks_code_core::door::DoorSnapshot {
+                owner: ks_code_core::door::DoorOwnerKind::App,
+                seq: 0,
+                conversations: Vec::new(),
+                waiting: Vec::new(),
+                active_thread: None,
+                active_text: String::new(),
+                active_running: false,
+                recent_lines: Vec::new(),
+            },
+            per_thread: HashMap::new(),
         }));
         let (door_tx, door_rx) = std::sync::mpsc::channel::<DoorCmd>();
+        let door_wake = Arc::new(DoorWake::new());
         let door_server = ledger.data_folder().and_then(|d| {
             let handler = Arc::new(AppDoorHandler {
                 snapshot: Arc::clone(&door_snapshot),
                 tx: door_tx,
+                wake: Arc::clone(&door_wake),
             });
             ks_code_core::door::DoorServer::start(d, ks_code_core::door::DoorOwnerKind::App, env!("CARGO_PKG_VERSION"), handler).ok()
         });
@@ -533,7 +564,7 @@ impl Shell {
             parent: None,
             entries: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(600.)),
-            drafts: HashMap::new(),
+            drafts: initial_drafts,
             running: HashMap::new(),
             standing: Standing::default(),
             spec_place: None,
@@ -601,6 +632,7 @@ impl Shell {
             wide_board_shown: false,
             wide_board: None,
             pending_own_command: HashMap::new(),
+            running_own_command: HashMap::new(),
             local_command_output: HashMap::new(),
             own_command_notice: crate::own_command::ShareNoticeState::new(),
             own_command_show_notice: false,
@@ -610,9 +642,14 @@ impl Shell {
             door_server,
             door_snapshot,
             door_rx,
+            door_wake,
             mailbox,
+            queued_mail_after_turn: HashSet::new(),
+            pending_mail_waits: Vec::new(),
+            cli_install_status: None,
             chain_view: None,
             chain_stores: HashMap::new(),
+            active_chains: HashMap::new(),
             group_files: HashMap::new(),
             group_new_for: None,
             group_rename: None,
@@ -638,7 +675,9 @@ impl Shell {
             late_permits: HashMap::new(),
             queued_late_answers: Vec::new(),
             message_queue,
-            queue_restore_pending,
+            in_flight_tells: HashMap::new(),
+            next_tell_id: 0,
+            pending_created_project: None,
             last_tick: Instant::now(),
             #[cfg(test)]
             render_count: std::cell::Cell::new(0),
@@ -684,6 +723,25 @@ impl Shell {
             }
         })
         .detach();
+        if shell.door_server.is_some() {
+            let wake = Arc::clone(&shell.door_wake);
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    DoorWait(&wake).await;
+                    let stop = this.update_in(cx, |this, window, cx| {
+                        if this.ended || this.door_server.is_none() {
+                            return true;
+                        }
+                        this.drain_door_commands(window, cx);
+                        false
+                    });
+                    if stop.unwrap_or(true) {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
         shell.refresh_needs_you_badge();
         ks_code_core::journal::record_app_start(crate::app::start_elapsed_secs());
         shell
@@ -783,6 +841,8 @@ impl Shell {
             ks_code_core::journal::record_freeze(stall_secs);
         }
         self.window_focused = is_active;
+        self.poll_active_chains(cx);
+        self.resolve_expired_mail_waits();
         self.drain_requeued_asks();
         self.drain_door_commands(window, cx);
         self.sync_door_snapshot();
@@ -919,38 +979,64 @@ impl Shell {
     fn drain_door_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Ok(cmd) = self.door_rx.try_recv() {
             match cmd {
-                DoorCmd::Send { thread_id, text } => {
-                    if self.open_thread(&thread_id, cx)
-                        && let Some(model) = self.model()
+                DoorCmd::Send { thread_id, text, reply } => {
+                    // Never switch `self.open` or touch the window's composer.
+                    let status = if self.running.contains_key(thread_id.as_str()) {
+                        self.deliver_or_queue_for_thread(&thread_id, text, crate::queue_view::QueueKind::NextStep, cx);
+                        ks_code_core::door::CommandStatus::Ok
+                    } else if let Some(model) = self
+                        .ledger
+                        .thread(&thread_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|t| t.model)
+                        .or_else(|| self.default_model())
                     {
-                        if self.open_turn().is_some() {
-                            self.composer.update(cx, |f, cx| f.set(&text, cx));
-                            self.send_queued(crate::queue_view::QueueKind::NextStep, cx);
+                        let mode = self.modes.get(thread_id.as_str()).copied().unwrap_or_default();
+                        if self.begin_on(&thread_id, &text, &model, mode, cx) {
+                            ks_code_core::door::CommandStatus::Ok
                         } else {
-                            let _ = self.begin(&text, &model, self.mode(), window, cx);
+                            let reason = self
+                                .error
+                                .as_deref()
+                                .unwrap_or("Could not start answer.")
+                                .to_owned();
+                            ks_code_core::door::CommandStatus::Refused { reason }
                         }
-                    }
+                    } else {
+                        ks_code_core::door::CommandStatus::Refused { reason: "No model is available for this conversation.".into() }
+                    };
+                    let _ = reply.send(status);
                 }
-                DoorCmd::Answer { thread_id, ask_id, reply, from } => {
+                DoorCmd::Answer { thread_id, ask_id, reply: ans, from, resp } => {
                     let target = self
                         .attention
                         .pending()
                         .into_iter()
                         .find(|r| r.thread == thread_id && (r.id == ask_id || r.ask_id.as_deref() == Some(ask_id.as_str())))
                         .map(|r| r.id);
-                    if let Some(wid) = target {
-                        let _ = self.answer_attention_from_at(&wid, reply, from, ks_code_core::attention::now_ms(), cx);
-                    }
+                    let status = match target {
+                        Some(wid) => match self.answer_attention_from_at(&wid, ans, from, ks_code_core::attention::now_ms(), cx) {
+                            Some(AnswerOutcome::Accepted { .. }) => ks_code_core::door::CommandStatus::Ok,
+                            Some(AnswerOutcome::AlreadyAnswered { by, message, .. }) => ks_code_core::door::CommandStatus::AlreadyAnswered { by, message },
+                            Some(AnswerOutcome::NotFound) | None => ks_code_core::door::CommandStatus::NotFound,
+                        },
+                        None => ks_code_core::door::CommandStatus::NotFound,
+                    };
+                    let _ = resp.send(status);
                 }
-                DoorCmd::Stop { thread_id } => {
+                DoorCmd::Stop { thread_id, reply } => {
                     self.stop_thread(&thread_id, cx);
+                    let _ = reply.send(ks_code_core::door::CommandStatus::Ok);
                 }
-                DoorCmd::BypassOff { thread_id } => {
+                DoorCmd::BypassOff { thread_id, reply } => {
                     self.turn_off_bypass(&thread_id, cx);
+                    let _ = reply.send(ks_code_core::door::CommandStatus::Ok);
                 }
-                DoorCmd::OpenFolder { path } => {
+                DoorCmd::OpenFolder { path, reply } => {
                     self.add_folder(path, window, cx);
                     window.activate_window();
+                    let _ = reply.send(ks_code_core::door::CommandStatus::Ok);
                 }
             }
         }
@@ -962,6 +1048,7 @@ impl Shell {
         let active_running = self.open_turn().is_some();
         let waiting = self.attention.pending();
         let waiting_ref = &waiting;
+        let mut per_thread: HashMap<ThreadId, (Vec<String>, String, bool)> = HashMap::new();
         let conversations = self
             .projects
             .iter()
@@ -980,9 +1067,37 @@ impl Shell {
                 })
             })
             .collect();
+        for (_, ts) in &self.projects {
+            for t in ts {
+                let recent: Vec<String> = self
+                    .ledger
+                    .entries(&t.id)
+                    .map(|entries| {
+                        entries
+                            .into_iter()
+                            .filter_map(|e| match e.body {
+                                Body::Message { role, text, .. } => {
+                                    let who = if role == Writer::User { "You" } else { "Assistant" };
+                                    Some(format!("{who}: {text}"))
+                                }
+                                _ => None,
+                            })
+                            .rev()
+                            .take(20)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let run_text = self.running.get(t.id.as_str()).map(|r| r.turn.text.clone()).unwrap_or_default();
+                let is_run = self.running.contains_key(t.id.as_str());
+                per_thread.insert(t.id.clone(), (recent, run_text, is_run));
+            }
+        }
         let seq = self.door_server.as_ref().map_or(0, |s| s.current_seq());
         if let Ok(mut snap) = self.door_snapshot.lock() {
-            *snap = ks_code_core::door::DoorSnapshot {
+            snap.base = ks_code_core::door::DoorSnapshot {
                 owner: ks_code_core::door::DoorOwnerKind::App,
                 seq,
                 conversations,
@@ -992,6 +1107,7 @@ impl Shell {
                 active_running,
                 recent_lines: Vec::new(),
             };
+            snap.per_thread = per_thread;
         }
     }
 
@@ -1016,6 +1132,7 @@ impl Shell {
         }
         self.reload_group_files();
         self.read_elsewhere();
+        self.door_broadcast(ks_code_core::door::DoorDeltaKind::ConversationsChanged, None);
     }
 
     /// Returns the single shared `HelperStore` for `thread`, opening it once from disk if needed.
@@ -1160,16 +1277,7 @@ impl Shell {
         self.reload_thread();
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
-        let mut draft = self.drafts.remove(id.as_str()).unwrap_or_default();
-        if self.queue_restore_pending {
-            let restored = self.message_queue.drain_thread(id.as_str()).unwrap_or_default();
-            if !restored.is_empty() {
-                draft = crate::queue_view::restore_to_composer(&restored, &draft);
-            }
-            if self.message_queue.for_thread(id.as_str()).is_empty() {
-                self.queue_restore_pending = false;
-            }
-        }
+        let draft = self.drafts.remove(id.as_str()).unwrap_or_default();
         self.composer.update(cx, |f, cx| f.set(&draft, cx));
         self.settings_shown = false;
         self.logs_page.shown = false;
@@ -1318,13 +1426,20 @@ impl Shell {
             return;
         }
         self.composer.update(cx, |f, cx| f.set("", cx));
+        self.deliver_or_queue_for_thread(&thread, text, kind, cx);
+    }
+
+    /// Delivers a mid-turn message via `Turn::tell` (recording it once in the ledger) or queues it.
+    /// Returns `true` if delivered immediately via `tell`, `false` if queued for end-of-turn.
+    fn deliver_or_queue_for_thread(&mut self, thread: &ThreadId, text: String, kind: crate::queue_view::QueueKind, cx: &mut Context<Self>) -> bool {
         if kind == crate::queue_view::QueueKind::NextStep
             && let Some(running) = self.running.get_mut(thread.as_str())
             && running.turn.supports_tell()
             && running.turn.tell(&text)
         {
+            self.record_mid_turn_tell(thread, &text, cx);
             cx.notify();
-            return;
+            return true;
         }
         let waits_for_end = kind == crate::queue_view::QueueKind::NextStep
             && self.running.get(thread.as_str()).is_some_and(|r| !r.turn.supports_tell());
@@ -1335,6 +1450,57 @@ impl Shell {
         };
         let _ = self.message_queue.push(thread.as_str(), text, stored_kind, waits_for_end);
         cx.notify();
+        false
+    }
+
+    fn record_mid_turn_tell(&mut self, thread: &ThreadId, text: &str, cx: &mut Context<Self>) {
+        self.next_tell_id = self.next_tell_id.wrapping_add(1);
+        let msg_id = ks_code_core::ledger::MessageId(format!(
+            "tell-{}-{}-{}",
+            thread.as_str(),
+            ks_code_core::attention::now_ms(),
+            self.next_tell_id
+        ));
+        let appended = self.ledger.append(&[ks_code_core::ledger::Event::MessageAdded {
+            thread: thread.clone(),
+            message: msg_id,
+            role: Writer::User,
+            text: text.to_owned(),
+            model: None,
+        }]);
+        self.ok(appended);
+        self.in_flight_tells.entry(thread.0.clone()).or_default().push(text.to_owned());
+        if self.is_open(thread) {
+            self.reload_thread();
+        }
+        self.sync_beside_if_open(thread, cx);
+    }
+
+    fn restore_unread_tells(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        let Some(unread) = self.in_flight_tells.remove(thread.as_str()) else { return };
+        if unread.is_empty() {
+            return;
+        }
+        let items: Vec<crate::queue_view::QueuedMessage> = unread
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| crate::queue_view::QueuedMessage {
+                id: i as u64,
+                thread: thread.0.clone(),
+                text,
+                kind: crate::queue_view::QueueKind::NextStep,
+                waits_for_end: false,
+            })
+            .collect();
+        if self.is_open(thread) {
+            let existing = self.composer.read(cx).text().to_owned();
+            let combined = crate::queue_view::restore_to_composer(&items, &existing);
+            self.composer.update(cx, |f, cx| f.set(&combined, cx));
+        } else {
+            let existing = self.drafts.remove(thread.as_str()).unwrap_or_default();
+            let combined = crate::queue_view::restore_to_composer(&items, &existing);
+            self.drafts.insert(thread.0.clone(), combined);
+        }
     }
 
     fn drain_queue_to_composer(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
@@ -1365,7 +1531,9 @@ impl Shell {
             move |id, _, cx| {
                 this_edit.update(cx, |this, cx| {
                     if let Ok(Some(removed)) = this.message_queue.remove(id) {
-                        this.composer.update(cx, |f, cx| f.set(&removed.text, cx));
+                        let existing = this.composer.read(cx).text().to_owned();
+                        let combined = crate::queue_view::restore_to_composer(&[removed], &existing);
+                        this.composer.update(cx, |f, cx| f.set(&combined, cx));
                         cx.notify();
                     }
                 });
@@ -1383,11 +1551,6 @@ impl Shell {
         if !self.can_send(cx) {
             return;
         }
-        if self.open_turn().is_some() {
-            self.send_queued(crate::queue_view::QueueKind::NextStep, cx);
-            return;
-        }
-        let Some(model) = self.model() else { return };
         let question = self.composer.read(cx).text().to_owned();
         let strictly_typed = self.composer.read(cx).is_strictly_typed();
         if let Some(cmd) = crate::own_command::parse_typed_command(&question, strictly_typed) {
@@ -1395,6 +1558,11 @@ impl Shell {
             self.composer.update(cx, |f, cx| f.set("", cx));
             return;
         }
+        if self.open_turn().is_some() {
+            self.send_queued(crate::queue_view::QueueKind::NextStep, cx);
+            return;
+        }
+        let Some(model) = self.model() else { return };
         if self.try_intercept_slash(&question, window, cx) {
             self.composer.update(cx, |f, cx| f.set("", cx));
             return;
@@ -1443,6 +1611,7 @@ impl Shell {
         if self.begin(&final_question, &active_model, self.mode(), window, cx) {
             if let Some(tid) = self.open.as_ref().map(|t| t.id.clone()) {
                 let _ = self.mailbox.record_human_message(&tid);
+                self.local_command_output.remove(tid.as_str());
             }
             self.own_command_show_notice = false;
             self.composer.update(cx, |f, cx| f.set("", cx));
@@ -1466,18 +1635,20 @@ impl Shell {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tid = thread.0;
         let cmd_for_bg = raw_cmd.clone();
+        self.running_own_command.insert(tid.0.clone(), (raw_cmd.clone(), Arc::clone(&cancel)));
         let bg = cx.background_executor().spawn(async move {
             ks_code_core::provider::run_user_command(&folder, &cmd_for_bg, Duration::from_secs(60), cancel)
         });
         cx.spawn(async move |this, cx| {
             let result = bg.await;
             let _ = this.update(cx, |this, cx| {
-                if is_local {
-                    this.local_command_output.insert(
-                        tid.0,
-                        crate::own_command::LocalCommandOutput { command: raw_cmd, result },
-                    );
-                } else {
+                this.running_own_command.remove(tid.as_str());
+                // Show output to the person for BOTH `!` and `!!`; only `!` attaches it to the next message.
+                this.local_command_output.insert(
+                    tid.0.clone(),
+                    crate::own_command::LocalCommandOutput { command: raw_cmd.clone(), result: result.clone() },
+                );
+                if !is_local {
                     let formatted = crate::own_command::format_for_next_message(&raw_cmd, &result);
                     this.pending_own_command
                         .entry(tid.0)
@@ -1714,32 +1885,59 @@ impl Shell {
             }
         };
         let view = cx.new(|cx| crate::chain_view::ChainView::new(chain, models, lang, dark, cx));
-        let view_for_sync = view.clone();
         let sub = cx.subscribe(&view, move |this, _, event: &crate::chain_view::ChainViewEvent, cx| {
             match event {
                 crate::chain_view::ChainViewEvent::Save(updated) => {
                     let _ = this.chain_store_for(&pid_clone).save_chain(updated.clone());
                 }
                 crate::chain_view::ChainViewEvent::Start(chain_id) => {
-                    if let Ok(_plan) = this.chain_store_for(&pid_clone).start_chain(chain_id)
-                        && let Some(c) = this.chain_store_for(&pid_clone).chain(chain_id).cloned()
-                    {
-                        view_for_sync.update(cx, |v, cx| v.set_chain(c, cx));
+                    match this.chain_store_for(&pid_clone).start_chain(chain_id) {
+                        Ok(plan) => this.launch_chain_step(&pid_clone, plan, cx),
+                        Err(e) => {
+                            this.error = Some(e.to_string().into());
+                        }
                     }
+                    this.sync_open_chain_view(&pid_clone, chain_id, cx);
                 }
                 crate::chain_view::ChainViewEvent::GoOn(chain_id) => {
-                    if let Ok(_act) = this.chain_store_for(&pid_clone).go_on(chain_id)
-                        && let Some(c) = this.chain_store_for(&pid_clone).chain(chain_id).cloned()
-                    {
-                        view_for_sync.update(cx, |v, cx| v.set_chain(c, cx));
+                    match this.chain_store_for(&pid_clone).go_on(chain_id) {
+                        Ok(ks_code_core::chain::StepFinishedAction::StartNext(plan)) => {
+                            this.launch_chain_step(&pid_clone, plan, cx);
+                        }
+                        Ok(ks_code_core::chain::StepFinishedAction::RunCheck { command, .. }) => {
+                            let folder = this
+                                .active_chains
+                                .get(chain_id)
+                                .map(|r| r.work_folder.clone())
+                                .or_else(|| this.project_folder_of(&pid_clone))
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            this.run_chain_check(&pid_clone, chain_id, command, folder, cx);
+                        }
+                        Ok(ks_code_core::chain::StepFinishedAction::ReviewReady { branch, head_sha, summary, .. }) => {
+                            if let Some(thread) = this.chain_thread_for(&pid_clone) {
+                                this.push_chain_review_row(&pid_clone, chain_id, &thread, branch, head_sha, summary, cx);
+                            }
+                        }
+                        Ok(ks_code_core::chain::StepFinishedAction::Paused(_)) => {}
+                        Err(e) => {
+                            this.error = Some(e.to_string().into());
+                        }
                     }
+                    this.sync_open_chain_view(&pid_clone, chain_id, cx);
                 }
                 crate::chain_view::ChainViewEvent::Stop(chain_id) => {
-                    if let Ok(()) = this.chain_store_for(&pid_clone).on_stop(chain_id)
-                        && let Some(c) = this.chain_store_for(&pid_clone).chain(chain_id).cloned()
-                    {
-                        view_for_sync.update(cx, |v, cx| v.set_chain(c, cx));
+                    if let Some(run) = this.active_chains.remove(chain_id) {
+                        if let Some(cancel) = run.check_cancel {
+                            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if let Some(hid) = run.helper_id
+                            && let Some(w) = this.standalone_workers.get(run.thread_id.as_str())
+                        {
+                            let _ = w.stop_one(&hid);
+                        }
                     }
+                    let _ = this.chain_store_for(&pid_clone).on_stop(chain_id);
+                    this.sync_open_chain_view(&pid_clone, chain_id, cx);
                 }
                 crate::chain_view::ChainViewEvent::OpenReview(_) => {
                     this.chain_view = None;
@@ -1758,6 +1956,307 @@ impl Shell {
         self.project_form = None;
         self.wide_board_shown = false;
         cx.notify();
+    }
+
+    fn sync_open_chain_view(&mut self, project_id: &ProjectId, chain_id: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.chain_view.clone()
+            && let Some(c) = self.chain_store_for(project_id).chain(chain_id).cloned()
+        {
+            view.update(cx, |v, cx| v.set_chain(c, cx));
+        }
+    }
+
+    fn chain_thread_for(&self, project_id: &ProjectId) -> Option<ThreadId> {
+        if let Some(t) = self.open.as_ref().filter(|t| &t.project == project_id) {
+            return Some(t.id.clone());
+        }
+        self.projects
+            .iter()
+            .find(|(p, _)| &p.id == project_id)
+            .and_then(|(_, ts)| ts.first().map(|t| t.id.clone()))
+    }
+
+    fn launch_chain_step(&mut self, project_id: &ProjectId, plan: ks_code_core::chain::StepPlan, cx: &mut Context<Self>) {
+        let Some(data) = self.data_folder() else {
+            self.error = Some("No data folder for Tasks in order.".into());
+            let _ = self.chain_store_for(project_id).on_stop(&plan.chain_id);
+            return;
+        };
+        let thread = match self.chain_thread_for(project_id) {
+            Some(t) => t,
+            None => match self.ledger.start_thread(project_id, Some(plan.model.clone())) {
+                Ok(t) => {
+                    self.reload_sidebar();
+                    t
+                }
+                Err(e) => {
+                    self.error = Some(e.to_string().into());
+                    let _ = self.chain_store_for(project_id).on_stop(&plan.chain_id);
+                    return;
+                }
+            },
+        };
+        let folder = match self.project_folder_of(project_id) {
+            Some(f) => f,
+            None => {
+                self.error = Some("This project has no folder.".into());
+                let _ = self.chain_store_for(project_id).on_stop(&plan.chain_id);
+                return;
+            }
+        };
+        let agreed = self.ledger.agreed(project_id).unwrap_or_default();
+        let helpers_cfg = self
+            .settings
+            .helpers(&data)
+            .unwrap_or_else(|| ks_code_core::workers::Helpers {
+                folder: data.join("helpers"),
+                ask_first: false,
+                at_once: self.settings.at_once(),
+                helper_model: self.settings.helper_model.clone(),
+            });
+        let providers = self.providers.clone().with_helpers(Some(helpers_cfg.clone()));
+        let key = thread.0.clone();
+        if !self.standalone_workers.contains_key(&key)
+            && let Some(store) = self.helper_store(&thread)
+        {
+            let w = Workers::new(helpers_cfg, folder.clone(), plan.model.clone(), true, &format!("ch-{}", thread.as_str()), agreed.clone())
+                .with_store(store);
+            self.standalone_workers.insert(key.clone(), w);
+        }
+        let from_branch = match &plan.copy {
+            ks_code_core::chain::StepCopyPlan::FromBranch(branch) => {
+                let prev_head = self
+                    .chain_store_for(project_id)
+                    .chain(&plan.chain_id)
+                    .and_then(|c| plan.step_index.checked_sub(1).and_then(|i| c.steps.get(i)))
+                    .and_then(|s| s.head_sha.clone());
+                Some((branch.clone(), prev_head))
+            }
+            ks_code_core::chain::StepCopyPlan::Fresh => None,
+        };
+        let prompt = match &plan.retry_output {
+            Some(tail) => format!("{}\n\nThe check command failed. Fix the problem and try again.\n\n{}", plan.text, tail),
+            None => plan.text.clone(),
+        };
+        let title = format!("Step {}: {}", plan.step_index + 1, plan.text.chars().take(48).collect::<String>());
+        let started = {
+            let w = self.standalone_workers.get_mut(&key).unwrap();
+            w.set_agreed(agreed);
+            w.start_chain_step(title, prompt, &plan.model, from_branch, &providers)
+        };
+        match started {
+            Ok(helper_id) => {
+                let work_folder = self
+                    .standalone_workers
+                    .get(&key)
+                    .and_then(|w| w.helper_record(&helper_id))
+                    .and_then(|r| r.work_folder)
+                    .map(PathBuf::from)
+                    .unwrap_or(folder);
+                self.active_chains.insert(
+                    plan.chain_id.clone(),
+                    ActiveChainRun {
+                        project_id: project_id.clone(),
+                        thread_id: thread,
+                        helper_id: Some(helper_id),
+                        work_folder,
+                        check_cancel: None,
+                        checking: false,
+                    },
+                );
+                self.invalidate_agents_pane();
+                self.sync_open_chain_view(project_id, &plan.chain_id, cx);
+            }
+            Err(e) => {
+                self.error = Some(e.into());
+                let _ = self.chain_store_for(project_id).on_stop(&plan.chain_id);
+                self.sync_open_chain_view(project_id, &plan.chain_id, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_chain_check(&mut self, project_id: &ProjectId, chain_id: &str, command: String, work_folder: PathBuf, cx: &mut Context<Self>) {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(run) = self.active_chains.get_mut(chain_id) {
+            run.check_cancel = Some(Arc::clone(&cancel));
+            run.checking = true;
+        }
+        let pid = project_id.clone();
+        let cid = chain_id.to_owned();
+        let bg = cx.background_executor().spawn(async move {
+            ks_code_core::provider::run_user_command(&work_folder, &command, Duration::from_secs(120), cancel)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                let was_stopped = !this.active_chains.contains_key(&cid);
+                if was_stopped {
+                    return;
+                }
+                if let Some(run) = this.active_chains.get_mut(&cid) {
+                    run.check_cancel = None;
+                    run.checking = false;
+                }
+                let exit_code = result.exit_code.unwrap_or(-1);
+                let tail = result.output.clone();
+                let action = this.chain_store_for(&pid).on_check_result(&cid, exit_code, &tail);
+                match action {
+                    Ok(ks_code_core::chain::CheckResultAction::StartNext(plan)) => {
+                        this.launch_chain_step(&pid, plan, cx);
+                    }
+                    Ok(ks_code_core::chain::CheckResultAction::RetryWithOutput(err_tail)) => {
+                        if let Some(chain) = this.chain_store_for(&pid).chain(&cid).cloned()
+                            && let Some(idx) = chain.active_index
+                            && let Some(step) = chain.steps.get(idx)
+                        {
+                            let copy = match step.branch.clone() {
+                                Some(b) => ks_code_core::chain::StepCopyPlan::FromBranch(b),
+                                None => ks_code_core::chain::StepCopyPlan::Fresh,
+                            };
+                            let retry_plan = ks_code_core::chain::StepPlan {
+                                chain_id: cid.clone(),
+                                step_index: idx,
+                                step_id: step.id.clone(),
+                                text: step.text.clone(),
+                                model: step.model.clone(),
+                                check_command: chain.effective_check(step),
+                                copy,
+                                retry_output: Some(err_tail),
+                            };
+                            this.launch_chain_step(&pid, retry_plan, cx);
+                        }
+                    }
+                    Ok(ks_code_core::chain::CheckResultAction::Paused(_)) => {
+                        this.active_chains.remove(&cid);
+                    }
+                    Ok(ks_code_core::chain::CheckResultAction::ReviewReady { branch, head_sha, summary, .. }) => {
+                        let thread = this.active_chains.remove(&cid).map(|r| r.thread_id).or_else(|| this.chain_thread_for(&pid));
+                        if let Some(t) = thread {
+                            this.push_chain_review_row(&pid, &cid, &t, branch, head_sha, summary, cx);
+                        }
+                    }
+                    Err(e) => {
+                        this.error = Some(e.to_string().into());
+                        this.active_chains.remove(&cid);
+                    }
+                }
+                this.sync_open_chain_view(&pid, &cid, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_chain_review_row(
+        &mut self,
+        project_id: &ProjectId,
+        chain_id: &str,
+        thread: &ThreadId,
+        branch: Option<String>,
+        head_sha: Option<String>,
+        summary: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut detail = summary.clone();
+        if let Some(b) = &branch {
+            detail.push_str(&format!("\nBranch: {b}"));
+        }
+        if let Some(s) = &head_sha {
+            detail.push_str(&format!(" ({})", &s[..s.len().min(8)]));
+        }
+        let task_id = self
+            .chain_store_for(project_id)
+            .chain(chain_id)
+            .and_then(|c| c.steps.iter().rev().find_map(|s| s.helper_id.clone()))
+            .unwrap_or_else(|| format!("chain-{chain_id}"));
+        let _ = self.attention.push_review(
+            project_id.clone(),
+            thread.clone(),
+            task_id,
+            "Tasks in order finished — ready for review".into(),
+            detail,
+            ks_code_core::attention::now_ms(),
+        );
+        self.invalidate_agents_pane();
+        self.refresh_needs_you_badge();
+        self.refresh_wide_board_if_open(cx);
+        cx.notify();
+    }
+
+    /// Polls running `"Tasks in order"` helper steps and drives checks, retries, next steps, and Review row.
+    pub(in crate::shell) fn poll_active_chains(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.active_chains.keys().cloned().collect();
+        for cid in ids {
+            let Some(run) = self.active_chains.get(&cid).cloned() else { continue };
+            if run.checking {
+                continue;
+            }
+            let Some(hid) = run.helper_id.clone() else { continue };
+            let helper = self
+                .standalone_workers
+                .get(run.thread_id.as_str())
+                .and_then(|w| w.all().into_iter().find(|h| h.id == hid));
+            let Some(helper) = helper else { continue };
+            match helper.state {
+                HelperState::Running => {}
+                HelperState::Waiting => {
+                    let _ = self.chain_store_for(&run.project_id).on_model_limit(&cid);
+                    self.active_chains.remove(&cid);
+                    self.sync_open_chain_view(&run.project_id, &cid, cx);
+                    cx.notify();
+                }
+                HelperState::Stopped | HelperState::Failed | HelperState::HandedOver => {
+                    let _ = self.chain_store_for(&run.project_id).on_stop(&cid);
+                    self.active_chains.remove(&cid);
+                    self.sync_open_chain_view(&run.project_id, &cid, cx);
+                    cx.notify();
+                }
+                HelperState::Done => {
+                    let has_open_q = self.attention.pending().iter().any(|w| {
+                        w.thread == run.thread_id
+                            && w.task.as_deref() == Some(hid.as_str())
+                            && !matches!(w.reason, Reason::Review)
+                    });
+                    let work_folder = self
+                        .standalone_workers
+                        .get(run.thread_id.as_str())
+                        .and_then(|w| w.helper_record(&hid))
+                        .and_then(|r| r.work_folder)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| run.work_folder.clone());
+                    let action = self.chain_store_for(&run.project_id).on_step_finished(
+                        &cid,
+                        Some(hid),
+                        helper.branch,
+                        helper.head_sha,
+                        has_open_q,
+                    );
+                    match action {
+                        Ok(ks_code_core::chain::StepFinishedAction::RunCheck { command, .. }) => {
+                            self.run_chain_check(&run.project_id, &cid, command, work_folder, cx);
+                        }
+                        Ok(ks_code_core::chain::StepFinishedAction::StartNext(plan)) => {
+                            self.launch_chain_step(&run.project_id, plan, cx);
+                        }
+                        Ok(ks_code_core::chain::StepFinishedAction::Paused(_)) => {
+                            self.active_chains.remove(&cid);
+                        }
+                        Ok(ks_code_core::chain::StepFinishedAction::ReviewReady { branch, head_sha, summary, .. }) => {
+                            self.active_chains.remove(&cid);
+                            self.push_chain_review_row(&run.project_id, &cid, &run.thread_id, branch, head_sha, summary, cx);
+                        }
+                        Err(e) => {
+                            self.error = Some(e.to_string().into());
+                            self.active_chains.remove(&cid);
+                        }
+                    }
+                    self.sync_open_chain_view(&run.project_id, &cid, cx);
+                    cx.notify();
+                }
+            }
+        }
     }
 
     // --- Block 5 (Spec 29 §3): conversation groups & two side by side ---
@@ -1969,7 +2468,10 @@ impl Shell {
                     this.sync_beside_focus(cx);
                 }
                 crate::beside_view::BesideEvent::Send { thread_id, text } => {
-                    if let Some(model) = this
+                    if this.running.contains_key(thread_id.as_str()) {
+                        this.deliver_or_queue_for_thread(thread_id, text.clone(), crate::queue_view::QueueKind::NextStep, cx);
+                        this.sync_beside_if_open(thread_id, cx);
+                    } else if let Some(model) = this
                         .ledger
                         .thread(thread_id)
                         .ok()
@@ -2044,6 +2546,8 @@ impl Shell {
                             }
                         }
                     }
+                    let label = this.trusts.get(thread_id.as_str()).copied().unwrap_or_default().word().to_string();
+                    this.door_broadcast(ks_code_core::door::DoorDeltaKind::TrustChanged { thread_id: thread_id.clone(), trust_label: label }, Some(thread_id.clone()));
                     this.sync_beside_if_open(thread_id, cx);
                 }
                 crate::beside_view::BesideEvent::Close(_) => {
@@ -2071,7 +2575,12 @@ impl Shell {
                         Trust::Files => ks_code_core::mail::MailTrust::AllowFileChanges,
                         Trust::All => ks_code_core::mail::MailTrust::Bypass,
                     };
-                    let mode = match self.running.get(t.id.as_str()).map(|r| r.turn.mode).unwrap_or_default() {
+                    let mode = match self
+                        .running
+                        .get(t.id.as_str())
+                        .map(|r| r.turn.mode)
+                        .unwrap_or_else(|| self.modes.get(t.id.as_str()).copied().unwrap_or_default())
+                    {
                         m if m.may_change() => ks_code_core::mail::MailMode::Write,
                         _ => ks_code_core::mail::MailMode::Read,
                     };
@@ -2100,22 +2609,22 @@ impl Shell {
             .collect()
     }
 
-    fn handle_mail_tool_call(&self, sender_tid: &ThreadId, tool_name: &str, input: &serde_json::Value) -> String {
+    fn handle_mail_tool_call(&mut self, sender_tid: &ThreadId, call_id: &str, tool_name: &str, input: &serde_json::Value, cx: &mut Context<Self>) -> Option<String> {
         let all = self.mail_chat_info_all();
         let Some(sender) = all.iter().find(|c| &c.thread == sender_tid) else {
-            return "Sender conversation not found.".into();
+            return Some("Sender conversation not found.".into());
         };
         if tool_name == ks_code_core::mail::LIST_CHATS.name {
             let listed = self.mailbox.list_chats(sender, &all);
-            return serde_json::to_string(&listed).unwrap_or_else(|_| "[]".into());
+            return Some(serde_json::to_string(&listed).unwrap_or_else(|_| "[]".into()));
         }
         if tool_name == ks_code_core::mail::MESSAGE_CHAT.name {
             let parsed = match ks_code_core::mail::parse_message_chat(input) {
                 Ok(p) => p,
-                Err(e) => return e.to_string(),
+                Err(e) => return Some(e.to_string()),
             };
             let Some(receiver) = all.iter().find(|c| c.thread == parsed.to_thread) else {
-                return "Target conversation not found.".into();
+                return Some("Target conversation not found.".into());
             };
             let req = ks_code_core::mail::SendMailRequest {
                 sender,
@@ -2125,24 +2634,118 @@ impl Shell {
                 origin_thread: Some(&sender.thread),
                 now_ms: ks_code_core::attention::now_ms(),
             };
-            return match self.mailbox.send_mail(req) {
-                Ok(ks_code_core::mail::SendOutcome::Sent { message_id, .. }) => format!("Sent ({message_id})."),
+            let receiver_tid = receiver.thread.clone();
+            return Some(match self.mailbox.send_mail(req) {
+                Ok(ks_code_core::mail::SendOutcome::Sent { message_id, .. }) => {
+                    let pending_msg = self
+                        .mailbox
+                        .pending_for(&receiver_tid)
+                        .into_iter()
+                        .find(|m| m.id == message_id);
+                    if let Some(msg) = pending_msg
+                        && self.running.contains_key(receiver_tid.as_str())
+                    {
+                        let formatted = ks_code_core::mail::MailBox::format_message(&msg);
+                        if let Some(running) = self.running.get_mut(receiver_tid.as_str())
+                            && running.turn.supports_tell()
+                            && running.turn.tell(&formatted)
+                        {
+                            self.record_mid_turn_tell(&receiver_tid, &formatted, cx);
+                            let _ = self.mailbox.mark_delivered(&message_id, ks_code_core::attention::now_ms());
+                            return Some(format!("Delivered to running conversation ({message_id})."));
+                        }
+                        self.queued_mail_after_turn.insert(message_id.clone());
+                        return Some(format!("Queued for delivery when conversation finishes ({message_id})."));
+                    }
+                    format!("Sent ({message_id}).")
+                }
                 Ok(ks_code_core::mail::SendOutcome::WaitingCard { message_id, from_title, .. }) => {
                     format!("Queued as waiting card from \"{from_title}\" ({message_id}).")
                 }
                 Err(e) => e.to_string(),
-            };
+            });
         }
         if tool_name == ks_code_core::mail::WAIT_CHAT.name {
             return match ks_code_core::mail::parse_wait_chat(input) {
                 Ok(w) => {
                     let busy = self.running.contains_key(w.thread.as_str());
-                    if busy { "Still working.".into() } else { "Conversation is idle.".into() }
+                    if busy {
+                        let wait_ms = w.timeout_secs.clamp(1, 30) * 1000;
+                        let deadline = ks_code_core::attention::now_ms().saturating_add(wait_ms);
+                        self.pending_mail_waits.push((sender_tid.clone(), call_id.to_owned(), w.thread, deadline));
+                        None
+                    } else {
+                        Some("Conversation is idle.".into())
+                    }
                 }
-                Err(e) => e.to_string(),
+                Err(e) => Some(e.to_string()),
             };
         }
-        "Unknown mail tool.".into()
+        Some("Unknown mail tool.".into())
+    }
+
+    fn deliver_pending_mail_for(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        if self.running.contains_key(thread.as_str()) {
+            return;
+        }
+        let Some(msg) = self
+            .mailbox
+            .pending_for(thread)
+            .into_iter()
+            .find(|m| m.state == ks_code_core::mail::MailState::Pending && self.queued_mail_after_turn.contains(&m.id))
+        else {
+            return;
+        };
+        let formatted = ks_code_core::mail::MailBox::format_message(&msg);
+        if let Some(model) = self
+            .ledger
+            .thread(thread)
+            .ok()
+            .flatten()
+            .and_then(|t| t.model)
+            .or_else(|| self.default_model())
+        {
+            let mode = self.modes.get(thread.as_str()).copied().unwrap_or_default();
+            if self.begin_on(thread, &formatted, &model, mode, cx) {
+                self.queued_mail_after_turn.remove(&msg.id);
+                let _ = self.mailbox.mark_delivered(&msg.id, ks_code_core::attention::now_ms());
+            }
+        }
+    }
+
+    fn resolve_mail_waits_for(&mut self, target: &ThreadId) {
+        let mut keep = Vec::new();
+        let waits = std::mem::take(&mut self.pending_mail_waits);
+        for (sender, call_id, wait_target, deadline) in waits {
+            if &wait_target == target {
+                if let Some(running) = self.running.get_mut(sender.as_str()) {
+                    let _ = running.turn.answer_person_ask(&call_id, "Conversation finished its turn.");
+                }
+            } else {
+                keep.push((sender, call_id, wait_target, deadline));
+            }
+        }
+        self.pending_mail_waits = keep;
+    }
+
+    fn resolve_expired_mail_waits(&mut self) {
+        let now = ks_code_core::attention::now_ms();
+        let mut keep = Vec::new();
+        let waits = std::mem::take(&mut self.pending_mail_waits);
+        for (sender, call_id, wait_target, deadline) in waits {
+            if !self.running.contains_key(wait_target.as_str()) {
+                if let Some(running) = self.running.get_mut(sender.as_str()) {
+                    let _ = running.turn.answer_person_ask(&call_id, "Conversation finished its turn.");
+                }
+            } else if now >= deadline {
+                if let Some(running) = self.running.get_mut(sender.as_str()) {
+                    let _ = running.turn.answer_person_ask(&call_id, "Still working (timed out waiting).");
+                }
+            } else {
+                keep.push((sender, call_id, wait_target, deadline));
+            }
+        }
+        self.pending_mail_waits = keep;
     }
 
     fn mail_waiting_card(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
@@ -2169,10 +2772,16 @@ impl Shell {
                 .child(
                     primary("mail-start", l.t("mail.start"), c).on_click(cx.listener(move |this, _, window, cx| {
                         let text = ks_code_core::mail::MailBox::format_message(&msg_for_start);
-                        if let Some(model) = this.model()
-                            && this.begin(&text, &model, this.mode(), window, cx)
-                        {
-                            let _ = this.mailbox.mark_delivered(&msg_for_start.id, ks_code_core::attention::now_ms());
+                        if let Some(open_tid) = this.open.as_ref().map(|t| t.id.clone()) {
+                            if this.running.contains_key(open_tid.as_str()) {
+                                if this.deliver_or_queue_for_thread(&open_tid, text, crate::queue_view::QueueKind::NextStep, cx) {
+                                    let _ = this.mailbox.mark_delivered(&msg_for_start.id, ks_code_core::attention::now_ms());
+                                }
+                            } else if let Some(model) = this.model()
+                                && this.begin(&text, &model, this.mode(), window, cx)
+                            {
+                                let _ = this.mailbox.mark_delivered(&msg_for_start.id, ks_code_core::attention::now_ms());
+                            }
                         }
                         cx.notify();
                     })),
@@ -2183,6 +2792,31 @@ impl Shell {
 
     fn own_command_banner(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
         let open_id = self.open.as_ref().map(|t| t.id.0.clone())?;
+        if let Some((cmd_text, cancel)) = self.running_own_command.get(&open_id).cloned() {
+            let tid_stop = open_id.clone();
+            return Some(
+                div()
+                    .id("own-command-running")
+                    .role(Role::Status)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.raised)
+                    .child(div().flex_1().min_w_0().truncate().font(code_font()).text_size(px(12.)).text_color(c.text).child(format!("Running: {cmd_text}")))
+                    .child(button("own-command-stop", l.t("composer.stop"), c).border_color(c.warning).on_click(cx.listener(move |this, _, _, cx| {
+                        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        this.running_own_command.remove(&tid_stop);
+                        cx.notify();
+                    })))
+                    .into_any_element(),
+            );
+        }
         if let Some(local) = self.local_command_output.get(&open_id) {
             let tid_for_dismiss = open_id.clone();
             let weak = cx.entity().downgrade();
@@ -2304,6 +2938,15 @@ impl Shell {
             let task = self.ask(thread.clone(), next, cx);
             self.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: task });
         }
+        let trust_label = self.trusts.get(thread.as_str()).copied().unwrap_or_default().word().to_string();
+        self.door_broadcast(
+            ks_code_core::door::DoorDeltaKind::TurnStarted {
+                thread_id: thread.clone(),
+                model: Some(self.model_name(model).to_string()),
+                trust_label,
+            },
+            Some(thread.clone()),
+        );
         self.reload_sidebar();
         if self.is_open(thread) {
             self.reload_thread();
@@ -2708,6 +3351,15 @@ impl Shell {
             Delta::Text(t) => Some(t.clone()),
             _ => None,
         };
+        let tool_started_door = match &piece {
+            Delta::ToolStarted { id, name, input } => Some((id.clone(), name.clone(), input.clone())),
+            Delta::Uses(call) => Some((call.id.clone(), call.name.clone(), call.input.to_string())),
+            _ => None,
+        };
+        let tool_ended_door = match &piece {
+            Delta::ToolEnded { id, good, .. } => Some((id.clone(), *good)),
+            _ => None,
+        };
         let ask_snapshot = match &piece {
             Delta::Asks(a) => Some(a.clone()),
             _ => None,
@@ -2722,6 +3374,9 @@ impl Shell {
             }
             _ => None,
         };
+        if matches!(piece, Delta::Text(_) | Delta::Uses(_) | Delta::Asks(_)) {
+            self.in_flight_tells.remove(thread.as_str());
+        }
         let mail_call_snapshot = match &piece {
             Delta::Uses(call) if ks_code_core::mail::MAIL_TOOLS.iter().any(|t| t.name == call.name) => {
                 Some((call.id.clone(), call.name.clone(), call.input.clone()))
@@ -2795,14 +3450,17 @@ impl Shell {
                                 ask.files = false;
                             }
                             let allow_always = project_readable && ask.kind == AskKind::Command && ask.server.is_none() && !ask.is_guarded();
-                            let _ = self.attention.push_ask_with_options(
+                            if let Ok(row) = self.attention.push_ask_with_options(
                                 project.clone(),
                                 thread.clone(),
                                 None,
                                 &ask,
                                 ks_code_core::attention::now_ms(),
                                 allow_always,
-                            );
+                            ) {
+                                self.door_broadcast(ks_code_core::door::DoorDeltaKind::WaitingAdded { waiting: Box::new(row) }, Some(thread.clone()));
+                            }
+                            self.sync_beside_if_open(thread, cx);
                             self.invalidate_agents_pane();
                             self.notify_attention_if_due();
                             self.refresh_needs_you_badge();
@@ -2817,6 +3475,8 @@ impl Shell {
             if let Some(gone_id) = ask_gone_id {
                 // Spec 24 §2 / 07:59 point 2: scope by BOTH thread and ask_id.
                 let _ = self.attention.mark_ask_gone(thread, &gone_id);
+                self.door_broadcast(ks_code_core::door::DoorDeltaKind::WaitingGone { thread_id: thread.clone(), ask_id: gone_id }, Some(thread.clone()));
+                self.sync_beside_if_open(thread, cx);
                 self.invalidate_agents_pane();
                 self.refresh_needs_you_badge();
                 self.refresh_wide_board_if_open(cx);
@@ -2829,26 +3489,37 @@ impl Shell {
                     &parsed,
                     Some(call_id),
                     ks_code_core::attention::now_ms(),
-                )
-                    && parsed.choices.is_empty()
-                {
-                    let field = cx.new(|cx| Field::new("attention-input", 1, cx));
-                    self.attention_inputs.insert(row.id, field);
+                ) {
+                    if parsed.choices.is_empty() {
+                        let field = cx.new(|cx| Field::new("attention-input", 1, cx));
+                        self.attention_inputs.insert(row.id.clone(), field);
+                    }
+                    self.door_broadcast(ks_code_core::door::DoorDeltaKind::WaitingAdded { waiting: Box::new(row) }, Some(thread.clone()));
                 }
+                self.sync_beside_if_open(thread, cx);
                 self.invalidate_agents_pane();
                 self.notify_attention_if_due();
                 self.refresh_needs_you_badge();
                 self.refresh_wide_board_if_open(cx);
             }
             if let Some((call_id, tool_name, input)) = mail_call_snapshot {
-                let reply = self.handle_mail_tool_call(thread, &tool_name, &input);
-                if let Some(running) = self.running.get_mut(thread.as_str()) {
+                if let Some(reply) = self.handle_mail_tool_call(thread, &call_id, &tool_name, &input, cx)
+                    && let Some(running) = self.running.get_mut(thread.as_str())
+                {
                     let _ = running.turn.answer_person_ask(&call_id, &reply);
                 }
                 cx.notify();
             }
         } else {
             self.running.remove(thread.as_str());
+        }
+        if good {
+            if let Some((id, name, input)) = tool_started_door {
+                self.door_broadcast(ks_code_core::door::DoorDeltaKind::ToolStarted { id, name, input }, Some(thread.clone()));
+            }
+            if let Some((id, ok)) = tool_ended_door {
+                self.door_broadcast(ks_code_core::door::DoorDeltaKind::ToolEnded { id, good: ok }, Some(thread.clone()));
+            }
         }
         if good && is_text {
             if let Some(txt) = door_text {
@@ -3014,12 +3685,30 @@ impl Shell {
             self.refresh_needs_you_badge();
             crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
             if cap_hit.is_some() {
+                self.restore_unread_tells(thread, cx);
                 self.drain_queue_to_composer(thread, cx);
-            } else if let Ok(Some(queued)) = self.message_queue.pop_next_after_answer(thread.as_str())
-                && let Some(m) = self.ledger.thread(thread).ok().flatten().and_then(|t| t.model).or_else(|| self.default_model())
-            {
-                let _ = self.begin_on(thread, &queued.text, &m, self.mode(), cx);
+            } else {
+                self.restore_unread_tells(thread, cx);
+                if let Some(queued) = self
+                    .message_queue
+                    .for_thread(thread.as_str())
+                    .into_iter()
+                    .find(|m| m.kind == crate::queue_view::QueueKind::AfterAnswer)
+                    && let Some(m) = self.ledger.thread(thread).ok().flatten().and_then(|t| t.model).or_else(|| self.default_model())
+                {
+                    let mode = self.modes.get(thread.as_str()).copied().unwrap_or_default();
+                    if self.begin_on(thread, &queued.text, &m, mode, cx) {
+                        let _ = self.message_queue.remove(queued.id);
+                    }
+                }
             }
+            self.door_broadcast(
+                ks_code_core::door::DoorDeltaKind::TurnEnded {
+                    thread_id: thread.clone(),
+                    outcome: "done".into(),
+                },
+                Some(thread.clone()),
+            );
         }
         self.after_turn(thread, cx);
         next
@@ -3134,8 +3823,16 @@ impl Shell {
             let written = running.turn.fail(&mut self.ledger, error);
             self.ok(written);
             let _ = self.attention.mark_thread_process_ended(thread);
+            self.restore_unread_tells(thread, cx);
             self.drain_queue_to_composer(thread, cx);
             self.invalidate_agents_pane();
+            self.door_broadcast(
+                ks_code_core::door::DoorDeltaKind::TurnEnded {
+                    thread_id: thread.clone(),
+                    outcome: "failed".into(),
+                },
+                Some(thread.clone()),
+            );
             self.after_turn(thread, cx);
         }
         self.refresh_needs_you_badge();
@@ -3158,8 +3855,16 @@ impl Shell {
             // instead of marking them "the agent stopped waiting".
             let _ = self.attention.remove_for_thread(thread);
             // Feature A: Stop puts queued messages back into the box in order; nothing auto-sends.
+            self.restore_unread_tells(thread, cx);
             self.drain_queue_to_composer(thread, cx);
             self.invalidate_agents_pane();
+            self.door_broadcast(
+                ks_code_core::door::DoorDeltaKind::TurnEnded {
+                    thread_id: thread.clone(),
+                    outcome: "cancelled".into(),
+                },
+                Some(thread.clone()),
+            );
             self.after_turn(thread, cx);
         }
     }
@@ -3176,6 +3881,8 @@ impl Shell {
             self.refresh_files(cx);
         }
         self.sync_beside_if_open(thread, cx);
+        self.resolve_mail_waits_for(thread);
+        self.deliver_pending_mail_for(thread, cx);
         self.refresh_needs_you_badge();
         let pending_for_thread: Vec<(String, AnswerReply, AnswerFrom)> = {
             let mut run_now = Vec::new();
@@ -3383,7 +4090,17 @@ impl Shell {
         let outcome = self.ok(self.attention.answer_at(id, reply, from, at_ms))?;
         match &outcome {
             AnswerOutcome::Accepted { waiting, reply, .. } => {
+                self.door_broadcast(
+                    ks_code_core::door::DoorDeltaKind::WaitingAnswered {
+                        thread_id: waiting.thread.clone(),
+                        id: waiting.id.clone(),
+                        by: Self::current_answer_from(),
+                        message: "Answered".into(),
+                    },
+                    Some(waiting.thread.clone()),
+                );
                 self.apply_attention_reply(waiting, reply, cx);
+                self.sync_beside_if_open(&waiting.thread, cx);
             }
             AnswerOutcome::AlreadyAnswered { message, .. } => {
                 self.error = Some(message.clone().into());
@@ -3920,6 +4637,13 @@ impl Shell {
                                 waker.wake();
                             }
                         }
+                        self.door_broadcast(
+                            ks_code_core::door::DoorDeltaKind::TrustChanged {
+                                thread_id: thread.clone(),
+                                trust_label: chosen.word().to_string(),
+                            },
+                            Some(thread),
+                        );
                     }
                 }
             }
@@ -4485,6 +5209,7 @@ impl Shell {
         let models = self.available_model_choices();
         let view = cx.new(|cx| crate::project_form_view::ProjectFormView::for_new(models, dark, lang, cx));
         self.subscribe_project_form(&view, None, window, cx);
+        self.pending_created_project = None;
         self.project_form = Some(view);
         self.wide_board_shown = false;
         self.settings_shown = false;
@@ -4519,7 +5244,7 @@ impl Shell {
     }
 
     fn save_project_context_from_draft(&mut self, project_id: &str, draft: &crate::project_form_view::ProjectFormDraft, cx: &mut Context<Self>) {
-        let pctx = match draft.to_context() {
+        let mut pctx = match draft.to_context() {
             Ok(c) => c,
             Err(msg) => {
                 if let Some(form) = self.project_form.clone() {
@@ -4531,9 +5256,11 @@ impl Shell {
             }
         };
         if let Some(data_dir) = self.ledger.data_folder().map(Path::to_path_buf) {
-            let existing_notes = ks_code_core::projects_store::load(&self.ledger, &data_dir, project_id)
-                .map(|f| f.area_notes)
-                .unwrap_or_default();
+            let existing = ks_code_core::projects_store::load(&self.ledger, &data_dir, project_id).ok();
+            let existing_notes = existing.as_ref().map(|f| f.area_notes.clone()).unwrap_or_default();
+            if let Some(prev) = existing {
+                pctx.groups = prev.context.groups;
+            }
             let file = ks_code_core::projects_store::ProjectFile { context: pctx, area_notes: existing_notes };
             if let Err(e) = ks_code_core::projects_store::save(&self.ledger, &data_dir, project_id, &file) {
                 let msg = e.to_string();
@@ -4544,6 +5271,7 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            self.group_files.insert(project_id.to_owned(), file);
         }
         self.project_form = None;
         self.reload_sidebar();
@@ -4573,15 +5301,29 @@ impl Shell {
             .find(|it| it.kind == crate::project_form_view::FormItemKind::Folder && it.writable)
             .or_else(|| draft.items.iter().find(|it| it.kind == crate::project_form_view::FormItemKind::Folder))
             .map(|it| it.value.as_str());
-        // Reuse existing project of same name if a previous context save failed so retries don't duplicate.
-        let existing_id = self.projects.iter().find(|(p, _)| p.name == name).map(|(p, _)| p.id.clone());
-        let project_id = match existing_id {
+        // Reuse ONLY the project this exact form created on a previous failed context save.
+        let retry_id = self
+            .pending_created_project
+            .as_ref()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, id)| id.clone());
+        let project_id = match retry_id {
             Some(id) => id,
             None => {
+                if self.projects.iter().any(|(p, _)| p.name.trim().eq_ignore_ascii_case(name)) {
+                    let msg = self.language().t("project_form.error.duplicate_name").to_string();
+                    if let Some(form) = self.project_form.clone() {
+                        form.update(cx, |v, cx| v.set_error(Some(msg.clone()), cx));
+                    }
+                    self.error = Some(msg.into());
+                    cx.notify();
+                    return;
+                }
                 let added = self.ledger.add_project(name, first_folder);
                 let Some(id) = self.ok(added) else {
                     return;
                 };
+                self.pending_created_project = Some((name.to_owned(), id.clone()));
                 id
             }
         };
@@ -4596,7 +5338,9 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            self.group_files.insert(project_id.0.clone(), file);
         }
+        self.pending_created_project = None;
         self.project_form = None;
         self.reload_sidebar();
         cx.notify();
@@ -4826,6 +5570,8 @@ impl Shell {
             running.turn.revoke_bypass_approvals();
         }
         self.drain_requeued_asks();
+        let label = self.trusts.get(thread.as_str()).copied().unwrap_or_default().word().to_string();
+        self.door_broadcast(ks_code_core::door::DoorDeltaKind::TrustChanged { thread_id: thread.clone(), trust_label: label }, Some(thread.clone()));
         self.sync_beside_if_open(thread, cx);
         cx.notify();
     }
@@ -4840,6 +5586,8 @@ impl Shell {
                 waker.wake();
             }
         }
+        let label = self.trusts.get(thread.as_str()).copied().unwrap_or_default().word().to_string();
+        self.door_broadcast(ks_code_core::door::DoorDeltaKind::TrustChanged { thread_id: thread.clone(), trust_label: label }, Some(thread.clone()));
         self.sync_beside_if_open(thread, cx);
         self.invalidate_agents_pane();
         self.refresh_needs_you_badge();
@@ -5963,6 +6711,7 @@ impl Render for Shell {
                         .border_b_1()
                         .border_color(c.hairline)
                         .child(button("project-form-back", l.t("attention.back_to_chat"), c).on_click(cx.listener(|this, _, _, cx| {
+                            this.pending_created_project = None;
                             this.project_form = None;
                             cx.notify();
                         }))),
@@ -6293,70 +7042,151 @@ mod voice_settings;
 #[path = "voice_view.rs"]
 mod voice_view;
 
+#[derive(Clone)]
+struct ActiveChainRun {
+    project_id: ProjectId,
+    thread_id: ThreadId,
+    helper_id: Option<String>,
+    work_folder: PathBuf,
+    check_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    checking: bool,
+}
+
 enum DoorCmd {
-    Send { thread_id: ThreadId, text: String },
-    Answer { thread_id: ThreadId, ask_id: String, reply: AnswerReply, from: AnswerFrom },
-    Stop { thread_id: ThreadId },
-    BypassOff { thread_id: ThreadId },
-    OpenFolder { path: PathBuf },
+    Send { thread_id: ThreadId, text: String, reply: std::sync::mpsc::SyncSender<ks_code_core::door::CommandStatus> },
+    Answer { thread_id: ThreadId, ask_id: String, reply: AnswerReply, from: AnswerFrom, resp: std::sync::mpsc::SyncSender<ks_code_core::door::CommandStatus> },
+    Stop { thread_id: ThreadId, reply: std::sync::mpsc::SyncSender<ks_code_core::door::CommandStatus> },
+    BypassOff { thread_id: ThreadId, reply: std::sync::mpsc::SyncSender<ks_code_core::door::CommandStatus> },
+    OpenFolder { path: PathBuf, reply: std::sync::mpsc::SyncSender<ks_code_core::door::CommandStatus> },
+}
+
+struct DoorSnapshotState {
+    base: ks_code_core::door::DoorSnapshot,
+    per_thread: HashMap<ThreadId, (Vec<String>, String, bool)>,
+}
+
+struct DoorWake {
+    pending: std::sync::atomic::AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl DoorWake {
+    fn new() -> Self {
+        Self {
+            pending: std::sync::atomic::AtomicBool::new(false),
+            waker: Mutex::new(None),
+        }
+    }
+
+    fn notify(&self) {
+        self.pending.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(w) = self.waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            w.wake();
+        }
+    }
+}
+
+struct DoorWait<'a>(&'a DoorWake);
+
+impl std::future::Future for DoorWait<'_> {
+    type Output = ();
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+        if self.0.pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Poll::Ready(());
+        }
+        let mut slot = self.0.waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(cx.waker().clone());
+        drop(slot);
+        if self.0.pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
 }
 
 struct AppDoorHandler {
-    snapshot: Arc<Mutex<ks_code_core::door::DoorSnapshot>>,
+    snapshot: Arc<Mutex<DoorSnapshotState>>,
     tx: std::sync::mpsc::Sender<DoorCmd>,
+    wake: Arc<DoorWake>,
 }
 
 impl ks_code_core::door::DoorHandler for AppDoorHandler {
     fn snapshot(&self, thread_id: Option<&ThreadId>) -> ks_code_core::door::DoorSnapshot {
-        let mut snap = self
+        let state = self
             .snapshot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut snap = state.base.clone();
         if let Some(tid) = thread_id {
             snap.active_thread = Some(tid.clone());
+            if let Some((recent, active_text, active_running)) = state.per_thread.get(tid) {
+                snap.recent_lines = recent.clone();
+                snap.active_text = active_text.clone();
+                snap.active_running = *active_running;
+            } else {
+                snap.recent_lines.clear();
+                snap.active_text.clear();
+                snap.active_running = false;
+            }
         }
         snap
     }
 
     fn send(&self, thread_id: &ThreadId, text: &str) -> ks_code_core::door::CommandStatus {
-        match self.tx.send(DoorCmd::Send { thread_id: thread_id.clone(), text: text.to_owned() }) {
-            Ok(()) => ks_code_core::door::CommandStatus::Ok,
-            Err(_) => ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() },
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(DoorCmd::Send { thread_id: thread_id.clone(), text: text.to_owned(), reply }).is_err() {
+            return ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() };
         }
+        self.wake.notify();
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| ks_code_core::door::CommandStatus::Refused { reason: "App did not respond in time.".into() })
     }
 
     fn answer(&self, thread_id: &ThreadId, ask_id: &str, reply: AnswerReply, from: AnswerFrom) -> ks_code_core::door::CommandStatus {
-        match self.tx.send(DoorCmd::Answer {
+        let (resp, rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(DoorCmd::Answer {
             thread_id: thread_id.clone(),
             ask_id: ask_id.to_owned(),
             reply,
             from,
-        }) {
-            Ok(()) => ks_code_core::door::CommandStatus::Ok,
-            Err(_) => ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() },
+            resp,
+        }).is_err() {
+            return ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() };
         }
+        self.wake.notify();
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| ks_code_core::door::CommandStatus::Refused { reason: "App did not respond in time.".into() })
     }
 
     fn stop(&self, thread_id: &ThreadId) -> ks_code_core::door::CommandStatus {
-        match self.tx.send(DoorCmd::Stop { thread_id: thread_id.clone() }) {
-            Ok(()) => ks_code_core::door::CommandStatus::Ok,
-            Err(_) => ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() },
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(DoorCmd::Stop { thread_id: thread_id.clone(), reply }).is_err() {
+            return ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() };
         }
+        self.wake.notify();
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| ks_code_core::door::CommandStatus::Refused { reason: "App did not respond in time.".into() })
     }
 
     fn bypass_off(&self, thread_id: &ThreadId) -> ks_code_core::door::CommandStatus {
-        match self.tx.send(DoorCmd::BypassOff { thread_id: thread_id.clone() }) {
-            Ok(()) => ks_code_core::door::CommandStatus::Ok,
-            Err(_) => ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() },
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(DoorCmd::BypassOff { thread_id: thread_id.clone(), reply }).is_err() {
+            return ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() };
         }
+        self.wake.notify();
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| ks_code_core::door::CommandStatus::Refused { reason: "App did not respond in time.".into() })
     }
 
     fn open_folder(&self, path: &Path) -> ks_code_core::door::CommandStatus {
-        match self.tx.send(DoorCmd::OpenFolder { path: path.to_path_buf() }) {
-            Ok(()) => ks_code_core::door::CommandStatus::Ok,
-            Err(_) => ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() },
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(DoorCmd::OpenFolder { path: path.to_path_buf(), reply }).is_err() {
+            return ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() };
         }
+        self.wake.notify();
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| ks_code_core::door::CommandStatus::Refused { reason: "App did not respond in time.".into() })
     }
 }
 

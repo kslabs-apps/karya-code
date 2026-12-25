@@ -41,37 +41,43 @@ impl Shell {
             .child(setting("settings.language", language))
             .child(setting("settings.theme", theme))
             .child(notices)
-            .child(self.command_section(l, c))
+            .child(self.command_section(l, c, cx))
     }
 
     /// How to have the command in a terminal.
-    fn command_section(&self, l: Language, c: Colors) -> Div {
+    fn command_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         let part = div().flex().flex_col().gap_2().pt_6().child(heading("command-title", l.t("command.title")));
         let note = |text: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(text));
         match handoff::setup_line() {
             // The installer put it on the PATH.
             _ if cfg!(windows) => part.child(note(l.with("command.windows", "command", handoff::COMMAND))),
-            Ok(line) => part
-                .child(note(l.with("command.macos", "command", handoff::COMMAND)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            button("command-install", l.t("command.install"), c)
-                                .border_color(c.accent)
-                                .on_click(move |_, _, cx| {
-                                    if let Ok(res) = handoff::install_mac_cli() {
-                                        let _ = (res, cx);
-                                    }
-                                }),
-                        )
-                        .child(button("command-copy", l.t("command.copy"), c).border_color(c.border).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(line.clone())))),
-                )
-                .when(!ks_code_core::door::dir_in_path(&std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/bin"), std::env::var_os("PATH").as_deref()), |d| {
-                    d.child(note(l.t("command.path_warning")))
-                }),
+            Ok(line) => {
+                let status = self.cli_install_status.clone();
+                part
+                    .child(note(l.with("command.macos", "command", handoff::COMMAND)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                button("command-install", l.t("command.install"), c)
+                                    .border_color(c.accent)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cli_install_status = Some(match handoff::install_mac_cli() {
+                                            Ok(_) => this.language().t("command.installed"),
+                                            Err(e) => this.language().with("command.install_failed", "reason", &e.to_string()),
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(button("command-copy", l.t("command.copy"), c).border_color(c.border).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(line.clone())))),
+                    )
+                    .when_some(status, |d, msg| d.child(note(msg)))
+                    .when(!ks_code_core::door::dir_in_path(&std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/bin"), std::env::var_os("PATH").as_deref()), |d| {
+                        d.child(note(l.t("command.path_warning")))
+                    })
+            }
             Err(_) => part,
         }
     }

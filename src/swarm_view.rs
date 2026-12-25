@@ -941,14 +941,30 @@ impl Shell {
                 }))
             })
             .when(h.branch.is_some(), |d| {
-                d.child(pane_button("agent-diff", l.t("swarm.pane.see_changes"), c).border_color(c.border).on_click(move |_, _, cx| {
+                d.child(pane_button("agent-diff", l.t("swarm.pane.see_changes"), c).border_color(c.border).on_click(move |_, window, cx| {
                     shell_diff.update(cx, |this, cx| {
                         this.swarm_ui.error = None;
-                        if let Some(turn) = this.open_turn()
-                            && let Some(found) = turn.helpers().into_iter().find(|x| x.id == hid_diff)
-                        {
-                            this.error = Some(found.files.clone().into());
-                        }
+                        let found = this
+                            .open_turn()
+                            .and_then(|t| t.helpers().into_iter().find(|x| x.id == hid_diff));
+                        let diff_text = if let Some(h) = found {
+                            let folder = this.open.as_ref().and_then(|t| this.project_folder_of(&t.project));
+                            match (folder, h.base.as_deref(), h.branch.as_deref()) {
+                                (Some(f), Some(base), Some(branch)) => std::process::Command::new("git")
+                                    .args(["--no-optional-locks", "diff", "--no-color", &format!("{base}..{branch}")])
+                                    .current_dir(f)
+                                    .output()
+                                    .ok()
+                                    .filter(|o| o.status.success())
+                                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(h.files),
+                                _ => h.files,
+                            }
+                        } else {
+                            String::new()
+                        };
+                        this.open_changes_view(&diff_text, crate::changes_view::CommentTarget::Helper(hid_diff.clone()), window, cx);
                         cx.notify();
                     });
                 }))

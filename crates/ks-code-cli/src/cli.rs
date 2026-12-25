@@ -673,7 +673,99 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         Ok(())
     }
 
-    fn join_door_session(&mut self, mut client: DoorClient, summary: DoorConversationSummary) -> Done<i32> {
+    fn join_door_session(&mut self, client: DoorClient, summary: DoorConversationSummary) -> Done<i32> {
+        if self.person {
+            // Live terminal: switch TTY out of canonical mode via `stty` (restored on Drop) so
+            // bare Esc triggers Stop immediately without Enter, and read stdin on a background
+            // thread so incoming deltas and questions print immediately.
+            #[cfg(unix)]
+            struct SttyRawGuard(Option<String>);
+            #[cfg(unix)]
+            impl SttyRawGuard {
+                fn enter() -> Self {
+                    use std::io::IsTerminal;
+                    if !std::io::stdin().is_terminal() {
+                        return Self(None);
+                    }
+                    let saved = std::process::Command::new("stty")
+                        .arg("-g")
+                        .stdin(std::process::Stdio::inherit())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    if saved.is_some() {
+                        let _ = std::process::Command::new("stty")
+                            .args(["-icanon", "min", "1"])
+                            .stdin(std::process::Stdio::inherit())
+                            .status();
+                    }
+                    Self(saved)
+                }
+            }
+            #[cfg(unix)]
+            impl Drop for SttyRawGuard {
+                fn drop(&mut self) {
+                    if let Some(saved) = self.0.take() {
+                        let _ = std::process::Command::new("stty")
+                            .arg(saved)
+                            .stdin(std::process::Stdio::inherit())
+                            .status();
+                    }
+                }
+            }
+            #[cfg(unix)]
+            let _raw_guard = SttyRawGuard::enter();
+
+            let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut stdin = std::io::stdin();
+                let mut buf = [0u8; 1];
+                let mut line = Vec::new();
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                        Ok(_) => {
+                            let b = buf[0];
+                            if b == 0x1b && line.is_empty() {
+                                if tx.send(Some("\x1b".into())).is_err() {
+                                    break;
+                                }
+                            } else if b == b'\n' || b == b'\r' {
+                                let text = String::from_utf8_lossy(&line).trim_end().to_owned();
+                                line.clear();
+                                if tx.send(Some(text)).is_err() {
+                                    break;
+                                }
+                            } else {
+                                line.push(b);
+                            }
+                        }
+                    }
+                }
+            });
+            self.join_door_session_with_rx(client, summary, &rx)
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+            while let Some(line) = self.line()? {
+                let _ = tx.send(Some(line));
+            }
+            drop(tx);
+            self.join_door_session_with_rx(client, summary, &rx)
+        }
+    }
+
+    pub(crate) fn join_door_session_with_rx(
+        &mut self,
+        mut client: DoorClient,
+        summary: DoorConversationSummary,
+        input_rx: &std::sync::mpsc::Receiver<Option<String>>,
+    ) -> Done<i32> {
         let thread_id = summary.thread_id.clone();
         let project = summary.project_name.clone();
         let mut model = summary.model.clone().unwrap_or_else(|| "default".into());
@@ -714,14 +806,19 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             view::print_status_line(&mut self.out, self.palette, &project, &model, &trust, "joined", self.width)?;
         }
 
-        // Interactive command loop: drain events, then handle user line (Esc stops, EOF/Ctrl+C detaches).
+        // Concurrent live event + input loop: deltas and questions render immediately with no keypress.
         loop {
-            while let Ok(Some(msg)) = client.next_event(Duration::from_millis(20)) {
+            while let Ok(Some(msg)) = client.next_event(Duration::from_millis(25)) {
                 self.render_door_msg(msg, &project, &mut model, &mut trust, &mut active_waiting)?;
+                let _ = self.out.flush();
             }
-            let Some(line) = self.line()? else {
-                writeln!(self.out, "{}", view::format_notice("Left the conversation. It continues in the app.", self.palette))?;
-                return Ok(0);
+            let line = match input_rx.try_recv() {
+                Ok(Some(l)) => l,
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    writeln!(self.out, "{}", view::format_notice("Left the conversation. It continues in the app.", self.palette))?;
+                    return Ok(0);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
             };
             if line == "\x1b" || line == "/stop" {
                 match client.stop(&new_cmd_id(), &thread_id) {

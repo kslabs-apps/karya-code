@@ -575,6 +575,53 @@ impl Workers {
         look(&self.shared).workers.iter().map(|w| w.helper.clone()).collect()
     }
 
+    /// Starts one step of a `"Tasks in order"` chain (Spec 29 §2) as a helper.
+    /// Uses `CopyPlan::FromBranch` when `from_branch` names a previous step's branch.
+    pub fn start_chain_step(
+        &mut self,
+        title: String,
+        task: String,
+        model: &ModelRef,
+        from_branch: Option<(String, Option<String>)>,
+        providers: &Providers,
+    ) -> Result<String, String> {
+        let (_, about) = providers.find(model).ok_or("There is no such model.")?;
+        if !self.model_agreed(model, providers) {
+            return Err(format!("This project has not been allowed to use provider {}.", model.provider));
+        }
+        let repo_ok = Repository::of(&self.folder).is_ok();
+        let resolved_from = match from_branch {
+            Some((branch, expected_head)) if repo_ok => {
+                let repo = Repository::of(&self.folder).map_err(|e| format!("Cannot read repository: {e}"))?;
+                let actual_head = repo
+                    .verify_branch_at(&branch, expected_head.as_deref())
+                    .map_err(|e| format!("Cannot continue from branch {branch}: {e}"))?;
+                // Reuse the base commit recorded on the helper that owns `branch`, else HEAD.
+                let base = look(&self.shared)
+                    .workers
+                    .iter()
+                    .find(|w| w.helper.branch.as_deref() == Some(branch.as_str()))
+                    .and_then(|w| w.helper.base.clone())
+                    .or_else(|| {
+                        lock_store(&self.store)
+                            .records()
+                            .iter()
+                            .find(|r| r.branch.as_deref() == Some(branch.as_str()))
+                            .and_then(|r| r.base.clone())
+                    })
+                    .unwrap_or_else(|| actual_head.clone());
+                Some((base, branch, Some(actual_head)))
+            }
+            _ => None,
+        };
+        self.spawn_job(title, task, Vec::new(), model.clone(), about.max_output, repo_ok, resolved_from, providers)
+    }
+
+    /// Returns the persisted record for one helper (including its copy folder path when available).
+    pub fn helper_record(&self, id: &str) -> Option<HelperRecord> {
+        self.find_record(id)
+    }
+
     /// All persisted helpers for this thread (including earlier turns).
     pub fn persisted(&self) -> Vec<HelperRecord> {
         lock_store(&self.store).file.records.clone()

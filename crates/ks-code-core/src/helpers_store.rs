@@ -194,6 +194,10 @@ impl HelperStore {
         format!("w{n}")
     }
 
+    pub fn records(&self) -> &[HelperRecord] {
+        &self.file.records
+    }
+
     pub fn record(&self, id: &str) -> Option<&HelperRecord> {
         self.file.records.iter().find(|r| r.id == id)
     }
