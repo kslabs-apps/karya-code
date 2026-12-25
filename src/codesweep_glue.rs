@@ -119,6 +119,70 @@ pub(super) struct CodeSweepSummary {
     pub notice: Option<SharedString>,
 }
 
+const MAX_CODESWEEP_FILE_BYTES: u64 = 1_048_576;
+
+fn is_codesweep_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "js" | "mjs"
+            | "cjs"
+            | "jsx"
+            | "ts"
+            | "mts"
+            | "cts"
+            | "tsx"
+            | "py"
+            | "rs"
+            | "json"
+            | "jsonc"
+            | "toml"
+            | "kt"
+            | "kts"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "yml"
+            | "yaml"
+            | "xml"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "c"
+            | "h"
+            | "hpp"
+            | "css"
+            | "html"
+            | "htm"
+    )
+}
+
+fn within_codesweep_size_limit(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_CODESWEEP_FILE_BYTES)
+}
+
+fn select_agent_findings(
+    findings: &[CsFinding],
+    changed_lines: &HashMap<String, Vec<CsLineRange>>,
+    allow_writes: bool,
+) -> Vec<CsFinding> {
+    if !allow_writes {
+        return Vec::new();
+    }
+    findings
+        .iter()
+        .filter(|f| {
+            f.action == CsAction::Agent
+                && changed_lines
+                    .get(&f.file)
+                    .is_some_and(|ranges| ranges.iter().any(|r| r.start <= f.line && f.line <= r.end))
+        })
+        .cloned()
+        .collect()
+}
+
 fn cs_fingerprint(bytes: &[u8]) -> String {
     const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
@@ -229,6 +293,9 @@ pub(super) fn snapshot_uncommitted_files(project_folder: &Path) -> Option<HashMa
     let (_, dirty) = dirty_files_in_repo(project_folder)?;
     let mut snap = HashMap::new();
     for f in dirty {
+        if !is_codesweep_file(&f.full_path) || !within_codesweep_size_limit(&f.full_path) {
+            continue;
+        }
         if let Ok(text) = std::fs::read_to_string(&f.full_path) {
             snap.insert(f.proj_rel, text);
         }
@@ -376,7 +443,10 @@ fn build_post_answer_requests(
     };
     let mut reqs = Vec::new();
     for f in dirty {
-        if is_readonly_path(&f.full_path, readonly_roots) {
+        if is_readonly_path(&f.full_path, readonly_roots)
+            || !is_codesweep_file(&f.full_path)
+            || !within_codesweep_size_limit(&f.full_path)
+        {
             continue;
         }
         let Ok(after_text) = std::fs::read_to_string(&f.full_path) else {
@@ -590,7 +660,11 @@ impl Shell {
                     .map(|(_, dirty)| {
                         dirty
                             .into_iter()
-                            .filter(|f| !is_readonly_path(&f.full_path, &readonly_roots))
+                            .filter(|f| {
+                                !is_readonly_path(&f.full_path, &readonly_roots)
+                                    && is_codesweep_file(&f.full_path)
+                                    && within_codesweep_size_limit(&f.full_path)
+                            })
                             .map(|f| CsFileReq {
                                 path: f.proj_rel,
                                 changed_lines: None,
@@ -603,9 +677,21 @@ impl Shell {
             if files.is_empty() {
                 return None;
             }
+            let changed_lines_map: HashMap<String, Vec<CsLineRange>> = if allow_writes {
+                files
+                    .iter()
+                    .filter_map(|f| Some((f.path.clone(), f.changed_lines.clone()?)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
             let mut before_hashes = HashMap::new();
             for f in &files {
-                if let Ok(bytes) = std::fs::read(folder_bg.join(&f.path)) {
+                let full = folder_bg.join(&f.path);
+                if !is_codesweep_file(&full) || !within_codesweep_size_limit(&full) {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&full) {
                     before_hashes.insert(f.path.clone(), cs_fingerprint(&bytes));
                 }
             }
@@ -626,14 +712,17 @@ impl Shell {
                 Duration::from_secs(10)
             };
             let res = run_codesweep_process(&exe, &req, timeout, &cancel);
-            Some((res, readonly_roots, before_hashes, allow_writes))
+            Some((res, readonly_roots, before_hashes, allow_writes, changed_lines_map))
         });
 
         cx.spawn(async move |this, cx| {
             let done = bg.await;
             let _ = this.update(cx, |this, cx| {
                 this.codesweep_cancel = None;
-                let Some((res, readonly_roots, before_hashes, allow_writes)) = done else { return };
+                let Some((res, readonly_roots, before_hashes, allow_writes, changed_lines_map)) = done
+                else {
+                    return;
+                };
                 match res {
                     Ok(resp) => {
                         let (formatted_count, undo_snapshots) = apply_safe_response(
@@ -650,11 +739,8 @@ impl Shell {
                             }
                         }
                         all_findings.extend(resp.rust_warnings);
-                        let agent_items: Vec<CsFinding> = all_findings
-                            .iter()
-                            .filter(|f| f.action == CsAction::Agent)
-                            .cloned()
-                            .collect();
+                        let agent_items =
+                            select_agent_findings(&all_findings, &changed_lines_map, allow_writes);
                         let summary = CodeSweepSummary {
                             project_folder: folder.clone(),
                             formatted_count,
@@ -1273,5 +1359,41 @@ mod tests {
         assert_eq!(ranges.len(), 2);
         assert_eq!((ranges[0].start, ranges[0].end), (2, 2));
         assert_eq!((ranges[1].start, ranges[1].end), (6, 7));
+    }
+
+    #[test]
+    fn old_agent_finding_outside_changed_lines_is_shown_not_sent() {
+        let finding = |id: &str, file: &str, line: usize, action: CsAction| CsFinding {
+            id: id.into(),
+            file: file.into(),
+            line,
+            col: None,
+            end_line: None,
+            end_col: None,
+            edit_span: None,
+            file_fingerprint: None,
+            rule: "unused_fn".into(),
+            name: None,
+            message: format!("finding {id}"),
+            action,
+        };
+        let all_findings = vec![
+            finding("old-4", "app.js", 4, CsAction::Agent),
+            finding("new-7", "app.js", 7, CsAction::Agent),
+            finding("show-7", "app.js", 7, CsAction::Show),
+            finding("other-7", "other.js", 7, CsAction::Agent),
+        ];
+        let mut changed_lines = HashMap::new();
+        changed_lines.insert("app.js".into(), vec![CsLineRange { start: 7, end: 7 }]);
+
+        let selected = select_agent_findings(&all_findings, &changed_lines, true);
+        let selected_ids: Vec<&str> = selected.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(selected_ids, vec!["new-7"]);
+        assert_eq!(all_findings.len(), 4, "old finding stays in summary.findings");
+
+        assert!(
+            select_agent_findings(&all_findings, &changed_lines, false).is_empty(),
+            "without snapshot / allow_writes=false nothing is sent to the agent"
+        );
     }
 }

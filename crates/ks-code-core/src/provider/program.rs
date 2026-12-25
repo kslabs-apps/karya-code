@@ -6,9 +6,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
 
 /// The longest line that is read: more is no answer but a fault.
 const LONGEST_LINE: u64 = 32 << 20;
@@ -17,6 +16,8 @@ const LONGEST_LINE: u64 = 32 << 20;
 const LEAVE: std::time::Duration = std::time::Duration::from_millis(500);
 /// How much of what the program says about a fault is kept.
 const COMPLAINT: usize = 2000;
+/// How long to wait for stderr to reach EOF after ending the program.
+const COMPLAINT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The program's full path: in the folders of `PATH`, then where its installer puts it. An app that was not
 /// started from a terminal gets a short `PATH`.
@@ -129,11 +130,16 @@ pub(crate) fn no_window(command: &mut Command) {
     let _ = command;
 }
 
+struct Complaint {
+    kept: Arc<Mutex<Vec<u8>>>,
+    done: Option<Receiver<()>>,
+}
+
 /// A program that is answering, line by line.
 pub(super) struct Running {
     child: Shared,
     lines: BufReader<ChildStdout>,
-    complaint: Option<JoinHandle<String>>,
+    complaint: Option<Complaint>,
     /// More for its input, as long as that is open.
     more: Option<Sender<String>>,
 }
@@ -174,8 +180,16 @@ impl Running {
                 }
             }
         });
-        let complaint = std::thread::spawn(move || last_of(stderr));
-        Ok(Running { child: running, lines: BufReader::new(stdout), complaint: Some(complaint), more: open.then_some(more) })
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = sync_channel(1);
+        let kept_reader = kept.clone();
+        std::thread::spawn(move || last_of(stderr, &kept_reader, done_tx));
+        Ok(Running {
+            child: running,
+            lines: BufReader::new(stdout),
+            complaint: Some(Complaint { kept, done: Some(done_rx) }),
+            more: open.then_some(more),
+        })
     }
 
     /// A way to its input for another thread. None once that is closed.
@@ -208,7 +222,15 @@ impl Running {
     /// The end of what it said about a fault. Ends the program.
     pub fn complaint(&mut self) -> String {
         end(&self.child);
-        self.complaint.take().and_then(|c| c.join().ok()).unwrap_or_default()
+        let Some(mut complaint) = self.complaint.take() else {
+            return String::new();
+        };
+        if let Some(done) = complaint.done.take() {
+            let _ = done.recv_timeout(COMPLAINT_WAIT);
+        }
+        let kept = complaint.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = kept.len().saturating_sub(COMPLAINT);
+        String::from_utf8_lossy(&kept[start..]).trim().to_owned()
     }
 }
 
@@ -219,14 +241,15 @@ impl Drop for Running {
 }
 
 /// Reads everything, so that the program never waits, and keeps the end.
-fn last_of(mut from: impl Read) -> String {
-    let (mut kept, mut piece) = (Vec::new(), [0; 4096]);
+fn last_of(mut from: impl Read, kept: &Mutex<Vec<u8>>, done: SyncSender<()>) {
+    let mut piece = [0; 4096];
     while let Ok(n @ 1..) = from.read(&mut piece) {
-        kept.extend_from_slice(&piece[..n]);
-        if kept.len() > 4 * COMPLAINT {
-            kept.drain(..kept.len() - COMPLAINT);
+        let mut buf = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        buf.extend_from_slice(&piece[..n]);
+        if buf.len() > 4 * COMPLAINT {
+            let drain = buf.len() - COMPLAINT;
+            buf.drain(..drain);
         }
     }
-    let start = kept.len().saturating_sub(COMPLAINT);
-    String::from_utf8_lossy(&kept[start..]).trim().to_owned()
+    let _ = done.try_send(());
 }
