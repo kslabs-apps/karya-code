@@ -499,6 +499,21 @@ impl Ledger {
         ProjectSeal { seal: Arc::clone(&self.seal), project: project.into() }
     }
 
+    /// Encrypts ordered task chains with this ledger's key, bound to `project`.
+    pub fn close_chain(&self, project: &str, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_chain(project, text)
+    }
+
+    /// None when it was changed or belongs to another project or ledger.
+    pub fn open_chain(&self, project: &str, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_chain(project, record)
+    }
+
+    /// A thread-safe sealer bound to this ledger and `project` for `<data>/chains/<project_id>`.
+    pub fn chain_seal(&self, project: &str) -> ChainSeal {
+        ChainSeal { seal: Arc::clone(&self.seal), project: project.into() }
+    }
+
     /// The app's data folder for this ledger; `None` for in-memory ledgers.
     pub fn data_folder(&self) -> Option<&Path> {
         self.folder.as_deref()
@@ -1188,6 +1203,23 @@ impl ProjectSeal {
 
     pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         self.seal.open_project(&self.project, record)
+    }
+}
+
+/// Thread-safe handle to seal and unseal one project's ordered task chains without borrowing [`Ledger`].
+#[derive(Clone)]
+pub struct ChainSeal {
+    seal: Arc<Seal>,
+    project: String,
+}
+
+impl ChainSeal {
+    pub fn close(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_chain(&self.project, text)
+    }
+
+    pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_chain(&self.project, record)
     }
 }
 

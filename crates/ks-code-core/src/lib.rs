@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attention;
+pub mod chain;
 pub mod compact;
 pub mod connected;
 pub mod context;
