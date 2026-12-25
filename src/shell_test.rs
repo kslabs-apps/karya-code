@@ -530,8 +530,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, chats, files, new group, project context, new thread, one thread, open beside, new project, open folder, logs, private, agents, tasks in order, settings, copy/send-to/branch, composer, model, mode, trust, review, send.
-    assert_eq!(stops, 26);
+    // Search, clear all, chats, files, new group, project context, new thread, one thread, archive, delete, open beside, new project, open folder, logs, report problem, private, agents, tasks in order, settings, copy/send-to/branch/undo, composer, add picture, model, peer reviewer, mode, trust, review, send.
+    assert_eq!(stops, 32);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }
@@ -656,7 +656,7 @@ fn an_update_found_while_an_answer_is_written_waits_for_the_next_start(cx: &mut 
         let project = s.ledger.add_project("demo", None).unwrap();
         let thread = s.ledger.start_thread(&project, None).unwrap();
         let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "/long", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
-        s.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: Task::ready(()) });
+        s.running.insert(thread.0, Running { turn, stopper: None, decided: None, undo_ctx: None, _task: Task::ready(()) });
         s.look_for_updates(false, window, cx);
     });
     cx.run_until_parked();
@@ -687,7 +687,7 @@ fn writing(s: &mut Shell) {
     let project = s.ledger.add_project("demo", None).unwrap();
     let thread = s.ledger.start_thread(&project, None).unwrap();
     let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "/long", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
-    s.running.insert(thread.0, Running { turn, stopper: None, decided: None, _task: Task::ready(()) });
+    s.running.insert(thread.0, Running { turn, stopper: None, decided: None, undo_ctx: None, _task: Task::ready(()) });
 }
 
 // issue: CD-022
@@ -2086,7 +2086,7 @@ fn background_fallback_consent_stays_on_project_a_when_project_b_is_open(cx: &mu
         let p = s.providers.clone().with_helpers(helpers);
         let (turn, _) = Turn::start(&mut s.ledger, &p, &thread_a, "work in A", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
         let dummy = cx.spawn(async move |_, _| {});
-        s.running.insert(thread_a.0.clone(), Running { turn, stopper: None, decided: None, _task: dummy });
+        s.running.insert(thread_a.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: dummy });
         s.show(&thread_b, window, cx);
     });
 
@@ -3057,7 +3057,7 @@ fn a1_5_fallback_usage_accumulates_in_memory_and_flushes_once_off_thread(cx: &mu
         s.reload_sidebar();
         s.show(&thread, window, cx);
         let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "hi", &model, Mode::Quick).unwrap().unwrap();
-        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: gpui::Task::ready(()) });
         assert_eq!(s.record_billable_delta(&thread, 500), None);
         assert!(s.pending_fallback_usage.is_empty(), "empty fallback list must skip queuing usage");
         s.flush_fallback_usage(&thread);
@@ -3117,7 +3117,7 @@ fn a2_1_quit_prompt_guards_running_answers_and_updates_badge(cx: &mut gpui::Test
         // Reset ended flag to test busy path.
         s.ended = false;
         let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "running", &model, Mode::Quick).unwrap().unwrap();
-        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: gpui::Task::ready(()) });
         assert_eq!(s.busy_for_quit(), (1, 0));
         assert!(!s.request_quit(cx), "must refuse immediate quit while an answer runs");
         assert_eq!(s.quit_prompt, Some((1, 0)));
@@ -3181,7 +3181,7 @@ fn end_flushes_pending_fallback_usage_synchronously_before_quit(cx: &mut gpui::T
         s.show(&thread, window, cx);
         s.settings.fallback = vec![ks_code_core::fallback::FallbackEntry { model: model.clone(), token_limit: Some(5_000) }];
         let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "mid-answer", &model, Mode::Quick).unwrap().unwrap();
-        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, _task: gpui::Task::ready(()) });
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: gpui::Task::ready(()) });
         assert_eq!(s.record_billable_delta(&thread, 350), None);
         assert_eq!(s.record_billable_delta(&thread, 450), None);
         // Simulate quit during an answer.
@@ -3640,6 +3640,7 @@ fn compact_after_clear_excludes_cleared_secret_from_summary_and_request(cx: &mut
         original_tokens: 500,
         summary_tokens: 20,
         focus_note: None,
+        cleared_at_secs: None,
         threshold_override: None,
         suppressed_after_undo: false,
         retried_too_long: false,
@@ -3791,6 +3792,7 @@ fn compact_model_failure_and_empty_summary_keep_previous_record_and_show_error(c
             original_tokens: 400,
             summary_tokens: 10,
             focus_note: None,
+            cleared_at_secs: None,
             threshold_override: None,
             suppressed_after_undo: false,
             retried_too_long: false,
@@ -4069,6 +4071,7 @@ fn compact_in_flight_cancelled_and_discarded_on_clear_undo_and_threshold(cx: &mu
                 original_tokens: 400,
                 summary_tokens: 10,
                 focus_note: None,
+                cleared_at_secs: None,
                 threshold_override: None,
                 suppressed_after_undo: false,
                 retried_too_long: false,
@@ -4153,6 +4156,7 @@ fn undo_suppression_and_threshold_survive_reload_and_block_parent_fallback(cx: &
         original_tokens: 10_000,
         summary_tokens: 100,
         focus_note: None,
+        cleared_at_secs: None,
         threshold_override: Some(ks_code_core::compact::CompactThreshold::At50k),
         suppressed_after_undo: false,
         retried_too_long: false,
@@ -5696,6 +5700,780 @@ fn beside_pane_allow_once_deny_and_take_settle_use_real_attention_choices(cx: &m
         let guard = store.lock().unwrap();
         let rec = guard.record("w1").expect("helper record");
         assert!(rec.applied && rec.settled_at_ms.is_some(), "helper must be settled with applied=true: {rec:?}");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn stopped_row_always_allow_from_terminal_is_refused(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-1509-term-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&dir, &key).unwrap();
+    let proj = ledger.add_project("p1509", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, _, cx| {
+        let ask = Ask {
+            id: "stopped-aa".into(),
+            call: "c-stopped-aa".into(),
+            kind: AskKind::Command,
+            what: "echo blocked".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        let row = s.attention.push_ask(proj.clone(), thread.clone(), None, &ask, 1_000).unwrap();
+        let _ = s.attention.mark_thread_process_ended(&thread);
+
+        for from in [
+            ks_code_core::attention::AnswerFrom::Terminal,
+            ks_code_core::attention::AnswerFrom::Phone,
+        ] {
+            let out = s.answer_attention_from_at(
+                &row.id,
+                ks_code_core::attention::AnswerReply::AlwaysAllowCommand,
+                from,
+                2_000,
+                cx,
+            );
+            assert!(out.is_none(), "AlwaysAllowCommand from {from:?} must be refused before stopped-waiting restart");
+        }
+        assert!(s.running.is_empty(), "refused AlwaysAllowCommand must not start a turn");
+        assert!(!s.late_permits.contains_key(thread.as_str()), "refused AlwaysAllowCommand must not install a late permit");
+        let still = s.attention.peek_pending(&row.id).expect("waiting row must remain pending");
+        assert!(still.agent_stopped_waiting);
+        let loaded = ks_code_core::projects_store::load(&s.ledger, &dir, proj.as_str()).unwrap_or_default();
+        assert!(
+            !loaded.context.always_allowed.iter().any(|r| r.command == "echo blocked"),
+            "refused AlwaysAllowCommand must not persist rule"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn clear_during_active_turn_sets_answer_running_error(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-clear-running-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&dir, &key).unwrap();
+    let proj = ledger.add_project("pclear", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, _, cx| {
+        s.open_thread(&thread, cx);
+        assert!(s.begin_on(&thread, "/ask", &ModelRef::new("fake", "wide"), Mode::Build, cx));
+        assert!(s.open_turn().is_some());
+        s.error = None;
+        s.apply_clear_now(cx);
+        assert_eq!(s.error, Some(s.language().t("compact.error.answer_running")));
+        assert!(s.compact_record.is_none());
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+        s.stop_thread(&thread, cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn slash_de_enter_runs_delete_and_arrows_tab_escape_work_without_sending(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-slash-de-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&dir, &key).unwrap();
+    let proj = ledger.add_project("pslash", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.open_thread(&thread, cx);
+        let focus = s.composer.focus_handle(cx);
+        window.focus(&focus, cx);
+        // Typing "/de" opens slash popup matching /delete and intercepts vertical arrows.
+        s.composer.update(cx, |f, cx| f.set("/de", cx));
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Changed));
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.compact_ui.slash_popup.open);
+        assert_eq!(s.compact_ui.slash_popup.items.len(), 1);
+        assert_eq!(s.compact_ui.slash_popup.items[0].name, "delete");
+    });
+
+    // Pressing Enter submits FieldEvent::Submit -> opens delete dialog, clears composer, NEVER sends.
+    shell.update_in(cx, |s, _, cx| {
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Submit));
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.delete_confirm.is_some(), "/de + Enter must open delete confirmation");
+        assert!(s.composer.read(cx).text().is_empty(), "composer must be cleared after /delete");
+        assert!(s.ledger.entries(&thread).unwrap().is_empty(), "must NEVER send /de to the model");
+        assert!(s.running.is_empty());
+
+        // Escape closes delete dialog cleanly.
+        s.dismiss(window, cx);
+        assert!(s.delete_confirm.is_none());
+
+        // Typing "/" opens full popup.
+        s.composer.update(cx, |f, cx| f.set("/", cx));
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Changed));
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, _, cx| {
+        assert!(s.compact_ui.slash_popup.open);
+        assert_eq!(s.compact_ui.slash_popup.selected, 0);
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Down));
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, _, cx| {
+        assert_eq!(s.compact_ui.slash_popup.selected, 1);
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Up));
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        assert_eq!(s.compact_ui.slash_popup.selected, 0);
+        // Escape closes popup.
+        s.dismiss(window, cx);
+        assert!(!s.compact_ui.slash_popup.open);
+
+        // Invalid slash args show error and never send to the model.
+        s.composer.update(cx, |f, cx| f.set("/clear extra", cx));
+        s.composer.update(cx, |_, cx| cx.emit(FieldEvent::Changed));
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        s.error = None;
+        s.send(window, cx);
+        assert!(s.error.is_some(), "invalid slash command must surface localized error");
+        assert!(s.ledger.entries(&thread).unwrap().is_empty(), "invalid slash command must never send");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn clear_hides_old_messages_toggles_earlier_tracks_double_clear_and_guards_empty_and_running(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-clear-full-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&dir, &key).unwrap();
+    let proj = ledger.add_project("pclear2", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.open_thread(&thread, cx);
+
+        // Empty chat: /clear shows nothing_to_clear and does nothing.
+        s.error = None;
+        s.apply_clear_now(cx);
+        assert_eq!(s.error, Some(s.language().t("compact.error.nothing_to_clear")));
+        assert!(s.compact_record.is_none());
+
+        // Add first exchange and clear.
+        let t1 = s.ledger.begin_turn(&thread, "first q", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap();
+        s.ledger.end_turn(&thread, &t1, &ModelRef::new("fake", "wide"), "first a", TurnOutcome::Done, "").unwrap();
+        s.reload_thread();
+        let first_end = s.entries.last().unwrap().seq;
+        s.apply_clear_now(cx);
+        assert!(s.compact_record.as_ref().is_some_and(|r| r.is_clear() && r.up_to_seq == first_end && r.cleared_at_secs.is_some()));
+        assert!(!s.show_earlier_cleared);
+        assert_eq!(s.visible_entry_start(), s.entries.len(), "old messages hidden after /clear");
+        assert!(s.has_hidden_clear_header());
+
+        // Clearing again with 0 new messages shows nothing_to_clear.
+        s.error = None;
+        s.apply_clear_now(cx);
+        assert_eq!(s.error, Some(s.language().t("compact.error.nothing_to_clear")));
+
+        // Toggle Show/Hide earlier messages.
+        s.handle_compact_action(crate::compact_view::CompactViewAction::ToggleEarlierCleared, window, cx);
+        assert!(s.show_earlier_cleared);
+        assert_eq!(s.visible_entry_start(), 0);
+        s.handle_compact_action(crate::compact_view::CompactViewAction::ToggleEarlierCleared, window, cx);
+        assert!(!s.show_earlier_cleared);
+
+        // Add second exchange and clear again -> previous chain keeps first clear border.
+        let t2 = s.ledger.begin_turn(&thread, "second q", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap();
+        s.ledger.end_turn(&thread, &t2, &ModelRef::new("fake", "wide"), "second a", TurnOutcome::Done, "").unwrap();
+        s.reload_thread();
+        let second_end = s.entries.last().unwrap().seq;
+        s.apply_clear_now(cx);
+        let rec = s.compact_record.as_ref().unwrap();
+        assert_eq!(rec.up_to_seq, second_end);
+        let earlier = rec.earlier_clear_cutoffs();
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].0, first_end);
+
+        // /clear sent via composer during active turn shows answer_running and does NOT queue.
+        assert!(s.begin_on(&thread, "/ask", &ModelRef::new("fake", "wide"), Mode::Build, cx));
+        assert!(s.open_turn().is_some());
+        s.error = None;
+        s.composer.update(cx, |f, cx| f.set("/clear", cx));
+        s.send(window, cx);
+        assert_eq!(s.error, Some(s.language().t("compact.error.answer_running")));
+        assert!(s.message_queue.for_thread(thread.as_str()).is_empty(), "/clear during active turn must NEVER queue");
+        s.stop_thread(&thread, cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn b14_manual_compact_works_on_short_thread_and_errors_when_empty(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-b14-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let empty_thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let short_thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+
+    // ~1K tokens: well below KEPT_TAIL_TOKENS (15,000), starting with ModelSwitched, must still compact when user asks.
+    ledger.append(&[ks_code_core::ledger::Event::ModelSwitched {
+        thread: short_thread.clone(),
+        model: model.clone(),
+    }]).unwrap();
+    let chunk = "short thread conversation detail about app layout. ".repeat(40);
+    let t1 = ledger.begin_turn(&short_thread, &chunk, &model, Mode::Quick).unwrap();
+    ledger.end_turn(&short_thread, &t1, &model, &chunk, TurnOutcome::Done, "").unwrap();
+    let t2 = ledger.begin_turn(&short_thread, "follow up question", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&short_thread, &t2, &model, "follow up answer", TurnOutcome::Done, "").unwrap();
+    let expected_end = ledger.entries(&short_thread).unwrap().last().unwrap().seq;
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let providers = spy_providers(std::sync::Arc::clone(&seen), |_| {
+        Ok(Box::new(OneShotAnswer {
+            text: Some("Compact summary of short thread.".into()),
+            gate: None,
+            stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }))
+    });
+    let (shell, cx) = open_with(cx, ledger, providers, Settings::default(), Some(data.join("settings.toml")));
+
+    // 1. Empty thread -> shows compact.error.nothing_to_compact (never silent).
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&empty_thread, window, cx);
+        s.error = None;
+        s.apply_compact_now(None, cx);
+        assert_eq!(s.error, Some(s.language().t("compact.error.nothing_to_compact")));
+        assert!(s.compact_running.is_empty());
+    });
+
+    // 2. Short ~1K-token thread -> manual /compact summarizes and writes divider record.
+    shell.update_in(cx, |s, window, cx| {
+        s.show(&short_thread, window, cx);
+        s.error = None;
+        s.composer.update(cx, |f, cx| f.set("/compact", cx));
+        s.send(window, cx);
+    });
+    until(&shell, cx, "short manual compact done", |s| s.compact_running.is_empty());
+
+    shell.read_with(cx, |s, _| {
+        let saved = ks_code_core::compact::read(&s.ledger, &data, &short_thread).unwrap();
+        assert!(!saved.is_clear);
+        assert_eq!(saved.summary, "Compact summary of short thread.");
+        assert!(saved.up_to_seq > 0 && saved.up_to_seq <= expected_end);
+        assert!(s.compact_record.is_some());
+    });
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn b16_app_level_quit_opens_prompt_when_turn_running(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-b16-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    cx.update(crate::app::bind_keys);
+    let mut trust = crate::updates::trust();
+    trust.public_keys = vec![KEY.into()];
+    let updater = Updater { net: Arc::new(Answers::default()), version: "0.0.0", platform: Some(ks_utility::app_update::Platform::MacosArm64), trust, folder: dir.join("upd"), install: crate::updates::install, quit: |cx| cx.quit() };
+    let settings_path = Some(data.join("settings.toml"));
+    let window = cx.open_window(Default::default(), move |window, cx| {
+        Shell::new(ledger, fake(), updater, Settings::default(), settings_path, Language::English, window, cx)
+    });
+
+    window
+        .update(cx, |s, window, cx| {
+            s.reload_sidebar();
+            s.show(&thread, window, cx);
+            let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "running", &model, Mode::Quick).unwrap().unwrap();
+            s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: gpui::Task::ready(()) });
+        })
+        .unwrap();
+
+    // Dispatch at App level (deferred outside `update_window`, matching Cmd+Q / menu Quit).
+    cx.update(crate::app::handle_quit_action);
+    cx.run_until_parked();
+    window
+        .read_with(cx, |s, _| {
+            assert_eq!(s.quit_prompt, Some((1, 0)), "App-level Quit must open quit prompt while turn runs");
+            assert!(!s.ended, "App-level Quit must NOT end shell while turn runs");
+        })
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn b27_typed_own_commands_run_locally_and_never_send_to_model(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-b27-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", Some(&dir.to_string_lossy())).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model)).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    // 1. Typed `!echo hello_bang_test` runs locally and queues output for next message without sending to model.
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        s.composer.update(cx, |f, cx| f.set("!echo hello_bang_test", cx));
+        s.send(window, cx);
+    });
+    until(&shell, cx, "!echo finished", |s| s.running_own_command.is_empty());
+    shell.read_with(cx, |s, _| {
+        assert!(s.ledger.entries(&thread).unwrap().is_empty(), "!cmd must NOT send to the model");
+        let out = s.local_command_output.get(thread.as_str()).expect("local output recorded");
+        assert!(!out.is_local, "single `!` command must be marked shared (is_local == false)");
+        assert!(out.result.output.contains("hello_bang_test"));
+        assert!(s.pending_own_command.get(thread.as_str()).is_some_and(|t| t.contains("hello_bang_test")));
+    });
+
+    // 2. Typed `!!echo hello_local_test` runs locally only (never attached to next message, never sent to model).
+    shell.update_in(cx, |s, window, cx| {
+        s.pending_own_command.clear();
+        s.composer.update(cx, |f, cx| f.set("!!echo hello_local_test", cx));
+        s.send(window, cx);
+    });
+    until(&shell, cx, "!!echo finished", |s| s.running_own_command.is_empty());
+    shell.read_with(cx, |s, _| {
+        assert!(s.ledger.entries(&thread).unwrap().is_empty(), "!!cmd must NOT send to the model");
+        let out = s.local_command_output.get(thread.as_str()).expect("local output recorded");
+        assert!(out.is_local, "`!!` command must be marked local-only (is_local == true)");
+        assert!(out.result.output.contains("hello_local_test"));
+        assert!(!s.pending_own_command.contains_key(thread.as_str()), "!!cmd must NOT attach to next message");
+    });
+
+    // 3. Pasted `!echo never_run` must NEVER execute or forward silently to the model (B27 refinement).
+    cx.write_to_clipboard(ClipboardItem::new_string("!echo never_run".into()));
+    shell.update_in(cx, |s, window, cx| {
+        s.local_command_output.clear();
+        s.error = None;
+        s.composer.update(cx, |f, cx| f.focus_handle(cx).focus(window, cx));
+    });
+    cx.simulate_keystrokes("cmd-v");
+    shell.update_in(cx, |s, window, cx| {
+        assert!(!s.composer.read(cx).is_strictly_typed());
+        s.send(window, cx);
+        assert!(s.running_own_command.is_empty(), "pasted !cmd must NEVER execute locally");
+        assert!(s.local_command_output.is_empty(), "pasted !cmd must NOT produce local command output");
+        assert_eq!(s.error, Some(s.language().t("own_command.error.type_by_hand")));
+        assert_eq!(s.composer.read(cx).text(), "!echo never_run");
+        assert!(s.ledger.entries(&thread).unwrap().is_empty(), "pasted !cmd must NOT silently send to model");
+    });
+
+    // 4. Point 6(a): sending while a turn runs with pending pictures keeps text + pictures and errors.
+    shell.update_in(cx, |s, window, cx| {
+        let model = ModelRef::new("fake", "wide");
+        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "busy", &model, Mode::Quick).unwrap().unwrap();
+        s.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: gpui::Task::ready(()) });
+        s.composer.update(cx, |f, cx| f.set("look at this", cx));
+        // Minimal valid 1x1 PNG header bytes accepted by PendingPictures::add.
+        let png = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+            0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        s.pending_pictures.add(Some("one.png"), png).unwrap();
+        s.error = None;
+        s.send_queued(crate::queue_view::QueueKind::NextStep, cx);
+        assert_eq!(s.error, Some(s.language().t("pictures.error.wait_for_answer")));
+        assert_eq!(s.composer.read(cx).text(), "look at this");
+        assert_eq!(s.pending_pictures.len(), 1);
+        let _ = window;
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn b30_sync_skips_chain_step_helpers_so_only_combined_review_shows(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-b30-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        let store = s.helper_store(&thread).unwrap();
+        {
+            let mut guard = store.lock().unwrap();
+            for (id, title) in [("w1", "Step 1"), ("w2", "Step 2")] {
+                guard.file.records.push(HelperRecord {
+                    id: id.into(),
+                    title: title.into(),
+                    task: "do work".into(),
+                    model: model.clone(),
+                    steps: Vec::new(),
+                    last_report: String::new(),
+                    base: None,
+                    branch: Some(format!("karya/{id}")),
+                    head_sha: None,
+                    state: HelperRecordState::Done,
+                    may_change: true,
+                    applied: false,
+                    review_state: None,
+                    second_look: None,
+                    settled_at_ms: None,
+                    settled_took_changes: None,
+                    needs_review: Some(true),
+                    work_folder: None,
+                    check_folder: None,
+                });
+            }
+            let _ = guard.persist();
+        }
+        let cid = {
+            let cs = s.chain_store_for(&project);
+            let c = cs.create_chain(project.clone(), "My Chain", None).unwrap();
+            cs.add_step(&c.id, "Step 1", model.clone(), None).unwrap();
+            cs.add_step(&c.id, "Step 2", model.clone(), None).unwrap();
+            let mut updated = cs.chain(&c.id).unwrap().clone();
+            updated.steps[0].helper_id = Some("w1".into());
+            updated.steps[1].helper_id = Some("w2".into());
+            cs.save_chain(updated).unwrap();
+            c.id
+        };
+        s.sync_open_thread_helpers_to_attention();
+        assert!(s.attention.pending().is_empty(), "chain step helpers must NOT emit per-step Review rows");
+
+        s.push_chain_review_row(&project, &cid, &thread, Some("karya/w2".into()), None, "summary".into(), cx);
+        assert_eq!(s.attention.pending().len(), 1, "only one combined Review row may appear");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn peer_reviewer_mutual_review_and_fallback(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-peer-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let m_small = ModelRef::new("fake", "narrow");
+    let m_wide = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(m_wide.clone())).unwrap();
+    let t1 = ledger.begin_turn(&thread, "q1", &m_wide, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t1, &m_wide, "a1", TurnOutcome::Done, "").unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        // Configured peer reviewer differs from last author (`wide`) -> picked.
+        s.settings.peer_reviewer = Some(m_small.clone());
+        assert_eq!(s.reviewer(), Some(m_small.clone()));
+        // When the configured peer reviewer wrote the last message -> falls back to another model (mutual review).
+        let t2 = s.ledger.begin_turn(&thread, "q2", &m_small, Mode::Quick).unwrap();
+        s.ledger.end_turn(&thread, &t2, &m_small, "a2", TurnOutcome::Done, "").unwrap();
+        s.reload_thread();
+        assert_ne!(s.reviewer(), Some(m_small.clone()));
+        assert!(s.reviewer().is_some());
+        // Missing/unavailable peer reviewer falls back cleanly to providers.reviewer().
+        s.settings.peer_reviewer = Some(ModelRef::new("missing", "ghost"));
+        assert_eq!(s.reviewer(), s.providers.reviewer(&s.entries));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn claude_1813_peer_review_read_only_failure_pair_and_queue(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-c1813-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let m_wide = ModelRef::new("fake", "wide");
+    let m_narrow = ModelRef::new("fake", "narrow");
+    let thread = ledger.start_thread(&project, Some(m_wide.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+
+        // Point 6: symmetric pair memory (Chat A wide -> narrow, Chat B narrow -> wide).
+        s.settings.model = Some(m_wide.clone());
+        s.set_peer_reviewer(Some(m_narrow.clone()));
+        assert_eq!(s.effective_reviewer_for(Some(&m_wide)), Some(m_narrow.clone()));
+        assert_eq!(s.effective_reviewer_for(Some(&m_narrow)), Some(m_wide.clone()));
+
+        // Point 2: read-only tool does NOT start peer review; write tool DOES.
+        assert!(!Shell::is_write_or_command_tool("read_file"));
+        assert!(!Shell::is_write_or_command_tool("grep"));
+        assert!(Shell::is_write_or_command_tool("write_file"));
+        assert!(Shell::is_write_or_command_tool("run_command"));
+
+        let t1 = s.ledger.begin_turn(&thread, "read only question", &m_wide, Mode::Quick).unwrap();
+        s.ledger.append(&[ks_code_core::ledger::Event::ToolCalled {
+            thread: thread.clone(),
+            call: ks_code_core::ledger::CallId("c1".into()),
+            name: "read_file".into(),
+            input: "{}".into(),
+        }]).unwrap();
+        s.ledger.end_turn(&thread, &t1, &m_wide, "read result", TurnOutcome::Done, "").unwrap();
+        assert!(!s.advance_peer_review(&thread, &m_wide, false, None, cx), "read-only tool must NOT trigger review");
+
+        // Point 4: queued human message prevents starting peer review.
+        s.message_queue.push(thread.as_str(), "human follow up".into(), crate::queue_view::QueueKind::AfterAnswer, false).unwrap();
+        let t2 = s.ledger.begin_turn(&thread, "edit file", &m_wide, Mode::Build).unwrap();
+        s.ledger.append(&[ks_code_core::ledger::Event::ToolCalled {
+            thread: thread.clone(),
+            call: ks_code_core::ledger::CallId("c2".into()),
+            name: "write_file".into(),
+            input: "{}".into(),
+        }]).unwrap();
+        s.ledger.end_turn(&thread, &t2, &m_wide, "edited", TurnOutcome::Done, "").unwrap();
+        assert!(!s.advance_peer_review(&thread, &m_wide, false, Some(true), cx), "queued human message must win");
+        s.message_queue.for_thread(thread.as_str()).into_iter().for_each(|m| { let _ = s.message_queue.remove(m.id); });
+        s.clear_peer_review_interrupted(&thread);
+
+        // Point 2 (positive) + Point 7 (`is_karya_started_message`).
+        assert!(s.advance_peer_review(&thread, &m_wide, false, Some(true), cx), "real change must start review");
+        let review_prompt = ks_code_core::peer_review::PeerReviewMachine::review_prompt(1, "wide");
+        assert!(ks_code_core::peer_review::is_karya_started_message(&review_prompt));
+        assert!(!ks_code_core::peer_review::is_karya_started_message("normal user question"));
+
+        // Point 5: failure mid-review clears status bar and records 1-line notice.
+        let err = ks_code_core::provider::ProviderError {
+            problem: ks_code_core::provider::Problem::LimitReached,
+            detail: "rate limited".into(),
+            reset_at: None,
+            scope: ks_code_core::provider::LimitScope::Provider,
+        };
+        s.failed(&thread, &err, None, 0, None, cx);
+        let st = s.peer_review.get(thread.as_str()).unwrap();
+        assert!(!st.machine.is_active(), "failure must clear active review status bar");
+        assert!(st.unavailable_notice.is_some(), "failure must record unavailable notice");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn btw_side_pane_toggles_agents_uses_main_model_and_closes_on_switch(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-btw-pane-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let m_wide = ModelRef::new("fake", "wide");
+    let m_narrow = ModelRef::new("fake", "narrow");
+    let t1 = ledger.start_thread(&project, Some(m_wide.clone())).unwrap();
+    let t2 = ledger.start_thread(&project, Some(m_wide.clone())).unwrap();
+    let settings = Settings { helper_model: Some(m_narrow), ..Settings::default() };
+    let (shell, cx) = open_with(cx, ledger, fake(), settings, Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&t1, window, cx);
+        s.swarm_ui.open = true;
+
+        // Bare `/btw` opens empty right-hand pane using main chat model (`wide`), hiding Agents pane.
+        s.open_btw("", window, cx);
+        assert!(s.btw_view.is_some());
+        assert!(!s.swarm_ui.open, "opening /btw must hide Agents pane");
+        assert!(s.btw_restore_agents);
+        assert_eq!(s.model(), Some(m_wide.clone()));
+
+        // Switching chats closes `/btw` and restores the Agents pane.
+        s.show(&t2, window, cx);
+        assert!(s.btw_view.is_none());
+        assert!(s.swarm_ui.open, "closing /btw must restore Agents pane");
+
+        // Opening Agents pane while `/btw` is open closes `/btw` (never two right-hand panes).
+        s.swarm_ui.open = false;
+        s.open_btw("", window, cx);
+        assert!(s.btw_view.is_some());
+        s.open_agents_pane(cx);
+        assert!(s.btw_view.is_none(), "opening Agents must close /btw");
+        assert!(s.swarm_ui.open);
+
+        // Archiving the owning chat closes `/btw`.
+        s.open_btw("", window, cx);
+        assert!(s.btw_view.is_some());
+        s.archive_thread_with_undo(&t2, cx);
+        assert!(s.btw_view.is_none(), "archiving owning chat must close /btw");
+
+        // Deleting the owning chat closes `/btw`.
+        s.show(&t1, window, cx);
+        s.open_btw("", window, cx);
+        assert!(s.btw_view.is_some());
+        s.prompt_delete_thread(&t1, window, cx);
+        s.execute_delete_confirm(false, window, cx);
+        assert!(s.btw_view.is_none(), "deleting owning chat must close /btw");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn btw_respects_clear_and_compact_cutoffs(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-btw-cut-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let t1 = ledger.begin_turn(&thread, "SECRET_BEFORE_CUTOFF", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t1, &model, "SECRET_REPLY_BEFORE_CUTOFF", TurnOutcome::Done, "").unwrap();
+    let cutoff = ledger.entries(&thread).unwrap().last().unwrap().seq;
+    let t2 = ledger.begin_turn(&thread, "VISIBLE_AFTER_CUTOFF", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t2, &model, "REPLY_AFTER_CUTOFF", TurnOutcome::Done, "").unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+
+        // After /clear: pre-clear secret is excluded and summary is None.
+        let clear_rec = ks_code_core::compact::CompactRecord::new_clear(cutoff, None);
+        s.compact_record = Some(clear_rec);
+        let (entries, summary) = s.btw_entries_and_summary();
+        let dump = format!("{entries:?}");
+        assert!(!dump.contains("SECRET_BEFORE_CUTOFF"));
+        assert!(dump.contains("VISIBLE_AFTER_CUTOFF"));
+        assert!(summary.is_none());
+
+        // After /compact: pre-compact secret is excluded, post-cutoff + summary are kept.
+        let cmp_rec = ks_code_core::compact::CompactRecord {
+            up_to_seq: cutoff,
+            summary: "SUMMARY_TEXT".into(),
+            is_clear: false,
+            original_tokens: 100,
+            summary_tokens: 10,
+            focus_note: None,
+            cleared_at_secs: None,
+            threshold_override: None,
+            suppressed_after_undo: false,
+            retried_too_long: false,
+            previous: None,
+        };
+        s.compact_record = Some(cmp_rec);
+        let (entries, summary) = s.btw_entries_and_summary();
+        let dump = format!("{entries:?}");
+        assert!(!dump.contains("SECRET_BEFORE_CUTOFF"));
+        assert!(dump.contains("VISIBLE_AFTER_CUTOFF"));
+        assert_eq!(summary, Some("SUMMARY_TEXT"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn delete_chat_removes_review_row_while_stop_keeps_it(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-del-rev-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let t1 = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let t2 = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&t1, window, cx);
+
+        let rev1 = s
+            .attention
+            .push_review(project.clone(), t1.clone(), "w1".into(), "Review t1".into(), "diff".into(), 1_000)
+            .unwrap();
+        let rev2 = s
+            .attention
+            .push_review(project.clone(), t2.clone(), "w2".into(), "Review t2".into(), "diff".into(), 1_100)
+            .unwrap();
+        let ask1 = s
+            .attention
+            .push_ask(
+                project.clone(),
+                t1.clone(),
+                None,
+                &ks_code_core::provider::Ask {
+                    id: "a1".into(),
+                    call: "call-1".into(),
+                    kind: ks_code_core::provider::AskKind::Command,
+                    what: "cargo test".into(),
+                    also: Vec::new(),
+                    detail: "Run cargo test".into(),
+                    files: false,
+                    server: None,
+                },
+                1_200,
+            )
+            .unwrap();
+
+        // (a) Stop drops the pending Permission row for t1, but keeps its Reason::Review row.
+        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &t1, "running", &model, Mode::Quick).unwrap().unwrap();
+        s.running.insert(t1.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: gpui::Task::ready(()) });
+        s.stop_thread(&t1, cx);
+        assert!(s.attention.get(&ask1.id).is_none(), "Stop must drop Permission row");
+        assert!(s.attention.get(&rev1.id).is_some(), "Stop must keep Reason::Review row");
+        assert!(s.attention.get(&rev2.id).is_some());
+
+        // (b) Deleting t1 removes t1's Reason::Review row while leaving t2's untouched.
+        s.prompt_delete_thread(&t1, window, cx);
+        s.execute_delete_confirm(false, window, cx);
+        assert!(s.attention.get(&rev1.id).is_none(), "Deleting chat must remove Reason::Review row");
+        assert!(s.attention.get(&rev2.id).is_some(), "Deleting t1 must leave t2's Review row");
+
+        // (c) Clear all removes remaining Review rows and resets unread_done to 0.
+        s.unread_done = 3;
+        s.prompt_clear_all(window, cx);
+        s.execute_delete_confirm(false, window, cx);
+        assert!(s.attention.get(&rev2.id).is_none(), "Clear all must remove all Review rows");
+        assert_eq!(s.unread_done, 0, "Clear all must reset unread_done to 0");
     });
     let _ = std::fs::remove_dir_all(&dir);
 }

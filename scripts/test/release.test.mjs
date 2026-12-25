@@ -205,6 +205,8 @@ test("release workflow supports KS_BUILD_PLACE github (default) and own", () => 
   assert.ok(publishOwn.includes("(vars.KS_BUILD_PLACE || 'github') == 'own'"), "publish-own must run only when KS_BUILD_PLACE == 'own'");
   assert.ok(publishOwn.includes("fetch-depth: 0"), "publish-own must fetch full history for same-tree parent lookup");
   assert.ok(publishOwn.includes("node scripts/release-build.mjs verify-draft"), "publish-own must verify draft files");
+  assert.ok(publishOwn.includes("release-verify.mjs published"), "publish-own must run published check");
+  assert.ok(publishOwn.includes('release-verify.mjs published \\\n            --dir "$RUNNER_TEMP/own-verify"') || publishOwn.includes('release-verify.mjs published --dir "$RUNNER_TEMP/own-verify"'), "publish-own published check must pass --dir");
   assert.ok(publishOwn.includes("release-verify.mjs updater"), "publish-own must run updater check");
   assert.ok(publishOwn.includes("release-verify.mjs baseline"), "publish-own must attach download-baseline.json");
   assert.ok(publishOwn.includes('--own') && publishOwn.includes('--ks-utility "$KS_UTILITY"'), "publish-own must write own-way notes with ks-utility version");

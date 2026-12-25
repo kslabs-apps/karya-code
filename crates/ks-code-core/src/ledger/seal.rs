@@ -89,6 +89,10 @@ impl Seal {
         Seal { cipher: XChaCha20Poly1305::new(key.secret().into()), ledger }
     }
 
+    pub(super) fn ledger_id(&self) -> [u8; 16] {
+        self.ledger
+    }
+
     fn close(&self, text: &[u8], bound: &[u8]) -> Result<Vec<u8>> {
         let nonce: [u8; NONCE] = random()?;
         let sealed = self.cipher.encrypt(&XNonce::from(nonce), Payload { msg: text, aad: bound });

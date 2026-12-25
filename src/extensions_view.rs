@@ -18,15 +18,103 @@ pub(super) enum Doing {
     Short,
 }
 
+/// Whether an offered extension is missing or installed at a different version than the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InstallAction {
+    Install,
+    Update,
+}
+
+/// One row in the "Install all" confirmation checklist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct InstallItem {
+    pub kind: Kind,
+    pub action: InstallAction,
+    pub size_mb: u32,
+    pub selected: bool,
+}
+
+/// Builds the list of offered extensions that are missing or outdated, in [`Kind::ALL`] order.
+/// Returns an empty list when `states` has not been read yet or when everything offered is current.
+/// Karya Logs is built in and never included here.
+pub(super) fn installable_items(states: Option<&[State]>, app_version: &str) -> Vec<InstallItem> {
+    installable_items_with(states, app_version, Kind::is_offered)
+}
+
+fn installable_items_with(states: Option<&[State]>, app_version: &str, offered: impl Fn(Kind) -> bool) -> Vec<InstallItem> {
+    let Some(states) = states else { return Vec::new() };
+    Kind::ALL
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, kind)| {
+            if !offered(kind) {
+                return None;
+            }
+            let state = states.get(idx)?;
+            let action = match state.version.as_deref() {
+                None => InstallAction::Install,
+                Some(v) if v != app_version => InstallAction::Update,
+                Some(_) => return None,
+            };
+            Some(InstallItem { kind, action, size_mb: kind.about_mb(), selected: true })
+        })
+        .collect()
+}
+
+/// State for a sequential "Install all" batch run.
+#[derive(Debug, Clone)]
+pub(super) struct BatchInstall {
+    pub queue: Vec<InstallItem>,
+    pub current: usize,
+    pub stopped: bool,
+}
+
+impl BatchInstall {
+    pub fn from_selected(items: &[InstallItem]) -> Option<BatchInstall> {
+        let queue: Vec<InstallItem> = items.iter().filter(|item| item.selected).cloned().collect();
+        (!queue.is_empty()).then_some(BatchInstall { queue, current: 0, stopped: false })
+    }
+
+    pub fn current_item(&self) -> Option<&InstallItem> {
+        self.queue.get(self.current)
+    }
+
+    pub fn total(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn step_number(&self) -> usize {
+        (self.current + 1).min(self.queue.len())
+    }
+}
+
+pub(super) fn extension_name(kind: Kind, l: Language) -> SharedString {
+    l.t(match kind {
+        Kind::Browser => "extensions.browser",
+        Kind::Computer => "extensions.computer",
+        Kind::Voice => "extensions.voice",
+        Kind::Connected => "settings.extensions.connected",
+        Kind::CodeSweep => "extensions.codesweep",
+    })
+}
+
 #[derive(Default)]
 pub(super) struct ExtensionsPage {
     /// In the order of [`Kind::ALL`]. None until they were read.
     pub states: Option<Vec<State>>,
     pub doing: Option<(Kind, Doing)>,
     pub said: Option<(Kind, SharedString)>,
+    /// Per-extension errors recorded during a batch install so one failure never hides another.
+    pub batch_errors: Vec<(Kind, SharedString)>,
+    /// Confirmation checklist shown before starting "Install all".
+    pub batch_picker: Option<Vec<InstallItem>>,
+    /// Active sequential "Install all" batch, if running.
+    pub batch: Option<BatchInstall>,
     pub progress: Arc<Progress>,
     /// The tests have their own.
     pub place: Option<Place>,
+    #[cfg(test)]
+    pub origin: Option<Origin>,
 }
 
 impl Shell {
@@ -35,10 +123,31 @@ impl Shell {
     }
 
     fn origin(&self, place: &Place) -> Origin {
+        #[cfg(test)]
+        if let Some(origin) = &self.extensions.origin {
+            return origin.clone();
+        }
         let u = &self.updating.updater;
         // A DEV build never takes what is released, and a released app has no way to an archive without a signature.
         let folder = cfg!(feature = "dev").then(|| place.data.join("archives"));
         Origin { net: u.net.clone(), version: u.version, public_keys: u.trust.public_keys.clone(), folder }
+    }
+
+    pub(super) fn extension_said(&self, kind: Kind) -> Option<SharedString> {
+        self.extensions
+            .said
+            .as_ref()
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, s)| s.clone())
+            .or_else(|| self.extensions.batch_errors.iter().find(|(k, _)| *k == kind).map(|(_, s)| s.clone()))
+    }
+
+    fn record_batch_error(&mut self, kind: Kind, msg: SharedString) {
+        if let Some((_, existing)) = self.extensions.batch_errors.iter_mut().find(|(k, _)| *k == kind) {
+            *existing = msg;
+        } else {
+            self.extensions.batch_errors.push((kind, msg));
+        }
     }
 
     pub(super) fn extension(&self, kind: Kind) -> Option<&State> {
@@ -48,16 +157,18 @@ impl Shell {
 
     /// Settings were opened.
     pub(super) fn look_at_extensions(&mut self, cx: &mut Context<Self>) {
-        if self.extensions.doing.is_some() {
+        if self.extensions.doing.is_some() || self.extensions.batch.is_some() {
             return;
         }
         self.extensions.said = None;
+        self.extensions.batch_errors.clear();
+        self.extensions.batch_picker = None;
         let Some(place) = self.place() else { return };
         let read = cx.background_executor().spawn(async move { Kind::ALL.map(|k| place.state(k)).to_vec() });
         cx.spawn(async move |this, cx| {
             let states = read.await;
             let _ = this.update(cx, |this, cx| {
-                if this.extensions.doing.is_none() {
+                if this.extensions.doing.is_none() && this.extensions.batch.is_none() {
                     this.extensions.states = Some(states);
                     this.follow_voice();
                     this.read_own_words();
@@ -68,13 +179,33 @@ impl Shell {
         .detach();
     }
 
+    fn spawn_progress_ticker(&self, kind: Kind, doing: Doing, cx: &mut Context<Self>) {
+        if doing != Doing::Fetching {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let going_on = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.extensions.doing == Some((kind, doing))
+                });
+                if !matches!(going_on, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Does one thing at a time beside the window, and reads everything anew after it.
     fn with_extension(&mut self, kind: Kind, doing: Doing, job: impl FnOnce(&Place, &Origin, &Progress) -> Result<(), Trouble> + Send + 'static, done: impl FnOnce(&mut Shell) + 'static, cx: &mut Context<Self>) {
-        let Some(place) = self.place().filter(|_| self.extensions.doing.is_none()) else { return };
+        let Some(place) = self.place().filter(|_| self.extensions.doing.is_none() && self.extensions.batch.is_none()) else { return };
         let (origin, progress) = (self.origin(&place), Arc::new(Progress::default()));
         self.extensions.progress = progress.clone();
         self.extensions.doing = Some((kind, doing));
         self.extensions.said = None;
+        self.extensions.batch_errors.retain(|(k, _)| *k != kind);
         let work = cx.background_executor().spawn(async move {
             let result = job(&place, &origin, &progress);
             (result, Kind::ALL.map(|k| place.state(k)).to_vec())
@@ -98,21 +229,7 @@ impl Shell {
             });
         })
         .detach();
-        if doing == Doing::Fetching {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_millis(250)).await;
-                    let going_on = this.update(cx, |this, cx| {
-                        cx.notify();
-                        this.extensions.doing == Some((kind, doing))
-                    });
-                    if !matches!(going_on, Ok(true)) {
-                        return;
-                    }
-                }
-            })
-            .detach();
-        }
+        self.spawn_progress_ticker(kind, doing, cx);
         cx.notify();
     }
 
@@ -183,6 +300,130 @@ impl Shell {
             place.install(kind, origin, progress)
         };
         self.with_extension(kind, Doing::Fetching, job, done, cx);
+    }
+
+    pub(super) fn open_install_all_picker(&mut self, cx: &mut Context<Self>) {
+        if self.extensions.doing.is_some() || self.extensions.batch.is_some() {
+            return;
+        }
+        let items = installable_items(self.extensions.states.as_deref(), self.updating.updater.version);
+        if items.is_empty() {
+            return;
+        }
+        self.extensions.batch_picker = Some(items);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_install_all_picker(&mut self, cx: &mut Context<Self>) {
+        self.extensions.batch_picker = None;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_install_all_item(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        if let Some(item) = self.extensions.batch_picker.as_mut().and_then(|list| list.iter_mut().find(|i| i.kind == kind)) {
+            item.selected ^= true;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn start_install_all(&mut self, cx: &mut Context<Self>) {
+        if self.extensions.doing.is_some() || self.extensions.batch.is_some() {
+            return;
+        }
+        let Some(items) = self.extensions.batch_picker.take() else { return };
+        let Some(batch) = BatchInstall::from_selected(&items) else {
+            self.extensions.batch_picker = Some(items);
+            return cx.notify();
+        };
+        self.extensions.said = None;
+        self.extensions.batch_errors.clear();
+        self.extensions.batch = Some(batch);
+        self.run_next_batch_item(cx);
+    }
+
+    pub(super) fn stop_install_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(batch) = self.extensions.batch.as_mut() {
+            batch.stopped = true;
+        }
+        self.extensions.progress.stop();
+        cx.notify();
+    }
+
+    fn run_next_batch_item(&mut self, cx: &mut Context<Self>) {
+        loop {
+            let next = match self.extensions.batch.as_ref() {
+                Some(batch) if !batch.stopped => batch.current_item().cloned(),
+                _ => None,
+            };
+            let Some(item) = next else {
+                self.extensions.batch = None;
+                cx.notify();
+                return;
+            };
+            let kind = item.kind;
+            // Never replace an extension that a running answer may be using; record it and continue.
+            if self.extension(kind).is_some_and(State::is_on) && (!self.running.is_empty() || self.elsewhere) {
+                let busy = self.language().t("extensions.busy");
+                self.record_batch_error(kind, busy);
+                if let Some(batch) = self.extensions.batch.as_mut() {
+                    batch.current += 1;
+                }
+                continue;
+            }
+            let Some(place) = self.place().filter(|_| self.extensions.doing.is_none()) else {
+                self.extensions.batch = None;
+                cx.notify();
+                return;
+            };
+            let was_installed = self.extension(kind).is_some_and(|s| s.version.is_some());
+            let ended = self.let_go_of(kind);
+            let (origin, progress) = (self.origin(&place), Arc::new(Progress::default()));
+            self.extensions.progress = progress.clone();
+            self.extensions.doing = Some((kind, Doing::Fetching));
+            self.extensions.batch_errors.retain(|(k, _)| *k != kind);
+            let work = cx.background_executor().spawn(async move {
+                wait_for_end(ended);
+                let result = place.install(kind, &origin, &progress);
+                (result, Kind::ALL.map(|k| place.state(k)).to_vec())
+            });
+            cx.spawn(async move |this, cx| {
+                let (result, states) = work.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.extensions.doing = None;
+                    this.extensions.states = Some(states);
+                    this.follow_voice();
+                    match result {
+                        Ok(()) => {
+                            // Only CodeSweep turns on right away after a fresh install (Spec 30 §2, D108).
+                            if kind == Kind::CodeSweep && !was_installed {
+                                this.settings.codesweep = Default::default();
+                                this.save_settings();
+                            }
+                        }
+                        Err(Trouble::Fetch(updates::Trouble::Stopped)) => {
+                            if let Some(batch) = this.extensions.batch.as_mut() {
+                                batch.stopped = true;
+                            }
+                        }
+                        Err(why) => {
+                            let msg = trouble(this.language(), &why);
+                            this.record_batch_error(kind, msg);
+                        }
+                    }
+                    if kind == Kind::Connected {
+                        this.connected_after_change(cx);
+                    }
+                    if let Some(batch) = this.extensions.batch.as_mut() {
+                        batch.current += 1;
+                    }
+                    this.run_next_batch_item(cx);
+                });
+            })
+            .detach();
+            self.spawn_progress_ticker(kind, Doing::Fetching, cx);
+            cx.notify();
+            return;
+        }
     }
 
     pub(super) fn uninstall_extension(&mut self, kind: Kind, cx: &mut Context<Self>) {
@@ -315,7 +556,7 @@ impl Shell {
 
     /// What is on the disk was read.
     pub fn extensions_ready(&self) -> bool {
-        self.extensions.states.is_some() && self.extensions.doing.is_none()
+        self.extensions.states.is_some() && self.extensions.doing.is_none() && self.extensions.batch.is_none()
     }
 
     // ---- Drawing ----
@@ -340,12 +581,13 @@ impl Shell {
 
     pub(super) fn extension_card(&self, kind: Kind, place: &Place, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         let word = kind.word();
-        let (name, about) = match kind {
-            Kind::Browser => (l.t("extensions.browser"), l.t("extensions.browser.about")),
-            Kind::Computer => (l.t("extensions.computer"), l.t("extensions.computer.about")),
-            Kind::Voice => (l.t("extensions.voice"), l.t("extensions.voice.about")),
-            Kind::Connected => (l.t("settings.extensions.connected"), l.t("connected.about")),
-            Kind::CodeSweep => (l.t("extensions.codesweep"), l.t("extensions.codesweep.about")),
+        let name = extension_name(kind, l);
+        let about = match kind {
+            Kind::Browser => l.t("extensions.browser.about"),
+            Kind::Computer => l.t("extensions.computer.about"),
+            Kind::Voice => l.t("extensions.voice.about"),
+            Kind::Connected => l.t("connected.about"),
+            Kind::CodeSweep => l.t("extensions.codesweep.about"),
         };
         let id = |what: &str| ElementId::Name(format!("{word}-{what}").into());
         let small = |what: &str, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id(what), said));
@@ -361,7 +603,7 @@ impl Shell {
             _ => state.is_some_and(State::is_on),
         };
         let left = state.is_some_and(|s| s.left);
-        let free = self.extensions.doing.is_none();
+        let free = self.extensions.doing.is_none() && self.extensions.batch.is_none();
         let doing = self.extensions.doing.filter(|(k, _)| *k == kind).map(|(_, doing)| doing);
         let switch_id = match kind {
             Kind::Browser => "extension-browser",
@@ -395,7 +637,7 @@ impl Shell {
             Some(_) => body,
         };
         let body = body.children(version.as_ref().map(|v| small("version", l.with("extensions.version", "version", v))));
-        let said = self.extensions.said.as_ref().filter(|(k, _)| *k == kind).map(|(_, said)| said.clone());
+        let said = self.extension_said(kind);
         let progress = doing.map(|d| if d == Doing::Fetching { l.with("extensions.fetching", "percent", &self.extensions.progress.percent().to_string()) } else { l.t("extensions.moment") });
         let buttons = row()
             .when(free && state.is_some() && there.is_none() && kind.is_offered(), |d| d.child(act("install", "extensions.install").on_click(cx.listener(move |this, _, _, cx| this.install_extension(kind, cx)))))
@@ -444,5 +686,256 @@ fn trouble(l: Language, why: &Trouble) -> SharedString {
         Trouble::NoApp => l.t("extensions.computer.none"),
         Trouble::NotAnApp => l.t("extensions.error.no_app"),
         Trouble::Never => l.t("extensions.error.never"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extensions::tests as made;
+    use crate::updates::tests::{Answers, KEY};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use ks_code_core::provider::Fake;
+
+    fn state_with(version: Option<&str>) -> State {
+        State { version: version.map(str::to_owned), ..State::default() }
+    }
+
+    fn open_shell<'a>(cx: &'a mut TestAppContext, version: &'static str) -> (Entity<Shell>, &'a mut VisualTestContext) {
+        cx.update(crate::app::bind_keys);
+        let mut trust = crate::updates::trust();
+        trust.public_keys = vec![KEY.into()];
+        let folder = std::env::temp_dir().join(format!("ks-code-ext-batch-win-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let updater = Updater {
+            net: Arc::new(Answers::default()),
+            version,
+            platform: Some(ks_utility::app_update::Platform::MacosArm64),
+            trust,
+            folder,
+            install: crate::updates::install,
+            quit: |cx| cx.quit(),
+        };
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+        cx.add_window_view(|window, cx| Shell::new(Ledger::in_memory().unwrap(), providers, updater, Settings::default(), None, Language::English, window, cx))
+    }
+
+    fn wait_until(shell: &Entity<Shell>, cx: &mut VisualTestContext, what: &str, done: impl Fn(&Shell) -> bool) {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            cx.run_until_parked();
+            if shell.read_with(cx, |s, _| done(s)) {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out waiting for: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn install_all_list_filters_missing_outdated_and_current() {
+        // Before disk state is read: empty (button hidden).
+        assert!(installable_items(None, "2.0.0").is_empty());
+
+        // All offered extensions at the current app version: empty (button hidden).
+        let all_current = Kind::ALL.map(|_| state_with(Some("2.0.0")));
+        assert!(installable_items_with(Some(&all_current), "2.0.0", |_| true).is_empty());
+
+        // Mixed: Browser missing, Computer current, Voice outdated, Connected current, CodeSweep missing.
+        let states = [
+            state_with(None),
+            state_with(Some("2.0.0")),
+            state_with(Some("1.9.0")),
+            state_with(Some("2.0.0")),
+            state_with(None),
+        ];
+        let items = installable_items_with(Some(&states), "2.0.0", |_| true);
+        let summary: Vec<_> = items.iter().map(|i| (i.kind, i.action, i.size_mb, i.selected)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Kind::Browser, InstallAction::Install, Kind::Browser.about_mb(), true),
+                (Kind::Voice, InstallAction::Update, Kind::Voice.about_mb(), true),
+                (Kind::CodeSweep, InstallAction::Install, Kind::CodeSweep.about_mb(), true),
+            ]
+        );
+
+        // Non-offered extensions are excluded even when missing or outdated.
+        let only_codesweep = installable_items_with(Some(&states), "2.0.0", |k| k == Kind::CodeSweep);
+        assert_eq!(only_codesweep.iter().map(|i| i.kind).collect::<Vec<_>>(), vec![Kind::CodeSweep]);
+    }
+
+    #[test]
+    fn install_all_batch_respects_unchecked_boxes() {
+        let states = Kind::ALL.map(|_| state_with(None));
+        let mut items = installable_items_with(Some(&states), "2.0.0", |_| true);
+        for item in &mut items {
+            if matches!(item.kind, Kind::Browser | Kind::Computer) {
+                item.selected = false;
+            }
+        }
+        let batch = BatchInstall::from_selected(&items).expect("non-empty batch");
+        assert_eq!(batch.queue.iter().map(|i| i.kind).collect::<Vec<_>>(), vec![Kind::Voice, Kind::Connected, Kind::CodeSweep]);
+        assert_eq!(batch.step_number(), 1);
+        assert_eq!(batch.total(), 3);
+        assert_eq!(batch.current_item().map(|i| i.kind), Some(Kind::Voice));
+
+        for item in &mut items {
+            item.selected = false;
+        }
+        assert!(BatchInstall::from_selected(&items).is_none());
+    }
+
+    #[gpui::test]
+    fn install_all_continues_on_failure_and_keeps_default_switches(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let place = made::place("install-all-batch");
+        let archives = place.data.join("archives");
+        // Browser has no archive (fails); Computer will be unchecked; Voice, Connected, CodeSweep succeed.
+        for kind in [Kind::Computer, Kind::Voice, Kind::Connected, Kind::CodeSweep] {
+            made::dev_archive(&archives, kind, "2.0.0", b"runs");
+        }
+        let origin = Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives.clone()) };
+        let (shell, cx) = open_shell(cx, "2.0.0");
+        let data = place.data.clone();
+        shell.update(cx, |s, cx| {
+            s.settings_path = Some(data.join("settings.toml"));
+            s.extensions.place = Some(place.clone());
+            s.extensions.origin = Some(origin.clone());
+            s.settings_shown = true;
+            s.settings_at = Section::Extensions;
+            s.look_at_extensions(cx);
+        });
+        wait_until(&shell, cx, "initial scan", |s| s.extensions_ready());
+
+        // Open checklist and untick Computer so it must not be installed.
+        shell.update(cx, |s, cx| {
+            s.open_install_all_picker(cx);
+            assert_eq!(s.extensions.batch_picker.as_ref().map(Vec::len), Some(Kind::ALL.len()));
+            s.toggle_install_all_item(Kind::Computer, cx);
+            s.start_install_all(cx);
+        });
+        wait_until(&shell, cx, "batch finished", |s| s.extensions_ready());
+
+        shell.read_with(cx, |s, _| {
+            // Browser failed and its error is recorded on its card.
+            assert!(s.extension(Kind::Browser).and_then(|st| st.version.as_ref()).is_none());
+            assert!(s.extension_said(Kind::Browser).is_some(), "failed extension card must record why");
+
+            // Unchecked Computer was never installed and has no error.
+            assert!(s.extension(Kind::Computer).and_then(|st| st.version.as_ref()).is_none());
+            assert!(s.extension_said(Kind::Computer).is_none());
+
+            // Remaining ticked extensions succeeded sequentially despite Browser's failure.
+            for kind in [Kind::Voice, Kind::Connected, Kind::CodeSweep] {
+                assert_eq!(s.extension(kind).and_then(|st| st.version.as_deref()), Some("2.0.0"), "{kind:?}");
+            }
+
+            // Default switches preserved: only CodeSweep is ON; Voice has no speech model downloaded.
+            assert!(s.settings.codesweep.on);
+            assert!(!s.settings.connected.on);
+            assert!(s.settings.voice.off && s.settings.voice.installed);
+            assert!(s.extension(Kind::Voice).is_some_and(|st| st.models.is_empty()));
+        });
+
+        // Once Browser and Computer are also installed at 2.0.0, nothing is missing or outdated (button hidden).
+        made::dev_archive(&archives, Kind::Browser, "2.0.0", b"runs");
+        shell.update(cx, |s, cx| {
+            s.open_install_all_picker(cx);
+            s.start_install_all(cx);
+        });
+        wait_until(&shell, cx, "remaining two installed", |s| s.extensions_ready());
+        shell.read_with(cx, |s, _| {
+            assert!(installable_items(s.extensions.states.as_deref(), s.updating.updater.version).is_empty());
+        });
+
+        let _ = std::fs::remove_dir_all(data.parent().unwrap());
+    }
+
+    #[gpui::test]
+    fn install_all_update_preserves_existing_switches(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let place = made::place("install-all-update");
+        let archives = place.data.join("archives");
+        for kind in [Kind::Voice, Kind::CodeSweep] {
+            made::dev_archive(&archives, kind, "1.9.0", b"runs");
+        }
+        let origin = Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives.clone()) };
+        for kind in [Kind::Voice, Kind::CodeSweep] {
+            place.install(kind, &origin, &Progress::default()).unwrap();
+        }
+        // Now provide newer 2.0.0 archives for the update.
+        for kind in [Kind::Voice, Kind::CodeSweep] {
+            made::dev_archive(&archives, kind, "2.0.0", b"runs");
+        }
+        let (shell, cx) = open_shell(cx, "2.0.0");
+        let data = place.data.clone();
+        shell.update(cx, |s, cx| {
+            s.settings_path = Some(data.join("settings.toml"));
+            s.extensions.place = Some(place.clone());
+            s.extensions.origin = Some(origin.clone());
+            // User explicitly turned CodeSweep OFF and Voice ON before updating.
+            s.settings.codesweep.on = false;
+            s.settings.voice.installed = true;
+            s.settings.voice.off = false;
+            s.look_at_extensions(cx);
+        });
+        wait_until(&shell, cx, "initial scan", |s| s.extensions_ready());
+
+        shell.update(cx, |s, cx| {
+            s.open_install_all_picker(cx);
+            for kind in [Kind::Browser, Kind::Computer, Kind::Connected] {
+                s.toggle_install_all_item(kind, cx);
+            }
+            s.start_install_all(cx);
+        });
+        wait_until(&shell, cx, "updates finished", |s| s.extensions_ready());
+
+        shell.read_with(cx, |s, _| {
+            assert_eq!(s.extension(Kind::Voice).and_then(|st| st.version.as_deref()), Some("2.0.0"));
+            assert_eq!(s.extension(Kind::CodeSweep).and_then(|st| st.version.as_deref()), Some("2.0.0"));
+            assert!(!s.settings.codesweep.on, "updating CodeSweep must keep user's OFF switch");
+            assert!(!s.settings.voice.off, "updating Voice must keep user's ON switch");
+        });
+
+        let _ = std::fs::remove_dir_all(data.parent().unwrap());
+    }
+
+    #[gpui::test]
+    fn install_all_stop_halts_remaining_items(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let place = made::place("install-all-stop");
+        let archives = place.data.join("archives");
+        for kind in [Kind::Browser, Kind::Computer] {
+            made::dev_archive(&archives, kind, "2.0.0", b"runs");
+        }
+        let origin = Origin { net: Arc::new(Answers::default()), version: "0.0.0", public_keys: Vec::new(), folder: Some(archives) };
+        let (shell, cx) = open_shell(cx, "2.0.0");
+        let data = place.data.clone();
+        shell.update(cx, |s, cx| {
+            s.settings_path = Some(data.join("settings.toml"));
+            s.extensions.place = Some(place.clone());
+            s.extensions.origin = Some(origin);
+            s.look_at_extensions(cx);
+        });
+        wait_until(&shell, cx, "initial scan", |s| s.extensions_ready());
+
+        shell.update(cx, |s, cx| {
+            s.open_install_all_picker(cx);
+            for kind in [Kind::Voice, Kind::Connected, Kind::CodeSweep] {
+                s.toggle_install_all_item(kind, cx);
+            }
+            s.start_install_all(cx);
+            // Stop immediately after starting item 1 (Browser): item 2 (Computer) must be skipped.
+            s.stop_install_all(cx);
+        });
+        wait_until(&shell, cx, "batch stopped", |s| s.extensions_ready());
+
+        shell.read_with(cx, |s, _| {
+            assert!(s.extension(Kind::Computer).and_then(|st| st.version.as_ref()).is_none());
+            assert!(s.extension_said(Kind::Browser).is_none());
+            assert!(s.extension_said(Kind::Computer).is_none());
+        });
+
+        let _ = std::fs::remove_dir_all(data.parent().unwrap());
     }
 }

@@ -34,6 +34,8 @@ ks-selftest = ["dev", "ks-utility/ks-selftest"]
 [dependencies]
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+# BMP->PNG conversion for Windows Print Screen clipboard images; already in Cargo.lock via gpui.
+image = { version = "0.25.10", default-features = false, features = ["bmp", "png"] }
 # Only the data of an action of accessibility, which gpui does not pass on itself. The version that gpui uses.
 # Approved by the owner on 2026-12-21 (CD-027).
 accesskit = "0.24.1"

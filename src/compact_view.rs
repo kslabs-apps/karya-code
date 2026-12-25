@@ -27,6 +27,8 @@ pub enum CompactViewAction {
     RunSlash(SlashCommand),
     /// User clicked Undo on a `/clear` `"New start"` divider.
     UndoClear,
+    /// User toggled `"Show earlier messages"` / `"Hide earlier messages"` on a `/clear` divider.
+    ToggleEarlierCleared,
     /// User clicked Undo on a `/compact` summary divider.
     UndoCompact,
     /// User clicked Show on a `/compact` summary divider.
@@ -183,8 +185,13 @@ impl SlashPopupState {
 /// Dividing line rendered in the transcript for a `/clear` or `/compact` cutoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DividerState {
-    /// T3 Code-style `/clear` (`"New start"` line with Undo).
-    Clear { up_to_seq: Seq },
+    /// T3 Code-style `/clear` (`"New start"` line with timestamp, Show/Hide earlier, and Undo).
+    Clear {
+        up_to_seq: Seq,
+        cleared_at_secs: Option<u64>,
+        show_earlier: bool,
+        is_latest: bool,
+    },
     /// `/compact` summary line (`"Summed up to here · X to Y tokens · Show · Undo"`).
     Compact {
         up_to_seq: Seq,
@@ -201,7 +208,12 @@ impl DividerState {
     /// hides the divider instead of masquerading as `/clear`.
     pub fn from_record(record: &CompactRecord) -> Option<Self> {
         if record.is_clear() {
-            Some(DividerState::Clear { up_to_seq: record.up_to_seq })
+            Some(DividerState::Clear {
+                up_to_seq: record.up_to_seq,
+                cleared_at_secs: record.cleared_at_secs,
+                show_earlier: false,
+                is_latest: true,
+            })
         } else if record.up_to_seq == 0 && record.summary.is_empty() {
             None
         } else {
@@ -213,6 +225,89 @@ impl DividerState {
             })
         }
     }
+
+    pub fn clear_with(
+        up_to_seq: Seq,
+        cleared_at_secs: Option<u64>,
+        show_earlier: bool,
+        is_latest: bool,
+    ) -> Self {
+        DividerState::Clear {
+            up_to_seq,
+            cleared_at_secs,
+            show_earlier,
+            is_latest,
+        }
+    }
+}
+
+fn parse_hhmm_offset(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() != 5 {
+        return None;
+    }
+    let sign = match s.as_bytes()[0] {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return None,
+    };
+    let hours: i64 = s[1..3].parse().ok()?;
+    let mins: i64 = s[3..5].parse().ok()?;
+    if hours > 23 || mins > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + mins * 60))
+}
+
+fn local_utc_offset_secs() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            std::process::Command::new("date")
+                .arg("+%z")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| parse_hhmm_offset(&s))
+                .unwrap_or(0)
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new(crate::notice::windows_powershell_path());
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "[int][TimeZoneInfo]::Local.GetUtcOffset((Get-Date)).TotalSeconds",
+            ]);
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::notice::CREATE_NO_WINDOW);
+            cmd.output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            0
+        }
+    })
+}
+
+/// Formats a unix timestamp as local `HH:MM` beside `"New start"` (without `"UTC"`).
+pub fn format_cleared_time(cleared_at_secs: u64) -> String {
+    format_cleared_time_with_offset(cleared_at_secs, local_utc_offset_secs())
+}
+
+fn format_cleared_time_with_offset(cleared_at_secs: u64, offset_secs: i64) -> String {
+    let adjusted = (cleared_at_secs as i128 + offset_secs as i128).max(0) as u64;
+    let (_, _, _, hour, minute, _) = ks_code_core::journal_entry::utc_parts(adjusted);
+    format!("{hour:02}:{minute:02}")
 }
 
 /// State of the Show/Edit modal opened from a `/compact` divider.
@@ -455,33 +550,70 @@ where
     F: Fn(CompactViewAction, &mut Window, &mut App) + Clone + 'static,
 {
     let line = || div().flex_1().h(px(1.)).bg(c.hairline);
+    let strong_line = || div().flex_1().h(px(2.)).bg(c.accent);
     let mut row = div()
-        .id("compact-divider")
+        .id(match divider {
+            DividerState::Clear { up_to_seq, is_latest: false, .. } => {
+                SharedString::from(format!("compact-clear-old-{up_to_seq}"))
+            }
+            _ => SharedString::from("compact-divider"),
+        })
         .role(Role::Status)
         .flex()
         .items_center()
         .gap_3()
         .w_full()
-        .py_2()
-        .child(line());
+        .py_2();
 
     match divider {
-        DividerState::Clear { .. } => {
+        DividerState::Clear {
+            cleared_at_secs,
+            show_earlier,
+            is_latest,
+            ..
+        } => {
+            let toggle_cb = on_action.clone();
             let undo_cb = on_action;
             row = row
+                .child(strong_line())
                 .child(
                     div()
                         .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::BOLD)
                         .line_height(px(12. * COMPACT_LINE))
-                        .text_color(c.subtle)
+                        .text_color(c.accent)
                         .child(lang.t("compact.divider.new_start")),
-                )
-                .child(
-                    chip_button("compact-clear-undo", lang.t("compact.divider.undo"), false, c)
-                        .on_click(move |_, window, cx| {
-                            undo_cb(CompactViewAction::UndoClear, window, cx)
-                        }),
                 );
+            if let Some(ts) = cleared_at_secs {
+                row = row.child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(11. * COMPACT_LINE))
+                        .text_color(c.subtle)
+                        .child(format_cleared_time(*ts)),
+                );
+            }
+            if *is_latest {
+                let toggle_key = if *show_earlier {
+                    "compact.divider.hide_earlier"
+                } else {
+                    "compact.divider.show_earlier"
+                };
+                row = row
+                    .child(
+                        chip_button("compact-clear-toggle-earlier", lang.t(toggle_key), false, c)
+                            .on_click(move |_, window, cx| {
+                                toggle_cb(CompactViewAction::ToggleEarlierCleared, window, cx)
+                            }),
+                    )
+                    .child(
+                        chip_button("compact-clear-undo", lang.t("compact.divider.undo"), false, c)
+                            .on_click(move |_, window, cx| {
+                                undo_cb(CompactViewAction::UndoClear, window, cx)
+                            }),
+                    );
+            }
+            return row.child(strong_line()).into_any_element();
         }
         DividerState::Compact {
             original_tokens,
@@ -491,6 +623,7 @@ where
             let show_cb = on_action.clone();
             let undo_cb = on_action;
             row = row
+                .child(line())
                 .child(
                     div()
                         .text_size(px(12.))
@@ -879,9 +1012,13 @@ mod tests {
         assert_eq!(popup.selected, 0);
         popup.move_up();
         assert_eq!(popup.selected, popup.items.len() - 1);
-        // Last item is /btw (planned) — Enter skips it cleanly.
-        assert_eq!(popup.accept_selected(), None);
-        popup.move_down();
+        // Every item in the menu is available (no planned slots left).
+        assert_eq!(
+            popup.accept_selected(),
+            Some(CompactViewAction::SelectSlash(CommandKind::Btw))
+        );
+        popup.update_from_input("/");
+        assert!(popup.open);
         assert_eq!(popup.selected, 0);
         assert_eq!(
             popup.accept_selected(),
@@ -909,10 +1046,15 @@ mod tests {
 
     #[test]
     fn divider_distinguishes_clear_compact_and_undone_first_compact() {
-        let clear = CompactRecord::new_clear(12, None);
+        let clear = CompactRecord::new_clear_at(12, None, None);
         assert_eq!(
             DividerState::from_record(&clear),
-            Some(DividerState::Clear { up_to_seq: 12 })
+            Some(DividerState::Clear {
+                up_to_seq: 12,
+                cleared_at_secs: None,
+                show_earlier: false,
+                is_latest: true,
+            })
         );
 
         let compact = CompactRecord {
@@ -922,6 +1064,7 @@ mod tests {
             original_tokens: 90_000,
             summary_tokens: 2_000,
             focus_note: None,
+            cleared_at_secs: None,
             threshold_override: None,
             suppressed_after_undo: false,
             retried_too_long: false,
@@ -946,6 +1089,10 @@ mod tests {
         let hi = divider_summary_text(Language::Hindi, 90_000, 2_000);
         assert!(en.contains("90K") && en.contains("2K"), "{en}");
         assert!(hi.contains("90K") && hi.contains("2K"), "{hi}");
+        assert_eq!(parse_hhmm_offset("+0530"), Some(19_800));
+        assert_eq!(parse_hhmm_offset("-0400"), Some(-14_400));
+        assert_eq!(format_cleared_time_with_offset(0, 19_800), "05:30");
+        assert!(!format_cleared_time(0).contains("UTC"));
     }
 
     #[test]

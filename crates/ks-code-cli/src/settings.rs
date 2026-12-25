@@ -4,6 +4,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use ks_code_core::compact::CompactThreshold;
 use ks_code_core::fallback::{self, FallbackConfigError, FallbackEntry};
 use ks_code_core::ledger::ModelRef;
 use ks_code_core::memory;
@@ -40,6 +41,9 @@ struct File {
     helpers_unasked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     helper_model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_reviewer: Option<ModelRef>,
+    peer_partner: Option<ModelRef>,
     logs: Extension,
     voice: Voice,
     #[serde(skip_serializing_if = "ConnectedSwitch::is_off")]
@@ -56,7 +60,19 @@ struct File {
     fallback: Vec<FallbackEntry>,
     journal_off: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    journal_mirror_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_mirror_folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_mirror_remote: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    journal_mirror_pending_push: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     notices_off: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wait_sound_on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_threshold: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     suggest_next_message: bool,
     #[serde(default, skip_serializing_if = "AgniTerminalChoice::is_unset")]
@@ -95,6 +111,10 @@ pub struct Settings {
     pub helpers_unasked: bool,
     /// Optional fixed model for every helper, overriding tier/provider selection.
     pub helper_model: Option<ModelRef>,
+    /// Optional fixed model for peer review (`Review` button and second look). `None` auto-picks another provider.
+    pub peer_reviewer: Option<ModelRef>,
+    /// Main model paired with `peer_reviewer` so two chats can review each other symmetrically.
+    pub peer_partner: Option<ModelRef>,
     /// The log helper.
     pub logs: Extension,
     /// Dictation.
@@ -113,8 +133,22 @@ pub struct Settings {
     pub fallback: Vec<FallbackEntry>,
     /// When true, the local problem journal does not record new entries.
     pub journal_off: bool,
+    /// When true, saved journal entries are also written to `journal_mirror_folder` and pushed
+    /// only after checking `journal_mirror_remote` and HTTP 404 without sign-in (`Spec 34 §8`).
+    pub journal_mirror_enabled: bool,
+    /// Private repository folder chosen by the owner (e.g. `<ks-labs-private>/journals`).
+    pub journal_mirror_folder: Option<String>,
+    /// Origin remote URL explicitly confirmed by the owner before pushing.
+    pub journal_mirror_remote: Option<String>,
+    /// True when the last mirrored entry was committed locally but could not be pushed.
+    pub journal_mirror_pending_push: bool,
     /// When true, unfocused-window system notices ("Karya Code needs you") are disabled.
     pub notices_off: bool,
+    /// When true, plays a short non-blocking OS sound when an agent waits (`Spec 08 §4e.1`). OFF by default.
+    pub wait_sound_on: bool,
+    /// Persisted global `"Compact at"` threshold word (`auto`, `50k`, `100k`, `200k`, `never`).
+    /// `None` means default (`CompactThreshold::Auto80`).
+    pub compact_threshold: Option<String>,
     /// When true, Karya suggests the next message in grey after an answer (`Spec 31`, D109). OFF by default.
     pub suggest_next_message: bool,
     /// Remembered choice for the Agni Forge pop-up (`Spec 30 §6`).
@@ -174,6 +208,8 @@ impl Settings {
                 max_helpers: f.max_helpers,
                 helpers_unasked: f.helpers_unasked,
                 helper_model: f.helper_model,
+                peer_reviewer: f.peer_reviewer,
+                peer_partner: f.peer_partner,
                 logs: f.logs,
                 voice: f.voice,
                 connected: f.connected,
@@ -183,7 +219,13 @@ impl Settings {
                 pinned: f.pinned,
                 fallback: f.fallback,
                 journal_off: f.journal_off,
+                journal_mirror_enabled: f.journal_mirror_enabled,
+                journal_mirror_folder: f.journal_mirror_folder,
+                journal_mirror_remote: f.journal_mirror_remote,
+                journal_mirror_pending_push: f.journal_mirror_pending_push,
                 notices_off: f.notices_off,
+                wait_sound_on: f.wait_sound_on,
+                compact_threshold: f.compact_threshold,
                 suggest_next_message: f.suggest_next_message,
                 agni_terminal_choice: f.agni_terminal_choice,
             },
@@ -207,6 +249,8 @@ impl Settings {
             max_helpers: self.max_helpers,
             helpers_unasked: self.helpers_unasked,
             helper_model: self.helper_model.clone(),
+            peer_reviewer: self.peer_reviewer.clone(),
+            peer_partner: self.peer_partner.clone(),
             logs: self.logs,
             voice: self.voice,
             connected: self.connected,
@@ -216,7 +260,13 @@ impl Settings {
             pinned: self.pinned.clone(),
             fallback: self.fallback.clone(),
             journal_off: self.journal_off,
+            journal_mirror_enabled: self.journal_mirror_enabled,
+            journal_mirror_folder: self.journal_mirror_folder.clone(),
+            journal_mirror_remote: self.journal_mirror_remote.clone(),
+            journal_mirror_pending_push: self.journal_mirror_pending_push,
             notices_off: self.notices_off,
+            wait_sound_on: self.wait_sound_on,
+            compact_threshold: self.compact_threshold.clone(),
             suggest_next_message: self.suggest_next_message,
             agni_terminal_choice: self.agni_terminal_choice,
         };
@@ -249,6 +299,44 @@ impl Settings {
     /// How many helpers may run at the same time. A number that is no choice counts as none.
     pub fn at_once(&self) -> usize {
         if AT_ONCE.contains(&self.max_helpers) { self.max_helpers } else { USUAL }
+    }
+
+    /// Global `"Compact at"` threshold, defaulting to [`CompactThreshold::Auto80`] when unset or unknown.
+    pub fn global_compact_threshold(&self) -> CompactThreshold {
+        self.compact_threshold
+            .as_deref()
+            .and_then(parse_compact_threshold)
+            .unwrap_or(CompactThreshold::Auto80)
+    }
+
+    /// Sets the persisted global `"Compact at"` threshold using its canonical word.
+    pub fn set_compact_threshold(&mut self, threshold: CompactThreshold) {
+        self.compact_threshold = Some(format_compact_threshold(threshold).to_owned());
+    }
+}
+
+/// Canonical stored word for a [`CompactThreshold`] in `settings.toml`.
+pub fn format_compact_threshold(threshold: CompactThreshold) -> &'static str {
+    match threshold {
+        CompactThreshold::Auto80 => "auto",
+        CompactThreshold::At50k => "50k",
+        CompactThreshold::At100k => "100k",
+        CompactThreshold::At200k => "200k",
+        CompactThreshold::Never => "never",
+    }
+}
+
+/// Parses a stored `"Compact at"` word from `settings.toml`.
+/// Accepts canonical words (`auto`, `50k`, `100k`, `200k`, `never`) and the serde
+/// kebab-case spellings (`auto80`, `at50k`, `at100k`, `at200k`) case-insensitively.
+pub fn parse_compact_threshold(word: &str) -> Option<CompactThreshold> {
+    match word.trim().to_ascii_lowercase().as_str() {
+        "auto" | "auto80" | "auto-80" => Some(CompactThreshold::Auto80),
+        "50k" | "at50k" | "at-50k" => Some(CompactThreshold::At50k),
+        "100k" | "at100k" | "at-100k" => Some(CompactThreshold::At100k),
+        "200k" | "at200k" | "at-200k" => Some(CompactThreshold::At200k),
+        "never" => Some(CompactThreshold::Never),
+        _ => None,
     }
 }
 
@@ -307,6 +395,8 @@ mod tests {
             max_helpers: 12,
             helpers_unasked: true,
             helper_model: Some(ModelRef::new("own-1", "model")),
+            peer_reviewer: Some(ModelRef::new("claude", "sonnet")),
+            peer_partner: Some(ModelRef::new("gemini", "pro")),
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true },
@@ -316,7 +406,13 @@ mod tests {
             pinned: vec!["n1".into()],
             fallback: vec![FallbackEntry::new(ModelRef::new("own-1", "model"), Some(25_000))],
             journal_off: true,
+            journal_mirror_enabled: true,
+            journal_mirror_folder: Some("/tmp/journals".into()),
+            journal_mirror_remote: Some("https://github.com/example/private.git".into()),
+            journal_mirror_pending_push: true,
             notices_off: true,
+            wait_sound_on: true,
+            compact_threshold: Some("100k".into()),
             suggest_next_message: true,
             agni_terminal_choice: AgniTerminalChoice::UseDefault,
         };
@@ -424,6 +520,8 @@ mod tests {
             max_helpers: 8,
             helpers_unasked: true,
             helper_model: Some(ModelRef::new("own-1", "model")),
+            peer_reviewer: None,
+            peer_partner: None,
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true },
@@ -433,7 +531,13 @@ mod tests {
             pinned: vec!["n1".into()],
             fallback: Vec::new(),
             journal_off: false,
+            journal_mirror_enabled: false,
+            journal_mirror_folder: None,
+            journal_mirror_remote: None,
+            journal_mirror_pending_push: false,
             notices_off: false,
+            wait_sound_on: false,
+            compact_threshold: None,
             suggest_next_message: false,
             agni_terminal_choice: AgniTerminalChoice::Unset,
         };
@@ -456,6 +560,96 @@ mod tests {
         assert_eq!(old.connectors, s.connectors);
         assert_eq!(old.own, s.own);
         assert_eq!(old.pinned, s.pinned);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compact_threshold_formats_parses_and_round_trips() {
+        let cases = [
+            (CompactThreshold::Auto80, "auto"),
+            (CompactThreshold::At50k, "50k"),
+            (CompactThreshold::At100k, "100k"),
+            (CompactThreshold::At200k, "200k"),
+            (CompactThreshold::Never, "never"),
+        ];
+        let dir = std::env::temp_dir().join(format!("ks-code-settings-compact-{}", std::process::id()));
+        make_private(&dir).unwrap();
+        let path = dir.join("settings.toml");
+
+        let default = Settings::default();
+        assert_eq!(default.compact_threshold, None);
+        assert_eq!(default.global_compact_threshold(), CompactThreshold::Auto80);
+        default.save(&path).unwrap();
+        let raw_default = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw_default.contains("compact_threshold"), "unset threshold must be omitted:\n{raw_default}");
+
+        for (threshold, word) in cases {
+            assert_eq!(format_compact_threshold(threshold), word);
+            assert_eq!(parse_compact_threshold(word), Some(threshold));
+            assert_eq!(parse_compact_threshold(&word.to_ascii_uppercase()), Some(threshold));
+
+            let mut s = Settings::default();
+            s.set_compact_threshold(threshold);
+            assert_eq!(s.compact_threshold.as_deref(), Some(word));
+            s.save(&path).unwrap();
+            let loaded = Settings::load(&path);
+            assert_eq!(loaded.compact_threshold.as_deref(), Some(word));
+            assert_eq!(loaded.global_compact_threshold(), threshold);
+        }
+
+        // Serde kebab-case aliases also parse cleanly.
+        assert_eq!(parse_compact_threshold("auto80"), Some(CompactThreshold::Auto80));
+        assert_eq!(parse_compact_threshold("at50k"), Some(CompactThreshold::At50k));
+        assert_eq!(parse_compact_threshold("at-100k"), Some(CompactThreshold::At100k));
+        assert_eq!(parse_compact_threshold("at200k"), Some(CompactThreshold::At200k));
+        assert_eq!(parse_compact_threshold("unknown"), None);
+
+        // Unknown value in file falls back safely to Auto80.
+        std::fs::write(&path, "compact_threshold = \"bogus\"\n").unwrap();
+        assert_eq!(Settings::load(&path).global_compact_threshold(), CompactThreshold::Auto80);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wait_sound_defaults_off_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("ks-code-settings-sound-{}", std::process::id()));
+        make_private(&dir).unwrap();
+        let path = dir.join("settings.toml");
+
+        let default = Settings::default();
+        assert!(!default.wait_sound_on);
+        default.save(&path).unwrap();
+        let raw_default = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw_default.contains("wait_sound_on"), "default false must be omitted:\n{raw_default}");
+
+        let on = Settings { wait_sound_on: true, ..Settings::default() };
+        on.save(&path).unwrap();
+        let raw_on = std::fs::read_to_string(&path).unwrap();
+        assert!(raw_on.contains("wait_sound_on = true"), "{raw_on}");
+        assert!(Settings::load(&path).wait_sound_on);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn peer_reviewer_defaults_none_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("ks-code-settings-reviewer-{}", std::process::id()));
+        make_private(&dir).unwrap();
+        let path = dir.join("settings.toml");
+
+        let default = Settings::default();
+        assert_eq!(default.peer_reviewer, None);
+        default.save(&path).unwrap();
+        let raw_default = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw_default.contains("peer_reviewer"), "unset peer_reviewer must be omitted:\n{raw_default}");
+
+        let target = ModelRef::new("anthropic", "claude-sonnet-4-5");
+        let set = Settings { peer_reviewer: Some(target.clone()), ..Settings::default() };
+        set.save(&path).unwrap();
+        let raw_set = std::fs::read_to_string(&path).unwrap();
+        assert!(raw_set.contains("[peer_reviewer]"), "{raw_set}");
+        assert_eq!(Settings::load(&path).peer_reviewer, Some(target));
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

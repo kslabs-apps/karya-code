@@ -183,12 +183,17 @@ pub fn build_command(platform: Platform, title: &str, body: &str) -> Option<Noti
                 escape_xml(&body),
             );
             let xml_lit = escape_powershell_single(&xml);
+            let app_id = escape_powershell_single(crate::settings::APP_ID);
+            let app_name = escape_powershell_single(crate::settings::APP_NAME);
             let script = format!(
-                "$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; \
+                "$reg = 'HKCU:\\Software\\Classes\\AppUserModelId\\{app_id}'; \
+                 if (-not (Test-Path $reg)) {{ $null = New-Item -Path $reg -Force }}; \
+                 $null = New-ItemProperty -Path $reg -Name 'DisplayName' -Value '{app_name}' -PropertyType String -Force; \
+                 $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; \
                  $doc = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new(); \
                  $doc.LoadXml('{xml_lit}'); \
                  $toast = [Windows.UI.Notifications.ToastNotification]::new($doc); \
-                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Karya Code').Show($toast)"
+                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{app_id}').Show($toast)"
             );
             Some(NoticeCommand {
                 program: windows_powershell_path(),
@@ -446,6 +451,9 @@ mod tests {
         assert!(script.contains("It&apos;s"));
         assert!(!script.contains("$doc.LoadXml(\""));
         assert!(script.contains("$doc.LoadXml('"));
+        assert!(script.contains(r"HKCU:\Software\Classes\AppUserModelId\"));
+        assert!(script.contains(crate::settings::APP_ID));
+        assert!(script.contains(&format!("CreateToastNotifier('{}')", crate::settings::APP_ID)));
     }
 
     #[test]

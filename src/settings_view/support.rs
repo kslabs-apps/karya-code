@@ -2,6 +2,22 @@
 
 use super::*;
 use ks_code_core::journal::{self, ReportContext, ReportError, Severity};
+use ks_code_core::journal_entry;
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Default)]
+struct MirrorUiState {
+    folder: Option<String>,
+    checking: bool,
+    detected_remote: Option<String>,
+    remote_missing: bool,
+    status: Option<SharedString>,
+}
+
+fn mirror_ui_state() -> &'static Mutex<MirrorUiState> {
+    static STATE: OnceLock<Mutex<MirrorUiState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(MirrorUiState::default()))
+}
 
 impl Shell {
     pub(in crate::shell) fn reload_journal_cache(&mut self) {
@@ -168,7 +184,166 @@ impl Shell {
             .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("journal.text"))))
             .child(setting_line(l.t("journal.toggle"), toggle))
             .child(div().flex().flex_wrap().gap_2().child(show).child(delete))
+            .child(self.journal_mirror_section(l, c, cx))
             .child(saved_list)
+    }
+
+    /// Optional private repository folder mirror (`Spec 34 §8`): OFF by default, owner chooses a
+    /// folder and explicitly confirms its `origin` remote before Karya pushes entries there.
+    fn journal_mirror_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let on = self.settings.journal_mirror_enabled;
+        let folder = self.settings.journal_mirror_folder.clone();
+        let confirmed_remote = self.settings.journal_mirror_remote.clone();
+        let pending_push = self.settings.journal_mirror_pending_push;
+
+        let (checking, detected_remote, remote_missing, status) = {
+            let st = mirror_ui_state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.folder == folder {
+                (st.checking, st.detected_remote.clone(), st.remote_missing, st.status.clone())
+            } else {
+                (false, None, false, None)
+            }
+        };
+
+        let toggle = switch("journal-mirror-on", l.t("journal.mirror.toggle"), on, c).on_click(cx.listener(|this, _, _, cx| {
+            this.settings.journal_mirror_enabled = !this.settings.journal_mirror_enabled;
+            this.save_settings();
+            cx.notify();
+        }));
+
+        let choose = button("journal-mirror-choose", l.t("journal.mirror.choose_folder"), c)
+            .border_color(c.border)
+            .on_click(cx.listener(|this, _, _, cx| {
+                let prompt = this.language().t("journal.mirror.choose_folder");
+                let answer = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(prompt),
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok(Ok(Some(paths))) = answer.await else { return };
+                    let Some(path) = paths.into_iter().next() else { return };
+                    let path_str = path.to_string_lossy().into_owned();
+                    let _ = this.update(cx, |this, cx| {
+                        this.settings.journal_mirror_folder = Some(path_str.clone());
+                        // Force explicit confirmation whenever the folder changes.
+                        this.settings.journal_mirror_remote = None;
+                        this.settings.journal_mirror_pending_push = false;
+                        this.save_settings();
+                        this.check_journal_mirror_remote(path_str, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }));
+
+        let check_btn = folder.clone().map(|f| {
+            button("journal-mirror-check", l.t("journal.mirror.check_remote"), c)
+                .border_color(c.border)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.check_journal_mirror_remote(f.clone(), cx);
+                }))
+        });
+
+        let needs_confirm = detected_remote
+            .as_deref()
+            .is_some_and(|det| confirmed_remote.as_deref() != Some(det));
+        let confirm_btn = needs_confirm.then(|| {
+            let det = detected_remote.clone().unwrap_or_default();
+            primary("journal-mirror-confirm", l.t("journal.mirror.confirm_remote"), c).on_click(cx.listener(move |this, _, _, cx| {
+                this.settings.journal_mirror_remote = Some(det.clone());
+                this.save_settings();
+                if let Ok(mut st) = mirror_ui_state().lock() {
+                    st.status = None;
+                }
+                cx.notify();
+            }))
+        });
+
+        let folder_line = match &folder {
+            Some(path) => l.with("journal.mirror.folder", "path", path),
+            None => l.t("journal.mirror.no_folder"),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_4()
+            .border_t_1()
+            .border_color(c.hairline)
+            .child(div().text_size(px(14.)).child(l.t("journal.mirror.title")))
+            .child(div().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("journal.mirror.about"))))
+            .child(setting_line(l.t("journal.mirror.toggle"), toggle))
+            .child(div().text_size(px(12.)).text_color(c.subtle).child(text!(folder_line)))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(choose)
+                    .when_some(check_btn, |d, b| d.child(b))
+                    .when_some(confirm_btn, |d, b| d.child(b)),
+            )
+            .when(checking, |d| d.child(div().text_size(px(12.)).text_color(c.subtle).child(l.t("journal.mirror.checking_remote"))))
+            .when_some(detected_remote, |d, url| {
+                d.child(div().text_size(px(12.)).text_color(c.subtle).child(text!(l.with("journal.mirror.remote_detected", "url", &url))))
+            })
+            .when(remote_missing && !checking, |d| {
+                d.child(div().text_size(px(12.)).text_color(c.warning).child(l.t("journal.mirror.remote_missing")))
+            })
+            .when_some(confirmed_remote, |d, url| {
+                d.child(div().text_size(px(12.)).text_color(c.text).child(text!(l.with("journal.mirror.remote_confirmed", "url", &url))))
+            })
+            .when(pending_push, |d| {
+                d.child(div().text_size(px(12.)).text_color(c.warning).child(l.t("journal.mirror.pending_push")))
+            })
+            .when_some(status, |d, msg| {
+                d.child(div().text_size(px(12.)).text_color(c.warning).child(text!(msg)))
+            })
+    }
+
+    fn check_journal_mirror_remote(&mut self, folder: String, cx: &mut Context<Self>) {
+        {
+            let mut st = mirror_ui_state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.folder = Some(folder.clone());
+            st.checking = true;
+            st.detected_remote = None;
+            st.remote_missing = false;
+            st.status = None;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let folder_bg = folder.clone();
+            let detected = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = Path::new(&folder_bg);
+                    let root = journal_entry::detect_repo_root(path)?;
+                    journal_entry::detect_origin_remote(&root)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let mut st = mirror_ui_state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if st.folder.as_deref() == Some(folder.as_str()) {
+                    st.checking = false;
+                    match detected {
+                        Ok(url) => {
+                            st.detected_remote = Some(url);
+                            st.remote_missing = false;
+                        }
+                        Err(e) => {
+                            st.detected_remote = None;
+                            st.remote_missing = true;
+                            st.status = Some(this.language().with("journal.mirror.retry_failed", "reason", &e.to_string()));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(in crate::shell) fn save_journal_note(&mut self, cx: &mut Context<Self>) {

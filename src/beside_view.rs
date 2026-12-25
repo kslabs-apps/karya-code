@@ -5,12 +5,14 @@
 //! [`BesideEvent`] carrying strictly this pane's `thread_id`, so `Shell` never doubles
 //! `self.open` and Enter, Stop, Allow, and Bypass always act only on their own side.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext, Context, CursorStyle, Entity, EventEmitter, Focusable, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px, relative,
+    AnyElement, App, AppContext, ClipboardItem, Context, CursorStyle, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px, relative,
 };
 use ks_code_core::ledger::ThreadId;
 use serde::{Deserialize, Serialize};
@@ -384,6 +386,10 @@ pub struct BesideView {
     trust_menu_open: bool,
     previous_non_bypass_trust: BesideTrust,
     scroll_handle: ScrollHandle,
+    chat_focus: FocusHandle,
+    chat_selection: Rc<RefCell<crate::selectable_text::ChatSelectionState>>,
+    chat_drag_y: Option<gpui::Pixels>,
+    chat_scroll_timer_active: bool,
     _composer_sub: Subscription,
 }
 
@@ -409,7 +415,7 @@ impl BesideView {
             FieldEvent::Changed => {
                 let _ = field.update(cx, |f, cx| f.clear_suggestion(cx));
             }
-            FieldEvent::AltSubmit | FieldEvent::Cancel | FieldEvent::SuggestionAccepted => {}
+            FieldEvent::AltSubmit | FieldEvent::Cancel | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
         });
         Self {
             thread_id,
@@ -430,6 +436,10 @@ impl BesideView {
             trust_menu_open: false,
             previous_non_bypass_trust: BesideTrust::Ask,
             scroll_handle: ScrollHandle::new(),
+            chat_focus: cx.focus_handle(),
+            chat_selection: Rc::new(RefCell::new(crate::selectable_text::ChatSelectionState::new())),
+            chat_drag_y: None,
+            chat_scroll_timer_active: false,
             _composer_sub: sub,
         }
     }
@@ -815,12 +825,71 @@ impl BesideView {
             .into_any_element()
     }
 
-    fn render_messages(&self, c: Colors) -> AnyElement {
+    fn copyable_rows(&self) -> Vec<crate::selectable_text::CopyableRow> {
+        self.messages
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let visible = !matches!(m.role, BesideRole::System) && !m.text.is_empty();
+                crate::selectable_text::CopyableRow::new(idx, m.text.clone(), visible)
+            })
+            .collect()
+    }
+
+    fn selection_change_cb(&self, cx: &Context<Self>) -> crate::selectable_text::SelectionChangeCallback {
+        let weak = cx.entity().downgrade();
+        Rc::new(move |window: &mut Window, app: &mut App| {
+            let _ = weak.update(app, |this, cx| {
+                if !this.chat_focus.is_focused(window) {
+                    window.focus(&this.chat_focus, cx);
+                }
+                cx.notify();
+            });
+        })
+    }
+
+    fn render_messages(&self, c: Colors, cx: &Context<Self>) -> AnyElement {
         let lang = self.language;
+        let highlight = crate::selectable_text::selection_highlight_color(c);
+        let on_sel_change = self.selection_change_cb(cx);
+        let ctx_menu = self.chat_selection.borrow().context_menu().map(|(pos, row_idx)| {
+            let has_sel = self.chat_selection.borrow().has_selection();
+            let weak_sel = cx.entity().downgrade();
+            let weak_whole = cx.entity().downgrade();
+            crate::selectable_text::selection_context_menu(
+                pos,
+                has_sel,
+                lang.t("copy.selection"),
+                lang.t("copy.whole_message"),
+                c,
+                move |_, app| {
+                    let _ = weak_sel.update(app, |this, cx| {
+                        let copied = this.chat_selection.borrow().copy_selection(&this.copyable_rows());
+                        if let Some(txt) = copied {
+                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        }
+                        this.chat_selection.borrow_mut().close_context_menu();
+                        cx.notify();
+                    });
+                },
+                move |_, app| {
+                    let _ = weak_whole.update(app, |this, cx| {
+                        if let Some(r) = this.copyable_rows().into_iter().find(|r| r.row == row_idx && !r.text.is_empty()) {
+                            cx.write_to_clipboard(ClipboardItem::new_string(r.text));
+                        }
+                        this.chat_selection.borrow_mut().close_context_menu();
+                        cx.notify();
+                    });
+                },
+            )
+        });
         let mut list = div()
             .id("beside-messages")
+            .key_context("Chat")
+            .track_focus(&self.chat_focus)
             .role(Role::List)
             .aria_label(lang.t("thread.conversation"))
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -830,7 +899,34 @@ impl BesideView {
             .py_3()
             .flex()
             .flex_col()
-            .gap_3();
+            .gap_3()
+            .on_action(cx.listener(|this, _: &crate::shell::CopyChatSelection, _, cx| {
+                let copied = this.chat_selection.borrow().copy_selection(&this.copyable_rows());
+                if let Some(txt) = copied {
+                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::shell::SelectAllChat, _, cx| {
+                let rows = this.copyable_rows();
+                this.chat_selection.borrow_mut().select_all_visible(&rows);
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                window.focus(&this.chat_focus, cx);
+                if this.chat_selection.borrow_mut().clear() {
+                    cx.notify();
+                }
+            }));
+        let sel_for_bounds = Rc::clone(&self.chat_selection);
+        let bounds_probe = gpui::canvas(
+            move |bounds, _, _| {
+                sel_for_bounds.borrow_mut().set_viewport_bounds(bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+        list = list.child(bounds_probe);
 
         if self.messages.is_empty() && !self.running {
             list = list.child(
@@ -889,7 +985,17 @@ impl BesideView {
                                     .text_size(px(13.5))
                                     .line_height(relative(BODY_LINE))
                                     .text_color(c.text)
-                                    .child(msg.text.clone()),
+                                    .child(
+                                        crate::selectable_text::SelectableSegment::new(
+                                            ElementId::Name(format!("beside-msg-text-{idx}").into()),
+                                            idx,
+                                            0,
+                                            msg.text.clone(),
+                                            highlight,
+                                            Rc::clone(&self.chat_selection),
+                                        )
+                                        .on_selection_change(on_sel_change.clone()),
+                                    ),
                             ),
                     ),
                 BesideRole::Assistant => div()
@@ -926,7 +1032,17 @@ impl BesideView {
                             .text_size(px(13.5))
                             .line_height(relative(BODY_LINE))
                             .text_color(c.text)
-                            .child(msg.text.clone()),
+                            .child(
+                                crate::selectable_text::SelectableSegment::new(
+                                    ElementId::Name(format!("beside-msg-text-{idx}").into()),
+                                    idx,
+                                    0,
+                                    msg.text.clone(),
+                                    highlight,
+                                    Rc::clone(&self.chat_selection),
+                                )
+                                .on_selection_change(on_sel_change.clone()),
+                            ),
                     ),
                 BesideRole::System => div()
                     .id(SharedString::from(format!("beside-msg-{idx}")))
@@ -957,7 +1073,7 @@ impl BesideView {
             );
         }
 
-        list.into_any_element()
+        list.children(ctx_menu).into_any_element()
     }
 
     fn render_questions(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1451,6 +1567,7 @@ impl BesideView {
 impl Render for BesideView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.redraw_count.set(self.redraw_count.get().saturating_add(1));
+        self.chat_selection.borrow_mut().begin_frame();
         let c = Colors::new(self.dark);
         let border_color = if self.focused_side { c.accent } else { c.hairline };
 
@@ -1475,8 +1592,67 @@ impl Render for BesideView {
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.focus_side(cx);
             }))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                let (dragging, changed, delta) = {
+                    let mut st = this.chat_selection.borrow_mut();
+                    if !st.is_dragging() {
+                        (false, false, 0.0)
+                    } else {
+                        let ch = st.hit_test_and_update_drag(ev.position);
+                        let d = st.viewport_auto_scroll_delta(ev.position.y);
+                        (true, ch, d)
+                    }
+                };
+                if dragging {
+                    this.chat_drag_y = Some(ev.position.y);
+                    if delta != 0.0 {
+                        let cur = this.scroll_handle.offset();
+                        this.scroll_handle.set_offset(gpui::point(cur.x, cur.y - px(delta)));
+                        if !this.chat_scroll_timer_active {
+                            this.chat_scroll_timer_active = true;
+                            cx.spawn(async move |this, cx| {
+                                loop {
+                                    cx.background_executor().timer(std::time::Duration::from_millis(30)).await;
+                                    let keep = this.update(cx, |this, cx| {
+                                        let Some(y) = this.chat_drag_y else {
+                                            this.chat_scroll_timer_active = false;
+                                            return false;
+                                        };
+                                        let (still, d) = {
+                                            let st = this.chat_selection.borrow();
+                                            (st.is_dragging(), st.viewport_auto_scroll_delta(y))
+                                        };
+                                        if !still || d == 0.0 {
+                                            this.chat_scroll_timer_active = false;
+                                            return false;
+                                        }
+                                        let cur = this.scroll_handle.offset();
+                                        this.scroll_handle.set_offset(gpui::point(cur.x, cur.y - px(d)));
+                                        cx.notify();
+                                        true
+                                    });
+                                    if !matches!(keep, Ok(true)) {
+                                        break;
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                    }
+                    if changed || delta != 0.0 {
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.chat_drag_y = None;
+                this.chat_scroll_timer_active = false;
+                if this.chat_selection.borrow_mut().end_drag() {
+                    cx.notify();
+                }
+            }))
             .child(self.render_header(c, cx))
-            .child(self.render_messages(c))
+            .child(self.render_messages(c, cx))
             .children(self.render_questions(c, cx))
             .child(self.render_composer(c, cx))
     }

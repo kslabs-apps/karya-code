@@ -75,6 +75,16 @@ impl Leases {
         read.map(Some).ok_or(LedgerError::Refused("who may write in the threads cannot be read"))
     }
 
+    pub(super) fn remove_threads(&mut self, dropped: &std::collections::HashSet<ThreadId>) -> bool {
+        let before = self.threads.len();
+        self.threads.retain(|id, _| !dropped.contains(&ThreadId(id.clone())));
+        self.threads.len() != before
+    }
+
+    pub(super) fn write_to(&self, conn: &Connection, seal: &Seal) -> Result<()> {
+        self.write(conn, seal)
+    }
+
     fn write(&self, conn: &Connection, seal: &Seal) -> Result<()> {
         let text = serde_json::to_vec(self).map_err(|_| LedgerError::Refused("who may write cannot be written"))?;
         schema::set_leases(conn, &seal.close_leases(&text)?)
@@ -165,7 +175,7 @@ pub(crate) struct Stored {
     pub event: Event,
 }
 
-fn read_event(place: Place, payload: &str) -> Result<Stored> {
+pub(super) fn read_event(place: Place, payload: &str) -> Result<Stored> {
     let event = Event::decode(place.version, payload).map_err(|reason| LedgerError::BadEvent { seq: place.seq, reason })?;
     Ok(Stored { seq: place.seq, at_ms: place.at_ms, event })
 }
@@ -221,16 +231,25 @@ impl Ledger {
         Ok(end)
     }
 
-    /// One event by its place.
+    /// One event by its place. Walks back to the nearest earlier event so gaps left by
+    /// delete-for-good ledger rewrites still open cleanly.
     pub(crate) fn event_at(&self, seq: Seq) -> Result<Stored> {
         let missing = || LedgerError::BadEvent { seq, reason: "it is not there".into() };
-        let mut q = self.conn.prepare_cached("SELECT at_ms, version, sealed FROM disk.events WHERE seq = ?1")?;
-        let mut record = |seq: Seq| q.query_row([seq], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?))).optional();
-        let before = match seq {
-            1 => End::default(),
-            _ => End::of(seq - 1, &record(seq - 1)?.ok_or_else(missing)?.2).ok_or_else(missing)?,
+        let prev: Option<(Seq, Vec<u8>)> = self
+            .conn
+            .prepare_cached("SELECT seq, sealed FROM disk.events WHERE seq < ?1 ORDER BY seq DESC LIMIT 1")?
+            .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let before = match prev {
+            None => End::default(),
+            Some((prev_seq, prev_sealed)) => End::of(prev_seq, &prev_sealed).ok_or_else(missing)?,
         };
-        let (at_ms, version, sealed) = record(seq)?.ok_or_else(missing)?;
+        let (at_ms, version, sealed): (i64, i64, Vec<u8>) = self
+            .conn
+            .prepare_cached("SELECT at_ms, version, sealed FROM disk.events WHERE seq = ?1")?
+            .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+            .ok_or_else(missing)?;
         let place = Place { seq, at_ms, version };
         read_event(place, &self.seal.open_event(&place, &before, &sealed)?.0)
     }

@@ -111,9 +111,34 @@ impl Showing {
     }
 }
 
+/// Runs the actual per-window quit check after any active `window.update` borrow ends.
+/// Any window update error fails safe (`false` = do NOT quit).
+pub(crate) fn check_and_quit_now(cx: &mut App) {
+    let mut blocked = None;
+    for handle in cx.windows() {
+        if let Some(win) = handle.downcast::<crate::shell::Shell>() {
+            let can_quit = win.update(cx, |this, _, cx| this.request_quit(cx)).unwrap_or(false);
+            if !can_quit {
+                blocked = Some(win);
+            }
+        }
+    }
+    if let Some(win) = blocked {
+        let _ = win.update(cx, |_, window, _| window.activate_window());
+        return;
+    }
+    cx.quit();
+}
+
+/// Handles app-level `Quit` (`Cmd+Q` / menu Quit) by deferring the window-check loop outside
+/// GPUI's active `window.update(...)` borrow during `App::dispatch_action`.
+pub(crate) fn handle_quit_action(cx: &mut App) {
+    cx.defer(check_and_quit_now);
+}
+
 /// Everything from the keys to the window.
 pub(crate) fn start(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| handle_quit_action(cx));
     bind_keys(cx);
     open(folder, keys, showing, cx);
 }
@@ -285,6 +310,9 @@ pub fn set_menus(language: Language, cx: &App) {
             item("menu.previous_thread", Box::new(shell::PreviousThread)),
             MenuItem::separator(),
             item("menu.stop", Box::new(shell::Stop)),
+        ]),
+        Menu::new(language.t("menu.help")).items([
+            item("problem_report.title", Box::new(shell::ReportProblem)),
         ]),
     ]);
 }

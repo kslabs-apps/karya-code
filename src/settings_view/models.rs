@@ -9,6 +9,7 @@ impl Shell {
             .child(self.own_section(l, c, cx))
             .child(self.fallback_section(l, c, cx))
             .child(self.helpers_section(l, c, cx))
+            .child(self.peer_reviewer_section(l, c, cx))
             .children(self.profile_section(l, c))
     }
 
@@ -105,5 +106,60 @@ impl Shell {
             .child(setting_line(l.t("helpers.on"), first))
             .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("helpers.text"))))
             .when(on, |d| d.child(setting_line(l.t("helpers.most"), most)).child(setting_line(l.t("helpers.model"), helper_model)).child(setting_line(l.t("helpers.ask"), second)))
+    }
+
+    /// Optional fixed model for peer review (off by default; Spec 40 §1).
+    fn peer_reviewer_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let current = self.settings.peer_reviewer.as_ref();
+        let available = self.ordered_models();
+        let off_chosen = current.is_none();
+        let off_btn = button("peer-reviewer-off", l.t("peer_reviewer.off"), c)
+            .border_color(if off_chosen { c.accent } else { c.border })
+            .when(off_chosen, |d| d.bg(c.surface))
+            .aria_selected(off_chosen)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.set_peer_reviewer(None);
+                this.save_settings();
+                cx.notify();
+            }));
+        let mut current_missing: Option<String> = None;
+        if let Some(target) = current
+            && !available.iter().any(|(m, _)| m == target)
+        {
+            current_missing = Some(format!("{}/{}", target.provider, target.model));
+        }
+        let model_buttons = available.into_iter().enumerate().map(|(i, (model, desc))| {
+            let chosen = current == Some(&model);
+            button(("peer-reviewer-model", i), SharedString::from(desc.name.clone()), c)
+                .border_color(if chosen { c.accent } else { c.border })
+                .when(chosen, |d| d.bg(c.surface))
+                .aria_selected(chosen)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_peer_reviewer(Some(model.clone()));
+                    this.save_settings();
+                    cx.notify();
+                }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_6()
+            .child(heading("peer-reviewer-title", l.t("swarm.bar.reviewer")))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("peer_reviewer.about"))))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(off_btn)
+                    .children(model_buttons)
+                    .children(current_missing.map(|id| {
+                        button("peer-reviewer-missing", l.with("peer_reviewer.current_missing", "model", &id), c)
+                            .border_color(c.warning)
+                            .bg(c.surface)
+                            .aria_selected(true)
+                    })),
+            )
     }
 }

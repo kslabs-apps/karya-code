@@ -4,20 +4,141 @@
 use super::*;
 use crate::extensions::{Kind, State};
 use crate::logs::Extension;
+use crate::shell::extensions_view::{InstallAction, extension_name, installable_items};
 
 /// The width of a card; two stand side by side in the section, one in a narrow window.
 const CARD_WIDTH: f32 = 250.;
 
 impl Shell {
     pub(in crate::shell) fn extensions_overview(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let pending = installable_items(self.extensions.states.as_deref(), self.updating.updater.version);
+        let show_install_all = !pending.is_empty() && self.extensions.doing.is_none() && self.extensions.batch.is_none() && self.extensions.batch_picker.is_none();
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(section_heading(Section::Extensions, l))
+            .when(show_install_all, |d| {
+                d.child(card_button("install-all", l.t("extensions.install_all"), c).on_click(cx.listener(|this, _, _, cx| this.open_install_all_picker(cx))))
+            });
+        let progress_bar = self.install_all_progress_bar(l, c, cx);
+        let picker = self.install_all_picker(l, c, cx);
         let cards = Page::ALL.into_iter().filter(|page| page.kind().is_none_or(|kind| self.has_card(kind))).map(|page| self.overview_card(page, l, c, cx));
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(section_heading(Section::Extensions, l))
+            .child(header)
             .child(hint(l.t(self.extensions_text()), c))
+            .children(progress_bar)
+            .children(picker)
             .child(div().id("extensions-grid").role(Role::List).aria_label(l.t("settings.section.extensions")).flex().flex_wrap().gap_3().children(cards))
+    }
+
+    fn install_all_progress_bar(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let batch = self.extensions.batch.as_ref()?;
+        let item = batch.current_item()?;
+        let name = extension_name(item.kind, l);
+        let percent = self.extensions.progress.percent();
+        let line = if self.extensions.doing.is_some_and(|(_, d)| d == Doing::Fetching) {
+            l.t("extensions.install_all.progress")
+                .replace("{current}", &batch.step_number().to_string())
+                .replace("{total}", &batch.total().to_string())
+                .replace("{name}", &name)
+                .replace("{percent}", &percent.to_string())
+        } else {
+            l.t("extensions.install_all.progress_short")
+                .replace("{current}", &batch.step_number().to_string())
+                .replace("{total}", &batch.total().to_string())
+                .replace("{name}", &name)
+        };
+        Some(
+            div()
+                .id("install-all-progress")
+                .role(Role::Status)
+                .aria_label(line.clone())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .p_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.border)
+                .bg(c.surface)
+                .child(div().flex_1().min_w_0().child(text!(id = "install-all-progress-text", line)))
+                .child(card_button("install-all-stop", l.t("extensions.stop"), c).on_click(cx.listener(|this, _, _, cx| this.stop_install_all(cx)))),
+        )
+    }
+
+    fn install_all_picker(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let items = self.extensions.batch_picker.as_ref()?;
+        let selected_count = items.iter().filter(|i| i.selected).count();
+        let rows = items.iter().map(|item| {
+            let kind = item.kind;
+            let word = kind.word();
+            let name = extension_name(kind, l);
+            let size_key = if kind == Kind::Voice { "extensions.install_all.voice_size" } else { "extensions.install_all.size" };
+            let size_text = l.with(size_key, "size", &item.size_mb.to_string());
+            let label = if item.action == InstallAction::Update {
+                SharedString::from(format!("{name} ({}) — {size_text}", l.t("extensions.update")))
+            } else {
+                SharedString::from(format!("{name} — {size_text}"))
+            };
+            row(ElementId::Name(format!("install-all-item-{word}").into()), label, false, c)
+                .role(Role::CheckBox)
+                .aria_toggled(gpui::Toggled::from(item.selected))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_none().w(px(16.)).child(if item.selected { "\u{2713}" } else { "\u{25A1}" }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(name)
+                        .when(item.action == InstallAction::Update, |d| d.child(div().text_size(px(12.)).text_color(c.subtle).child(l.t("extensions.update")))),
+                )
+                .child(div().flex_none().text_size(px(13.)).text_color(c.subtle).whitespace_nowrap().child(size_text))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_install_all_item(kind, cx)))
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "space" && !event.keystroke.modifiers.modified() {
+                        this.toggle_install_all_item(kind, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+        });
+        let confirm = if selected_count > 0 {
+            primary("install-all-confirm", l.with("extensions.install_all.confirm", "count", &selected_count.to_string()), c)
+                .whitespace_nowrap()
+                .on_click(cx.listener(|this, _, _, cx| this.start_install_all(cx)))
+        } else {
+            card_button("install-all-confirm", l.t("extensions.install_all.confirm_none"), c).text_color(c.subtle)
+        };
+        let cancel = card_button("install-all-cancel", l.t("extensions.install_all.cancel"), c).on_click(cx.listener(|this, _, _, cx| this.cancel_install_all_picker(cx)));
+        Some(
+            div()
+                .id("install-all-picker")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.border)
+                .bg(c.surface)
+                .child(heading("install-all-title", l.t("extensions.install_all.title")))
+                .child(hint(l.t("extensions.install_all.about"), c))
+                .child(div().flex().flex_col().gap_1().children(rows))
+                .child(div().flex().flex_wrap().items_center().gap_2().pt_1().child(confirm).child(cancel)),
+        )
     }
 
     /// Its name, what it is doing or whether it is on, and its buttons.
@@ -26,7 +147,8 @@ impl Shell {
         let id = |what: &str| ElementId::Name(format!("overview-{word}-{what}").into());
         let name = page_name(page, l);
         let act = |what: &str, key: &str| card_button(id(what), l.t(key), c).aria_label(SharedString::from(format!("{}: {name}", l.t(key))));
-        let free = self.extensions.doing.is_none();
+        let free = self.extensions.doing.is_none() && self.extensions.batch.is_none();
+        let in_batch = self.extensions.batch.is_some();
         let (status, on, buttons) = match page.kind() {
             Some(kind) => {
                 let state = self.extension(kind);
@@ -39,8 +161,8 @@ impl Shell {
                     Kind::CodeSweep => self.settings.codesweep.on,
                     _ => state.is_some_and(State::is_on),
                 };
-                let doing = self.extensions.doing.filter(|(k, _)| *k == kind).map(|(_, d)| d);
-                let said = self.extensions.said.as_ref().filter(|(k, _)| *k == kind).map(|(_, said)| said.clone());
+                let doing = (!in_batch).then(|| self.extensions.doing.filter(|(k, _)| *k == kind).map(|(_, d)| d)).flatten();
+                let said = self.extension_said(kind);
                 let status = said.or_else(|| doing.map(|d| if d == Doing::Fetching { l.with("extensions.fetching", "percent", &self.extensions.progress.percent().to_string()) } else { l.t("extensions.moment") })).or_else(|| {
                     state.map(|_| {
                         l.t(match () {

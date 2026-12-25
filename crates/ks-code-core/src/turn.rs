@@ -97,6 +97,8 @@ pub struct Turn {
     project_context_prompt: String,
     /// Optional `"Only read"` / fail-closed write policy derived from project context.
     write_policy: Option<crate::files::WritePolicy>,
+    /// Optional Spec 40 §3 peer-review system note injected statically for this turn.
+    peer_note: Option<String>,
     /// The name of the browser helper, when this turn has it.
     helper: Option<String>,
     /// External providers agreed for this project when the turn began.
@@ -190,6 +192,23 @@ impl Turn {
         swarm: Option<SwarmConfig>,
         approved_rules: Vec<RuleDoc>,
     ) -> Result<Option<(Turn, Next)>> {
+        Self::start_full_with_peer(ledger, providers, thread, question, model, mode, shared_store, swarm, approved_rules, None)
+    }
+
+    /// Full turn entry point with an optional static Spec 40 §3 peer-review system note.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_full_with_peer(
+        ledger: &mut Ledger,
+        providers: &Providers,
+        thread: &ThreadId,
+        question: &str,
+        model: &ModelRef,
+        mode: Mode,
+        shared_store: Option<Arc<Mutex<HelperStore>>>,
+        swarm: Option<SwarmConfig>,
+        approved_rules: Vec<RuleDoc>,
+        peer_note: Option<String>,
+    ) -> Result<Option<(Turn, Next)>> {
         let Some((adapter, description)) = providers.find(model) else { return Ok(None) };
         if question.trim().is_empty() {
             return Err(LedgerError::Refused("an empty question"));
@@ -254,6 +273,7 @@ impl Turn {
             person_uses: HashMap::new(),
             project_context_prompt,
             write_policy: write_policy.clone(),
+            peer_note,
             helper,
             agreed: agreed.clone(),
             project: project.clone().unwrap_or_else(|| ProjectId(String::new())),
@@ -319,11 +339,18 @@ impl Turn {
         if !self.project_context_prompt.is_empty() {
             system = format!("{system}\n\n{}", self.project_context_prompt);
         }
+        if let Some(peer_note) = self.peer_note.as_deref().filter(|s| !s.trim().is_empty()) {
+            system = format!("{system}\n\n{peer_note}");
+        }
         if let Some(workers) = &self.workers {
             system = format!("{system}\n\n{}", workers.limits());
         }
         if self.adapter.takes_tools() {
-            system = format!("{system}\n\n{}", crate::attention::LEAD_ASK_PERSON_INSTRUCTION);
+            system = format!(
+                "{system}\n\n{}\n\n{}",
+                crate::attention::LEAD_ASK_PERSON_INSTRUCTION,
+                crate::journal_entry::LEAD_JOURNAL_INSTRUCTION
+            );
         }
         let entries = ledger.entries(&self.thread)?;
         let mut notices = Vec::new();
@@ -419,12 +446,14 @@ impl Turn {
         let files = if self.folder.is_some() { &lookup::FILES[..] } else { &[] };
         let helpers: &[&Tool] = if self.workers.is_some() { &[&workers::SPAWN, &workers::WAIT, &workers::APPLY] } else { &[] };
         // `08:31` point 9: offer `ask_person` whenever the adapter takes our tools, even without helpers.
+        // `Spec 34 §8`: offer `add_to_journal` (opens a review card only; saves nothing).
         // `Spec 14 pt 2`: offer inter-agent mail tools whenever the adapter takes our tools.
         lookup::CHATS
             .iter()
             .chain(files)
             .chain(helpers.iter().copied())
             .chain(std::iter::once(&crate::attention::ASK_PERSON))
+            .chain(std::iter::once(&crate::journal_entry::ADD_TO_JOURNAL))
             .chain(crate::mail::MAIL_TOOLS.iter().copied())
             .collect()
     }
@@ -675,6 +704,19 @@ impl Turn {
                 Ok(_) => {
                     self.person_uses.insert(call.id.clone(), call);
                 }
+                Err(msg) => self.after(call, Wants::Said(false, msg.into())),
+            }
+            return Ok(());
+        }
+        if call.name == crate::journal_entry::ADD_TO_JOURNAL.name {
+            match crate::journal_entry::parse_add_to_journal(&call.input) {
+                Ok(_) => self.after(
+                    call,
+                    Wants::Said(
+                        true,
+                        "Journal card opened for review. Nothing is saved until the user clicks Save.".into(),
+                    ),
+                ),
                 Err(msg) => self.after(call, Wants::Said(false, msg.into())),
             }
             return Ok(());
@@ -1332,9 +1374,10 @@ mod tests {
         run(&mut l, &p, &t, "/tool", &fake("wide"), usize::MAX);
         let asked = run(&mut l, &p, &t, "Which port?", &fake("narrow"), usize::MAX);
         let seen = format!("{asked:?}");
-        for part in ["4711", "I called the tool test_tool", "fake/wide", "Which port?"] {
+        for part in ["4711", "earlier action already completed: test_tool", "fake/wide", "Which port?"] {
             assert!(seen.contains(part), "{part}");
         }
+        assert!(!seen.contains("[I called the tool"), "non-tool phrasing must not be imitable");
         assert!(!seen.contains("ToolCall"), "the new model has no tools");
         assert_eq!(asked[0].model, fake("narrow"));
     }
@@ -1929,6 +1972,7 @@ mod tests {
             original_tokens: 10,
             summary_tokens: 5,
             focus_note: None,
+            cleared_at_secs: None,
             threshold_override: None,
             suppressed_after_undo: false,
             retried_too_long: false,
@@ -2239,6 +2283,7 @@ mod tests {
             original_tokens: 120,
             summary_tokens: 12,
             focus_note: Some("keep decision".into()),
+            cleared_at_secs: None,
             threshold_override: None,
             suppressed_after_undo: false,
             retried_too_long: false,

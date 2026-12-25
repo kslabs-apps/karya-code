@@ -330,8 +330,11 @@ impl Web {
             name: source.title(),
             context_window: source.window,
             max_output: (source.window / 4).min(16_000),
-            // Earlier calls come as text: those of other models would not fit this one's own signs for them.
-            tools: false,
+            // OpenAI-compatible and Anthropic endpoints accept structured tool_calls / tool_use
+            // from earlier turns without provider-specific thought signatures. Google Gemini 2.5+/3
+            // rejects historical functionCall parts that lack thoughtSignature, so it keeps notes.
+            tools: matches!(source.kind, Kind::OpenAi | Kind::Anthropic),
+            sees: super::description::model_likely_sees(&source.model),
             tier: Tier::Standard,
         };
         // When one of its models passes everything on, the person is told so for the whole connection.
@@ -462,7 +465,7 @@ impl Web {
             key: self.key.clone(),
             system: request.system.clone(),
             max_output: request.max_output,
-            messages: request.messages.iter().map(|m| message(self.source.kind, m.role == Role::User, &super::text(&m.parts))).collect(),
+            messages: messages_of(self.source.kind, &request.messages),
             tools: request.tools.iter().copied().chain(work.iter().flat_map(|_| &web_work::TOOLS)).map(Offer::of).collect(),
             work,
             to_start: self.servers.iter().filter(|s| s.enabled).cloned().collect(),
@@ -508,6 +511,250 @@ fn message(kind: Kind, person: bool, text: &str) -> Value {
         Kind::Anthropic => json!({ "role": if person { "user" } else { "assistant" }, "content": [{ "type": "text", "text": text }] }),
         Kind::Google => json!({ "role": if person { "user" } else { "model" }, "parts": [{ "text": text }] }),
     }
+}
+
+/// Converts neutral compiled messages (including earlier turns' `ToolCall` / `ToolResult` parts
+/// and `Part::Image` attachments) into the provider's structured wire format.
+fn messages_of(kind: Kind, messages: &[crate::context::Message]) -> Vec<Value> {
+    use crate::context::Part;
+    use crate::ledger::ToolStatus;
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        match kind {
+            Kind::OpenAi if m.role == Role::Assistant => {
+                let mut texts: Vec<String> = Vec::new();
+                let mut tool_calls = Vec::new();
+                for part in &m.parts {
+                    match part {
+                        Part::Text(t) => texts.push(t.clone()),
+                        Part::ToolCall { id, name, input } => {
+                            let arguments = if input.trim().is_empty() { "{}" } else { input.as_str() };
+                            tool_calls.push(json!({ "id": id, "type": "function", "function": { "name": name, "arguments": arguments } }));
+                        }
+                        Part::ToolResult { output, .. } => texts.push(output.clone()),
+                        Part::Image { name, .. } => {
+                            texts.push(format!("[Picture: {name}]"));
+                        }
+                    }
+                }
+                let content = texts.join("\n\n");
+                if tool_calls.is_empty() {
+                    out.push(json!({ "role": "assistant", "content": content }));
+                } else {
+                    out.push(json!({ "role": "assistant", "content": content, "tool_calls": tool_calls }));
+                }
+            }
+            Kind::OpenAi => {
+                let has_image = m.parts.iter().any(|p| matches!(p, Part::Image { .. }));
+                let mut texts: Vec<String> = Vec::new();
+                let mut content_blocks: Vec<Value> = Vec::new();
+                let flush_user = |out: &mut Vec<Value>, texts: &mut Vec<String>, blocks: &mut Vec<Value>| {
+                    if has_image {
+                        if !texts.is_empty() {
+                            let s = texts.join("\n\n");
+                            if !s.is_empty() {
+                                blocks.push(json!({ "type": "text", "text": s }));
+                            }
+                            texts.clear();
+                        }
+                        if !blocks.is_empty() {
+                            out.push(json!({ "role": "user", "content": std::mem::take(blocks) }));
+                        }
+                    } else if !texts.is_empty() {
+                        out.push(json!({ "role": "user", "content": texts.join("\n\n") }));
+                        texts.clear();
+                    }
+                };
+                for part in &m.parts {
+                    match part {
+                        Part::Text(t) => texts.push(t.clone()),
+                        Part::Image { media_type, data_base64, .. } => {
+                            if !texts.is_empty() {
+                                let s = texts.join("\n\n");
+                                if !s.is_empty() {
+                                    content_blocks.push(json!({ "type": "text", "text": s }));
+                                }
+                                texts.clear();
+                            }
+                            content_blocks.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": format!("data:{media_type};base64,{data_base64}") }
+                            }));
+                        }
+                        Part::ToolResult { id, output, .. } => {
+                            flush_user(&mut out, &mut texts, &mut content_blocks);
+                            out.push(json!({ "role": "tool", "tool_call_id": id, "content": output }));
+                        }
+                        Part::ToolCall { name, input, .. } => {
+                            texts.push(format!("(Historical note — earlier action already completed: {name}; input: {input}. Do not write tool calls as text.)"));
+                        }
+                    }
+                }
+                flush_user(&mut out, &mut texts, &mut content_blocks);
+            }
+            Kind::Anthropic => {
+                let mut blocks = Vec::new();
+                for part in &m.parts {
+                    match part {
+                        Part::Text(t) if !t.is_empty() => blocks.push(json!({ "type": "text", "text": t })),
+                        Part::Text(_) => {}
+                        Part::Image { media_type, data_base64, .. } => {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": data_base64,
+                                }
+                            }));
+                        }
+                        Part::ToolCall { id, name, input } => {
+                            let parsed = serde_json::from_str::<Map<String, Value>>(input).map_or_else(|_| json!({}), Value::Object);
+                            blocks.push(json!({ "type": "tool_use", "id": id, "name": name, "input": parsed }));
+                        }
+                        Part::ToolResult { id, status, output } => {
+                            blocks.push(json!({
+                                "type": "tool_result",
+                                "tool_use_id": id,
+                                "content": output,
+                                "is_error": *status != ToolStatus::Done,
+                            }));
+                        }
+                    }
+                }
+                if blocks.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": "" }));
+                }
+                out.push(json!({ "role": if m.role == Role::User { "user" } else { "assistant" }, "content": blocks }));
+            }
+            Kind::Google => {
+                if !m.parts.iter().any(|p| matches!(p, Part::Image { .. })) {
+                    out.push(message(Kind::Google, m.role == Role::User, &super::text(&m.parts)));
+                } else {
+                    let mut gparts = Vec::new();
+                    for part in &m.parts {
+                        match part {
+                            Part::Image { media_type, data_base64, .. } => {
+                                gparts.push(json!({
+                                    "inlineData": {
+                                        "mimeType": media_type,
+                                        "data": data_base64,
+                                    }
+                                }));
+                            }
+                            other => {
+                                let s = super::text(std::slice::from_ref(other));
+                                if !s.is_empty() {
+                                    gparts.push(json!({ "text": s }));
+                                }
+                            }
+                        }
+                    }
+                    out.push(json!({ "role": if m.role == Role::User { "user" } else { "model" }, "parts": gparts }));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Converts any structured tool-history messages into neutral non-mimicable text notes when a
+/// server rejects `tools` with HTTP 400 and we retry without tools.
+fn flatten_tool_messages(kind: Kind, messages: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    let push_text = |out: &mut Vec<Value>, kind: Kind, role: &str, text: String| {
+        if let Some(last) = out.last_mut()
+            && last["role"].as_str() == Some(role)
+        {
+            match kind {
+                Kind::OpenAi => {
+                    if let Some(prev) = last["content"].as_str() {
+                        let merged = if prev.is_empty() { text } else { format!("{prev}\n\n{text}") };
+                        last["content"] = json!(merged);
+                        return;
+                    }
+                }
+                Kind::Anthropic => {
+                    if let Some(arr) = last["content"].as_array_mut() {
+                        arr.push(json!({ "type": "text", "text": text }));
+                        return;
+                    }
+                }
+                Kind::Google => {}
+            }
+        }
+        out.push(message(kind, role == "user", &text));
+    };
+    for msg in messages {
+        match kind {
+            Kind::OpenAi => match msg["role"].as_str().unwrap_or_default() {
+                "assistant" if msg["tool_calls"].is_array() => {
+                    let mut parts = Vec::new();
+                    if let Some(t) = msg["content"].as_str().filter(|t| !t.is_empty()) {
+                        parts.push(t.to_owned());
+                    }
+                    for call in msg["tool_calls"].as_array().into_iter().flatten() {
+                        let name = call["function"]["name"].as_str().unwrap_or_default();
+                        let args = call["function"]["arguments"].as_str().unwrap_or("{}");
+                        parts.push(format!("(Historical note — earlier action already completed: {name}; input: {args}. Do not write tool calls as text.)"));
+                    }
+                    push_text(&mut out, kind, "assistant", parts.join("\n\n"));
+                }
+                "tool" => {
+                    let output = msg["content"].as_str().unwrap_or_default();
+                    push_text(&mut out, kind, "user", format!("(Historical note — recorded outcome of earlier action)\n{output}"));
+                }
+                _ if msg["content"].is_array() => out.push(msg),
+                role => push_text(&mut out, kind, role, msg["content"].as_str().unwrap_or_default().to_owned()),
+            },
+            Kind::Anthropic => {
+                let role = msg["role"].as_str().unwrap_or("user");
+                let has_image = msg["content"].as_array().is_some_and(|arr| arr.iter().any(|b| b["type"].as_str() == Some("image")));
+                let mut blocks_kept = Vec::new();
+                let mut parts = Vec::new();
+                for block in msg["content"].as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("image") => blocks_kept.push(block.clone()),
+                        Some("text") => {
+                            if has_image {
+                                blocks_kept.push(block.clone());
+                            } else if let Some(t) = block["text"].as_str().filter(|t| !t.is_empty()) {
+                                parts.push(t.to_owned());
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = block["name"].as_str().unwrap_or_default();
+                            let input = block["input"].to_string();
+                            let note = format!("(Historical note — earlier action already completed: {name}; input: {input}. Do not write tool calls as text.)");
+                            if has_image {
+                                blocks_kept.push(json!({ "type": "text", "text": note }));
+                            } else {
+                                parts.push(note);
+                            }
+                        }
+                        Some("tool_result") => {
+                            let output = block["content"].as_str().unwrap_or_default();
+                            let status = if block["is_error"].as_bool() == Some(true) { "failed" } else { "done" };
+                            let note = format!("(Historical note — recorded outcome, status: {status})\n{output}");
+                            if has_image {
+                                blocks_kept.push(json!({ "type": "text", "text": note }));
+                            } else {
+                                parts.push(note);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if has_image {
+                    out.push(json!({ "role": role, "content": blocks_kept }));
+                } else {
+                    push_text(&mut out, kind, role, parts.join("\n\n"));
+                }
+            }
+            Kind::Google => out.push(msg),
+        }
+    }
+    out
 }
 
 /// Anthropic allows at most 4 `cache_control` breakpoints per request.
@@ -908,6 +1155,7 @@ impl Talk {
                     self.tools.clear();
                     self.work = None;
                     self.servers = Servers::default();
+                    self.messages = flatten_tool_messages(self.source.kind, std::mem::take(&mut self.messages));
                     self.rounds = 0;
                     self.send_round()?;
                     return Ok(false);

@@ -5,6 +5,8 @@
 //! `!window.is_a11y_active()` (Trap A/B, Spec 27 §3a) so screen readers never lose labels.
 
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::WeakEntity;
@@ -17,6 +19,98 @@ use ks_code_core::swarm::{
 };
 
 use super::*;
+use crate::wide_view::{RING_STEPS, TaskMark, render_task_mark};
+
+/// Tick interval for the turning ring (~12 steps/s = 83 ms). Only active while a task runs.
+pub(crate) const RING_FRAME: Duration = Duration::from_millis(200);
+const LEADER_RING_KEY: &str = "__leader__";
+
+/// Formats the Agents pane heading when active or completed tasks are shown together.
+pub(crate) fn running_completed_heading(running: usize, completed: usize, l: Language) -> SharedString {
+    if completed > 0 {
+        SharedString::from(
+            l.t("swarm.pane.running_completed")
+                .replace("{running}", &running.to_string())
+                .replace("{completed}", &completed.to_string()),
+        )
+    } else {
+        l.with("swarm.pane.running", "count", &running.to_string())
+    }
+}
+
+/// Tiny self-contained entity that redraws only the turning ring (~12 steps/s) while visible and running.
+/// Stops automatically when hidden, inactive, dropped, or when `reduced_motion` is enabled.
+pub(in crate::shell) struct RunningRingView {
+    step: u8,
+    size_px: f32,
+    dark: bool,
+    reduced_motion: bool,
+    active: bool,
+    last_paint: Rc<Cell<Instant>>,
+    tick: Option<Task<()>>,
+}
+
+impl RunningRingView {
+    fn new(size_px: f32, dark: bool, reduced_motion: bool) -> Self {
+        RunningRingView {
+            step: 0,
+            size_px,
+            dark,
+            reduced_motion,
+            active: true,
+            last_paint: Rc::new(Cell::new(Instant::now())),
+            tick: None,
+        }
+    }
+
+    fn sync(&mut self, size_px: f32, dark: bool, reduced_motion: bool, active: bool) {
+        self.size_px = size_px;
+        self.dark = dark;
+        self.reduced_motion = reduced_motion;
+        self.active = active;
+        if !active || !TaskMark::Running.animates(reduced_motion) {
+            self.step = 0;
+            self.tick = None;
+        }
+    }
+
+    fn ensure_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.active || !TaskMark::Running.animates(self.reduced_motion) || self.tick.is_some() {
+            return;
+        }
+        let last_paint = self.last_paint.clone();
+        self.tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(RING_FRAME).await;
+                let keep_going = this.update(cx, |this, cx| {
+                    if !this.active
+                        || !TaskMark::Running.animates(this.reduced_motion)
+                        || last_paint.get().elapsed() > Duration::from_millis(700)
+                    {
+                        this.tick = None;
+                        return false;
+                    }
+                    this.step = (this.step + 1) % RING_STEPS;
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    return;
+                }
+            }
+        }));
+    }
+}
+
+impl Render for RunningRingView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.last_paint.set(Instant::now());
+        self.ensure_timer(cx);
+        let c = Colors::new(self.dark);
+        let step = if self.reduced_motion { 0 } else { self.step };
+        render_task_mark(TaskMark::Running, self.size_px, step, self.dark, c)
+    }
+}
 
 pub(in crate::shell) const PANE_MIN_WIDTH: f32 = 240.;
 pub(in crate::shell) const PANE_MAX_WIDTH: f32 = 520.;
@@ -29,6 +123,12 @@ pub(in crate::shell) const REDRAW_THROTTLE: Duration = Duration::from_millis(250
 pub(in crate::shell) struct AgentsPaneView {
     shell: WeakEntity<Shell>,
     pub draws: Cell<usize>,
+    /// Tracks whether the current user message's swarm was seen running so finished tasks stay
+    /// green in place until the person sends the next message or switches threads.
+    pinned_key: Option<(ThreadId, Option<Seq>)>,
+    swarm_seen_active: bool,
+    /// Self-contained turning ring entities keyed by helper id (and `LEADER_RING_KEY`).
+    rings: HashMap<String, Entity<RunningRingView>>,
     _observe: Subscription,
 }
 
@@ -41,7 +141,26 @@ impl AgentsPaneView {
                 cx.notify();
             }
         });
-        AgentsPaneView { shell: weak, draws: Cell::new(0), _observe }
+        AgentsPaneView {
+            shell: weak,
+            draws: Cell::new(0),
+            pinned_key: None,
+            swarm_seen_active: false,
+            rings: HashMap::new(),
+            _observe,
+        }
+    }
+
+    fn sync_rings(&mut self, running_ids: &[String], dark: bool, reduced_motion: bool, cx: &mut Context<Self>) {
+        self.rings.retain(|id, _| running_ids.iter().any(|r| r == id));
+        for id in running_ids {
+            if let Some(ring) = self.rings.get(id) {
+                ring.update(cx, |r, _| r.sync(16.0, dark, reduced_motion, true));
+            } else {
+                let entity = cx.new(|_| RunningRingView::new(16.0, dark, reduced_motion));
+                self.rings.insert(id.clone(), entity);
+            }
+        }
     }
 }
 
@@ -53,7 +172,40 @@ impl Render for AgentsPaneView {
         let Some(shell) = self.shell.upgrade() else {
             return div().into_any_element();
         };
-        shell.read(cx).agents_pane_content(viewport_w, l, c, &shell, cx)
+        let dark = c.bg == Colors::new(true).bg;
+        let (pin_key, helpers_now, leader_running, reduced_motion) = {
+            let s = shell.read(cx);
+            let key = s.open.as_ref().map(|t| {
+                let last_user = s.entries.iter().rev().find_map(|e| match &e.body {
+                    Body::Message { role: Writer::User, .. } => Some(e.seq),
+                    _ => None,
+                });
+                (t.id.clone(), last_user)
+            });
+            let helpers = s.current_helpers();
+            let leader = s.open_turn().is_some();
+            (key, helpers, leader, s.swarm_ui.reduced_motion)
+        };
+        if self.pinned_key != pin_key {
+            self.pinned_key = pin_key;
+            self.swarm_seen_active = false;
+        }
+        if helpers_now.iter().any(|h| matches!(h.state, HelperState::Running | HelperState::Waiting)) {
+            self.swarm_seen_active = true;
+        }
+        let mut running_ids: Vec<String> = helpers_now
+            .iter()
+            .filter(|h| h.state == HelperState::Running)
+            .map(|h| h.id.clone())
+            .collect();
+        if leader_running {
+            running_ids.push(LEADER_RING_KEY.to_owned());
+        }
+        self.sync_rings(&running_ids, dark, reduced_motion, cx);
+        let keep_finished = self.swarm_seen_active;
+        shell
+            .read(cx)
+            .agents_pane_content(viewport_w, l, c, &shell, keep_finished, &self.rings, cx)
     }
 }
 
@@ -65,6 +217,7 @@ pub(in crate::shell) struct SwarmUi {
     pub retired_expanded: bool,
     pub settled_expanded: bool,
     pub second_look: bool,
+    pub reduced_motion: bool,
     pub selected: Option<String>,
     pub bar_open: bool,
     pub leader: Option<ModelRef>,
@@ -84,6 +237,7 @@ impl Default for SwarmUi {
             retired_expanded: false,
             settled_expanded: false,
             second_look: true,
+            reduced_motion: false,
             selected: None,
             bar_open: false,
             leader: None,
@@ -168,12 +322,63 @@ fn reason_label(reason: Reason, l: Language) -> SharedString {
 fn helper_state_key(state: HelperState) -> &'static str {
     match state {
         HelperState::Running => "swarm.state.working",
-        HelperState::Done => "swarm.state.done",
+        HelperState::Done | HelperState::HandedOver => "swarm.state.completed",
         HelperState::Waiting => "swarm.state.waiting",
         HelperState::Stopped => "swarm.state.stopped",
         HelperState::Failed => "swarm.state.failed",
-        HelperState::HandedOver => "swarm.state.done",
     }
+}
+
+/// Partitioned buckets for the Agents pane while keeping finished tasks in place during a swarm.
+#[derive(Debug, Default)]
+pub(crate) struct PartitionedHelpers<'a> {
+    pub visible: Vec<&'a Helper>,
+    pub queued_count: usize,
+    pub settled: Vec<&'a Helper>,
+    pub running_count: usize,
+    pub completed_count: usize,
+}
+
+pub(crate) fn partition_helpers<'a>(
+    helpers: &'a [Helper],
+    records: &[HelperRecord],
+    keep_finished: bool,
+) -> PartitionedHelpers<'a> {
+    let rec_of = |id: &str| records.iter().find(|r| r.id == id);
+    let any_active = helpers.iter().any(|h| {
+        let rec = rec_of(&h.id);
+        !is_record_settled(rec) && matches!(h.state, HelperState::Running | HelperState::Waiting)
+    });
+    let hold_finished = keep_finished || any_active;
+    let mut out = PartitionedHelpers::default();
+
+    for h in helpers {
+        let rec = rec_of(&h.id);
+        let explicitly_settled = is_record_settled(rec);
+        let in_review = is_record_in_review(rec);
+        let completed = matches!(h.state, HelperState::Done | HelperState::HandedOver);
+        let finished = completed || matches!(h.state, HelperState::Stopped | HelperState::Failed);
+
+        if h.state == HelperState::Running && !explicitly_settled {
+            out.running_count += 1;
+            out.visible.push(h);
+        } else if h.state == HelperState::Waiting && !explicitly_settled {
+            out.queued_count += 1;
+            out.visible.push(h);
+        } else if hold_finished && !explicitly_settled && finished {
+            if completed {
+                out.completed_count += 1;
+            }
+            out.visible.push(h);
+        } else if explicitly_settled {
+            out.settled.push(h);
+        } else if in_review {
+            // Represented inside the Waiting for you section via AttentionHub.
+        } else if rec.is_some_and(helper_is_read_only_done) || finished {
+            out.settled.push(h);
+        }
+    }
+    out
 }
 
 fn is_record_settled(r: Option<&HelperRecord>) -> bool {
@@ -229,8 +434,12 @@ impl Shell {
             .text_size(px(13.))
             .border_color(if waiting > 0 { c.warning } else if self.swarm_ui.open { c.accent } else { c.border })
             .on_click(cx.listener(|this, _, _, cx| {
-                this.swarm_ui.open = !this.swarm_ui.open;
-                this.invalidate_agents_pane();
+                if this.swarm_ui.open {
+                    this.swarm_ui.open = false;
+                    this.invalidate_agents_pane();
+                } else {
+                    this.open_agents_pane(cx);
+                }
                 cx.notify();
             }))
     }
@@ -245,6 +454,12 @@ impl Shell {
         let helper = self.swarm_ui.helper.clone().or_else(|| leader.clone());
         let leader_name = leader.as_ref().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(m));
         let helper_name = helper.as_ref().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(m));
+        let reviewer_label = self
+            .settings
+            .peer_reviewer
+            .as_ref()
+            .map_or_else(|| l.t("peer_reviewer.off"), |m| self.model_name(m));
+        let is_agy_leader = leader.as_ref().is_some_and(|m| m.provider == "gemini");
         let limit_label: SharedString = match self.swarm_ui.budget.symbol() {
             Some(sym) => sym.into(),
             None => l.t("swarm.budget.off"),
@@ -285,8 +500,16 @@ impl Shell {
                         .gap_3()
                         .child(div().font_weight(gpui::FontWeight::MEDIUM).text_size(px(13.)).child(l.t("swarm.bar.title")))
                         .child(field("swarm.bar.leader", self.drop_down(Popup::SwarmLeader, leader_name, cx)))
-                        .child(field("swarm.bar.helper", self.drop_down(Popup::SwarmHelper, helper_name, cx)))
-                        .child(field("swarm.bar.at_once", self.drop_down(Popup::SwarmAtOnce, self.swarm_ui.at_once.to_string().into(), cx)))
+                        .when(!is_agy_leader, |d| {
+                            d.child(field("swarm.bar.helper", self.drop_down(Popup::SwarmHelper, helper_name, cx)))
+                        })
+                        .when(is_agy_leader, |d| {
+                            d.child(crate::peer_review_view::antigravity_own_agents_badge("swarm-antigravity-own", l, c))
+                        })
+                        .child(field("swarm.bar.reviewer", self.drop_down(Popup::SwarmReviewer, reviewer_label, cx)))
+                        .when(!is_agy_leader, |d| {
+                            d.child(field("swarm.bar.at_once", self.drop_down(Popup::SwarmAtOnce, self.swarm_ui.at_once.to_string().into(), cx)))
+                        })
                         .child(field("swarm.bar.limit", self.drop_down(Popup::SwarmLimit, limit_label, cx)))
                         .child(
                             div()
@@ -366,12 +589,15 @@ impl Shell {
     }
 
     /// Inner content rendered by [`AgentsPaneView`].
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::shell) fn agents_pane_content(
         &self,
         viewport_w: f32,
         l: Language,
         c: Colors,
         shell: &Entity<Shell>,
+        keep_finished: bool,
+        rings: &HashMap<String, Entity<RunningRingView>>,
         _cx: &Context<AgentsPaneView>,
     ) -> AnyElement {
         let narrow = viewport_w < NARROW_VIEWPORT;
@@ -418,9 +644,9 @@ impl Shell {
         let body = if let Some(sel_id) = self.swarm_ui.selected.as_deref()
             && let Some(h) = helpers.iter().find(|h| h.id == sel_id)
         {
-            self.agent_detail(h, l, c, shell)
+            self.agent_detail(h, l, c, shell, rings)
         } else {
-            self.three_level_buckets(&helpers, l, c, shell)
+            self.three_level_buckets(&helpers, l, c, shell, keep_finished, rings)
         };
 
         div()
@@ -455,28 +681,36 @@ impl Shell {
         self.projects.iter().find(|(p, _)| &p.id == project).map(|(p, _)| p.name.as_str())
     }
 
-    /// 3-level layout per Spec 24 §2: Waiting for you -> Running -> Settled (collapsed).
-    fn three_level_buckets(&self, helpers: &[Helper], l: Language, c: Colors, shell: &Entity<Shell>) -> Div {
+    fn helper_mark_element(
+        &self,
+        helper_id: &str,
+        state: HelperState,
+        c: Colors,
+        rings: &HashMap<String, Entity<RunningRingView>>,
+    ) -> AnyElement {
+        if state == HelperState::Running
+            && let Some(ring) = rings.get(helper_id)
+        {
+            ring.clone().into_any_element()
+        } else {
+            let dark = c.bg == Colors::new(true).bg;
+            render_task_mark(TaskMark::from_helper_state(state), 16.0, 0, dark, c).into_any_element()
+        }
+    }
+
+    /// 3-level layout per Spec 24 §2: Waiting for you -> Running (+ in-place finished) -> Settled (collapsed).
+    fn three_level_buckets(
+        &self,
+        helpers: &[Helper],
+        l: Language,
+        c: Colors,
+        shell: &Entity<Shell>,
+        keep_finished: bool,
+        rings: &HashMap<String, Entity<RunningRingView>>,
+    ) -> Div {
         let now = now_epoch_ms();
         let waiting = self.attention.pending();
-        let mut running = Vec::new();
-        let mut queued = Vec::new();
-        let mut settled = Vec::new();
-
-        for h in helpers {
-            let rec = self.helper_record(&h.id);
-            if is_record_settled(rec) {
-                settled.push(h);
-            } else if h.state == HelperState::Running {
-                running.push(h);
-            } else if h.state == HelperState::Waiting {
-                queued.push(h);
-            } else if is_record_in_review(rec) {
-                // Represented inside the Waiting for you section via AttentionHub.
-            } else if rec.is_some_and(helper_is_read_only_done) || matches!(h.state, HelperState::Done | HelperState::Stopped | HelperState::Failed) {
-                settled.push(h);
-            }
-        }
+        let part = partition_helpers(helpers, &self.thread_helper_records, keep_finished);
 
         let mut out = div().flex().flex_col().gap_3();
 
@@ -493,6 +727,12 @@ impl Shell {
             let toks = turn.usage().map_or_else(|| "–".into(), |u| format_token_count(u.billable_tokens()));
             let elapsed = format_elapsed(turn.started_elapsed().as_millis() as u64);
             let model_name = self.model_name(&turn.model);
+            let leader_mark: AnyElement = if let Some(ring) = rings.get(LEADER_RING_KEY) {
+                ring.clone().into_any_element()
+            } else {
+                let dark = c.bg == Colors::new(true).bg;
+                render_task_mark(TaskMark::Running, 16.0, 0, dark, c).into_any_element()
+            };
             out = out.child(bucket_heading("agents-heading-leader", l.t("swarm.pane.leader"), c.subtle)).child(
                 div()
                     .p_2()
@@ -503,18 +743,19 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().font_weight(gpui::FontWeight::MEDIUM).text_size(px(13.)).child(model_name))
+                    .child(div().flex().items_center().gap_2().child(leader_mark).child(div().font_weight(gpui::FontWeight::MEDIUM).text_size(px(13.)).child(model_name)))
                     .child(div().text_size(px(12.)).text_color(c.subtle).child(format!("{} · {elapsed} · {toks}", l.t("swarm.state.working")))),
             );
         }
 
-        // Level 2: Running (+ queued line when helpers are waiting to start).
-        if !running.is_empty() || !queued.is_empty() {
+        // Level 2: Running + finished tasks held in place during the swarm.
+        if !part.visible.is_empty() {
+            let heading = running_completed_heading(part.running_count, part.completed_count, l);
             out = out
-                .child(bucket_heading("agents-heading-running", l.with("swarm.pane.running", "count", &running.len().to_string()), c.subtle))
-                .children(running.iter().copied().map(|h| self.agent_card(h, false, now, l, c, shell)));
-            if !queued.is_empty() {
-                let queued_line = l.with("attention.queued", "count", &queued.len().to_string());
+                .child(bucket_heading("agents-heading-running", heading, c.subtle))
+                .children(part.visible.iter().copied().map(|h| self.agent_card(h, false, now, l, c, shell, rings)));
+            if part.queued_count > 0 {
+                let queued_line = l.with("attention.queued", "count", &part.queued_count.to_string());
                 out = out.child(
                     div()
                         .px_2()
@@ -529,12 +770,12 @@ impl Shell {
         }
 
         // Level 3: Settled (collapsed count line -> list with Bring back).
-        if !settled.is_empty() {
+        if !part.settled.is_empty() {
             let expanded = self.swarm_ui.is_settled_expanded();
             let label = if expanded {
-                l.with("attention.settled.hide", "count", &settled.len().to_string())
+                l.with("attention.settled.hide", "count", &part.settled.len().to_string())
             } else {
-                l.with("attention.settled.collapsed", "count", &settled.len().to_string())
+                l.with("attention.settled.collapsed", "count", &part.settled.len().to_string())
             };
             let arrow = if expanded { "▾ " } else { "▸ " };
             let shell_toggle = shell.clone();
@@ -554,11 +795,11 @@ impl Shell {
                     }),
             );
             if expanded {
-                out = out.children(settled.iter().copied().map(|h| self.agent_card(h, true, now, l, c, shell)));
+                out = out.children(part.settled.iter().copied().map(|h| self.agent_card(h, true, now, l, c, shell, rings)));
             }
         }
 
-        if waiting.is_empty() && running.is_empty() && queued.is_empty() && settled.is_empty() && self.open_turn().is_none() {
+        if waiting.is_empty() && part.visible.is_empty() && part.settled.is_empty() && self.open_turn().is_none() {
             out = out.child(div().text_size(px(13.)).text_color(c.muted).child(text!(l.t("swarm.pane.empty"))));
         }
         out
@@ -761,7 +1002,14 @@ impl Shell {
                     .children(other_project.map(|pname| div().truncate().text_size(px(11.)).text_color(c.subtle).child(pname)))
                     .child(div().ml_auto().flex_none().text_size(px(11.)).font_weight(gpui::FontWeight::MEDIUM).text_color(c.warning).child(wait_str)),
             )
-            .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(sentence))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(render_task_mark(TaskMark::NeedsOwner, 16.0, 0, c.bg == Colors::new(true).bg, c))
+                    .child(div().flex_1().min_w_0().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(sentence)),
+            )
             .when_some(stopped_text, |d, stopped| {
                 d.child(
                     div()
@@ -789,11 +1037,22 @@ impl Shell {
             .child(actions_row)
     }
 
-    fn agent_card(&self, h: &Helper, is_settled: bool, now_ms: u64, l: Language, c: Colors, shell: &Entity<Shell>) -> Stateful<Div> {
+    #[allow(clippy::too_many_arguments)]
+    fn agent_card(
+        &self,
+        h: &Helper,
+        is_settled: bool,
+        now_ms: u64,
+        l: Language,
+        c: Colors,
+        shell: &Entity<Shell>,
+        rings: &HashMap<String, Entity<RunningRingView>>,
+    ) -> Stateful<Div> {
         let hid = h.id.clone();
         let hid_select = hid.clone();
         let title = plainly(&h.title);
         let state_word = l.t(helper_state_key(h.state));
+        let mark_el = self.helper_mark_element(&h.id, h.state, c, rings);
         let model_name = self.model_name(&h.model);
         let elapsed = if h.started_at_ms > 0 {
             format_elapsed(h.ended_at_ms.unwrap_or(now_ms).saturating_sub(h.started_at_ms))
@@ -844,7 +1103,24 @@ impl Shell {
                     cx.notify();
                 });
             })
-            .child(div().flex().items_center().justify_between().gap_2().child(div().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(format!("{} {title}", h.id))).child(div().flex_none().text_size(px(11.)).text_color(c.subtle).child(state_word)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(mark_el)
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(format!("{} {title}", h.id))),
+                    )
+                    .child(div().flex_none().text_size(px(11.)).text_color(c.subtle).child(state_word)),
+            )
             .child(div().text_size(px(11.)).text_color(c.subtle).child(format!("{model_name} · {elapsed} · {toks}")))
             .when(!action.trim().is_empty(), |d| d.child(div().truncate().text_size(px(11.)).text_color(c.subtle).child(action)))
             .children(steps_bar)
@@ -873,7 +1149,14 @@ impl Shell {
         card
     }
 
-    fn agent_detail(&self, h: &Helper, l: Language, c: Colors, shell: &Entity<Shell>) -> Div {
+    fn agent_detail(
+        &self,
+        h: &Helper,
+        l: Language,
+        c: Colors,
+        shell: &Entity<Shell>,
+        rings: &HashMap<String, Entity<RunningRingView>>,
+    ) -> Div {
         let hid_stop = h.id.clone();
         let hid_tell = h.id.clone();
         let hid_restart = h.id.clone();
@@ -881,6 +1164,7 @@ impl Shell {
         let hid_back_task = h.id.clone();
         let model_restart = h.model.clone();
         let state_word = l.t(helper_state_key(h.state));
+        let mark_el = self.helper_mark_element(&h.id, h.state, c, rings);
         let task = plainly(&h.task);
         let action = plainly(&h.current_action);
         let report = plainly(&h.report);
@@ -1000,7 +1284,14 @@ impl Shell {
                     }))
                     .child(div().text_size(px(12.)).text_color(c.subtle).child(state_word)),
             )
-            .child(div().font_weight(gpui::FontWeight::MEDIUM).child(format!("{} {}", h.id, plainly(&h.title))))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(mark_el)
+                    .child(div().flex_1().min_w_0().font_weight(gpui::FontWeight::MEDIUM).child(format!("{} {}", h.id, plainly(&h.title)))),
+            )
             .child(div().text_size(px(12.)).text_color(c.subtle).child(self.model_name(&h.model)))
             .when(!task.trim().is_empty(), |d| d.child(code("agent-task", task, c)))
             .when(!action.trim().is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c.subtle).child(action)))
@@ -1048,6 +1339,16 @@ impl Shell {
                     .map(|(m, about)| (about.name.clone().into(), Some(m), 0))
                     .collect(),
             ),
+            Popup::SwarmReviewer => {
+                let mut list = vec![(l.t("peer_reviewer.off"), None, 0)];
+                list.extend(
+                    self.ordered_models()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, (m, about))| (about.name.clone().into(), Some(m), idx + 1)),
+                );
+                Some(list)
+            }
             Popup::SwarmAtOnce => Some(
                 AT_ONCE_CHOICES
                     .into_iter()
@@ -1081,4 +1382,152 @@ fn bucket_heading(id: &'static str, label: SharedString, color: gpui::Hsla) -> S
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(color)
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_helper(id: &str, state: HelperState) -> Helper {
+        Helper {
+            id: id.into(),
+            title: format!("Task {id}"),
+            task: String::new(),
+            model: ModelRef::new("claude", "sonnet"),
+            state,
+            reset_at: None,
+            handed_over_to: None,
+            branch: None,
+            base: None,
+            head_sha: None,
+            files: String::new(),
+            applied: false,
+            steps: Vec::new(),
+            usage: None,
+            current_action: String::new(),
+            started_at_ms: 0,
+            ended_at_ms: None,
+            report: String::new(),
+            changed_stats: Vec::new(),
+            redirects: Vec::new(),
+            is_swarm: true,
+        }
+    }
+
+    #[test]
+    fn task_mark_maps_all_states_and_respects_reduced_motion() {
+        assert_eq!(TaskMark::from_helper_state(HelperState::Running), TaskMark::Running);
+        assert_eq!(TaskMark::from_helper_state(HelperState::Waiting), TaskMark::Waiting);
+        assert_eq!(TaskMark::from_helper_state(HelperState::Done), TaskMark::Completed);
+        assert_eq!(TaskMark::from_helper_state(HelperState::HandedOver), TaskMark::Completed);
+        assert_eq!(TaskMark::from_helper_state(HelperState::Failed), TaskMark::Failed);
+        assert_eq!(TaskMark::from_helper_state(HelperState::Stopped), TaskMark::Stopped);
+
+        assert_eq!(helper_state_key(HelperState::Done), "swarm.state.completed");
+        assert_eq!(helper_state_key(HelperState::HandedOver), "swarm.state.completed");
+        assert_eq!(Language::English.t("swarm.state.completed").as_ref(), "Completed");
+        assert_eq!(Language::Hindi.t("swarm.state.completed").as_ref(), "पूरा हुआ");
+
+        assert!(TaskMark::Running.animates(false));
+        assert!(!TaskMark::Running.animates(true));
+        for mark in [TaskMark::Waiting, TaskMark::Completed, TaskMark::Failed, TaskMark::Stopped, TaskMark::NeedsOwner] {
+            assert!(!mark.animates(false));
+            assert!(!mark.animates(true));
+        }
+        assert_eq!(crate::wide_view::ring_step_from_phase(0.5, true), 0);
+        assert_eq!(crate::wide_view::ring_step_from_phase(f32::NAN, false), 0);
+        assert_eq!(crate::wide_view::ring_step_from_phase(0.25, false), 3);
+    }
+
+    #[test]
+    fn finished_tasks_stay_in_place_while_swarm_is_active_and_heading_counts_match() {
+        let helpers = vec![
+            sample_helper("h1", HelperState::Done),
+            sample_helper("h2", HelperState::Running),
+            sample_helper("h3", HelperState::Done),
+            sample_helper("h4", HelperState::Running),
+            sample_helper("h5", HelperState::Running),
+        ];
+        let part = partition_helpers(&helpers, &[], false);
+        assert_eq!(part.visible.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), vec!["h1", "h2", "h3", "h4", "h5"]);
+        assert!(part.settled.is_empty());
+        assert_eq!(part.running_count, 3);
+        assert_eq!(part.completed_count, 2);
+
+        let en = running_completed_heading(part.running_count, part.completed_count, Language::English);
+        assert_eq!(en.as_ref(), "Running 3 · Completed 2");
+        let hi = running_completed_heading(part.running_count, part.completed_count, Language::Hindi);
+        assert_eq!(hi.as_ref(), "चल रहे हैं 3 · पूरे हुए 2");
+
+        // All finished: still held in place if `keep_finished` is true (until user sends next message),
+        // and folded away into `settled` once `keep_finished` is false.
+        let all_done = vec![
+            sample_helper("h1", HelperState::Done),
+            sample_helper("h2", HelperState::Done),
+            sample_helper("h3", HelperState::Done),
+            sample_helper("h4", HelperState::Done),
+            sample_helper("h5", HelperState::Done),
+        ];
+        let held = partition_helpers(&all_done, &[], true);
+        assert_eq!(held.visible.len(), 5);
+        assert!(held.settled.is_empty());
+        assert_eq!(held.running_count, 0);
+        assert_eq!(held.completed_count, 5);
+
+        let folded = partition_helpers(&all_done, &[], false);
+        assert!(folded.visible.is_empty());
+        assert_eq!(folded.settled.len(), 5);
+    }
+
+    #[test]
+    fn running_only_heading_keeps_existing_format() {
+        assert_eq!(running_completed_heading(3, 0, Language::English).as_ref(), "Running (3)");
+        assert_eq!(running_completed_heading(3, 0, Language::Hindi).as_ref(), "चल रहे हैं (3)");
+    }
+
+    #[test]
+    fn file_modifying_finished_helper_stays_completed_in_place_during_swarm() {
+        let mut r_review = sample_helper("w1", HelperState::Done);
+        r_review.branch = Some("karya/w1".into());
+        let mut rec = HelperRecord {
+            id: "w1".into(),
+            title: "Edited file".into(),
+            task: "edit".into(),
+            model: ModelRef::new("fake", "wide"),
+            steps: Vec::new(),
+            last_report: String::new(),
+            base: None,
+            branch: Some("karya/w1".into()),
+            head_sha: None,
+            state: HelperRecordState::Done,
+            may_change: true,
+            applied: false,
+            review_state: Some("review".into()),
+            second_look: None,
+            settled_at_ms: None,
+            settled_took_changes: None,
+            needs_review: Some(true),
+            work_folder: None,
+            check_folder: None,
+        };
+        let running = sample_helper("w2", HelperState::Running);
+        let helpers = vec![r_review, running];
+
+        // While swarm is active (`hold_finished`), the file-changing helper stays green in place!
+        let part = partition_helpers(&helpers, &[rec.clone()], false);
+        assert_eq!(part.running_count, 1);
+        assert_eq!(part.completed_count, 1);
+        assert_eq!(part.visible.len(), 2);
+        assert_eq!(
+            running_completed_heading(part.running_count, part.completed_count, Language::English).as_ref(),
+            "Running 1 · Completed 1"
+        );
+
+        // Once explicitly settled, it moves to settled.
+        rec.review_state = Some("settled".into());
+        rec.needs_review = Some(false);
+        let settled = partition_helpers(&helpers, &[rec], false);
+        assert_eq!(settled.completed_count, 0);
+        assert_eq!(settled.settled.len(), 1);
+    }
 }

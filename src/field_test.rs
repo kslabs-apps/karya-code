@@ -333,3 +333,51 @@ fn tab_takes_suggestion_via_insert_untyped_without_sending_and_without_suggestio
         })
         .unwrap();
 }
+
+#[test]
+fn b27_paste_then_clear_restores_strictly_typed_while_pasted_stays_untyped() {
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+    );
+    cx.update(|cx| {
+        bind_keys(cx);
+        cx.set_global(Look::new(Language::English, false));
+    });
+    let window = cx.open_window(size(px(300.), px(200.)), |window, cx| {
+        let f = Field::new("composer", 4, cx);
+        window.focus(&f.focus, cx);
+        f
+    });
+    let mut cx = VisualTestContext::from_window(window.into(), &cx);
+    cx.run_until_parked();
+
+    // Pasted `!echo hi` must NEVER be strictly typed.
+    cx.write_to_clipboard(ClipboardItem::new_string("!echo hi".into()));
+    cx.simulate_keystrokes("cmd-v");
+    window
+        .update(&mut cx, |f, _, _| {
+            assert_eq!(f.text(), "!echo hi");
+            assert!(!f.is_strictly_typed(), "pasted !command must never be strictly typed");
+        })
+        .unwrap();
+
+    // Clearing the field completely with Backspace/Delete resets `has_untyped_insert`.
+    cx.simulate_keystrokes("cmd-a backspace");
+    window
+        .update(&mut cx, |f, _, _| {
+            assert_eq!(f.text(), "");
+            assert!(f.is_strictly_typed(), "clearing field to empty must reset untyped flag");
+        })
+        .unwrap();
+
+    // Typing `!echo hi` directly afterwards IS strictly typed.
+    cx.simulate_keystrokes("!echo space hi");
+    window
+        .update(&mut cx, |f, _, _| {
+            assert_eq!(f.text(), "!echo hi");
+            assert!(f.is_strictly_typed(), "genuinely typed !command after clearing must execute locally");
+        })
+        .unwrap();
+}

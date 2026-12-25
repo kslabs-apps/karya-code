@@ -416,3 +416,45 @@ fn parse_waiting_reply_maps_always_allow_and_terminal_still_refuses_it() {
     assert!(hub.get(&row.id).is_some(), "refused terminal always_allow must keep row pending");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn remove_all_for_thread_drops_review_while_remove_for_thread_keeps_it() {
+    let dir = std::env::temp_dir().join(format!("ks-att-remall-{}-{:?}", std::process::id(), thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = crate::ledger::Ledger::open(&dir, &key).unwrap();
+    let seal = ledger.attention_seal();
+    let p = ProjectId("p1".into());
+    let t1 = ThreadId("t1".into());
+    let t2 = ThreadId("t2".into());
+    let hub = AttentionHub::open(dir.clone(), seal.clone());
+
+    let ask_t1 = hub.push_ask(p.clone(), t1.clone(), None, &sample_ask("a1", "cargo test"), 1_000).unwrap();
+    let rev_t1 = hub.push_review(p.clone(), t1.clone(), "w1".into(), "Review t1".into(), "diff".into(), 1_100).unwrap();
+    let ask_t2 = hub.push_ask(p.clone(), t2.clone(), None, &sample_ask("a2", "ls"), 1_200).unwrap();
+    let rev_t2 = hub.push_review(p, t2.clone(), "w2".into(), "Review t2".into(), "diff".into(), 1_300).unwrap();
+
+    // Stop (`remove_for_thread`) drops Permission/Question/Release for t1, keeps Review and t2.
+    assert_eq!(hub.remove_for_thread(&t1).unwrap(), 1);
+    assert!(hub.get(&ask_t1.id).is_none());
+    assert!(hub.get(&rev_t1.id).is_some(), "remove_for_thread must keep Reason::Review");
+    assert!(hub.get(&ask_t2.id).is_some());
+    assert!(hub.get(&rev_t2.id).is_some());
+
+    // Delete (`remove_all_for_thread`) drops Review and any other row for t1, keeps t2.
+    let ask_t1_b = hub.push_ask(ProjectId("p1".into()), t1.clone(), None, &sample_ask("a3", "pwd"), 1_400).unwrap();
+    assert_eq!(hub.remove_all_for_thread(&t1).unwrap(), 2);
+    assert!(hub.get(&ask_t1_b.id).is_none());
+    assert!(hub.get(&rev_t1.id).is_none(), "remove_all_for_thread must drop Reason::Review");
+    assert!(hub.get(&ask_t2.id).is_some());
+    assert!(hub.get(&rev_t2.id).is_some());
+    drop(hub);
+
+    // Persisted across reopen.
+    let hub2 = AttentionHub::open(dir.clone(), seal);
+    assert!(hub2.get(&rev_t1.id).is_none());
+    assert!(hub2.get(&ask_t2.id).is_some());
+    assert!(hub2.get(&rev_t2.id).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -102,6 +102,12 @@ pub enum FieldEvent {
     AltSubmit,
     /// Escape.
     Cancel,
+    /// Up arrow while popup interception is enabled.
+    Up,
+    /// Down arrow while popup interception is enabled.
+    Down,
+    /// User pasted an image from the clipboard (retrieve via `Field::take_pasted_image`).
+    ImagePasted,
     /// User accepted the grey next-message suggestion (`Tab`, `RightArrow`, or pill click; Spec 31).
     SuggestionAccepted,
 }
@@ -134,6 +140,10 @@ pub struct Field {
     suggestion_pill: SharedString,
     /// Screen-reader announcement (`"Suggestion: … Press Tab to use it."`).
     suggestion_a11y: SharedString,
+    /// When true, bare Up/Down arrows emit `FieldEvent::Up`/`FieldEvent::Down` for popup menus.
+    intercept_vertical_arrows: bool,
+    /// Pending image extracted from a clipboard paste (`take_pasted_image`).
+    pending_image_paste: Option<Result<crate::pictures_view::ExtractedPicture, ks_code_core::pictures::PictureError>>,
 }
 
 impl EventEmitter<FieldEvent> for Field {}
@@ -158,7 +168,19 @@ impl Field {
             suggestion: None,
             suggestion_pill: SharedString::default(),
             suggestion_a11y: SharedString::default(),
+            intercept_vertical_arrows: false,
+            pending_image_paste: None,
         }
+    }
+
+    /// Takes the most recent pasted image (or error) from the clipboard paste handler.
+    pub fn take_pasted_image(&mut self) -> Option<Result<crate::pictures_view::ExtractedPicture, ks_code_core::pictures::PictureError>> {
+        self.pending_image_paste.take()
+    }
+
+    /// Controls whether bare Up/Down arrows emit `FieldEvent::Up`/`Down` instead of moving the cursor.
+    pub fn set_intercept_arrows(&mut self, yes: bool) {
+        self.intercept_vertical_arrows = yes;
     }
 
     /// Shows or clears a grey next-message suggestion (`Spec 31`).
@@ -285,6 +307,9 @@ impl Field {
         if self.secret && !self.edit.text().bytes().all(|b| b.is_ascii_graphic()) {
             let kept: String = self.edit.text().chars().filter(char::is_ascii_graphic).collect();
             self.edit.set(&kept);
+        }
+        if self.edit.text().is_empty() {
+            self.has_untyped_insert = false;
         }
         window.notify_text_input_changed(&self.focus);
         cx.emit(FieldEvent::Changed);
@@ -499,8 +524,20 @@ impl Render for Field {
                     f.go(Move::Right, false, w, cx);
                 }
             },
-            Up => |f, w, cx| f.go_row(-1, false, w, cx),
-            Down => |f, w, cx| f.go_row(1, false, w, cx),
+            Up => |f, w, cx| {
+                if f.intercept_vertical_arrows {
+                    cx.emit(FieldEvent::Up);
+                } else {
+                    f.go_row(-1, false, w, cx);
+                }
+            },
+            Down => |f, w, cx| {
+                if f.intercept_vertical_arrows {
+                    cx.emit(FieldEvent::Down);
+                } else {
+                    f.go_row(1, false, w, cx);
+                }
+            },
             WordLeft => |f, w, cx| f.go(Move::WordLeft, false, w, cx),
             WordRight => |f, w, cx| f.go(Move::WordRight, false, w, cx),
             RowStart => |f, w, cx| f.go_row_side(false, false, w, cx),
@@ -520,7 +557,28 @@ impl Render for Field {
             SelectAll => |f, w, cx| { f.edit.select_all(); f.moved(w, cx) },
             Cut => |f, w, cx| if f.copy(cx) { f.delete(Move::Left, w, cx) },
             Copy => |f, _, cx| { f.copy(cx); },
-            Paste => |f, w, cx| if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) { f.has_untyped_insert = true; f.edit.insert(&text); f.changed(w, cx) },
+            Paste => |f, w, cx| {
+                if let Some(item) = cx.read_from_clipboard() {
+                    match crate::pictures_view::extract_image_from_clipboard(&item) {
+                        Ok(Some(pic)) => {
+                            f.pending_image_paste = Some(Ok(pic));
+                            cx.emit(FieldEvent::ImagePasted);
+                            return;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            f.pending_image_paste = Some(Err(err));
+                            cx.emit(FieldEvent::ImagePasted);
+                            return;
+                        }
+                    }
+                    if let Some(text) = item.text() {
+                        f.has_untyped_insert = true;
+                        f.edit.insert(&text);
+                        f.changed(w, cx);
+                    }
+                }
+            },
             Undo => |f, w, cx| { f.edit.undo(); f.changed(w, cx) },
             Redo => |f, w, cx| { f.edit.redo(); f.changed(w, cx) },
             NewLine => |f, w, cx| { f.edit.insert("\n"); f.changed(w, cx) },

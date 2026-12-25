@@ -31,7 +31,7 @@ fn talk(bodies: Vec<Body>) -> Vec<Entry> {
 }
 
 fn model(window: u32, tools: bool) -> Model {
-    Model { id: "b".into(), name: "B".into(), context_window: window, max_output: window / 5, tools, tier: Default::default() }
+    Model { id: "b".into(), name: "B".into(), context_window: window, max_output: window / 5, tools, sees: false, tier: Default::default() }
 }
 
 fn text_of(r: &Request) -> String {
@@ -39,6 +39,7 @@ fn text_of(r: &Request) -> String {
         Part::Text(t) => t.clone(),
         Part::ToolCall { name, input, .. } => format!("<call {name} {input}>"),
         Part::ToolResult { status, output, .. } => format!("<result {} {output}>", status.word()),
+        Part::Image { name, media_type, .. } => format!("<image {name} {media_type}>"),
     };
     let message = |m: &Message| format!("{}: {}", m.role.word(), m.parts.iter().map(part).collect::<Vec<_>>().join(" + "));
     r.messages.iter().map(message).collect::<Vec<_>>().join("\n")
@@ -62,7 +63,7 @@ fn whole_conversations() {
             "a model without tools reads them",
             vec![user("q"), tool("read", Some("out")), says(other(), "a"), user("r")],
             false,
-            "user: q\nassistant: [I called the tool read with {\"x\": 1}]\nuser: [Result of the tool read (done)]\nout\nassistant: a\nuser: r",
+            "user: q\nassistant: (Historical note — earlier action already completed: read; input: {\"x\": 1}. Do not write tool calls as text.)\nuser: (Historical note — recorded outcome of read, status: done)\nout\nassistant: a\nuser: r",
         ),
         ("a result to answer is a question too", vec![user("q"), tool("read", Some("out"))], true, "user: q\nassistant: <call read {\"x\": 1}>\nuser: <result done out>"),
         (
@@ -287,11 +288,12 @@ fn the_rules_hold_for_any_conversation() {
                 Part::ToolResult { id, .. } => {
                     assert!(matches!(parts[i - 1], Part::ToolCall { id: c, .. } if c == id), "seed {seed}: a result has its call");
                 }
-                Part::Text(_) => {}
+                Part::Text(_) | Part::Image { .. } => {}
             }
         }
         let text = text_of(r);
         assert!(!text.contains("SECRET") && !text.contains("provider-own-id"), "seed {seed}");
+        assert!(!text.contains("[I called the tool") && !text.contains("[Result of the tool"), "seed {seed}: non-tool text must never be imitable");
         let marks: Vec<i64> = all.iter().filter(|e| mark(e).is_some_and(|m| text.contains(&m))).map(|e| e.seq).collect();
         let places: Vec<usize> = all.iter().filter_map(mark).filter_map(|m| text.find(&m)).collect();
         assert!(places.is_sorted(), "seed {seed}: in the order of the conversation");
@@ -301,6 +303,28 @@ fn the_rules_hold_for_any_conversation() {
         assert_eq!(c.left_out > 0, text.contains("were left out here"), "seed {seed}: and the model is told");
     }
     assert!(compiled > 1500 && reduced > 300 && refused > 50, "every case is met: {compiled} {reduced} {refused}");
+}
+
+#[test]
+fn image_part_adds_modest_fixed_token_estimate() {
+    let base = Request {
+        model: target(),
+        max_output: 100,
+        system: String::new(),
+        messages: vec![Message { role: Role::User, parts: vec![Part::Text("hi".into())] }],
+        folder: None,
+        may_change: false,
+        connectors: false,
+        tools: Vec::new(),
+        write_policy: None,
+    };
+    let mut with_img = base.clone();
+    with_img.messages[0].parts.push(Part::Image {
+        name: "shot.png".into(),
+        media_type: "image/png".into(),
+        data_base64: "A".repeat(100_000),
+    });
+    assert_eq!(with_img.estimate() - base.estimate(), FRAME + IMAGE_TOKENS);
 }
 
 /// The unique beginning of an entry's text.

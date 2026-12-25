@@ -749,7 +749,7 @@ impl ProjectFormView {
                 cx.notify();
             }
             FieldEvent::Submit => this.trigger_submit(cx),
-            FieldEvent::AltSubmit | FieldEvent::Cancel | FieldEvent::SuggestionAccepted => {}
+            FieldEvent::AltSubmit | FieldEvent::Cancel | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
         });
         let goal_sub = cx.subscribe(&goal_field, |this, field, ev: &FieldEvent, cx| {
             if matches!(ev, FieldEvent::Changed) {
@@ -767,7 +767,7 @@ impl ProjectFormView {
                 cx.notify();
             }
             FieldEvent::Submit => this.trigger_add_pending(cx),
-            FieldEvent::AltSubmit | FieldEvent::Cancel | FieldEvent::SuggestionAccepted => {}
+            FieldEvent::AltSubmit | FieldEvent::Cancel | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
         });
 
         self.field_subs = vec![name_sub, goal_sub, add_sub];
@@ -1348,12 +1348,6 @@ impl ProjectFormView {
             );
         }
 
-        let second_look_label = if self.draft.second_look {
-            lang.t("project_form.second_look.on")
-        } else {
-            lang.t("project_form.second_look.off")
-        };
-
         div()
             .flex_grow(1.0)
             .flex_basis(px(280.0))
@@ -1387,59 +1381,6 @@ impl ProjectFormView {
                                     .child(lang.t("project_form.at_once.label")),
                             )
                             .child(at_once_row),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .line_height(relative(COMPACT_LINE))
-                                    .text_color(c.text)
-                                    .child(lang.t("project_form.second_look.label")),
-                            )
-                            .child(
-                                div()
-                                    .id("second-look-toggle")
-                                    .role(Role::Switch)
-                                    .aria_label(lang.t("project_form.second_look.label"))
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(if self.draft.second_look {
-                                        c.accent
-                                    } else {
-                                        c.border
-                                    })
-                                    .bg(if self.draft.second_look {
-                                        c.accent.opacity(0.14)
-                                    } else {
-                                        c.bg
-                                    })
-                                    .text_size(px(13.5))
-                                    .font_weight(if self.draft.second_look {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .line_height(relative(COMPACT_LINE))
-                                    .text_color(if self.draft.second_look {
-                                        c.accent
-                                    } else {
-                                        c.text
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(c.raised))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.draft.second_look = !this.draft.second_look;
-                                        cx.notify();
-                                    }))
-                                    .child(second_look_label),
-                            ),
                     ),
             )
     }
