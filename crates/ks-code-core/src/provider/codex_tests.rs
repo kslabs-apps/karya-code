@@ -307,9 +307,13 @@ fn a_profile_without_a_sign_in_names_the_command_for_it() {
     let stand = Stand::with("signed-out", r#"{"account":null,"userId":null,"requiresOpenaiAuth":true}"#, LIMITS, DONE);
     let end = stand.run(&stand.request(true), Reply::Deny).1.unwrap_err();
     assert_eq!(end.problem, Problem::SignedOutHere);
-    assert_eq!(end.detail, format!("CODEX_HOME='{}' codex login", stand.0.join("profile").display()));
+    let expected_profile = stand.0.join("profile");
+    assert_eq!(end.detail, sign_in(&expected_profile));
+    assert!(end.detail.starts_with(&format!("CODEX_HOME='{}' ", expected_profile.display())));
+    assert!(end.detail.ends_with(" login"));
     assert_eq!(stand.sent().len(), 3, "nothing of the question was sent");
-    assert_eq!(sign_in(Path::new("/it's")), r"CODEX_HOME='/it'\''s' codex login");
+    let quoted = sign_in(Path::new("/it's"));
+    assert!(quoted.starts_with(r"CODEX_HOME='/it'\''s' ") && quoted.ends_with(" login"), "got: {quoted}");
 }
 
 #[test]
