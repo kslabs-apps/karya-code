@@ -1383,17 +1383,22 @@ impl Shell {
     }
 
     fn add_folder(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(folder) = path.to_str() else {
+        let Some(raw_folder) = path.to_str() else {
             self.ok::<(), _>(Err(path.display()));
             return cx.notify();
         };
-        let known = self.projects.iter().find(|(p, _)| p.folder.as_deref() == Some(folder)).map(|(p, _)| p.id.clone());
+        let folder = ks_code_core::files::strip_verbatim_prefix(raw_folder);
+        let known = self
+            .projects
+            .iter()
+            .find(|(p, _)| p.folder.as_deref().is_some_and(|f| ks_code_core::files::same_folder(f, &folder)))
+            .map(|(p, _)| p.id.clone());
         let project = known.or_else(|| {
             if !self.may_write() {
                 return None;
             }
-            let name = path.file_name().map_or(folder.into(), |n| n.to_string_lossy());
-            let added = self.ledger.add_project(&name, Some(folder));
+            let name = path.file_name().map_or_else(|| folder.clone(), |n| n.to_string_lossy().into_owned());
+            let added = self.ledger.add_project(&name, Some(&folder));
             self.ok(added)
         });
         self.reload_sidebar();
@@ -2743,6 +2748,12 @@ impl Shell {
         self._subscriptions.push(sub);
         self.beside_thread_id = Some(tid.clone());
         self.beside_view = Some(view);
+        self.project_form = None;
+        self.chain_view = None;
+        self.changes_view = None;
+        self.wide_board_shown = false;
+        self.settings_shown = false;
+        self.logs_page.shown = false;
         self.side_layout.select_pane(crate::beside_view::ActivePane::Beside);
         self.sync_beside_if_open(&tid, cx);
         self.sync_beside_focus(cx);
@@ -5275,7 +5286,13 @@ impl Shell {
                                         d.child(
                                             button(ElementId::Name(format!("beside-open-{tid_str}").into()), "◫".into(), c)
                                                 .aria_label(l.t("beside.open"))
-                                                .px_1()
+                                                .min_w(px(28.))
+                                                .min_h(px(24.))
+                                                .px_2()
+                                                .py_0p5()
+                                                .flex()
+                                                .justify_center()
+                                                .items_center()
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
                                                     this.open_beside(&id_beside, window, cx);
@@ -5460,6 +5477,11 @@ impl Shell {
             crate::project_form_view::ProjectFormEvent::SaveContext { project_id, draft } => {
                 this.save_project_context_from_draft(project_id, draft, cx);
             }
+            crate::project_form_view::ProjectFormEvent::Cancel => {
+                this.pending_created_project = None;
+                this.project_form = None;
+                cx.notify();
+            }
             crate::project_form_view::ProjectFormEvent::PickFolder | crate::project_form_view::ProjectFormEvent::PickFiles => {
                 let is_folder = matches!(event, crate::project_form_view::ProjectFormEvent::PickFolder);
                 let prompt = Some(this.language().t(if is_folder { "project_form.pick_folder" } else { "project_form.pick_files" }));
@@ -5603,7 +5625,7 @@ impl Shell {
             .iter()
             .find(|it| it.kind == crate::project_form_view::FormItemKind::Folder && it.writable)
             .or_else(|| draft.items.iter().find(|it| it.kind == crate::project_form_view::FormItemKind::Folder))
-            .map(|it| it.value.as_str());
+            .map(|it| ks_code_core::files::strip_verbatim_prefix(&it.value));
         // Reuse ONLY the project this exact form created on a previous failed context save.
         let retry_id = self
             .pending_created_project
@@ -5622,7 +5644,7 @@ impl Shell {
                     cx.notify();
                     return;
                 }
-                let added = self.ledger.add_project(name, first_folder);
+                let added = self.ledger.add_project(name, first_folder.as_deref());
                 let Some(id) = self.ok(added) else {
                     return;
                 };
@@ -7030,7 +7052,7 @@ impl Render for Shell {
                             cx.notify();
                         }))),
                 )
-                .child(div().id("project-form-scroll").flex_1().min_h_0().overflow_y_scroll().child(form))
+                .child(div().flex_1().min_h_0().overflow_hidden().child(form))
         } else if let Some(chain) = self.chain_view.clone() {
             div()
                 .flex()

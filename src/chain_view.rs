@@ -251,11 +251,30 @@ impl ChainView {
     }
 
     fn current_model(&self) -> ModelRef {
-        if let Some((provider, model)) = self.models.get(self.selected_model) {
-            ModelRef::new(provider, model)
+        if let Some((id, label)) = self.models.get(self.selected_model) {
+            if let Some(parsed) = crate::project_form_view::parse_model_ref_id(id) {
+                parsed
+            } else {
+                ModelRef::new(id, label)
+            }
         } else {
             ModelRef::new("default", "default")
         }
+    }
+
+    fn model_label(&self, model: &ModelRef) -> SharedString {
+        let id = crate::project_form_view::model_ref_id(model);
+        if let Some((_, label)) = self.models.iter().find(|(mid, _)| mid == &id) {
+            return SharedString::from(label.clone());
+        }
+        // Backward compatibility for steps saved before model_ref_id parsing was fixed.
+        if let Some(parsed) = crate::project_form_view::parse_model_ref_id(&model.provider) {
+            let pid = crate::project_form_view::model_ref_id(&parsed);
+            if let Some((_, label)) = self.models.iter().find(|(mid, _)| mid == &pid) {
+                return SharedString::from(label.clone());
+            }
+        }
+        SharedString::from(model.model.clone())
     }
 
     fn next_step_id(&self) -> String {
@@ -668,7 +687,7 @@ impl ChainView {
                 ChainStepState::Failed | ChainStepState::Paused => (c.raised, c.warning, c.warning),
                 ChainStepState::Pending => (c.raised, c.subtle, c.border),
             };
-            let model_label = format!("{}/{}", step.model.provider, step.model.model);
+            let model_label = self.model_label(&step.model);
             let step_num = format!("{}", idx + 1);
             let step_check = step.check_command.clone();
             let note_text = step.last_error.clone().or_else(|| {
@@ -737,7 +756,7 @@ impl ChainView {
                         .text_size(px(12.0))
                         .line_height(px(12.0 * COMPACT_LINE))
                         .text_color(c.subtle)
-                        .child(SharedString::from(model_label)),
+                        .child(model_label),
                 );
             if let Some(cmd) = step_check {
                 meta = meta.child(
@@ -876,9 +895,9 @@ impl ChainView {
                     .child(tr(lang, "Default model", "डिफ़ॉल्ट मॉडल")),
             );
         } else {
-            for (idx, (provider, model)) in self.models.iter().enumerate() {
+            for (idx, (_id, display_name)) in self.models.iter().enumerate() {
                 let active = idx == self.selected_model;
-                let label = SharedString::from(format!("{provider}/{model}"));
+                let label = SharedString::from(display_name.clone());
                 model_row = model_row.child(
                     div()
                         .id(("chain-model-pick", idx))
@@ -1133,8 +1152,8 @@ mod tests {
         ));
         let chain_snapshot = reopened.chain(&c.id).unwrap().clone();
         let models = vec![
-            ("claude".to_string(), "sonnet".to_string()),
-            ("deepseek".to_string(), "flash".to_string()),
+            ("claude::sonnet".to_string(), "Claude Sonnet".to_string()),
+            ("deepseek::flash".to_string(), "DeepSeek Flash".to_string()),
         ];
 
         // Render cleanly in Light and Dark themes.
@@ -1144,10 +1163,16 @@ mod tests {
         });
         let chain_light = chain_snapshot.clone();
         let models_light = models.clone();
-        let (_, visual_light) = cx.add_window_view(move |_, cx| {
+        let (view_light, visual_light) = cx.add_window_view(move |_, cx| {
             ChainView::new(chain_light, models_light, Language::English, false, cx)
         });
         visual_light.run_until_parked();
+        view_light.update(visual_light, |v, _| {
+            assert_eq!(v.current_model(), ModelRef::new("claude", "sonnet"));
+            assert_eq!(v.model_label(&ModelRef::new("claude", "sonnet")), "Claude Sonnet");
+            assert_eq!(v.model_label(&ModelRef::new("claude::sonnet", "Claude Sonnet")), "Claude Sonnet");
+            assert_eq!(v.model_label(&ModelRef::new("deepseek", "flash")), "DeepSeek Flash");
+        });
 
         cx.update(|cx| {
             cx.set_global(Look::new(Language::Hindi, true));

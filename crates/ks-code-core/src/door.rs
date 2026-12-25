@@ -503,6 +503,7 @@ impl ViewerSlot {
         self.wake.notify_all();
     }
 
+    #[cfg(unix)]
     fn pop(&self, stop: &AtomicBool) -> Option<NextOutgoing> {
         let mut st = lock(&self.state);
         loop {
@@ -674,8 +675,16 @@ impl DoorServer {
         for v in viewers {
             v.close();
         }
+        #[cfg(windows)]
+        let _ = connect_stream(&self.data_dir);
         if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while !h.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
         }
         #[cfg(unix)]
         let _ = std::fs::remove_file(socket_path(&self.data_dir));
@@ -695,7 +704,6 @@ fn open_listener(data_dir: &Path) -> io::Result<(Listener, String)> {
     }
     #[cfg(windows)]
     {
-        let _ = data_dir;
         Listener::open_pipe(&pipe_name(data_dir))
     }
 }
@@ -704,6 +712,9 @@ fn accept_loop(listener: Listener, shared: Arc<SharedState>) {
     while !shared.stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok(stream) => {
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
                 if shared.active_viewers.fetch_add(1, Ordering::Relaxed) >= MAX_VIEWERS {
                     shared.active_viewers.fetch_sub(1, Ordering::Relaxed);
                     continue;
@@ -1196,18 +1207,20 @@ pub fn install_mac_cli_symlink(bin_path: &Path, target_dir: &Path, command_name:
         }
     }
     #[cfg(unix)]
-    std::os::unix::fs::symlink(bin_path, &link_path)?;
-    #[cfg(windows)]
+    {
+        std::os::unix::fs::symlink(bin_path, &link_path)?;
+        let in_path = dir_in_path(target_dir, std::env::var_os("PATH").as_deref());
+        Ok(SymlinkInstallResult {
+            link_path,
+            target_dir: target_dir.to_path_buf(),
+            in_path,
+        })
+    }
+    #[cfg(not(unix))]
     {
         let _ = bin_path;
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks are only used on macOS"));
+        Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks are only used on macOS"))
     }
-    let in_path = dir_in_path(target_dir, std::env::var_os("PATH").as_deref());
-    Ok(SymlinkInstallResult {
-        link_path,
-        target_dir: target_dir.to_path_buf(),
-        in_path,
-    })
 }
 
 /// Minimum Agni Forge version that supports running commands (`.command` on macOS, `--dir/--cmd` on Windows).
@@ -1597,6 +1610,34 @@ mod tests {
         assert!(!dir_in_path(&target, Some(std::ffi::OsStr::new("/usr/bin:/bin"))));
         assert!(dir_in_path(&target, Some(target.as_os_str())));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shutdown_returns_within_two_seconds_idle_and_after_viewer() {
+        // (a) Idle server, nobody connects.
+        let dir_idle = temp_dir("shutdown-idle");
+        let hub_idle = Arc::new(AttentionHub::in_memory());
+        let handler_idle = Arc::new(TestHandler::new(hub_idle));
+        let mut server_idle = DoorServer::start(&dir_idle, DoorOwnerKind::App, "1.6.0", handler_idle).unwrap();
+        let started_idle = std::time::Instant::now();
+        server_idle.shutdown();
+        let elapsed_idle = started_idle.elapsed();
+        assert!(elapsed_idle < Duration::from_secs(2), "idle shutdown took {elapsed_idle:?}");
+        let _ = std::fs::remove_dir_all(&dir_idle);
+
+        // (b) Server after a viewer connects and disconnects.
+        let dir_after = temp_dir("shutdown-after-viewer");
+        let hub_after = Arc::new(AttentionHub::in_memory());
+        let handler_after = Arc::new(TestHandler::new(hub_after));
+        let mut server_after = DoorServer::start(&dir_after, DoorOwnerKind::App, "1.6.0", handler_after).unwrap();
+        let client = DoorClient::connect(&dir_after, "1.6.0").unwrap();
+        drop(client);
+        std::thread::sleep(Duration::from_millis(50));
+        let started_after = std::time::Instant::now();
+        server_after.shutdown();
+        let elapsed_after = started_after.elapsed();
+        assert!(elapsed_after < Duration::from_secs(2), "post-viewer shutdown took {elapsed_after:?}");
+        let _ = std::fs::remove_dir_all(&dir_after);
     }
 
     #[test]

@@ -399,6 +399,7 @@ pub enum ProjectFormEvent {
         project_id: String,
         draft: ProjectFormDraft,
     },
+    Cancel,
     PickFolder,
     PickFiles,
     ItemAdded(FormItem),
@@ -1352,11 +1353,6 @@ impl ProjectFormView {
         } else {
             lang.t("project_form.second_look.off")
         };
-        let primary_label = if self.editing_context {
-            lang.t("project_form.btn.save")
-        } else {
-            lang.t("project_form.btn.create")
-        };
 
         div()
             .flex_grow(1.0)
@@ -1445,36 +1441,6 @@ impl ProjectFormView {
                                     .child(second_look_label),
                             ),
                     ),
-            )
-            .child(
-                div()
-                    .id("create-project-btn")
-                    .role(Role::Button)
-                    .aria_label(primary_label.clone())
-                    .w_full()
-                    .py_2p5()
-                    .px_4()
-                    .rounded_lg()
-                    .bg(c.accent)
-                    .text_color(c.on_accent)
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(relative(COMPACT_LINE))
-                    .flex()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.92))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger_submit(cx);
-                    }))
-                    .child(primary_label),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .line_height(relative(BODY_LINE))
-                    .text_color(c.subtle)
-                    .child(lang.t("project_form.footer_hint")),
             )
     }
 }
@@ -1645,63 +1611,162 @@ impl Render for ProjectFormView {
                     ),
             );
 
-        div()
-            .id("project-form-view")
+        let primary_label = if self.editing_context {
+            lang.t("project_form.btn.save")
+        } else {
+            lang.t("project_form.btn.create")
+        };
+        let cancel_label = lang.t("group.cancel");
+
+        let header = div()
+            .flex_none()
             .w_full()
-            .min_h_full()
-            .p_6()
-            .bg(c.bg)
-            .text_color(c.text)
+            .px_6()
+            .pt_5()
+            .pb_3()
+            .border_b_1()
+            .border_color(c.hairline)
             .flex()
-            .flex_col()
-            .items_center()
+            .justify_center()
             .child(
                 div()
                     .w_full()
                     .max_w(px(1120.0))
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap_2()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(24.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .line_height(relative(COMPACT_LINE))
-                                    .text_color(c.text)
-                                    .child(heading),
-                            )
-                            .children(form_error.map(|err| {
-                                div()
-                                    .id("project-form-error")
-                                    .role(Role::Status)
-                                    .aria_label(err.clone())
-                                    .px_3p5()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(c.warning)
-                                    .bg(c.warning.opacity(0.12))
-                                    .text_size(px(13.5))
-                                    .line_height(relative(BODY_LINE))
-                                    .text_color(c.warning)
-                                    .child(err)
-                            })),
+                            .text_size(px(24.0))
+                            .font_weight(FontWeight::BOLD)
+                            .line_height(relative(COMPACT_LINE))
+                            .text_color(c.text)
+                            .child(heading),
+                    )
+                    .children(form_error.map(|err| {
+                        div()
+                            .id("project-form-error")
+                            .role(Role::Status)
+                            .aria_label(err.clone())
+                            .px_3p5()
+                            .py_2()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(c.warning)
+                            .bg(c.warning.opacity(0.12))
+                            .text_size(px(13.5))
+                            .line_height(relative(BODY_LINE))
+                            .text_color(c.warning)
+                            .child(err)
+                    })),
+            );
+
+        let body = div()
+            .id("project-form-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_6()
+            .py_5()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(1120.0))
+                    .flex()
+                    .flex_wrap()
+                    .gap_6()
+                    .items_start()
+                    .child(left_column)
+                    .child(self.render_right_column(lang, c, cx)),
+            );
+
+        let footer = div()
+            .flex_none()
+            .w_full()
+            .px_6()
+            .py_3()
+            .border_t_1()
+            .border_color(c.hairline)
+            .bg(c.surface)
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(1120.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .line_height(relative(BODY_LINE))
+                            .text_color(c.subtle)
+                            .child(lang.t("project_form.footer_hint")),
                     )
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
-                            .gap_6()
-                            .items_start()
-                            .child(left_column)
-                            .child(self.render_right_column(lang, c, cx)),
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .id("cancel-project-btn")
+                                    .role(Role::Button)
+                                    .aria_label(cancel_label.clone())
+                                    .py_2()
+                                    .px_4()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(c.border)
+                                    .bg(c.bg)
+                                    .text_color(c.text)
+                                    .text_size(px(14.0))
+                                    .line_height(relative(COMPACT_LINE))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c.raised))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.emit_event(ProjectFormEvent::Cancel, cx);
+                                    }))
+                                    .child(cancel_label),
+                            )
+                            .child(
+                                div()
+                                    .id("create-project-btn")
+                                    .role(Role::Button)
+                                    .aria_label(primary_label.clone())
+                                    .py_2()
+                                    .px_5()
+                                    .rounded_lg()
+                                    .bg(c.accent)
+                                    .text_color(c.on_accent)
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_height(relative(COMPACT_LINE))
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.92))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_submit(cx);
+                                    }))
+                                    .child(primary_label),
+                            ),
                     ),
-            )
+            );
+
+        div()
+            .id("project-form-view")
+            .size_full()
+            .bg(c.bg)
+            .text_color(c.text)
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body)
+            .child(footer)
     }
 }
 

@@ -9,6 +9,50 @@ use std::path::{Component, Path, PathBuf};
 use crate::git::git;
 use crate::lookup::inside;
 
+/// Strips Windows extended-length (`\\?\`) and UNC verbatim (`\\?\UNC\`) path prefixes so
+/// canonicalized paths match user-facing and previously saved folder paths.
+///
+/// - `\\?\UNC\server\share\rest` -> `\\server\share\rest`
+/// - `\\?\C:\rest` -> `C:\rest`
+/// - `\\?\C:/rest` -> `C:/rest`
+/// - Device paths and non-verbatim paths are returned unchanged.
+pub fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            rest.to_owned()
+        } else {
+            path.to_owned()
+        }
+    } else {
+        path.to_owned()
+    }
+}
+
+/// Normalizes a [`Path`] by stripping any Windows verbatim prefix (`\\?\`, `\\?\UNC\`).
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = strip_verbatim_prefix(&raw);
+    if stripped.len() != raw.len() {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Returns `true` when two folder strings refer to the same path after stripping Windows verbatim prefixes.
+pub fn same_folder(a: &str, b: &str) -> bool {
+    strip_verbatim_prefix(a) == strip_verbatim_prefix(b)
+}
+
 /// Enforces `"Only read"` project folders across file writes and shell commands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WritePolicy {
@@ -520,5 +564,24 @@ mod tests {
         assert!(policy.command_targets_readonly(&format!("echo hi > {ro_str}/new.txt")).is_some());
         assert!(policy.command_targets_readonly(&format!("ls {ro_str}-other")).is_none(), "sibling folder must not match");
         assert!(policy.command_targets_readonly("echo hello > ok.txt").is_none());
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_normalizes_drive_and_unc_paths() {
+        assert_eq!(strip_verbatim_prefix(r"C:\work\proj"), r"C:\work\proj");
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\work\proj"), r"C:\work\proj");
+        assert_eq!(strip_verbatim_prefix(r"\\?\UNC\srv\share\proj"), r"\\srv\share\proj");
+        assert_eq!(strip_verbatim_prefix(r"\\srv\share\proj"), r"\\srv\share\proj");
+        assert_eq!(strip_verbatim_prefix("/work/proj"), "/work/proj");
+        assert_eq!(strip_verbatim_prefix(r"\\?\GLOBALROOT\Device\Harddisk0"), r"\\?\GLOBALROOT\Device\Harddisk0");
+
+        assert!(same_folder(r"C:\work\proj", r"\\?\C:\work\proj"));
+        assert!(same_folder(r"\\?\C:\work\proj", r"C:\work\proj"));
+        assert!(same_folder(r"\\?\UNC\srv\share\proj", r"\\srv\share\proj"));
+        assert!(!same_folder(r"C:\work\proj", r"C:\work\other"));
+
+        assert_eq!(normalize_path(Path::new(r"\\?\C:\work\proj")), PathBuf::from(r"C:\work\proj"));
+        assert_eq!(normalize_path(Path::new(r"\\?\UNC\srv\share\proj")), PathBuf::from(r"\\srv\share\proj"));
+        assert_eq!(normalize_path(Path::new("/work/proj")), PathBuf::from("/work/proj"));
     }
 }

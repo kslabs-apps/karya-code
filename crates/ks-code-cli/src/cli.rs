@@ -116,6 +116,7 @@ use ks_code_core::door::{
     CommandStatus, DoorAnswerTracker, DoorClient, DoorConversationSummary, DoorDeltaKind,
     DoorHandler, DoorOwnerKind, DoorServer, DoorServerMsg, DoorSnapshot, new_cmd_id,
 };
+use ks_code_core::files::{normalize_path, same_folder, strip_verbatim_prefix};
 use ks_code_core::ledger::{Body, Key, Ledger, LedgerError, Locked, Mode, ModelRef, Project, ProjectId, Role, Standing, Thread, ThreadId, ToolStatus, TurnOutcome};
 use ks_code_core::provider::{AskKind, Delta, Providers, Reply, Web, plainly, share_terminal};
 use ks_code_core::turn::{Next, Turn};
@@ -345,7 +346,10 @@ pub struct Opened {
 pub fn talk(opened: Opened, wish: Wish, l: Language) -> i32 {
     let Opened { ledger, folder, settings, own } = opened;
     let data = folder.as_path();
-    let here = std::env::current_dir().and_then(std::fs::canonicalize).unwrap_or_default();
+    let here = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map(|p| normalize_path(&p))
+        .unwrap_or_default();
     let person = io::stdin().is_terminal();
     let palette = view::Palette::detect(settings.theme, io::stdout().is_terminal());
     let width = view::terminal_width();
@@ -438,7 +442,12 @@ impl<I: BufRead, O: Write> Talk<I, O> {
     }
 
     fn project(&self) -> Done<Option<Project>> {
-        Ok(self.ledger.projects()?.into_iter().find(|p| p.folder.as_deref() == self.here.to_str()))
+        Ok(self.ledger.projects()?.into_iter().find(|p| {
+            p.folder
+                .as_deref()
+                .zip(self.here.to_str())
+                .is_some_and(|(a, b)| same_folder(a, b))
+        }))
     }
 
     /// Whether the command may write now; distinguishes another terminal `karya` command from the window.
@@ -525,7 +534,13 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             if let Ok((convs, _)) = client.list() {
                 let mut matching: Vec<DoorConversationSummary> = convs
                     .into_iter()
-                    .filter(|c| (c.running || c.waiting_count > 0) && c.project_folder.as_deref() == self.here.to_str())
+                    .filter(|c| {
+                        (c.running || c.waiting_count > 0)
+                            && c.project_folder
+                                .as_deref()
+                                .zip(self.here.to_str())
+                                .is_some_and(|(a, b)| same_folder(a, b))
+                    })
                     .collect();
                 matching.sort_by_key(|a| std::cmp::Reverse(a.updated_ms));
                 if !matching.is_empty() {
@@ -623,7 +638,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         let path = target
             .map(|p| if p.is_absolute() { p } else { self.here.join(p) })
             .unwrap_or_else(|| self.here.clone());
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let path = normalize_path(&std::fs::canonicalize(&path).unwrap_or(path));
         let Ok(mut client) = DoorClient::connect(&self.data, crate::updates::VERSION) else {
             self.say("Karya Code is not open right now.")?;
             return Ok(1);
@@ -1479,7 +1494,8 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                     Some(project) => project.id,
                     None => {
                         let name = self.here.file_name().unwrap_or(self.here.as_os_str()).to_string_lossy().into_owned();
-                        self.ledger.add_project(&name, self.here.to_str())?
+                        let folder = self.here.to_str().map(strip_verbatim_prefix);
+                        self.ledger.add_project(&name, folder.as_deref())?
                     }
                 };
                 self.ledger.start_thread(&project, Some(model.clone()))?
@@ -1522,7 +1538,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
             thread_id: thread.clone(),
             project_id,
             project_name,
-            project_folder: self.here.to_str().map(str::to_owned),
+            project_folder: self.here.to_str().map(strip_verbatim_prefix),
             model: model_label.clone(),
             active_text: Mutex::new(String::new()),
             recent_lines: Mutex::new(Vec::new()),
@@ -2403,5 +2419,44 @@ mod tests {
 
         server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_lookup_matches_verbatim_and_plain_windows_paths() {
+        let mut ledger = Ledger::in_memory().unwrap();
+        ledger.add_project("proj", Some(r"C:\work\proj")).unwrap();
+        ledger.add_project("share", Some(r"\\srv\share\proj")).unwrap();
+
+        let make_talk = |here: &str| Talk {
+            ledger: Ledger::in_memory().unwrap(),
+            providers: Providers::new(vec![]),
+            l: Language::English,
+            data: "/nowhere".into(),
+            here: PathBuf::from(here),
+            model: None,
+            person: false,
+            palette: view::Palette::Plain,
+            width: 80,
+            local_notice_shown: false,
+            input: io::Cursor::new(Vec::<u8>::new()),
+            out: Vec::<u8>::new(),
+        };
+
+        let mut t1 = make_talk(r"\\?\C:\work\proj");
+        t1.ledger = ledger;
+        assert_eq!(t1.project().unwrap().map(|p| p.name), Some("proj".into()));
+
+        t1.here = PathBuf::from(r"\\?\UNC\srv\share\proj");
+        assert_eq!(t1.project().unwrap().map(|p| p.name), Some("share".into()));
+
+        t1.here = PathBuf::from(r"C:\work\proj");
+        assert_eq!(t1.project().unwrap().map(|p| p.name), Some("proj".into()));
+
+        t1.here = PathBuf::from(r"\\srv\share\proj");
+        assert_eq!(t1.project().unwrap().map(|p| p.name), Some("share".into()));
+
+        let mut t2 = make_talk(r"C:\work\proj");
+        t2.ledger.add_project("old-verbatim", Some(r"\\?\C:\work\proj")).unwrap();
+        assert_eq!(t2.project().unwrap().map(|p| p.name), Some("old-verbatim".into()));
     }
 }

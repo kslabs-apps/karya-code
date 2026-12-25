@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{APP_ID, HOST_NAME};
+use crate::APP_ID;
+#[cfg(unix)]
+use crate::HOST_NAME;
 use crate::message::Call;
 
 #[cfg(unix)]
@@ -211,6 +213,8 @@ pub fn approve(folder: &Path, answer: &str, call: &Call) -> io::Result<Held> {
 
 /// The host's side of it: the answer and the call that the installed app said at `door`.
 pub fn approval(app: &mut Stream, door: &str) -> Option<(String, Call)> {
+    #[cfg(not(unix))]
+    let _ = door;
     noted(app).ok()?;
     #[cfg(unix)]
     let bytes = Door::told_named(door, APP_ID, cfg!(feature = "dev"), LONGEST_CALL, TO_SAY_IT.as_millis() as u32)?;
