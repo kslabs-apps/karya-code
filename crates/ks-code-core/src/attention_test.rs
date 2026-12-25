@@ -364,3 +364,31 @@ fn point1_same_command_allowed_twice_and_bring_back_settles_twice() {
     let rout2 = hub.answer_at(&rev2.id, AnswerReply::TakeAndSettle, AnswerFrom::Mac, now + 700).unwrap();
     assert!(matches!(rout2, AnswerOutcome::Accepted { .. }), "bring-back second settle must succeed: {rout2:?}");
 }
+
+#[test]
+fn b0_p1_question_from_live_call_marks_stopped_on_open_and_end() {
+    let dir = std::env::temp_dir().join(format!("ks-att-b0p1-{}-{:?}", std::process::id(), thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = crate::ledger::Key::generate().unwrap();
+    let ledger = crate::ledger::Ledger::open(&dir, &key).unwrap();
+    let seal = ledger.attention_seal();
+    let p = ProjectId("p1".into());
+    let t = ThreadId("t1".into());
+    let call = AskPersonCall {
+        kind: AskPersonKind::Text,
+        sentence: "Name the release?".into(),
+        choices: Vec::new(),
+        detail: String::new(),
+    };
+    let hub = AttentionHub::open(dir.clone(), seal.clone());
+    let row = hub.push_ask_person_with_call(p, t.clone(), None, &call, Some("call-q-1".into()), 1_000).unwrap();
+    assert!(!hub.get(&row.id).unwrap().agent_stopped_waiting);
+    assert_eq!(hub.mark_thread_process_ended(&t).unwrap(), 1);
+    assert!(hub.get(&row.id).unwrap().agent_stopped_waiting);
+    drop(hub);
+
+    let hub2 = AttentionHub::open(dir.clone(), seal);
+    assert!(hub2.get(&row.id).unwrap().agent_stopped_waiting);
+    let _ = std::fs::remove_dir_all(&dir);
+}

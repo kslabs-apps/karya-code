@@ -384,8 +384,8 @@ pub struct AttentionHub {
 
 impl AttentionHub {
     /// Opens `<data>/attention.sealed`.
-    /// Per Spec 24 §6, on restart every open `Review`, `Question`, and `Release` row returns intact,
-    /// while any persisted `Permission` whose live process ended is marked `agent_stopped_waiting = true`.
+    /// Per Spec 24 §6, on restart every open row returns intact, while any persisted `Permission`
+    /// or live-call `Question` / `Release` whose process ended is marked `agent_stopped_waiting = true`.
     /// Nothing is lost and nothing is answered by itself.
     pub fn open(data: PathBuf, seal: AttentionSeal) -> AttentionHub {
         let (mut file, writable, corrupt) = match load_file(&seal, &data) {
@@ -394,7 +394,9 @@ impl AttentionHub {
         };
         let mut changed = Vec::new();
         for row in &mut file.pending {
-            if row.reason == Reason::Permission && !row.agent_stopped_waiting {
+            let from_live_call = row.reason == Reason::Permission
+                || (matches!(row.reason, Reason::Question | Reason::Release) && row.ask_id.is_some());
+            if from_live_call && !row.agent_stopped_waiting {
                 row.agent_stopped_waiting = true;
                 changed.push(row.reason);
             }
@@ -731,12 +733,15 @@ impl AttentionHub {
         self.lock().file.pending.iter().find(|r| r.id == id).cloned()
     }
 
-    /// Marks all open `Permission` rows of `thread` as `"the agent stopped waiting"` when its program ends.
+    /// Marks all open `Permission` and live-call `Question`/`Release` rows of `thread` as
+    /// `"the agent stopped waiting"` when its program ends.
     pub fn mark_thread_process_ended(&self, thread: &ThreadId) -> io::Result<usize> {
         let mut inner = self.lock();
         let mut changed = Vec::new();
         for row in &mut inner.file.pending {
-            if &row.thread == thread && row.reason == Reason::Permission && !row.agent_stopped_waiting {
+            let from_live_call = row.reason == Reason::Permission
+                || (matches!(row.reason, Reason::Question | Reason::Release) && row.ask_id.is_some());
+            if &row.thread == thread && from_live_call && !row.agent_stopped_waiting {
                 row.agent_stopped_waiting = true;
                 changed.push(row.reason.word());
             }

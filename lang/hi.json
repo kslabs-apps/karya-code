@@ -627,6 +627,7 @@
   "swarm.err.missing_leader_model": "लीडर मॉडल उपलब्ध नहीं है।",
   "swarm.err.leader_no_helpers": "यह लीडर प्रोवाइडर हेल्पर शुरू नहीं कर सकता।",
   "swarm.err.leader_antigravity": "Antigravity को ऐप के हेल्पर टूल सीधे नहीं भेजे जा सकते।",
+  "provider.antigravity_no_ask_person": "Antigravity चॉइस कार्ड के बजाय चैट टेक्स्ट में सवाल पूछता है।",
   "swarm.err.missing_helper_model": "हेल्पर मॉडल उपलब्ध नहीं है।",
   "swarm.err.stopped": "यह स्वॉर्म रोक दिया गया है।",
   "swarm.err.budget_reached": "स्वॉर्म की टोकन सीमा पूरी हो गई है।",

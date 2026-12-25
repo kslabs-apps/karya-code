@@ -4297,6 +4297,7 @@ fn arriving_text_draws_when_agents_pane_is_open_40ms_apart(cx: &mut TestAppConte
     });
 }
 
+
 static JOURNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[gpui::test]
@@ -4718,6 +4719,7 @@ fn point2_same_ask_id_across_two_threads_answers_only_active_thread(cx: &mut Tes
         s.dismiss(window, cx);
     });
 }
+
 
 #[gpui::test]
 fn point3_late_answer_keeps_row_when_busy_and_allows_exact_ask_once(cx: &mut TestAppContext) {
@@ -5210,4 +5212,49 @@ fn point7_ask_person_text_and_small_stop_removes_waiting_row(cx: &mut TestAppCon
     shell.update_in(cx, |s, window, cx| {
         s.dismiss(window, cx);
     });
+}
+
+#[gpui::test]
+fn b0_p1_p2_p3_late_question_input_always_allow_and_permit_expiry(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-b0-shell-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&dir, &key).unwrap();
+    let proj = ledger.add_project("b0-proj", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+    let seal = ledger.attention_seal();
+    let hub = ks_code_core::attention::AttentionHub::open(dir.clone(), seal);
+    let q_call = ks_code_core::attention::AskPersonCall {
+        kind: ks_code_core::attention::AskPersonKind::Text,
+        sentence: "Which color?".into(),
+        choices: Vec::new(),
+        detail: String::new(),
+    };
+    let q_row = hub.push_ask_person_with_call(proj.clone(), thread.clone(), None, &q_call, Some("q-live-1".into()), 1_000).unwrap();
+    drop(hub);
+
+    // Reopening shell simulates app restart: live-call Question is marked stopped AND gets an input Field.
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, _, cx| {
+        assert!(s.attention_inputs.contains_key(&q_row.id), "restarted free-text Question must get a Field");
+        let row = s.attention.get(&q_row.id).unwrap();
+        assert!(row.agent_stopped_waiting, "restarted live-call Question must be marked stopped waiting");
+
+        // Point 2: late AlwaysAllowCommand saves the rule and runs.
+        let ask = Ask { id: "late-aa".into(), call: "c-aa".into(), kind: AskKind::Command, what: "echo ok".into(), detail: String::new(), also: Vec::new(), files: false, server: None };
+        let a_row = s.attention.push_ask(proj.clone(), thread.clone(), None, &ask, 2_000).unwrap();
+        let _ = s.attention.mark_thread_process_ended(&thread);
+        let out = s.answer_attention(&a_row.id, ks_code_core::attention::AnswerReply::AlwaysAllowCommand, cx);
+        assert!(matches!(out, Some(ks_code_core::attention::AnswerOutcome::Accepted { .. })));
+        let loaded = ks_code_core::projects_store::load(&s.ledger, &dir, proj.as_str()).unwrap();
+        assert!(loaded.context.always_allowed.iter().any(|r| r.command == "echo ok"), "late AlwaysAllowCommand must persist rule");
+
+        // Point 3: unused late permit expires on Stop/completion.
+        s.late_permits.insert(thread.0.clone(), ("command".into(), "echo never".into(), String::new(), Reply::Allow));
+        s.stop_thread(&thread, cx);
+        assert!(!s.late_permits.contains_key(thread.as_str()), "unused late permit must expire when turn ends/stops");
+    });
+    cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
 }

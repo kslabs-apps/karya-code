@@ -549,6 +549,7 @@ impl Shell {
         shell._subscriptions.push(activation);
         shell.apply_look(window, cx);
         shell.reload_sidebar();
+        shell.sync_attention_inputs(cx);
         if let Some(thread) = shell.settings.thread.clone() {
             shell.show(&ThreadId(thread), window, cx);
         }
@@ -669,6 +670,8 @@ impl Shell {
             ks_code_core::journal::record_freeze(stall_secs);
         }
         self.window_focused = is_active;
+        self.drain_requeued_asks();
+        self.sync_attention_inputs(cx);
         self.notify_attention_if_due();
         if window.is_window_active() || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
             self.skipped = 0;
@@ -1926,6 +1929,7 @@ impl Shell {
                 fb.finish_answer();
             }
             self.running.remove(thread.as_str());
+            self.late_permits.remove(thread.as_str());
             let _ = self.attention.mark_thread_process_ended(thread);
             self.invalidate_agents_pane();
             if !self.window_focused {
@@ -2043,6 +2047,7 @@ impl Shell {
         }
         self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
+            self.late_permits.remove(thread.as_str());
             let written = running.turn.fail(&mut self.ledger, error);
             self.ok(written);
             let _ = self.attention.mark_thread_process_ended(thread);
@@ -2062,6 +2067,7 @@ impl Shell {
     fn stop_thread(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
         self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
+            self.late_permits.remove(thread.as_str());
             let written = running.turn.cancel(&mut self.ledger);
             self.ok(written);
             // 07:59 small point: pressing Stop removes that conversation's waiting questions
@@ -2186,6 +2192,7 @@ impl Shell {
                     if !self.queued_late_answers.iter().any(|(qid, _, _)| qid == id) {
                         self.queued_late_answers.push((id.to_owned(), reply, from));
                     }
+                    self.sync_attention_inputs(cx);
                     self.invalidate_agents_pane();
                     cx.notify();
                     return None;
@@ -2203,7 +2210,10 @@ impl Shell {
                     return None;
                 };
                 let installed_permit = if pending.reason == Reason::Permission
-                    && matches!(reply, AnswerReply::AllowOnce | AnswerReply::AllowFiles | AnswerReply::Approve)
+                    && matches!(
+                        reply,
+                        AnswerReply::AllowOnce | AnswerReply::AllowFiles | AnswerReply::AlwaysAllowCommand | AnswerReply::Approve
+                    )
                     && let (Some(k), Some(w), Some(d)) = (&pending.ask_kind, &pending.ask_what, &pending.ask_detail)
                 {
                     let provider_reply = match reply {
@@ -2226,7 +2236,11 @@ impl Shell {
                     AnswerReply::TakeAndSettle => "take and settle",
                     AnswerReply::SettleWithout => "settle without",
                 };
-                let prompt = format!("Late answer ({answer_word}): {}", pending.sentence);
+                let prompt = if matches!(pending.reason, Reason::Question | Reason::Release) {
+                    format!("Late answer to \"{}\": {}", pending.sentence, answer_word)
+                } else {
+                    format!("Late answer ({answer_word}): {}", pending.sentence)
+                };
                 let started = self.begin_on(&pending.thread, &prompt, &m, Mode::Quick, cx);
                 if !started {
                     if installed_permit {
@@ -2235,7 +2249,15 @@ impl Shell {
                     ks_code_core::journal::record_late_answer_restart(false);
                     return None;
                 }
+                if matches!(reply, AnswerReply::AlwaysAllowCommand)
+                    && let Some(cmd) = pending.ask_what.as_deref()
+                    && let Some(folder) = self.project_folder_of(&pending.project)
+                {
+                    let folder_str = folder.to_string_lossy();
+                    let _ = self.save_always_allowed(&pending.project, &folder_str, cmd);
+                }
                 let outcome = self.ok(self.attention.answer_at(id, reply, from, at_ms))?;
+                self.attention_inputs.remove(id);
                 ks_code_core::journal::record_late_answer_restart(true);
                 self.invalidate_agents_pane();
                 self.refresh_needs_you_badge();
@@ -3345,12 +3367,60 @@ impl Shell {
         }
     }
 
+    /// Ensures every pending free-text `Question` row has an inline `Field` entity
+    /// (needed after app restart when `attention_inputs` starts empty, `08:31` point 1).
+    pub(in crate::shell) fn sync_attention_inputs(&mut self, cx: &mut Context<Self>) {
+        for row in self.attention.pending() {
+            if row.reason == Reason::Question
+                && row.choices.is_empty()
+                && !self.attention_inputs.contains_key(&row.id)
+            {
+                let field = cx.new(|cx| Field::new("attention-input", 1, cx));
+                self.attention_inputs.insert(row.id, field);
+            }
+        }
+    }
+
+    /// Re-publishes any asks put back when Bypass was turned off mid-`approver` (`08:31` point 6).
+    pub(in crate::shell) fn drain_requeued_asks(&mut self) {
+        let mut to_push = Vec::new();
+        for (tid, running) in &mut self.running {
+            let drained = running.turn.drain_requeued_asks();
+            if !drained.is_empty() {
+                let project = running.turn.project().clone();
+                for ask in drained {
+                    to_push.push((project.clone(), ThreadId(tid.clone()), ask));
+                }
+            }
+        }
+        let changed = !to_push.is_empty();
+        for (project, thread, ask) in to_push {
+            let allow_always = self.project_file_readable(&project)
+                && ask.kind == AskKind::Command
+                && ask.server.is_none()
+                && !ask.is_guarded();
+            let _ = self.attention.push_ask_with_options(
+                project,
+                thread,
+                None,
+                &ask,
+                ks_code_core::attention::now_ms(),
+                allow_always,
+            );
+        }
+        if changed {
+            self.invalidate_agents_pane();
+            self.refresh_needs_you_badge();
+        }
+    }
+
     fn turn_off_bypass(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
         self.trusts.insert(thread.0.clone(), Trust::Ask);
         ks_code_core::journal::record_permission_event("bypass-off");
         if let Some(running) = self.running.get_mut(thread.as_str()) {
             running.turn.revoke_bypass_approvals();
         }
+        self.drain_requeued_asks();
         cx.notify();
     }
 
@@ -4059,8 +4129,15 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
         });
         let (ctx_pill, ctx_panel) = self.context_pill_and_panel(l, c, cx);
+        let gemini_note = self
+            .model()
+            .is_some_and(|m| m.provider == "gemini")
+            .then(|| {
+                let note = l.t("provider.antigravity_no_ask_person");
+                div().id("antigravity-ask-note").text_size(px(11.)).text_color(c.muted).child(text!(note))
+            });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()

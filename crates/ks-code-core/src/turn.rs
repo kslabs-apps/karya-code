@@ -117,6 +117,8 @@ pub struct Turn {
     pending_announced: Vec<(String, &'static str)>,
     /// Revoked when Bypass is turned off mid-answer so any unused helper approval is taken back (`08:07`).
     bypass_revoked: Arc<AtomicBool>,
+    /// Asks put back when Bypass is turned off while a slow `approver` is running (`08:31` point 6).
+    requeue_asks: Arc<Mutex<VecDeque<Ask>>>,
     over: Over,
 }
 
@@ -262,6 +264,7 @@ impl Turn {
             swarm: swarm.clone(),
             pending_announced: Vec::new(),
             bypass_revoked: Arc::new(AtomicBool::new(false)),
+            requeue_asks: Arc::new(Mutex::new(VecDeque::new())),
             over: Over::default(),
         };
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
@@ -317,7 +320,10 @@ impl Turn {
             system = format!("{system}\n\n{}", self.project_context_prompt);
         }
         if let Some(workers) = &self.workers {
-            system = format!("{system}\n\n{}\n\n{}", workers.limits(), crate::attention::LEAD_ASK_PERSON_INSTRUCTION);
+            system = format!("{system}\n\n{}", workers.limits());
+        }
+        if self.adapter.takes_tools() {
+            system = format!("{system}\n\n{}", crate::attention::LEAD_ASK_PERSON_INSTRUCTION);
         }
         let entries = ledger.entries(&self.thread)?;
         let mut notices = Vec::new();
@@ -411,8 +417,14 @@ impl Turn {
             return Vec::new();
         }
         let files = if self.folder.is_some() { &lookup::FILES[..] } else { &[] };
-        let helpers: &[&Tool] = if self.workers.is_some() { &[&workers::SPAWN, &workers::WAIT, &workers::APPLY, &crate::attention::ASK_PERSON] } else { &[] };
-        lookup::CHATS.iter().chain(files).chain(helpers.iter().copied()).collect()
+        let helpers: &[&Tool] = if self.workers.is_some() { &[&workers::SPAWN, &workers::WAIT, &workers::APPLY] } else { &[] };
+        // `08:31` point 9: offer `ask_person` whenever the adapter takes our tools, even without helpers.
+        lookup::CHATS
+            .iter()
+            .chain(files)
+            .chain(helpers.iter().copied())
+            .chain(std::iter::once(&crate::attention::ASK_PERSON))
+            .collect()
     }
 
     /// Who takes replies and results from now on: called after each question to the adapter.
@@ -764,6 +776,18 @@ impl Turn {
         self.decide_with_cancel(id, reply, None)
     }
 
+    /// Moves any asks put back when Bypass was turned off mid-`approver` back into `self.asks`
+    /// and returns them so the window can re-display them (`08:31` point 6).
+    pub fn drain_requeued_asks(&mut self) -> Vec<Ask> {
+        let mut drained = Vec::new();
+        let mut q = self.requeue_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(ask) = q.pop_front() {
+            self.asks.push_front(ask.clone());
+            drained.push(ask);
+        }
+        drained
+    }
+
     fn decide_with_cancel(&mut self, id: &str, reply: Reply, extra_cancel: Option<Arc<AtomicBool>>) -> bool {
         let Some(ask) = self.asks.iter().position(|a| a.id == id).and_then(|n| self.asks.remove(n)) else { return false };
         if let Some(call) = self.uses.remove(id) {
@@ -784,11 +808,18 @@ impl Turn {
             (Some(_), Some(approver)) if reply != Reply::Deny && self.is_for_window(&ask) => {
                 let answer = self.id.as_str().to_owned();
                 let over = Arc::clone(&self.over.0);
+                let requeue = Arc::clone(&self.requeue_asks);
+                let ask_for_requeue = ask.clone();
                 std::thread::spawn(move || {
-                    let cancelled = || over.load(Ordering::Relaxed) || extra_cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+                    let by_over = || over.load(Ordering::Relaxed);
+                    let by_bypass = || extra_cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+                    let cancelled = || by_over() || by_bypass();
                     let held = ask.server.as_ref().filter(|_| !cancelled()).and_then(|call| approver(&answer, call));
                     if !cancelled() {
                         replier.reply(&ask, reply);
+                    } else if by_bypass() && !by_over() {
+                        // Bypass turned off mid-call: put the ask back for the person instead of hanging.
+                        requeue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(ask_for_requeue);
                     }
                     // Stop or Bypass-off takes back what was not used yet.
                     if let Some(hold) = held {
@@ -2297,5 +2328,66 @@ mod tests {
         assert!(p2.check_write_path(&work.join("ok.txt")).is_err());
 
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn b0_p9_ask_person_is_offered_without_helpers_and_p6_bypass_off_requeues_ask() {
+        let mut ledger = Ledger::in_memory().unwrap();
+        let proj = ledger.add_project("b0-p9", None).unwrap();
+        let thread = ledger.start_thread(&proj, None).unwrap();
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+        let (turn, Next::Ask(_, req)) = Turn::start(&mut ledger, &providers, &thread, "hi", &fake("wide"), Mode::Quick).unwrap().unwrap() else {
+            panic!("expected Next::Ask");
+        };
+        assert!(turn.workers.is_none());
+        assert!(req.tools.iter().any(|t| t.name == crate::attention::ASK_PERSON.name), "ask_person must be offered without helpers");
+
+        // Point 6: simulate slow approver during Bypass-off cancellation.
+        let thread_b = ledger.start_thread(&proj, None).unwrap();
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let gate_bg = Arc::clone(&gate);
+        let approver: Arc<crate::provider::Approver> = Arc::new(move |_, _| {
+            let (m, cv) = &*gate_bg;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            None
+        });
+        let providers_b = Providers::new(vec![Arc::new(Fake::instant())]).with_approver(approver);
+        let (mut turn_b, _) = Turn::start(&mut ledger, &providers_b, &thread_b, "mcp", &fake("wide"), Mode::Quick).unwrap().unwrap();
+        turn_b.helper = Some("karya-browser".into());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        turn_b.listen(Some(crate::provider::Replier::new(move |_said| {
+            let _ = tx.send(true);
+        })));
+        let ask = crate::provider::Ask {
+            id: "slow-1".into(),
+            call: "c-slow".into(),
+            kind: AskKind::Other,
+            what: "click".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: Some(crate::provider::ServerCall { server: "karya-browser".into(), tool: "click".into(), input: serde_json::json!({}) }),
+        };
+        turn_b.add(&mut ledger, Delta::Asks(ask)).unwrap();
+        assert!(turn_b.allow_bypass("slow-1"));
+        turn_b.revoke_bypass_approvals();
+        {
+            let (m, cv) = &*gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut requeued = Vec::new();
+        while std::time::Instant::now() < deadline && requeued.is_empty() {
+            requeued = turn_b.drain_requeued_asks();
+            if requeued.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert_eq!(requeued.len(), 1, "ask must be requeued when Bypass is turned off mid-approver");
+        assert_eq!(turn_b.asked().map(|a| a.id.as_str()), Some("slow-1"));
     }
 }

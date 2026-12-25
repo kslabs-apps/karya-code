@@ -1219,10 +1219,6 @@ impl Workers {
     }
 }
 
-/// Sweeps unlocked leftover copy rooms under `helpers_folder`, commits any dirty worktrees,
-/// updates matching persisted records (`base`, `branch`, `head_sha`, `Running` -> `Stopped`),
-/// removes cleanly recovered folders, and prunes stale git worktree entries.
-/// Returns any `(path, error)` pairs whose recovery commit failed and were kept intact.
 /// Applies a finished helper's git branch into `project_folder` using the real
 /// `Repository::diff_branch` + `Repository::apply` path (`07:59` point 4).
 ///
@@ -1269,6 +1265,10 @@ pub fn apply_helper_branch(
     Ok(())
 }
 
+/// Sweeps unlocked leftover copy rooms under `helpers_folder`, commits any dirty worktrees,
+/// updates matching persisted records (`base`, `branch`, `head_sha`, `Running` -> `Stopped`),
+/// removes cleanly recovered folders, and prunes stale git worktree entries.
+/// Returns any `(path, error)` pairs whose recovery commit failed and were kept intact.
 pub fn recover_leftovers_in(
     helpers_folder: &Path,
     project_folder: &Path,

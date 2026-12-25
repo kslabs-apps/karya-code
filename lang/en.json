@@ -627,6 +627,7 @@
   "swarm.err.missing_leader_model": "The leader model is not available.",
   "swarm.err.leader_no_helpers": "This leader provider cannot start helpers.",
   "swarm.err.leader_antigravity": "Antigravity cannot receive the app's helper tools directly.",
+  "provider.antigravity_no_ask_person": "Antigravity asks questions in chat text instead of choice cards.",
   "swarm.err.missing_helper_model": "The helper model is not available.",
   "swarm.err.stopped": "This swarm has been stopped.",
   "swarm.err.budget_reached": "The swarm token limit has been reached.",
