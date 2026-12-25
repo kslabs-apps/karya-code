@@ -341,6 +341,33 @@ test("Point 6: isSafeRemoteBuildDir and buildWindowsRemoteScript enforce clean s
   assert.equal(syntax.status, 0, `Windows script failed bash -n: ${syntax.stderr}`);
 });
 
+test("parseCodesigningIdentities deduplicates Matching and Valid sections by SHA-1", () => {
+  const shaA = "83C9742FC84BC3B8CAD0DC52F43DFF65151C33DA";
+  const shaB = "1111111111111111111111111111111111111111";
+  const singleTrusted = [
+    "Policy: Code Signing",
+    "  Matching identities",
+    `  1) ${shaA} "KS Suite Mac Signing"`,
+    "     1 identities found",
+    "",
+    "  Valid identities only",
+    `  1) ${shaA} "KS Suite Mac Signing"`,
+    "     1 valid identities found",
+  ].join("\n");
+  assert.deepEqual(parseCodesigningIdentities(singleTrusted), [
+    { sha1: shaA.toLowerCase(), name: "KS Suite Mac Signing" },
+  ]);
+
+  const twoDistinct = [
+    "  Matching identities",
+    `  1) ${shaA} "Cert A"`,
+    `  2) ${shaB} "Cert B"`,
+    "  Valid identities only",
+    `  1) ${shaA} "Cert A"`,
+  ].join("\n");
+  assert.equal(parseCodesigningIdentities(twoDistinct).length, 2);
+});
+
 test("Correction 1 (06:54 & 07:09): run-gui-selftest.sh refuses missing, prod, wrong-commit, missing meta/sums, and mismatched SHA-256 KS_DEV_DMG", () => {
   const scriptPath = join(root, "test-suite/run-gui-selftest.sh");
   const headSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();

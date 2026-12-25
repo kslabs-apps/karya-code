@@ -430,12 +430,21 @@ export function parseKeychainList(output) {
     .filter(Boolean);
 }
 
-/** Parses `security find-identity -p codesigning` lines into `{ sha1, name }[]`. */
+/**
+ * Parses `security find-identity -p codesigning` lines into unique `{ sha1, name }[]`.
+ * Without `-v`, `security` prints both "Matching identities" and "Valid identities only",
+ * so deduplicate by `sha1` to avoid counting one trusted identity twice.
+ */
 export function parseCodesigningIdentities(output) {
   const found = [];
+  const seen = new Set();
   for (const line of String(output || "").split(/\r?\n/)) {
     const m = /^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"/.exec(line);
-    if (m) found.push({ sha1: m[1].toLowerCase(), name: m[2] });
+    if (!m) continue;
+    const sha1 = m[1].toLowerCase();
+    if (seen.has(sha1)) continue;
+    seen.add(sha1);
+    found.push({ sha1, name: m[2] });
   }
   return found;
 }
