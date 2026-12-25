@@ -7,12 +7,27 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 ## [1.6.1] - 2026-12-25
 
 ### Added
-- **Clear all chats, Archive, and permanent Delete:** delete all chats at once with **Clear all** beside search (optional tick box to remove projects too; models, keys, and settings stay), archive or delete any chat from its row or with `/archive` and `/delete`, undo archiving for 5 seconds, and restore or delete chats from the collapsible **Archived** section. Uses a crash-safe ledger rewrite preserving the ledger UUID and model keys.
-- **Working `/new` and `/journal` slash commands:** `/new` starts a new chat in the same project and model immediately, `/archive` and `/delete` act on the open chat, `/journal` opens the journal card hook, and `/btw` (planned) is removed so every command in the `/` menu works.
-- **Help menu:** added **Help → Report a problem** on macOS and a **Report a problem** button in the sidebar footer for Windows.
+- **Clear all chats, Archive, and permanent Delete:** **Clear all** stays visible beside search (muted when there are no chats) and works via `/clear all` with an optional tick box to remove projects while keeping models, keys, and settings. Archive or delete any chat from its row or with `/archive` and `/delete`, undo archiving for 5 seconds, and restore or delete chats from the collapsible **Archived** section. Uses a crash-safe ledger rewrite preserving the ledger UUID and model keys, and removes all waiting rows (including **Review**) for deleted chats while resetting the unread badge on Clear all.
+- **`/clear` divider, working `/` menu, and `/new`:** `/clear` places a `"New start"` divider with Show/Undo controls, every command in the `/` menu works, and `/new` starts a fresh chat in the same project and model immediately.
+- **`/btw` side pane:** open a side question in a right-hand pane using the main chat's model without leaving your conversation (respecting `/clear` and `/compact` cutoffs, toggling cleanly with the Agents pane, and closing on chat switch, archive, or delete).
+- **Peer reviewer (Spec 40) & Antigravity own agents:** pair a second model to review work after real edits with a live status bar and Stop control, and see Antigravity's own agents in `/swarm` with elapsed time.
+- **Swarm task circles:** live `Running X · Completed Y` summary counts with green Completed indicators.
+- **Paste and drop pictures in chat:** attach images straight into the composer (with ref-count-safe cleanup on delete, branch copy, and undo reload).
+- **Cross-message select & copy:** select and copy text across multiple messages in the main and side-by-side panes.
+- **`"Undo from here"`:** restore project files from snapshots taken before turns, reporting any files skipped because they changed since.
+- **`"Install all"` for extensions:** install all available extensions in one action.
+- **Problem reporting & journal:** **Help → Report a problem** on macOS, a **Report a problem** button in the sidebar footer for Windows, a Report a problem button on failed answers, and **`"Add this to the journal"`** (`/journal`).
+- **Persisted `"Compact at"` & opt-in wait sound:** saves your automatic compaction threshold across restarts and lets you enable a sound when Karya waits for you.
 
 ### Fixed
-- **`/clear` while an answer runs:** now shows `Wait for the current answer to finish before clearing` instead of doing nothing silently.
+- **Short-chat `/compact` & `/clear` while running:** manual `/compact` handles short threads and leading non-message events (like model switches) cleanly, and `/clear` while an answer runs shows `Wait for the current answer to finish before clearing` instead of doing nothing silently.
+- **`!command` badge & paste guard:** distinguishes `"Sent with next message"` (`!`) from `"Local only — not sent"` (`!!`) and blocks pasted `!cmd` lines so commands must be typed by hand.
+- **Structured tool calls in history:** preserves structured tool calls when reloading past turns.
+- **New project folder picker & Agents view:** improved folder picker, `Wide view` / `Wider` sizing, and preserved `This project` / `All projects` filter across refreshes.
+- **`Cmd+Q` quit prompt:** checks open windows before quitting when a conversation or helper is working.
+- **Windows alerts (`AppUserModelId`):** registers the `AppUserModelId` under `HKCU` so Windows toast notifications show reliably.
+- **Windows `Clear all` / Delete rewrite (`FlushFileBuffers`):** fixes `os error 5` when syncing and verifying the rewritten ledger database on Windows.
+- **Combined Tasks in order Review card:** keeps chain steps advancing automatically and collects one clean Review card without interrupting with step-helper rows.
 - **Late `Always allow` from Terminal/Phone:** rejected immediately at entry to `answer_attention_from_at`, before stopped-waiting restart handling.
 - **Release workflow:** passed `--dir "$RUNNER_TEMP/own-verify"` to `release-verify.mjs published`.
 

@@ -756,6 +756,19 @@ impl AttentionHub {
         Ok(removed)
     }
 
+    /// Removes every pending row belonging to `thread` (including `Review`) when deleting a chat
+    /// or clearing all chats.
+    pub fn remove_all_for_thread(&self, thread: &ThreadId) -> io::Result<usize> {
+        let mut inner = self.lock();
+        let before = inner.file.pending.len();
+        inner.file.pending.retain(|r| &r.thread != thread);
+        let removed = before.saturating_sub(inner.file.pending.len());
+        if removed > 0 {
+            inner.persist()?;
+        }
+        Ok(removed)
+    }
+
     /// Removes a specific pending row without recording an answer (used when an `"Only read"`
     /// policy denies an ask immediately).
     pub fn drop_pending(&self, id: &str) -> io::Result<bool> {

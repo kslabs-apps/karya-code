@@ -1666,6 +1666,7 @@ impl Shell {
             cx.notify();
             return;
         }
+        let is_clear_all = matches!(confirm, DeleteConfirm::All { .. });
         let (seed, remove_projects) = match confirm {
             DeleteConfirm::All { remove_projects, lent, .. } => {
                 if lent {
@@ -1741,7 +1742,10 @@ impl Shell {
             }
         }
         for tid in &report.dropped_threads {
-            let _ = self.attention.remove_for_thread(tid);
+            let _ = self.attention.remove_all_for_thread(tid);
+        }
+        if is_clear_all {
+            self.unread_done = 0;
         }
         self.helper_stores.retain(|k, _| !dropped_set.contains(k));
         self.standalone_workers.retain(|k, _| !dropped_set.contains(k));

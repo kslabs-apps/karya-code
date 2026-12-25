@@ -6407,3 +6407,73 @@ fn btw_respects_clear_and_compact_cutoffs(cx: &mut gpui::TestAppContext) {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn delete_chat_removes_review_row_while_stop_keeps_it(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-del-rev-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let t1 = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let t2 = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&t1, window, cx);
+
+        let rev1 = s
+            .attention
+            .push_review(project.clone(), t1.clone(), "w1".into(), "Review t1".into(), "diff".into(), 1_000)
+            .unwrap();
+        let rev2 = s
+            .attention
+            .push_review(project.clone(), t2.clone(), "w2".into(), "Review t2".into(), "diff".into(), 1_100)
+            .unwrap();
+        let ask1 = s
+            .attention
+            .push_ask(
+                project.clone(),
+                t1.clone(),
+                None,
+                &ks_code_core::provider::Ask {
+                    id: "a1".into(),
+                    call: "call-1".into(),
+                    kind: ks_code_core::provider::AskKind::Command,
+                    what: "cargo test".into(),
+                    also: Vec::new(),
+                    detail: "Run cargo test".into(),
+                    files: false,
+                    server: None,
+                },
+                1_200,
+            )
+            .unwrap();
+
+        // (a) Stop drops the pending Permission row for t1, but keeps its Reason::Review row.
+        let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &t1, "running", &model, Mode::Quick).unwrap().unwrap();
+        s.running.insert(t1.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: gpui::Task::ready(()) });
+        s.stop_thread(&t1, cx);
+        assert!(s.attention.get(&ask1.id).is_none(), "Stop must drop Permission row");
+        assert!(s.attention.get(&rev1.id).is_some(), "Stop must keep Reason::Review row");
+        assert!(s.attention.get(&rev2.id).is_some());
+
+        // (b) Deleting t1 removes t1's Reason::Review row while leaving t2's untouched.
+        s.prompt_delete_thread(&t1, window, cx);
+        s.execute_delete_confirm(false, window, cx);
+        assert!(s.attention.get(&rev1.id).is_none(), "Deleting chat must remove Reason::Review row");
+        assert!(s.attention.get(&rev2.id).is_some(), "Deleting t1 must leave t2's Review row");
+
+        // (c) Clear all removes remaining Review rows and resets unread_done to 0.
+        s.unread_done = 3;
+        s.prompt_clear_all(window, cx);
+        s.execute_delete_confirm(false, window, cx);
+        assert!(s.attention.get(&rev2.id).is_none(), "Clear all must remove all Review rows");
+        assert_eq!(s.unread_done, 0, "Clear all must reset unread_done to 0");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

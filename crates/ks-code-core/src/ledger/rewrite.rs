@@ -979,7 +979,7 @@ pub fn cleanup_deleted_thread_files(
     // Prune attention.sealed.
     let attention = crate::attention::AttentionHub::open(data.to_path_buf(), ledger.attention_seal());
     for tid in dropped_threads {
-        let _ = attention.remove_for_thread(tid);
+        let _ = attention.remove_all_for_thread(tid);
     }
 
     // Prune mail messages referencing dropped threads.
