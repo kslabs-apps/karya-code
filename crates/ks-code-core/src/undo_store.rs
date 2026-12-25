@@ -1327,6 +1327,7 @@ fn write_entry_atomic(
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;
             std::os::unix::fs::symlink(OsStr::from_bytes(&bytes), &target)?;
+            return Ok(());
         }
         #[cfg(not(unix))]
         {
@@ -1335,7 +1336,6 @@ fn write_entry_atomic(
                 "restoring symlinks is not supported on this platform",
             )));
         }
-        return Ok(());
     }
 
     let name = target

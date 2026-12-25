@@ -22,7 +22,7 @@ use super::*;
 use crate::wide_view::{RING_STEPS, TaskMark, render_task_mark};
 
 /// Tick interval for the turning ring (~12 steps/s = 83 ms). Only active while a task runs.
-pub(crate) const RING_FRAME: Duration = Duration::from_millis(83);
+pub(crate) const RING_FRAME: Duration = Duration::from_millis(200);
 const LEADER_RING_KEY: &str = "__leader__";
 
 /// Formats the Agents pane heading when active or completed tasks are shown together.
@@ -85,7 +85,7 @@ impl RunningRingView {
                 let keep_going = this.update(cx, |this, cx| {
                     if !this.active
                         || !TaskMark::Running.animates(this.reduced_motion)
-                        || last_paint.get().elapsed() > Duration::from_millis(350)
+                        || last_paint.get().elapsed() > Duration::from_millis(700)
                     {
                         this.tick = None;
                         return false;
@@ -365,7 +365,7 @@ pub(crate) fn partition_helpers<'a>(
         } else if h.state == HelperState::Waiting && !explicitly_settled {
             out.queued_count += 1;
             out.visible.push(h);
-        } else if hold_finished && !explicitly_settled && !in_review && finished {
+        } else if hold_finished && !explicitly_settled && finished {
             if completed {
                 out.completed_count += 1;
             }
@@ -434,8 +434,12 @@ impl Shell {
             .text_size(px(13.))
             .border_color(if waiting > 0 { c.warning } else if self.swarm_ui.open { c.accent } else { c.border })
             .on_click(cx.listener(|this, _, _, cx| {
-                this.swarm_ui.open = !this.swarm_ui.open;
-                this.invalidate_agents_pane();
+                if this.swarm_ui.open {
+                    this.swarm_ui.open = false;
+                    this.invalidate_agents_pane();
+                } else {
+                    this.open_agents_pane(cx);
+                }
                 cx.notify();
             }))
     }
@@ -1479,5 +1483,51 @@ mod tests {
     fn running_only_heading_keeps_existing_format() {
         assert_eq!(running_completed_heading(3, 0, Language::English).as_ref(), "Running (3)");
         assert_eq!(running_completed_heading(3, 0, Language::Hindi).as_ref(), "चल रहे हैं (3)");
+    }
+
+    #[test]
+    fn file_modifying_finished_helper_stays_completed_in_place_during_swarm() {
+        let mut r_review = sample_helper("w1", HelperState::Done);
+        r_review.branch = Some("karya/w1".into());
+        let mut rec = HelperRecord {
+            id: "w1".into(),
+            title: "Edited file".into(),
+            task: "edit".into(),
+            model: ModelRef::new("fake", "wide"),
+            steps: Vec::new(),
+            last_report: String::new(),
+            base: None,
+            branch: Some("karya/w1".into()),
+            head_sha: None,
+            state: HelperRecordState::Done,
+            may_change: true,
+            applied: false,
+            review_state: Some("review".into()),
+            second_look: None,
+            settled_at_ms: None,
+            settled_took_changes: None,
+            needs_review: Some(true),
+            work_folder: None,
+            check_folder: None,
+        };
+        let running = sample_helper("w2", HelperState::Running);
+        let helpers = vec![r_review, running];
+
+        // While swarm is active (`hold_finished`), the file-changing helper stays green in place!
+        let part = partition_helpers(&helpers, &[rec.clone()], false);
+        assert_eq!(part.running_count, 1);
+        assert_eq!(part.completed_count, 1);
+        assert_eq!(part.visible.len(), 2);
+        assert_eq!(
+            running_completed_heading(part.running_count, part.completed_count, Language::English).as_ref(),
+            "Running 1 · Completed 1"
+        );
+
+        // Once explicitly settled, it moves to settled.
+        rec.review_state = Some("settled".into());
+        rec.needs_review = Some(false);
+        let settled = partition_helpers(&helpers, &[rec], false);
+        assert_eq!(settled.completed_count, 0);
+        assert_eq!(settled.settled.len(), 1);
     }
 }

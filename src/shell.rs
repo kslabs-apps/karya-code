@@ -415,7 +415,7 @@ pub struct Shell {
     compact_record: Option<ks_code_core::compact::CompactRecord>,
     show_earlier_cleared: bool,
     journal_card: Option<Entity<crate::journal_card_view::JournalCardView>>,
-    btw_view: Option<(Entity<crate::btw_view::BtwView>, Subscription)>,
+    btw_view: Option<(ThreadId, Entity<crate::btw_view::BtwView>, Subscription)>,
     btw_restore_agents: bool,
     undo_modal: crate::undo_view::UndoModalState,
     undo_question: Option<(ThreadId, String)>,
@@ -1371,6 +1371,8 @@ impl Shell {
     /// Opens the read-only, multi-turn `/btw` right-hand side pane (works even while a main answer
     /// runs; uses the main chat's model and never touches `ledger` or `entries`).
     pub(in crate::shell) fn open_btw(&mut self, question: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        self.sync_btw_owner(cx);
         let q = question.trim();
         let l = self.language();
         let dark = self.settings.theme.is_dark(system_is_dark(window));
@@ -1390,8 +1392,8 @@ impl Shell {
                     this.close_btw(window, cx);
                 }
             });
-            self.btw_view = Some((view, sub));
-        } else if let Some((view, _)) = self.btw_view.as_ref().map(|(v, _)| (v.clone(), ())) {
+            self.btw_view = Some((owner, view, sub));
+        } else if let Some((_, view, _)) = self.btw_view.as_ref().map(|(o, v, _)| (o.clone(), v.clone(), ())) {
             view.update(cx, |v, cx| v.focus_composer(window, cx));
         }
         if !q.is_empty() {
@@ -1400,12 +1402,54 @@ impl Shell {
         cx.notify();
     }
 
+    pub(in crate::shell) fn open_agents_pane(&mut self, cx: &mut Context<Self>) {
+        self.btw_restore_agents = false;
+        if let Some((_, view, _)) = self.btw_view.take() {
+            view.update(cx, |v, cx| v.stop_stream(cx));
+        }
+        self.swarm_ui.open = true;
+        self.invalidate_agents_pane();
+    }
+
+    pub(in crate::shell) fn sync_btw_owner(&mut self, cx: &mut Context<Self>) {
+        let mismatch = self
+            .btw_view
+            .as_ref()
+            .is_some_and(|(owner, _, _)| self.open.as_ref().map(|t| &t.id) != Some(owner));
+        if mismatch && let Some((_, view, _)) = self.btw_view.take() {
+            view.update(cx, |v, cx| v.stop_stream(cx));
+            self.swarm_ui.open = self.btw_restore_agents;
+            self.btw_restore_agents = false;
+            self.invalidate_agents_pane();
+        }
+    }
+
+    fn btw_entries_and_summary(&self) -> (Vec<Entry>, Option<&str>) {
+        match self
+            .compact_record
+            .as_ref()
+            .filter(|r| r.is_clear() || !r.summary.trim().is_empty())
+        {
+            Some(rec) => {
+                let visible = ks_code_core::compact::entries_after_cutoff(&self.entries, rec)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                let summary = (!rec.is_clear() && !rec.summary.trim().is_empty())
+                    .then_some(rec.summary.as_str());
+                (visible, summary)
+            }
+            None => (self.entries.clone(), None),
+        }
+    }
+
     fn ask_in_btw(&mut self, question: &str, cx: &mut Context<Self>) {
+        self.sync_btw_owner(cx);
         let q = question.trim();
         if q.is_empty() {
             return;
         }
-        let Some(view) = self.btw_view.as_ref().map(|(v, _)| v.clone()) else { return };
+        let Some(view) = self.btw_view.as_ref().map(|(_, v, _)| v.clone()) else { return };
         let l = self.language();
         let Some(model_ref) = self.model() else {
             view.update(cx, |v, cx| v.set_error_on_new(q, l.t("btw.error.no_model"), cx));
@@ -1416,13 +1460,9 @@ impl Shell {
             return;
         };
         let history = view.read(cx).completed_history();
-        let summary = self
-            .compact_record
-            .as_ref()
-            .filter(|r| !r.is_clear() && !r.summary.trim().is_empty())
-            .map(|r| r.summary.as_str());
+        let (entries_for_btw, summary) = self.btw_entries_and_summary();
         match crate::btw_view::build_btw_request_with_history(
-            &self.entries,
+            &entries_for_btw,
             &history,
             &desc,
             &model_ref,
@@ -1436,7 +1476,7 @@ impl Shell {
     }
 
     pub(in crate::shell) fn close_btw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((view, _)) = self.btw_view.take() {
+        if let Some((_, view, _)) = self.btw_view.take() {
             view.update(cx, |v, cx| v.stop_stream(cx));
             self.swarm_ui.open = self.btw_restore_agents;
             self.btw_restore_agents = false;
@@ -1447,7 +1487,10 @@ impl Shell {
     }
 
     fn btw_side_pane(&self, viewport_w: f32, _window: &Window, _cx: &Context<Self>) -> Option<AnyElement> {
-        let (view, _) = self.btw_view.as_ref()?;
+        let (owner, view, _) = self.btw_view.as_ref()?;
+        if self.open.as_ref().map(|t| &t.id) != Some(owner) {
+            return None;
+        }
         let pane_w = self.agents_pane_width(viewport_w);
         if viewport_w < swarm_view::NARROW_VIEWPORT {
             Some(
@@ -1735,6 +1778,7 @@ impl Shell {
         // Clear open/beside state when deleted (Clear all opens NO new chat).
         if remove_projects || self.open.as_ref().is_some_and(|t| dropped_set.contains(t.id.as_str())) {
             self.open = None;
+            self.sync_btw_owner(cx);
             self.parent = None;
             self.entries.clear();
             self.standing = Standing::default();
@@ -1780,6 +1824,7 @@ impl Shell {
         }
         if self.open.as_ref().is_some_and(|t| t.id == *tid) {
             self.open = None;
+            self.sync_btw_owner(cx);
             self.parent = None;
             self.entries.clear();
             self.standing = Standing::default();
@@ -2008,6 +2053,7 @@ impl Shell {
         self.parent = parent.map(|p| self.title_of(&p.title));
         self.settings.thread = Some(id.0.clone());
         self.open = Some(thread);
+        self.sync_btw_owner(cx);
         self.entries.clear();
         self.list.reset(0);
         self.reload_thread();
@@ -2602,7 +2648,7 @@ impl Shell {
             }
             let leader = self.swarm_ui.leader.clone().unwrap_or(model);
             if self.begin(&cmd.task, &leader, self.mode(), window, cx) {
-                self.swarm_ui.open = true;
+                self.open_agents_pane(cx);
                 self.composer.update(cx, |f, cx| f.set("", cx));
             }
             return;
@@ -3003,8 +3049,7 @@ impl Shell {
                 }
                 crate::chain_view::ChainViewEvent::OpenReview(_) => {
                     this.chain_view = None;
-                    this.swarm_ui.open = true;
-                    this.invalidate_agents_pane();
+                    this.open_agents_pane(cx);
                 }
                 crate::chain_view::ChainViewEvent::Close => {
                     this.chain_view = None;
@@ -7551,8 +7596,7 @@ impl Shell {
                         this.open_thread(&ThreadId(thread_id.clone()), cx);
                     }
                     if helper_id.is_some() {
-                        this.swarm_ui.open = true;
-                        this.invalidate_agents_pane();
+                        this.open_agents_pane(cx);
                     }
                     cx.notify();
                 });

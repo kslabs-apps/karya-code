@@ -6321,6 +6321,83 @@ fn btw_side_pane_toggles_agents_uses_main_model_and_closes_on_switch(cx: &mut gp
         s.show(&t2, window, cx);
         assert!(s.btw_view.is_none());
         assert!(s.swarm_ui.open, "closing /btw must restore Agents pane");
+
+        // Opening Agents pane while `/btw` is open closes `/btw` (never two right-hand panes).
+        s.swarm_ui.open = false;
+        s.open_btw("", window, cx);
+        assert!(s.btw_view.is_some());
+        s.open_agents_pane(cx);
+        assert!(s.btw_view.is_none(), "opening Agents must close /btw");
+        assert!(s.swarm_ui.open);
+
+        // Archiving the owning chat closes `/btw`.
+        s.open_btw("", window, cx);
+        assert!(s.btw_view.is_some());
+        s.archive_thread_with_undo(&t2, cx);
+        assert!(s.btw_view.is_none(), "archiving owning chat must close /btw");
+
+        // Deleting the owning chat closes `/btw`.
+        s.show(&t1, window, cx);
+        s.open_btw("", window, cx);
+        assert!(s.btw_view.is_some());
+        s.prompt_delete_thread(&t1, window, cx);
+        s.execute_delete_confirm(false, window, cx);
+        assert!(s.btw_view.is_none(), "deleting owning chat must close /btw");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn btw_respects_clear_and_compact_cutoffs(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-btw-cut-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let thread = ledger.start_thread(&project, Some(model.clone())).unwrap();
+    let t1 = ledger.begin_turn(&thread, "SECRET_BEFORE_CUTOFF", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t1, &model, "SECRET_REPLY_BEFORE_CUTOFF", TurnOutcome::Done, "").unwrap();
+    let cutoff = ledger.entries(&thread).unwrap().last().unwrap().seq;
+    let t2 = ledger.begin_turn(&thread, "VISIBLE_AFTER_CUTOFF", &model, Mode::Quick).unwrap();
+    ledger.end_turn(&thread, &t2, &model, "REPLY_AFTER_CUTOFF", TurnOutcome::Done, "").unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+
+        // After /clear: pre-clear secret is excluded and summary is None.
+        let clear_rec = ks_code_core::compact::CompactRecord::new_clear(cutoff, None);
+        s.compact_record = Some(clear_rec);
+        let (entries, summary) = s.btw_entries_and_summary();
+        let dump = format!("{entries:?}");
+        assert!(!dump.contains("SECRET_BEFORE_CUTOFF"));
+        assert!(dump.contains("VISIBLE_AFTER_CUTOFF"));
+        assert!(summary.is_none());
+
+        // After /compact: pre-compact secret is excluded, post-cutoff + summary are kept.
+        let cmp_rec = ks_code_core::compact::CompactRecord {
+            up_to_seq: cutoff,
+            summary: "SUMMARY_TEXT".into(),
+            is_clear: false,
+            original_tokens: 100,
+            summary_tokens: 10,
+            focus_note: None,
+            cleared_at_secs: None,
+            threshold_override: None,
+            suppressed_after_undo: false,
+            retried_too_long: false,
+            previous: None,
+        };
+        s.compact_record = Some(cmp_rec);
+        let (entries, summary) = s.btw_entries_and_summary();
+        let dump = format!("{entries:?}");
+        assert!(!dump.contains("SECRET_BEFORE_CUTOFF"));
+        assert!(dump.contains("VISIBLE_AFTER_CUTOFF"));
+        assert_eq!(summary, Some("SUMMARY_TEXT"));
     });
     let _ = std::fs::remove_dir_all(&dir);
 }

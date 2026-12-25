@@ -148,6 +148,7 @@ impl Shell {
         }
         self.connected.stop_first = false;
         self.open = None;
+        self.sync_btw_owner(cx);
         self.parent = None;
         self.entries.clear();
         self.list.reset(0);
