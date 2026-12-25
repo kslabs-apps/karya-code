@@ -127,7 +127,7 @@ jobs:
       - name: Build the app and the extensions
         run: |
           cargo build --locked --release $KSC_FEATURES
-          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-voice $KSC_EXTENSION_FEATURES
+          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-tidy -p ks-code-voice $KSC_EXTENSION_FEATURES
           sh desktop/mac/make-app.sh "${{ needs.version.outputs.variant }}" target/app
       # The only steps that see the signing secrets. No pull request ever runs this workflow, and
       # import-cert.sh refuses a pull request event that has them. Without them (a fork, a DEV
@@ -230,7 +230,7 @@ jobs:
       - name: Build the installer and the extensions
         run: |
           cargo build --locked --release $KSC_FEATURES
-          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-voice $KSC_EXTENSION_FEATURES
+          cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-tidy -p ks-code-voice $KSC_EXTENSION_FEATURES
           sh desktop/windows/make-msi.sh "${{ needs.version.outputs.variant }}" "release/$KSC_MSI"
       # The optional programs (specs/extensions.md): archives beside the installer, never in it.
       - name: Pack the extensions

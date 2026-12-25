@@ -1,0 +1,20 @@
+[package]
+name = "ks-code-tidy"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Karya Tidy: optional code checking and formatting extension that runs as a program of its own"
+
+[[bin]]
+name = "karya-tidy"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tree-sitter = "0.27.3"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-language = "0.1.9"
+tree-sitter-python = "0.25.0"
+tree-sitter-typescript = "0.23.2"

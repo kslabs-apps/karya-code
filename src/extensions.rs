@@ -23,10 +23,10 @@ const DEV: bool = cfg!(feature = "dev");
 /// What a release offers, for example `&[Kind::Browser]`. A DEV build has all of them. This is the one place to change:
 /// `scripts/pack-archives.mjs` reads these two lines, and its test names the texts that have to follow. Who adds
 /// `Kind::Voice` also gives production the feature `engine` in release.yml.
-pub const ON_THE_MAC: &[Kind] = &[Kind::Browser, Kind::Voice, Kind::Computer, Kind::Connected];
+pub const ON_THE_MAC: &[Kind] = &[Kind::Browser, Kind::Voice, Kind::Computer, Kind::Connected, Kind::Tidy];
 /// Chrome on Windows finds a program by a key in the person's registry, one for all its folders. Approved by the
 /// owner for 1.3.1 (D75), along with Windows dictation (with `engine` in release.yml).
-pub const ON_WINDOWS: &[Kind] = &[Kind::Browser, Kind::Voice, Kind::Computer, Kind::Connected];
+pub const ON_WINDOWS: &[Kind] = &[Kind::Browser, Kind::Voice, Kind::Computer, Kind::Connected, Kind::Tidy];
 /// The archive and what is in it, at most: there must be room for both.
 const ROOM: u64 = 2 * MOST_BYTES;
 /// What stays free after a speech model has come.
@@ -40,10 +40,12 @@ pub enum Kind {
     Voice,
     /// Connected Computers (`specs/connected-computers.md`): no entry for a model, as dictation.
     Connected,
+    /// Karya Tidy (`specs/karya-tidy.md`): checks and formats code after an answer; on at once after install.
+    Tidy,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Browser, Kind::Computer, Kind::Voice, Kind::Connected];
+    pub const ALL: [Kind; 5] = [Kind::Browser, Kind::Computer, Kind::Voice, Kind::Connected, Kind::Tidy];
 
     /// Also the name of its server in `mcp.toml`.
     pub fn word(self) -> &'static str {
@@ -52,10 +54,11 @@ impl Kind {
             Kind::Browser => "browser",
             Kind::Voice => "voice",
             Kind::Connected => "connected",
+            Kind::Tidy => "tidy",
         }
     }
 
-    /// Whether a model gets it through `mcp.toml`. Dictation and Connected Computers are for the person.
+    /// Whether a model gets it through `mcp.toml`. Dictation, Connected Computers and Karya Tidy are for the person.
     fn has_entry(self) -> bool {
         matches!(self, Kind::Computer | Kind::Browser)
     }
@@ -69,6 +72,7 @@ impl Kind {
             // With TLS: 1.9 MB on the Mac, 2.4 MB on Windows.
             Kind::Connected if cfg!(windows) => 3,
             Kind::Connected => 2,
+            Kind::Tidy => 2,
             _ => 1,
         }
     }
@@ -87,7 +91,7 @@ impl Kind {
         match self {
             Kind::Computer => Some(if DEV { "Karya Computer (DEV)" } else { "Karya Computer" }),
             Kind::Voice => Some(if DEV { "Karya Voice DEV" } else { "Karya Voice" }),
-            Kind::Browser | Kind::Connected => None,
+            Kind::Browser | Kind::Connected | Kind::Tidy => None,
         }
     }
 
@@ -363,7 +367,7 @@ impl Place {
         let args = match kind {
             Kind::Computer => vec!["--log".into(), self.log().to_str()?.into()],
             Kind::Browser => vec!["--mcp".into()],
-            Kind::Voice | Kind::Connected => return None,
+            Kind::Voice | Kind::Connected | Kind::Tidy => return None,
         };
         Some(Server { name: kind.word().into(), command: self.program(kind).to_str()?.into(), args, pass_env: Vec::new(), enabled: false })
     }
@@ -425,7 +429,7 @@ impl Place {
                 }
                 state.bytes += size_of(&self.models());
             }
-            Kind::Connected => {}
+            Kind::Connected | Kind::Tidy => {}
             _ => match self.server(kind) {
                 Ok(server) => state.server = server,
                 Err(trouble) => state.trouble = Some(trouble),
@@ -444,6 +448,7 @@ impl Place {
             Kind::Voice => vec![voice::folder(&self.data)],
             // The paired computers, sealed: this computer's key for them and their tokens.
             Kind::Connected => vec![self.data.join("connected")],
+            Kind::Tidy => Vec::new(),
         }
     }
 
@@ -888,6 +893,7 @@ fn look_at_new(kind: Kind, folder: &Path) -> Result<(), Trouble> {
         Kind::Voice => run(&program, &["--check".as_ref()], "").is_some_and(|s| s.starts_with("karya-voice ")),
         // Without it, it waits for the app's first line.
         Kind::Connected => run(&program, &["--check".as_ref()], "").is_some_and(|s| s.starts_with("karya-connected ")),
+        Kind::Tidy => run(&program, &["--check".as_ref()], "").is_some_and(|s| s.starts_with("karya-tidy ")),
         // Anything else would make the system start Karya Computer as an app on the Mac.
         Kind::Computer => run(&program, &["--look-at".as_ref(), folder.as_os_str()], "").is_some_and(|s| s.contains("\"never\"")),
         Kind::Browser => {

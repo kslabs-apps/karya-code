@@ -36,6 +36,7 @@ impl Shell {
                 let on = match kind {
                     Kind::Voice => self.settings.voice.is_on(),
                     Kind::Connected => self.settings.connected.on,
+                    Kind::Tidy => self.settings.tidy.on,
                     _ => state.is_some_and(State::is_on),
                 };
                 let doing = self.extensions.doing.filter(|(k, _)| *k == kind).map(|(_, d)| d);
@@ -116,6 +117,7 @@ impl Shell {
             Page::Browser => self.browser_layout(l, c, cx),
             Page::Computer => self.computer_layout(l, c, cx),
             Page::Connected => self.connected_layout(l, c, cx),
+            Page::Tidy => self.tidy_layout(l, c, cx),
         };
         div().flex().flex_col().gap_2().child(div().flex().child(back)).child(body)
     }
@@ -137,6 +139,7 @@ pub(in crate::shell) fn page_name(page: Page, l: Language) -> SharedString {
         Page::Browser => "extensions.browser",
         Page::Computer => "extensions.computer",
         Page::Connected => "settings.extensions.connected",
+        Page::Tidy => "extensions.tidy",
     })
 }
 
@@ -153,6 +156,7 @@ fn page_heading(page: Page) -> &'static str {
         Page::Browser => "browser-page-title",
         Page::Computer => "computer-page-title",
         Page::Connected => "connected-page-title",
+        Page::Tidy => "tidy-page-title",
     }
 }
 
@@ -163,6 +167,7 @@ fn switch_for(page: Page, label: SharedString, on: bool, c: Colors) -> Stateful<
         Page::Browser => "overview-browser-on",
         Page::Computer => "overview-computer-on",
         Page::Connected => "overview-connected-on",
+        Page::Tidy => "overview-tidy-on",
     };
     switch(id, label, on, c)
 }

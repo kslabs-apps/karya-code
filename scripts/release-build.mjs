@@ -912,7 +912,7 @@ export function buildPlan({
       name: "cargo-build-extensions",
       cmd: [
         "cargo", "build", "--locked", "--release",
-        "-p", "ks-code-browser", "-p", "ks-code-computer", "-p", "ks-code-connected", "-p", "ks-code-voice",
+        "-p", "ks-code-browser", "-p", "ks-code-computer", "-p", "ks-code-connected", "-p", "ks-code-tidy", "-p", "ks-code-voice",
         ...extFeatures,
       ],
       cwd: iso.sourceDir,
@@ -1006,7 +1006,7 @@ export function buildWindowsRemoteScript({
     `step set_version node scripts/set-version.mjs "v${version}"`,
     'step verify_cargo_cache node scripts/release-build.mjs verify-cargo-cache --cargo-home "$WIN_CARGO_HOME" --lock Cargo.lock --prune-stale',
     `step cargo_build_app cargo build --locked --release ${appFeat}`.trimEnd(),
-    `step cargo_build_ext cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-voice ${extFeat}`,
+    `step cargo_build_ext cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-tidy -p ks-code-voice ${extFeat}`,
     'mkdir -p target',
     'if [ ! -e target/release ]; then cmd //c "mklink /J target\\\\release $(cygpath -w "$RB_WIN/cargo-target/release")"; fi',
     `step make_msi sh desktop/windows/make-msi.sh "${variant}" "$RB_WIN/out/${msiName}"`,

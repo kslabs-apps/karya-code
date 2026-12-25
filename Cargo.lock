@@ -2889,6 +2889,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ks-code-tidy"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tree-sitter",
+ "tree-sitter-javascript",
+ "tree-sitter-language",
+ "tree-sitter-python",
+ "tree-sitter-typescript",
+]
+
+[[package]]
 name = "ks-code-voice"
 version = "0.0.0"
 dependencies = [

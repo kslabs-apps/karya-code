@@ -852,5 +852,18 @@
   "group.cancel": "Cancel",
   "group.ungrouped": "Ungrouped",
   "beside.open": "Open beside",
-  "project_form.edit_title": "Project context"
+  "project_form.edit_title": "Project context",
+  "extensions.tidy": "Karya Tidy",
+  "extensions.tidy.about": "Checks your code for unused functions, variables, imports, and common mistakes, and keeps spacing tidy. Runs only when needed and stops right after.",
+  "extensions.tidy.check": "Check code",
+  "extensions.tidy.format": "Format code",
+  "extensions.tidy.external_formatter": "This project uses Prettier, ESLint, or Biome, so Karya Tidy leaves formatting to it. Checks still run.",
+  "tidy.unused_function": "The function `{name}` is never used. Remove it, or call it.",
+  "tidy.unused_variable": "`{name}` gets a value, but nothing reads it.",
+  "tidy.unused_import": "`{name}` is imported, but not used.",
+  "tidy.let_never_reassigned": "`{name}` never changes. Use `const`.",
+  "tidy.no_var": "Use `let` or `const` instead of `var`.",
+  "tidy.unreachable": "This line can never run.",
+  "tidy.unused_export": "Nothing in this project uses `{name}`. If it is meant for others, leave it.",
+  "tidy.syntax_error": "This file has a mistake near line {line}."
 }
