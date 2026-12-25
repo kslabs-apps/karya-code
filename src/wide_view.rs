@@ -14,16 +14,213 @@
 //!   mixed under one project's header.
 
 use std::collections::BTreeSet;
+use std::f32::consts::TAU;
 
 use gpui::{
-    App, Context, EventEmitter, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Render, Role, SharedString, StatefulInteractiveElement, Styled, Window, div, px, relative,
+    App, Bounds, Context, EventEmitter, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, PathBuilder, Pixels, Render, Role, SharedString, StatefulInteractiveElement,
+    Styled, Window, canvas, div, fill, point, px, relative, rgb, size,
 };
+use ks_code_core::workers::HelperState;
 
 use crate::birds_view::{AreaKind, BirdState, render_bird};
 use crate::shell::Look;
 use crate::strings::{Language, Texts};
 use crate::theme::{BODY_LINE, COMPACT_LINE, Colors};
+
+/// Number of discrete rotation steps per full revolution of the running ring (~12 steps/s).
+pub(crate) const RING_STEPS: u8 = 12;
+
+/// Visual status mark shown in front of every task title (paired with a text label).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskMark {
+    /// Open ring, turning, accent colour (`"Working"`).
+    Running,
+    /// Empty ring, still, grey (`"Waiting"`).
+    Waiting,
+    /// Full green circle with a tick, still (`"Completed"` / `"पूरा हुआ"`).
+    Completed,
+    /// Red circle with a cross, still (`"Failed"`).
+    Failed,
+    /// Grey circle with a square, still (`"Stopped"`).
+    Stopped,
+    /// Amber circle with `"!"`, still (waiting for the owner).
+    NeedsOwner,
+}
+
+impl TaskMark {
+    pub(crate) fn from_helper_state(state: HelperState) -> Self {
+        match state {
+            HelperState::Running => TaskMark::Running,
+            HelperState::Waiting => TaskMark::Waiting,
+            HelperState::Done | HelperState::HandedOver => TaskMark::Completed,
+            HelperState::Failed => TaskMark::Failed,
+            HelperState::Stopped => TaskMark::Stopped,
+        }
+    }
+
+    pub(crate) const fn from_wide_bucket(bucket: WideBucket) -> Self {
+        match bucket {
+            WideBucket::Running => TaskMark::Running,
+            WideBucket::Waiting => TaskMark::NeedsOwner,
+            WideBucket::Settled => TaskMark::Completed,
+        }
+    }
+
+    /// Only `Running` turns, and only when reduced motion is off.
+    pub(crate) const fn animates(self, reduced_motion: bool) -> bool {
+        matches!(self, TaskMark::Running) && !reduced_motion
+    }
+}
+
+/// Converts a continuous `[0.0, 1.0)` animation phase into a discrete ring step (`0..RING_STEPS`).
+/// Always returns `0` when `reduced_motion` is on or `phase` is not finite.
+pub(crate) fn ring_step_from_phase(phase: f32, reduced_motion: bool) -> u8 {
+    if reduced_motion || !phase.is_finite() {
+        return 0;
+    }
+    ((phase.rem_euclid(1.0) * f32::from(RING_STEPS)).floor() as u8) % RING_STEPS
+}
+
+fn build_arc_stroke(
+    cx_f: f32,
+    cy_f: f32,
+    radius: f32,
+    start_rad: f32,
+    sweep_rad: f32,
+    segments: usize,
+    width: f32,
+) -> Option<gpui::Path> {
+    let mut builder = PathBuilder::stroke(px(width));
+    for i in 0..=segments {
+        let t = i as f32 / segments.max(1) as f32;
+        let angle = start_rad + sweep_rad * t;
+        let p = point(px(cx_f + radius * angle.cos()), px(cy_f + radius * angle.sin()));
+        if i == 0 {
+            builder.move_to(p);
+        } else {
+            builder.line_to(p);
+        }
+    }
+    builder.build().ok()
+}
+
+pub(crate) fn paint_task_mark(
+    bounds: Bounds<Pixels>,
+    mark: TaskMark,
+    step: u8,
+    dark: bool,
+    c: Colors,
+    window: &mut Window,
+) {
+    let side = bounds.size.width.as_f32().min(bounds.size.height.as_f32()).max(8.0);
+    let scale = side / 16.0;
+    let cx_f = bounds.origin.x.as_f32() + side * 0.5;
+    let cy_f = bounds.origin.y.as_f32() + side * 0.5;
+    let r = side * 0.44;
+    let disc = Bounds::new(point(px(cx_f - r), px(cy_f - r)), size(px(r * 2.0), px(r * 2.0)));
+    let white = Hsla::from(rgb(0xffffff));
+    let green = Hsla::from(rgb(if dark { 0x22a06b } else { 0x1f7a4c }));
+    let red = Hsla::from(rgb(if dark { 0xe05252 } else { 0xc0392b }));
+    let grey = Hsla::from(rgb(if dark { 0x6e6a64 } else { 0x7a7267 }));
+    let on_amber = Hsla::from(rgb(if dark { 0x1f1500 } else { 0xffffff }));
+    let pt = |fx: f32, fy: f32| {
+        point(
+            px(bounds.origin.x.as_f32() + side * fx),
+            px(bounds.origin.y.as_f32() + side * fy),
+        )
+    };
+
+    match mark {
+        TaskMark::Running => {
+            let stroke_w = (1.9 * scale).max(1.2);
+            let ring_r = r - stroke_w * 0.35;
+            if let Some(track) = build_arc_stroke(cx_f, cy_f, ring_r, 0.0, TAU, 24, stroke_w) {
+                window.paint_path(track, c.subtle.opacity(0.28));
+            }
+            let start = (f32::from(step % RING_STEPS) / f32::from(RING_STEPS)) * TAU - TAU * 0.25;
+            if let Some(arc) = build_arc_stroke(cx_f, cy_f, ring_r, start, TAU * 0.72, 18, stroke_w) {
+                window.paint_path(arc, c.accent);
+            }
+        }
+        TaskMark::Waiting => {
+            let stroke_w = (1.6 * scale).max(1.1);
+            let ring_r = r - stroke_w * 0.35;
+            if let Some(ring) = build_arc_stroke(cx_f, cy_f, ring_r, 0.0, TAU, 24, stroke_w) {
+                window.paint_path(ring, c.muted);
+            }
+        }
+        TaskMark::Completed => {
+            window.paint_quad(fill(disc, green).corner_radii(px(r)));
+            let mut tick = PathBuilder::stroke(px((1.85 * scale).max(1.2)));
+            tick.move_to(pt(0.28, 0.52));
+            tick.line_to(pt(0.44, 0.67));
+            tick.line_to(pt(0.73, 0.35));
+            if let Ok(path) = tick.build() {
+                window.paint_path(path, white);
+            }
+        }
+        TaskMark::Failed => {
+            window.paint_quad(fill(disc, red).corner_radii(px(r)));
+            let stroke_w = (1.75 * scale).max(1.1);
+            let mut x1 = PathBuilder::stroke(px(stroke_w));
+            x1.move_to(pt(0.33, 0.33));
+            x1.line_to(pt(0.67, 0.67));
+            if let Ok(path) = x1.build() {
+                window.paint_path(path, white);
+            }
+            let mut x2 = PathBuilder::stroke(px(stroke_w));
+            x2.move_to(pt(0.67, 0.33));
+            x2.line_to(pt(0.33, 0.67));
+            if let Ok(path) = x2.build() {
+                window.paint_path(path, white);
+            }
+        }
+        TaskMark::Stopped => {
+            window.paint_quad(fill(disc, grey).corner_radii(px(r)));
+            let sq = side * 0.34;
+            let sq_bounds = Bounds::new(
+                point(px(cx_f - sq * 0.5), px(cy_f - sq * 0.5)),
+                size(px(sq), px(sq)),
+            );
+            window.paint_quad(fill(sq_bounds, white).corner_radii(px(1.0 * scale)));
+        }
+        TaskMark::NeedsOwner => {
+            window.paint_quad(fill(disc, c.warning).corner_radii(px(r)));
+            let bar_w = (1.9 * scale).max(1.4);
+            let bar_h = side * 0.34;
+            let bar = Bounds::new(
+                point(px(cx_f - bar_w * 0.5), px(bounds.origin.y.as_f32() + side * 0.22)),
+                size(px(bar_w), px(bar_h)),
+            );
+            window.paint_quad(fill(bar, on_amber).corner_radii(px(bar_w * 0.5)));
+            let dot = bar_w * 1.05;
+            let dot_bounds = Bounds::new(
+                point(px(cx_f - dot * 0.5), px(bounds.origin.y.as_f32() + side * 0.64)),
+                size(px(dot), px(dot)),
+            );
+            window.paint_quad(fill(dot_bounds, on_amber).corner_radii(px(dot * 0.5)));
+        }
+    }
+}
+
+/// Decorative pure-vector status circle with no internal timers (paired with text at call site).
+pub(crate) fn render_task_mark(
+    mark: TaskMark,
+    size_px: f32,
+    step: u8,
+    dark: bool,
+    c: Colors,
+) -> impl IntoElement {
+    let clamped = size_px.max(12.0);
+    div().size(px(clamped)).flex_none().child(
+        canvas(
+            move |_, _, _| (),
+            move |bounds, (), window, _| paint_task_mark(bounds, mark, step, dark, c, window),
+        )
+        .size_full(),
+    )
+}
 
 /// Number of settled cards shown directly in the Settled column.
 pub const VISIBLE_SETTLED_LIMIT: usize = 3;
@@ -1062,6 +1259,13 @@ fn render_task_card(
     } else {
         BirdState::resting()
     };
+    let task_mark = TaskMark::from_wide_bucket(bucket);
+    let mark_step = ring_step_from_phase(phase, reduced_motion);
+    let mark_label = match bucket {
+        WideBucket::Running => Some(lang.t("swarm.state.working")),
+        WideBucket::Settled => Some(lang.t("swarm.state.completed")),
+        WideBucket::Waiting => None,
+    };
 
     let area_text = area.map(|a| area_label(a, lang));
     let aria: SharedString = match (reason, is_running, &area_text) {
@@ -1165,11 +1369,28 @@ fn render_task_card(
         .child(head)
         .child(
             div()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .line_height(relative(BODY_LINE))
-                .text_color(c.text)
-                .child(title.to_string()),
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(render_task_mark(task_mark, 16.0, mark_step, dark, c))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(relative(BODY_LINE))
+                        .text_color(c.text)
+                        .child(title.to_string()),
+                )
+                .children(mark_label.map(|word| {
+                    div()
+                        .flex_none()
+                        .text_size(px(11.5))
+                        .line_height(relative(COMPACT_LINE))
+                        .text_color(c.subtle)
+                        .child(word)
+                })),
         );
 
     if is_running {
@@ -1452,5 +1673,17 @@ mod tests {
             assert!(!v.data.filter_to_open_project);
         });
         visual.run_until_parked();
+    }
+
+    #[test]
+    fn wide_bucket_task_marks_and_reduced_motion() {
+        assert_eq!(TaskMark::from_wide_bucket(WideBucket::Running), TaskMark::Running);
+        assert_eq!(TaskMark::from_wide_bucket(WideBucket::Waiting), TaskMark::NeedsOwner);
+        assert_eq!(TaskMark::from_wide_bucket(WideBucket::Settled), TaskMark::Completed);
+        assert!(TaskMark::Running.animates(false));
+        assert!(!TaskMark::Running.animates(true));
+        assert!(!TaskMark::Completed.animates(false));
+        assert_eq!(ring_step_from_phase(0.75, true), 0);
+        assert_eq!(ring_step_from_phase(0.75, false), 9);
     }
 }
