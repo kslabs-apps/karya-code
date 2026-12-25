@@ -427,6 +427,21 @@ impl Turn {
             .collect()
     }
 
+    /// Whether the active answer's provider accepts mid-turn messages (`Feature A`, `Replier::supports_tell`).
+    pub fn supports_tell(&self) -> bool {
+        self.replier.as_ref().is_some_and(Replier::supports_tell)
+    }
+
+    /// Sends a mid-turn message to the active answer's provider if supported (`Feature A`).
+    /// Never touches `self.asks`, never grants permissions, and never stops/restarts the answer.
+    pub fn tell(&mut self, text: &str) -> bool {
+        if let Some(replier) = self.replier.as_ref().filter(|r| r.supports_tell()) {
+            replier.tell(text);
+            return true;
+        }
+        false
+    }
+
     /// Who takes replies and results from now on: called after each question to the adapter.
     /// The turn's id in the ledger.
     pub fn id(&self) -> &TurnId {

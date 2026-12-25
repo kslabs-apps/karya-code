@@ -22,7 +22,7 @@ actions!(
     field,
     [
         Backspace, Delete, DeleteWordLeft, DeleteWordRight, DeleteToRowStart, Left, Right, Up, Down, WordLeft, WordRight, RowStart, RowEnd, TextStart, TextEnd, SelectLeft, SelectRight,
-        SelectUp, SelectDown, SelectWordLeft, SelectWordRight, SelectRowStart, SelectRowEnd, SelectTextStart, SelectTextEnd, SelectAll, Cut, Copy, Paste, Undo, Redo, Submit, NewLine,
+        SelectUp, SelectDown, SelectWordLeft, SelectWordRight, SelectRowStart, SelectRowEnd, SelectTextStart, SelectTextEnd, SelectAll, Cut, Copy, Paste, Undo, Redo, Submit, AltSubmit, NewLine,
         Cancel
     ]
 );
@@ -53,7 +53,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(main_key!("shift-z"), Redo, IN),
         KeyBinding::new("enter", Submit, IN),
         KeyBinding::new("shift-enter", NewLine, IN),
-        KeyBinding::new("alt-enter", NewLine, IN),
+        KeyBinding::new("alt-enter", AltSubmit, IN),
         KeyBinding::new("escape", Cancel, IN),
     ]);
     // What each system does with words and lines.
@@ -98,6 +98,8 @@ pub enum FieldEvent {
     Changed,
     /// Enter.
     Submit,
+    /// Alt+Enter (queues for end of answer while running, inserts newline when idle; Feature A).
+    AltSubmit,
     /// Escape.
     Cancel,
 }
@@ -122,6 +124,8 @@ pub struct Field {
     secret: bool,
     /// Kept free at the right end, for a button that lies on the field.
     end_room: Pixels,
+    /// True after a paste or programmatic untyped insertion (Feature D strict typed-only check).
+    has_untyped_insert: bool,
 }
 
 impl EventEmitter<FieldEvent> for Field {}
@@ -142,7 +146,29 @@ impl Field {
             selecting: false,
             secret: false,
             end_room: px(0.),
+            has_untyped_insert: false,
         }
+    }
+
+    /// True only when the current non-empty text was strictly typed by the person (zero pastes
+    /// or programmatic insertions such as `@` mentions, `"Send to..."`, or diff comments).
+    pub fn is_strictly_typed(&self) -> bool {
+        !self.has_untyped_insert
+    }
+
+    /// Inserts untrusted/non-typed text (e.g. from `@`, `"Send to..."`, or diff comments) so
+    /// a leading `!` will NEVER execute as a typed command (Feature D).
+    pub fn insert_untyped(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.has_untyped_insert = true;
+        self.edit.insert(text);
+        self.column = None;
+        cx.notify();
+    }
+
+    /// Inserts a newline (used when Alt+Enter fires while no answer is running; Feature A).
+    pub fn insert_newline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit.insert("\n");
+        self.changed(window, cx);
     }
 
     /// The text keeps away from the right end, where a button lies on the field.
@@ -171,6 +197,9 @@ impl Field {
     /// Shows another text, without an event and without undo back into the old one.
     pub fn set(&mut self, text: &str, cx: &mut Context<Self>) {
         self.edit.set(text);
+        if text.is_empty() {
+            self.has_untyped_insert = false;
+        }
         self.scroll = Point::default();
         cx.notify();
     }
@@ -366,11 +395,12 @@ impl Render for Field {
             SelectAll => |f, w, cx| { f.edit.select_all(); f.moved(w, cx) },
             Cut => |f, w, cx| if f.copy(cx) { f.delete(Move::Left, w, cx) },
             Copy => |f, _, cx| { f.copy(cx); },
-            Paste => |f, w, cx| if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) { f.edit.insert(&text); f.changed(w, cx) },
+            Paste => |f, w, cx| if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) { f.has_untyped_insert = true; f.edit.insert(&text); f.changed(w, cx) },
             Undo => |f, w, cx| { f.edit.undo(); f.changed(w, cx) },
             Redo => |f, w, cx| { f.edit.redo(); f.changed(w, cx) },
             NewLine => |f, w, cx| { f.edit.insert("\n"); f.changed(w, cx) },
             Submit => |_, _, cx| cx.emit(FieldEvent::Submit),
+            AltSubmit => |_, _, cx| cx.emit(FieldEvent::AltSubmit),
             Cancel => |_, _, cx| cx.emit(FieldEvent::Cancel),
         )
         .child(Text { field: cx.entity() })

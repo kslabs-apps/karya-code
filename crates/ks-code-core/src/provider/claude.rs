@@ -136,7 +136,8 @@ impl Adapter for Claude {
         // Set when the app itself was started from Claude Code, which then refuses to start another one.
         command.env_remove("CLAUDECODE");
         let input = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content_blocks(request) } }));
-        let running = Running::start(&mut command, input, asks || servers || !ours.is_empty()).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
+        // Keep stdin open so mid-turn messages (`Replier::tell`, Feature A) can be delivered at the next step.
+        let running = Running::start(&mut command, input, true).map_err(|e| error(Problem::NoProgram, e.to_string()))?;
         Ok(Box::new(Reading { running, script: Script::default(), ready: VecDeque::new(), over: false, asks, may_ask, asked: Arc::default(), tools: ours, system_file: Some(system_file) }))
     }
 }
@@ -250,18 +251,26 @@ impl Answer for Reading {
 
     fn replier(&self) -> Option<Replier> {
         let (input, asked) = (self.running.input()?, self.asked.clone());
-        Some(Replier::new(move |said| {
+        Some(Replier::new_with_tell(move |said| {
+            if let Said::Tell(text) = said {
+                let line = json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": text }
+                });
+                let _ = input.send(format!("{line}\n"));
+                return;
+            }
             let id = match said {
                 Said::Reply(ask, _) => ask.id.as_str(),
                 Said::Result { id, .. } => id,
-                Said::Tell(_) => return,
+                Said::Tell(_) => unreachable!(),
             };
             let request = asked.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
             if let Some(request) = request {
                 let line = match said {
                     Said::Reply(_, reply) => said_to(&request, reply),
                     Said::Result { good, text, .. } => mcp(&request, tools::result(&request["request"]["message"], good, text)),
-                    Said::Tell(_) => return,
+                    Said::Tell(_) => unreachable!(),
                 };
                 // When the program has ended, the answer says so.
                 let _ = input.send(format!("{line}\n"));
@@ -1210,6 +1219,29 @@ printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}
             assert!(!Path::new(&big_path).exists(), "temp file must be deleted after large prompt exit");
             let _ = std::fs::remove_file(&body_log);
             let _ = std::fs::remove_file(&path_log);
+        }
+
+        #[test]
+        fn claude_replier_supports_tell_and_writes_user_line() {
+            let log = std::env::temp_dir().join(format!("ks-code-claude-tell-{}.log", std::process::id()));
+            let _ = std::fs::remove_file(&log);
+            // Reads the initial prompt line, then the mid-turn tell line, logs it, and emits result.
+            let script = format!(
+                r#"IFS= read -r first; IFS= read -r second; printf '%s' "$second" > '{}'; printf '{{"type":"result"}}\n'"#,
+                log.display()
+            );
+            let c = claude("tell", &script);
+            let mut answer = c.ask(&request(vec![message(Role::User, "start")])).unwrap();
+            let replier = answer.replier().expect("claude must provide a replier");
+            assert!(replier.supports_tell(), "claude replier must support mid-turn tell (Feature A)");
+            replier.tell("mid-turn note");
+            assert_eq!(answer.next(), Ok(None));
+            let line = std::fs::read_to_string(&log).expect("mock must receive tell line");
+            let parsed: Value = serde_json::from_str(&line).expect("tell line must be valid JSON");
+            assert_eq!(parsed["type"], "user");
+            assert_eq!(parsed["message"]["role"], "user");
+            assert_eq!(parsed["message"]["content"], "mid-turn note");
+            let _ = std::fs::remove_file(&log);
         }
     }
 }

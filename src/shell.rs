@@ -344,6 +344,10 @@ pub struct Shell {
     late_permits: HashMap<String, (String, String, String, Reply)>,
     /// Late answers queued while their conversation was still busy; drained in `after_turn`.
     queued_late_answers: Vec<(String, AnswerReply, AnswerFrom)>,
+    /// Sealed queue of messages written while an answer runs (`Feature A`, `08:27`).
+    message_queue: crate::queue_view::QueueStore,
+    /// True after restart until persisted queued messages have been placed back into their box.
+    queue_restore_pending: bool,
     /// Last time `look_around` ran, used to detect UI stalls >= `FREEZE_SECS` (`journal::record_freeze`).
     last_tick: Instant,
     #[cfg(test)]
@@ -360,6 +364,10 @@ impl Shell {
             Some(dir) => AttentionHub::open(dir.to_path_buf(), ledger.attention_seal()),
             None => AttentionHub::in_memory(),
         };
+        let (message_queue, queue_restore_pending) = match ledger.data_folder() {
+            Some(dir) => (crate::queue_view::QueueStore::open(dir.to_path_buf(), ledger.queue_seal()), true),
+            None => (crate::queue_view::QueueStore::in_memory(), false),
+        };
         let shell_entity = cx.entity().clone();
         let agents_view = cx.new(|cx| swarm_view::AgentsPaneView::new(&shell_entity, cx));
         let composer = cx.new(|cx| Field::new("composer", 10, cx).with_end_room(voice_view::MIC_ROOM));
@@ -374,6 +382,13 @@ impl Shell {
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, field, event, window, cx| match event {
                 FieldEvent::Submit => this.send(window, cx),
+                FieldEvent::AltSubmit => {
+                    if this.open_turn().is_some() {
+                        this.send_queued(crate::queue_view::QueueKind::AfterAnswer, cx);
+                    } else {
+                        field.update(cx, |f, cx| f.insert_newline(window, cx));
+                    }
+                }
                 FieldEvent::Cancel => this.dismiss(window, cx),
                 FieldEvent::Changed => {
                     let current = field.read(cx).text().to_owned();
@@ -388,6 +403,7 @@ impl Shell {
                         this.show(&thread, window, cx);
                     }
                 }
+                FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => {
                     this.search.update(cx, |f, cx| f.set("", cx));
                     this.find(cx);
@@ -396,27 +412,30 @@ impl Shell {
             }),
             cx.subscribe_in(&logs_filter, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => cx.notify(),
-                FieldEvent::Submit => {}
+                FieldEvent::Submit | FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&logs_place, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.add_log(cx),
+                FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&voice_words, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.add_voice_words(cx),
+                FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&journal_note, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.save_journal_note(cx),
+                FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.subscribe_in(&swarm_tell, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
-                FieldEvent::Submit => {}
+                FieldEvent::Submit | FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.apply_look(window, cx)),
@@ -431,6 +450,7 @@ impl Shell {
             cx.subscribe_in(field, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => {}
                 FieldEvent::Submit => this.add_own(cx),
+                FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             })
         }));
@@ -526,6 +546,8 @@ impl Shell {
             skipped: 0,
             late_permits: HashMap::new(),
             queued_late_answers: Vec::new(),
+            message_queue,
+            queue_restore_pending,
             last_tick: Instant::now(),
             #[cfg(test)]
             render_count: std::cell::Cell::new(0),
@@ -958,7 +980,16 @@ impl Shell {
         self.reload_thread();
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
-        let draft = self.drafts.remove(id.as_str()).unwrap_or_default();
+        let mut draft = self.drafts.remove(id.as_str()).unwrap_or_default();
+        if self.queue_restore_pending {
+            let restored = self.message_queue.drain_thread(id.as_str()).unwrap_or_default();
+            if !restored.is_empty() {
+                draft = crate::queue_view::restore_to_composer(&restored, &draft);
+            }
+            if self.message_queue.for_thread(id.as_str()).is_empty() {
+                self.queue_restore_pending = false;
+            }
+        }
         self.composer.update(cx, |f, cx| f.set(&draft, cx));
         self.settings_shown = false;
         self.logs_page.shown = false;
@@ -1095,11 +1126,85 @@ impl Shell {
     }
 
     fn can_send(&self, cx: &App) -> bool {
-        self.open.is_some() && self.open_turn().is_none() && self.model().is_some() && !self.composer.read(cx).text().trim().is_empty()
+        self.open.is_some() && self.model().is_some() && !self.composer.read(cx).text().trim().is_empty()
+    }
+
+    /// Queues or immediately delivers a message written while an answer runs (`Feature A`, `08:27`).
+    /// Never approves any waiting permission and never stops/restarts the running answer.
+    fn send_queued(&mut self, kind: crate::queue_view::QueueKind, cx: &mut Context<Self>) {
+        let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        let text = self.composer.read(cx).text().to_owned();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.composer.update(cx, |f, cx| f.set("", cx));
+        if kind == crate::queue_view::QueueKind::NextStep
+            && let Some(running) = self.running.get_mut(thread.as_str())
+            && running.turn.supports_tell()
+            && running.turn.tell(&text)
+        {
+            cx.notify();
+            return;
+        }
+        let waits_for_end = kind == crate::queue_view::QueueKind::NextStep
+            && self.running.get(thread.as_str()).is_some_and(|r| !r.turn.supports_tell());
+        let stored_kind = if waits_for_end {
+            crate::queue_view::QueueKind::AfterAnswer
+        } else {
+            kind
+        };
+        let _ = self.message_queue.push(thread.as_str(), text, stored_kind, waits_for_end);
+        cx.notify();
+    }
+
+    fn drain_queue_to_composer(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        let drained = self.message_queue.drain_thread(thread.as_str()).unwrap_or_default();
+        if drained.is_empty() {
+            return;
+        }
+        if self.is_open(thread) {
+            let existing = self.composer.read(cx).text().to_owned();
+            let combined = crate::queue_view::restore_to_composer(&drained, &existing);
+            self.composer.update(cx, |f, cx| f.set(&combined, cx));
+        } else {
+            let existing = self.drafts.remove(thread.as_str()).unwrap_or_default();
+            let combined = crate::queue_view::restore_to_composer(&drained, &existing);
+            self.drafts.insert(thread.0.clone(), combined);
+        }
+    }
+
+    fn queue_bar(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let thread = self.open.as_ref()?.id.clone();
+        let items = self.message_queue.for_thread(thread.as_str());
+        let this_edit = cx.entity().clone();
+        let this_remove = cx.entity().clone();
+        crate::queue_view::render_queue_bar(
+            &items,
+            l,
+            c,
+            move |id, _, cx| {
+                this_edit.update(cx, |this, cx| {
+                    if let Ok(Some(removed)) = this.message_queue.remove(id) {
+                        this.composer.update(cx, |f, cx| f.set(&removed.text, cx));
+                        cx.notify();
+                    }
+                });
+            },
+            move |id, _, cx| {
+                this_remove.update(cx, |this, cx| {
+                    let _ = this.message_queue.remove(id);
+                    cx.notify();
+                });
+            },
+        )
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_send(cx) {
+            return;
+        }
+        if self.open_turn().is_some() {
+            self.send_queued(crate::queue_view::QueueKind::NextStep, cx);
             return;
         }
         let Some(model) = self.model() else { return };
@@ -1918,6 +2023,7 @@ impl Shell {
                 if let Some(mut running) = self.running.remove(thread.as_str()) {
                     let _ = running.turn.cancel(&mut self.ledger);
                 }
+                self.drain_queue_to_composer(thread, cx);
                 self.after_turn(thread, cx);
                 return None;
             }
@@ -1937,6 +2043,13 @@ impl Shell {
             }
             self.refresh_needs_you_badge();
             crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
+            if cap_hit.is_some() {
+                self.drain_queue_to_composer(thread, cx);
+            } else if let Ok(Some(queued)) = self.message_queue.pop_next_after_answer(thread.as_str())
+                && let Some(m) = self.ledger.thread(thread).ok().flatten().and_then(|t| t.model).or_else(|| self.default_model())
+            {
+                let _ = self.begin_on(thread, &queued.text, &m, self.mode(), cx);
+            }
         }
         self.after_turn(thread, cx);
         next
@@ -2051,6 +2164,7 @@ impl Shell {
             let written = running.turn.fail(&mut self.ledger, error);
             self.ok(written);
             let _ = self.attention.mark_thread_process_ended(thread);
+            self.drain_queue_to_composer(thread, cx);
             self.invalidate_agents_pane();
             self.after_turn(thread, cx);
         }
@@ -2073,6 +2187,8 @@ impl Shell {
             // 07:59 small point: pressing Stop removes that conversation's waiting questions
             // instead of marking them "the agent stopped waiting".
             let _ = self.attention.remove_for_thread(thread);
+            // Feature A: Stop puts queued messages back into the box in order; nothing auto-sends.
+            self.drain_queue_to_composer(thread, cx);
             self.invalidate_agents_pane();
             self.after_turn(thread, cx);
         }
@@ -2607,6 +2723,7 @@ impl Shell {
         }
         self.end_dictation();
         self.end_connected();
+        let _ = self.message_queue.persist_now();
         self.standalone_workers.clear();
         let pending_threads: Vec<ThreadId> = self.pending_fallback_usage.keys().map(|k| ThreadId(k.clone())).collect();
         for tid in pending_threads {
@@ -4281,7 +4398,7 @@ impl Shell {
                 div().id("antigravity-ask-note").text_size(px(11.)).text_color(c.muted).child(text!(note))
             });
         div().flex_none().flex().justify_center().px_4().pb_4().pt_2().child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
+            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children(self.entries.is_empty().then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
                     .flex()
                     .flex_wrap()

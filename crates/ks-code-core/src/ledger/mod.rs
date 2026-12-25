@@ -484,6 +484,11 @@ impl Ledger {
         AttentionSeal { seal: Arc::clone(&self.seal) }
     }
 
+    /// A thread-safe sealer bound to this ledger for `<data>/queued_messages.sealed` (Feature A).
+    pub fn queue_seal(&self) -> QueueSeal {
+        QueueSeal { seal: Arc::clone(&self.seal) }
+    }
+
     /// Encrypts per-project context and area notes with this ledger's key.
     pub fn close_project(&self, project: &str, text: &[u8]) -> Result<Vec<u8>> {
         self.seal.close_project(project, text)
@@ -1171,6 +1176,22 @@ impl AttentionSeal {
 
     pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         self.seal.open_attention(record)
+    }
+}
+
+/// Thread-safe handle to seal and unseal `<data>/queued_messages.sealed` (Feature A).
+#[derive(Clone)]
+pub struct QueueSeal {
+    seal: Arc<Seal>,
+}
+
+impl QueueSeal {
+    pub fn close(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_queue(text)
+    }
+
+    pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_queue(record)
     }
 }
 

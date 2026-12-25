@@ -5272,3 +5272,68 @@ fn b0_p1_p2_p3_late_question_input_always_allow_and_permit_expiry(cx: &mut TestA
     cx.run_until_parked();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn feature_a_queue_waits_restores_on_stop_and_survives_restart(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-feat-a-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&dir, &key).unwrap();
+    let proj = ledger.add_project("feat-a", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell.update_in(cx, |s, _, cx| {
+        s.reload_sidebar();
+        assert!(s.open_thread(&thread, cx));
+    });
+
+    // Start a waiting /ask turn (Fake has supports_tell() == false, same as Antigravity).
+    let t = shell.update_in(cx, |s, window, cx| {
+        s.composer.update(cx, |f, cx| f.set("/ask", cx));
+        s.send(window, cx);
+        s.open.as_ref().unwrap().id.clone()
+    });
+    cx.run_until_parked();
+
+    // Queue two messages while the turn is running; waiting permission must stay waiting.
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.open_turn().is_some());
+        s.composer.update(cx, |f, cx| f.set("first queued", cx));
+        assert!(s.can_send(cx), "can_send must stay true while an answer runs (Feature A)");
+        s.send(window, cx);
+        s.composer.update(cx, |f, cx| f.set("second queued", cx));
+        s.send_queued(crate::queue_view::QueueKind::AfterAnswer, cx);
+
+        let q = s.message_queue.for_thread(t.as_str());
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].text, "first queued");
+        assert!(q[0].waits_for_end, "provider without tell must mark waits_for_end=true");
+        assert_eq!(q[1].text, "second queued");
+
+        // Waiting permission must remain untouched.
+        assert!(s.open_turn().and_then(Turn::asked).is_some() || !s.attention.pending().is_empty());
+
+        // Stop puts BOTH queued messages back into the composer box IN ORDER and sends nothing.
+        s.stop_thread(&t, cx);
+        assert_eq!(s.composer.read(cx).text(), "first queued\n\nsecond queued");
+        assert!(s.message_queue.for_thread(t.as_str()).is_empty());
+        assert!(s.open_turn().is_none(), "Stop must not auto-send restored messages");
+
+        // Re-queue and persist for simulated restart.
+        s.message_queue.push(t.as_str(), "after restart 1".into(), crate::queue_view::QueueKind::AfterAnswer, false).unwrap();
+        s.message_queue.push(t.as_str(), "after restart 2".into(), crate::queue_view::QueueKind::AfterAnswer, false).unwrap();
+        s.end();
+    });
+    drop(shell);
+
+    // Reopen Shell on the same ledger directory and open thread t -> restored in order!
+    let ledger2 = Ledger::open(&dir, &key).unwrap();
+    let (shell2, cx2) = open_with(cx, ledger2, fake(), Settings::default(), Some(dir.join("settings.toml")));
+    shell2.update_in(cx2, |s, _, cx| {
+        assert!(s.open_thread(&t, cx));
+        assert_eq!(s.composer.read(cx).text(), "after restart 1\n\nafter restart 2");
+        assert!(s.open_turn().is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

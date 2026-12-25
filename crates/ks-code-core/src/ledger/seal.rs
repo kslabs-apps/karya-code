@@ -273,6 +273,19 @@ impl Seal {
         self.open(record, &self.attention_bound())
     }
 
+    /// Queued messages written while an answer runs (`<data>/queued_messages.sealed`, Feature A).
+    fn queue_bound(&self) -> Vec<u8> {
+        [b"ks-code queue 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_queue(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.queue_bound())
+    }
+
+    pub fn open_queue(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.queue_bound())
+    }
+
     /// Per-project context and area notes (`<data>/projects/<project_id>`), bound to this ledger and project id.
     fn project_bound(&self, project: &str) -> Vec<u8> {
         [b"ks-code project 1\0", &self.ledger[..], project.as_bytes()].concat()
