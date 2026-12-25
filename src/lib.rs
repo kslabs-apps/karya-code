@@ -11,6 +11,7 @@ macro_rules! main_key {
 pub mod app;
 pub mod birds_view;
 pub mod changes_view;
+pub mod chain_view;
 pub mod cli;
 pub mod compact_view;
 pub mod extensions;
