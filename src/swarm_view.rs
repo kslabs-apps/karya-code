@@ -18,7 +18,8 @@ pub(in crate::shell) const PANE_MIN_WIDTH: f32 = 240.;
 pub(in crate::shell) const PANE_MAX_WIDTH: f32 = 520.;
 pub(in crate::shell) const PANE_DEFAULT_WIDTH: f32 = 320.;
 pub(in crate::shell) const NARROW_VIEWPORT: f32 = 900.;
-/// Maximum 4 redraws per second while the Agents pane is open.
+/// Maximum 4 redraws per second while the Agents pane is open (reused by the pane's own view in Step 3).
+#[allow(dead_code)]
 pub(in crate::shell) const REDRAW_THROTTLE: Duration = Duration::from_millis(250);
 
 /// UI state for the right-hand Agents pane and `/swarm` configuration bar.
@@ -58,6 +59,7 @@ impl Default for SwarmUi {
 
 impl SwarmUi {
     /// Returns `true` when the pane should repaint (zero work when closed; max 4x/sec when open).
+    #[allow(dead_code)]
     pub fn should_redraw(&mut self, now: Instant) -> bool {
         if !self.open {
             return false;

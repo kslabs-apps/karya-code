@@ -1450,9 +1450,6 @@ impl Shell {
                 match self.stream_coalescer.on_chunk(Instant::now()) {
                     CoalesceAction::NotifyNow => {
                         self.list.remeasure_items(self.entries.len()..self.rows());
-                        if self.swarm_ui.open && !self.swarm_ui.should_redraw(Instant::now()) {
-                            return good;
-                        }
                         cx.notify();
                     }
                     CoalesceAction::ScheduleAfter(wait) => {

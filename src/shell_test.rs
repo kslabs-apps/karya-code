@@ -4211,3 +4211,62 @@ fn compact_oversized_history_chunks_within_model_input_budget(cx: &mut gpui::Tes
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn arriving_text_draws_when_agents_pane_is_open_40ms_apart(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    let notices = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let notices_obs = std::sync::Arc::clone(&notices);
+    let _sub = cx.update(|_, cx| {
+        cx.observe(&shell, move |_, _| {
+            notices_obs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    });
+    // `/ask` parks cleanly at Poll::Pending while waiting for the person, keeping `running` open.
+    cx.simulate_input("/ask");
+    let id = shell.update_in(cx, |s, window, cx| {
+        s.swarm_ui.open = true;
+        s.send(window, cx);
+        s.open.as_ref().unwrap().id.clone()
+    });
+    cx.run_until_parked();
+
+    shell.update_in(cx, |s, _, cx| {
+        assert!(s.running.contains_key(id.as_str()), "turn must still be open waiting on /ask");
+        s.stream_coalescer.reset();
+        s.swarm_ui.last_redraw = None;
+        assert!(s.arrived(&id, Delta::Text("first piece ".into()), cx));
+    });
+    cx.simulate_accessibility_activation();
+    let tree1 = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.debug_a11y_tree_json().unwrap()
+    });
+    assert!(tree1.contains("first piece "), "first chunk must draw: {tree1}");
+    let after_first = notices.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(after_first >= 1, "first streamed chunk must trigger a notification");
+
+    // Longer than the 30 ms text coalescer, shorter than the 250 ms agents-pane brake.
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let before_second = notices.load(std::sync::atomic::Ordering::SeqCst);
+    shell.update_in(cx, |s, _, cx| {
+        assert!(s.arrived(&id, Delta::Text("second piece".into()), cx));
+    });
+    let after_second = notices.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        after_second > before_second,
+        "second streamed chunk 40 ms later must still notify while agents pane is open (before={before_second}, after={after_second})"
+    );
+
+    let tree2 = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.debug_a11y_tree_json().unwrap()
+    });
+    assert!(
+        tree2.contains("first piece second piece"),
+        "rendered text must include both streamed chunks: {tree2}"
+    );
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+    });
+}
