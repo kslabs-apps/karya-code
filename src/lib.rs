@@ -24,6 +24,7 @@ pub use ks_code_cli::logs;
 pub mod mention_view;
 pub mod notice;
 pub mod own_command;
+pub mod pictures_view;
 pub mod place;
 pub mod project_form_view;
 pub mod queue_view;

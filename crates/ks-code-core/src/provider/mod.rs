@@ -168,6 +168,7 @@ fn text(parts: &[Part]) -> String {
         Part::Text(t) => t.clone(),
         Part::ToolCall { name, input, .. } => format!("[Tool call: {name} {input}]"),
         Part::ToolResult { output, .. } => format!("[Tool result: {output}]"),
+        Part::Image { name, .. } => format!("[Picture: {name}]"),
     };
     parts.iter().map(part).collect::<Vec<_>>().join("\n\n")
 }

@@ -13,6 +13,7 @@ name = "Claude Opus"
 context_window = 400000
 max_output = 32000
 tools = true
+sees = true
 tier = "deep"
 
 [[models]]
@@ -21,6 +22,7 @@ name = "Claude Sonnet"
 context_window = 400000
 max_output = 32000
 tools = true
+sees = true
 
 [[models]]
 id = "haiku"
@@ -28,4 +30,5 @@ name = "Claude Haiku"
 context_window = 400000
 max_output = 32000
 tools = true
+sees = true
 tier = "fast"

@@ -332,6 +332,7 @@ impl Web {
             max_output: (source.window / 4).min(16_000),
             // Earlier calls come as text: those of other models would not fit this one's own signs for them.
             tools: false,
+            sees: super::description::model_likely_sees(&source.model),
             tier: Tier::Standard,
         };
         // When one of its models passes everything on, the person is told so for the whole connection.
@@ -462,7 +463,7 @@ impl Web {
             key: self.key.clone(),
             system: request.system.clone(),
             max_output: request.max_output,
-            messages: request.messages.iter().map(|m| message(self.source.kind, m.role == Role::User, &super::text(&m.parts))).collect(),
+            messages: request.messages.iter().map(|m| message_parts(self.source.kind, m.role == Role::User, &m.parts)).collect(),
             tools: request.tools.iter().copied().chain(work.iter().flat_map(|_| &web_work::TOOLS)).map(Offer::of).collect(),
             work,
             to_start: self.servers.iter().filter(|s| s.enabled).cloned().collect(),
@@ -507,6 +508,80 @@ fn message(kind: Kind, person: bool, text: &str) -> Value {
         Kind::OpenAi => json!({ "role": if person { "user" } else { "assistant" }, "content": text }),
         Kind::Anthropic => json!({ "role": if person { "user" } else { "assistant" }, "content": [{ "type": "text", "text": text }] }),
         Kind::Google => json!({ "role": if person { "user" } else { "model" }, "parts": [{ "text": text }] }),
+    }
+}
+
+fn message_parts(kind: Kind, person: bool, parts: &[crate::context::Part]) -> Value {
+    if !parts.iter().any(|p| matches!(p, crate::context::Part::Image { .. })) {
+        return message(kind, person, &super::text(parts));
+    }
+    match kind {
+        Kind::OpenAi => {
+            let mut content = Vec::new();
+            for part in parts {
+                match part {
+                    crate::context::Part::Image { media_type, data_base64, .. } => {
+                        content.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:{media_type};base64,{data_base64}") }
+                        }));
+                    }
+                    other => {
+                        let s = super::text(std::slice::from_ref(other));
+                        if !s.is_empty() {
+                            content.push(json!({ "type": "text", "text": s }));
+                        }
+                    }
+                }
+            }
+            json!({ "role": if person { "user" } else { "assistant" }, "content": content })
+        }
+        Kind::Anthropic => {
+            let mut content = Vec::new();
+            for part in parts {
+                match part {
+                    crate::context::Part::Image { media_type, data_base64, .. } => {
+                        content.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": data_base64,
+                            }
+                        }));
+                    }
+                    other => {
+                        let s = super::text(std::slice::from_ref(other));
+                        if !s.is_empty() {
+                            content.push(json!({ "type": "text", "text": s }));
+                        }
+                    }
+                }
+            }
+            json!({ "role": if person { "user" } else { "assistant" }, "content": content })
+        }
+        Kind::Google => {
+            let mut gparts = Vec::new();
+            for part in parts {
+                match part {
+                    crate::context::Part::Image { media_type, data_base64, .. } => {
+                        gparts.push(json!({
+                            "inlineData": {
+                                "mimeType": media_type,
+                                "data": data_base64,
+                            }
+                        }));
+                    }
+                    other => {
+                        let s = super::text(std::slice::from_ref(other));
+                        if !s.is_empty() {
+                            gparts.push(json!({ "text": s }));
+                        }
+                    }
+                }
+            }
+            json!({ "role": if person { "user" } else { "model" }, "parts": gparts })
+        }
     }
 }
 

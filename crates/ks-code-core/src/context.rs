@@ -41,6 +41,8 @@ pub enum Part {
     /// Always followed by its result, the first part of the next message.
     ToolCall { id: String, name: String, input: String },
     ToolResult { id: String, status: ToolStatus, output: String },
+    /// An attached picture encoded as standard base64 (without a `data:` prefix).
+    Image { name: String, media_type: String, data_base64: String },
 }
 
 /// The request and what had to be left out for it.
@@ -94,6 +96,8 @@ const LEAN: u32 = 158_000;
 
 /// What a message and a part cost besides their text.
 const FRAME: u32 = 8;
+/// Modest fixed token estimate per attached picture (providers bill per tile, not per base64 byte).
+pub const IMAGE_TOKENS: u32 = 1_000;
 
 impl Request {
     pub fn estimate(&self) -> u32 {
@@ -101,6 +105,7 @@ impl Request {
             Part::Text(t) => estimate(t),
             Part::ToolCall { id, name, input } => estimate(id) + estimate(name) + estimate(input),
             Part::ToolResult { id, output, .. } => estimate(id) + estimate(output),
+            Part::Image { .. } => IMAGE_TOKENS,
         };
         let parts = self.messages.iter().map(|m| FRAME + m.parts.iter().map(|p| FRAME + part(p)).sum::<u32>());
         estimate(&self.system) + FRAME + parts.sum::<u32>()

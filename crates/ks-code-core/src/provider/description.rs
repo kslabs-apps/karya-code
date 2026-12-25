@@ -36,6 +36,9 @@ pub struct Model {
     pub max_output: u32,
     /// Whether it can call tools. One that cannot gets earlier calls as text.
     pub tools: bool,
+    /// Whether this model can see attached pictures (`Spec 09 §2`). Defaults to `false`.
+    #[serde(default)]
+    pub sees: bool,
     /// What it is taken for when another model looks for a helper.
     #[serde(default)]
     pub tier: Tier,
@@ -110,6 +113,44 @@ fn is_id(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.".contains(c))
 }
 
+/// Conservative heuristic returning `true` only for known vision-capable model ids
+/// (Claude 3+/Opus/Sonnet/Haiku, OpenAI GPT-4o/4.1/4.5/5/6/o1/o3/o4, Gemini, and VL/vision families).
+/// Unknown models default to `false`.
+pub fn model_likely_sees(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("claude-3")
+        || lower.contains("claude-4")
+        || lower.contains("claude-sonnet")
+        || lower.contains("claude-opus")
+        || lower.contains("claude-haiku")
+        || lower.contains("gemini")
+        || lower.contains("gpt-4o")
+        || lower.contains("gpt-4-turbo")
+        || lower.contains("gpt-4-vision")
+        || lower.contains("gpt-4.1")
+        || lower.contains("gpt-4.5")
+        || lower.contains("gpt-5")
+        || lower.contains("gpt-6")
+        || lower.contains("llava")
+        || lower.contains("pixtral")
+        || lower.contains("internvl")
+        || lower.contains("qwen-vl")
+        || lower.contains("qwen2-vl")
+        || lower.contains("qwen2.5-vl")
+        || lower.contains("qwen3-vl")
+        || lower.contains("gemma-3")
+        || lower.contains("gemma-4")
+        || lower.contains("llama-4")
+    {
+        return true;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.iter().any(|t| matches!(*t, "vl" | "vision" | "opus" | "sonnet" | "haiku" | "o1" | "o3" | "o4"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,7 +160,37 @@ mod tests {
     #[test]
     fn a_good_file_is_read() {
         let p = Provider::parse(GOOD).unwrap();
-        assert_eq!((p.id.as_str(), p.models[0].input_budget()), ("a", 8500));
+        assert_eq!((p.id.as_str(), p.models[0].input_budget(), p.models[0].sees), ("a", 8500, false));
+    }
+
+    #[test]
+    fn model_likely_sees_matches_known_vision_models_only() {
+        for yes in [
+            "claude-3-7-sonnet",
+            "anthropic/claude-opus-4",
+            "sonnet",
+            "openai/gpt-4o",
+            "gpt-4.1-mini",
+            "gpt-5",
+            "o3-mini",
+            "google/gemini-2.5-pro",
+            "nvidia/nemotron-3.5-super-vl-120b",
+            "qwen/qwen2.5-vl-72b-instruct",
+            "meta/llama-3.2-90b-vision-instruct",
+            "mistralai/pixtral-large",
+        ] {
+            assert!(model_likely_sees(yes), "expected vision: {yes}");
+        }
+        for no in [
+            "deepseek-ai/deepseek-r1",
+            "meta/llama-3.3-70b-instruct",
+            "nvidia/nemotron-3.5-lightning-30b",
+            "mistralai/mixtral-8x7b-instruct-v0.1",
+            "custom-text-model",
+            "org/pro1-chat",
+        ] {
+            assert!(!model_likely_sees(no), "expected non-vision: {no}");
+        }
     }
 
     #[test]
