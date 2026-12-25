@@ -259,3 +259,84 @@ fn helper_file_with_160_optional_fields_is_readable_by_150_schema() {
     assert_eq!(parsed_150.records[0].state, HelperRecordState::Done);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ask_gone_keeps_row_and_marks_agent_stopped_waiting() {
+    let hub = AttentionHub::in_memory();
+    let p = ProjectId("p1".into());
+    let t = ThreadId("t1".into());
+    let ask = sample_ask("ask-gone-1", "rm -f temp.txt");
+    let row = hub.push_ask(p, t, None, &ask, 1_000).unwrap();
+    assert!(!hub.get(&row.id).unwrap().agent_stopped_waiting);
+
+    assert!(hub.mark_ask_gone("ask-gone-1").unwrap());
+    let still = hub.get(&row.id).expect("row must remain after AskGone");
+    assert!(still.agent_stopped_waiting);
+    assert_eq!(hub.total_count(), 1);
+    assert!(!hub.mark_ask_gone("does-not-exist").unwrap());
+}
+
+#[test]
+fn late_answer_after_two_hours_restarts_ended_agent_and_never_runs_twice() {
+    let hub = AttentionHub::in_memory();
+    let p = ProjectId("p1".into());
+    let t = ThreadId("t1".into());
+    let start_ms = 1_700_000_000_000u64;
+    let two_hours_later = start_ms + 2 * 60 * 60 * 1_000;
+
+    let row = hub.push_ask(p, t.clone(), None, &sample_ask("a-late", "echo run-once"), start_ms).unwrap();
+    assert_eq!(hub.mark_thread_process_ended(&t).unwrap(), 1);
+    assert!(hub.get(&row.id).unwrap().agent_stopped_waiting);
+
+    // First answer 2 hours later succeeds and marks `waiting.agent_stopped_waiting == true`
+    // so the caller restarts the ended agent with the answer.
+    match hub.answer_at(&row.id, AnswerReply::AllowOnce, AnswerFrom::Mac, two_hours_later).unwrap() {
+        AnswerOutcome::Accepted { waiting, reply, from } => {
+            assert!(waiting.agent_stopped_waiting);
+            assert_eq!(reply, AnswerReply::AllowOnce);
+            assert_eq!(from, AnswerFrom::Mac);
+        }
+        other => panic!("expected Accepted, got {other:?}"),
+    }
+
+    // Second answer (e.g. from phone or double click) is refused so the command never runs twice.
+    match hub.answer_at(&row.id, AnswerReply::AllowOnce, AnswerFrom::Phone, two_hours_later + 500).unwrap() {
+        AnswerOutcome::AlreadyAnswered { message, .. } => {
+            assert_eq!(message, "already answered on the Mac");
+        }
+        other => panic!("expected AlreadyAnswered, got {other:?}"),
+    }
+}
+
+#[test]
+fn journal_entries_contain_only_fixed_words_and_numbers_never_secrets_or_text() {
+    let dir = std::env::temp_dir().join(format!("ks-att-journal-{}-{:?}", std::process::id(), thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    journal::configure(dir.clone(), true);
+
+    let hub = AttentionHub::in_memory();
+    let p = ProjectId("secret-project-name".into());
+    let t = ThreadId("t-sec".into());
+    let mut ask = sample_ask("a-sec", "curl -H 'Authorization: Bearer sk-secret123456' https://example.com");
+    ask.detail = "SUPER_PRIVATE_PROMPT_TEXT sk-secret123456".into();
+    let row = hub.push_ask(p, t, None, &ask, 1_000).unwrap();
+    assert!(hub.mark_ask_gone("a-sec").unwrap());
+    let _ = hub.answer_at(&row.id, AnswerReply::AllowOnce, AnswerFrom::Mac, 4_500).unwrap();
+    journal::record_late_answer_restart(true);
+    journal::record_app_start(0.27);
+
+    let raw = std::fs::read_to_string(journal::file_of(&dir)).expect("journal.jsonl must exist");
+    assert!(raw.contains("\"waiting-started\""), "{raw}");
+    assert!(raw.contains("\"agent-stopped-waiting\""), "{raw}");
+    assert!(raw.contains("\"waiting-answered\""), "{raw}");
+    assert!(raw.contains("\"late-answer-restarted\""), "{raw}");
+    assert!(raw.contains("\"app-started\""), "{raw}");
+    assert!(raw.contains("\"reason\":\"permission\""), "{raw}");
+    assert!(raw.contains("3.5"), "expected waited_secs=3.5: {raw}");
+    assert!(!raw.contains("sk-secret123456"), "secret leaked into journal: {raw}");
+    assert!(!raw.contains("SUPER_PRIVATE_PROMPT_TEXT"), "prompt text leaked into journal: {raw}");
+    assert!(!raw.contains("secret-project-name"), "project name leaked into journal: {raw}");
+    assert!(!raw.contains("curl"), "command leaked into journal: {raw}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

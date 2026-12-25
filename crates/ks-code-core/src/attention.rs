@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use crate::journal;
 use crate::ledger::{AttentionSeal, ProjectId, ThreadId};
 use crate::provider::{Ask, AskKind};
 use crate::tools::Tool;
@@ -369,16 +370,19 @@ impl AttentionHub {
             Ok(file) => (file, true, false),
             Err(_) => (AttentionFile::default(), false, true),
         };
-        let mut changed = false;
+        let mut changed = Vec::new();
         for row in &mut file.pending {
             if row.reason == Reason::Permission && !row.agent_stopped_waiting {
                 row.agent_stopped_waiting = true;
-                changed = true;
+                changed.push(row.reason);
             }
         }
         let inner = HubInner { disk: Some((data, seal)), file, writable, corrupt };
-        if changed && writable {
+        if !changed.is_empty() && writable {
             let _ = inner.persist();
+            for reason in changed {
+                journal::record_agent_stopped_waiting(reason.word());
+            }
         }
         AttentionHub { inner: Mutex::new(inner) }
     }
@@ -409,6 +413,7 @@ impl AttentionHub {
         }
         inner.file.pending.push(row.clone());
         inner.persist()?;
+        journal::record_waiting_started(row.reason.word());
         Ok(row)
     }
 
@@ -574,7 +579,25 @@ impl AttentionHub {
         };
         if !row.agent_stopped_waiting {
             row.agent_stopped_waiting = true;
+            let reason = row.reason.word();
             inner.persist()?;
+            journal::record_agent_stopped_waiting(reason);
+        }
+        Ok(true)
+    }
+
+    /// Keeps the waiting row alive when a provider withdraws an ask (`Delta::AskGone`),
+    /// marking it `"the agent stopped waiting"` (`Spec 24 §2`, Claude `07:32`).
+    pub fn mark_ask_gone(&self, ask_id: &str) -> io::Result<bool> {
+        let mut inner = self.lock();
+        let Some(row) = inner.file.pending.iter_mut().find(|r| r.ask_id.as_deref() == Some(ask_id)) else {
+            return Ok(false);
+        };
+        if !row.agent_stopped_waiting {
+            row.agent_stopped_waiting = true;
+            let reason = row.reason.word();
+            inner.persist()?;
+            journal::record_agent_stopped_waiting(reason);
         }
         Ok(true)
     }
@@ -582,22 +605,31 @@ impl AttentionHub {
     /// Marks all open `Permission` rows of `thread` as `"the agent stopped waiting"` when its program ends.
     pub fn mark_thread_process_ended(&self, thread: &ThreadId) -> io::Result<usize> {
         let mut inner = self.lock();
-        let mut changed = 0;
+        let mut changed = Vec::new();
         for row in &mut inner.file.pending {
             if &row.thread == thread && row.reason == Reason::Permission && !row.agent_stopped_waiting {
                 row.agent_stopped_waiting = true;
-                changed += 1;
+                changed.push(row.reason.word());
             }
         }
-        if changed > 0 {
+        if !changed.is_empty() {
             inner.persist()?;
+            for reason in &changed {
+                journal::record_agent_stopped_waiting(reason);
+            }
         }
-        Ok(changed)
+        Ok(changed.len())
     }
 
     /// The single answer door (`Spec 24 §6`). First answer wins atomically; subsequent or
     /// concurrent answers get `AnswerOutcome::AlreadyAnswered` with `"already answered on <place>"`.
     pub fn answer(&self, id: &str, reply: AnswerReply, from: AnswerFrom) -> io::Result<AnswerOutcome> {
+        self.answer_at(id, reply, from, now_ms())
+    }
+
+    /// Like [`AttentionHub::answer`], taking an explicit timestamp (ms) so late-answer tests
+    /// can advance the clock without sleeping.
+    pub fn answer_at(&self, id: &str, reply: AnswerReply, from: AnswerFrom, at_ms: u64) -> io::Result<AnswerOutcome> {
         let mut inner = self.lock();
         if let Some(prev) = inner.file.answered.get(id) {
             return Ok(AnswerOutcome::AlreadyAnswered {
@@ -610,9 +642,10 @@ impl AttentionHub {
             return Ok(AnswerOutcome::NotFound);
         };
         let waiting = inner.file.pending.remove(pos);
-        let at_ms = now_ms();
         inner.file.answered.insert(id.to_owned(), AnsweredRecord { by: from, at_ms });
         inner.persist()?;
+        let waited_secs = at_ms.saturating_sub(waiting.since_ms) as f64 / 1000.0;
+        journal::record_waiting_answered(waiting.reason.word(), waited_secs);
         Ok(AnswerOutcome::Accepted { waiting: Box::new(waiting), reply, from })
     }
 
