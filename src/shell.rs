@@ -2038,6 +2038,15 @@ impl Shell {
         }
         let made = self.ledger.branch(&from, at);
         if let Some(id) = self.ok(made) {
+            if let Some(data) = self.ledger.data_folder() {
+                let _ = ks_code_core::pictures::copy_thread_picture_index_for_branch(
+                    &self.ledger,
+                    data,
+                    &from,
+                    &id,
+                    Some(at),
+                );
+            }
             self.reload_sidebar();
             self.show(&id, window, cx);
         }
@@ -2137,7 +2146,17 @@ impl Shell {
                     let new_id = match prev_seq {
                         Some(seq) => {
                             let made = this.ledger.branch(&open.id, seq);
-                            this.ok(made)
+                            let id = this.ok(made);
+                            if let (Some(new_tid), Some(data)) = (&id, this.ledger.data_folder()) {
+                                let _ = ks_code_core::pictures::copy_thread_picture_index_for_branch(
+                                    &this.ledger,
+                                    data,
+                                    &open.id,
+                                    new_tid,
+                                    Some(seq),
+                                );
+                            }
+                            id
                         }
                         None => {
                             let model = open.model.clone().or_else(|| this.default_model());
@@ -2151,7 +2170,21 @@ impl Shell {
                         if let Some((orig_tid, question)) = saved_question
                             && orig_tid == open.id
                         {
-                            this.composer.update(cx, |f, cx| f.set(&question, cx));
+                            let (clean_text, pics) = if let Some(data) = this.ledger.data_folder() {
+                                ks_code_core::pictures::load_pictures_for_message_edit(
+                                    &this.ledger,
+                                    data,
+                                    &orig_tid,
+                                    &question,
+                                )
+                            } else {
+                                (question, Vec::new())
+                            };
+                            this.composer.update(cx, |f, cx| f.set(&clean_text, cx));
+                            this.pending_pictures.clear();
+                            for (name, bytes) in pics {
+                                let _ = this.pending_pictures.add(Some(&name), bytes);
+                            }
                         }
                     }
                     this.focus_main(window, cx);

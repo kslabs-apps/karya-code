@@ -881,55 +881,45 @@ pub fn cleanup_deleted_thread_files(
         let mut surviving_text = String::new();
         let mut scan_failed = false;
         if !remove_all_projects {
-            match ledger.projects() {
-                Ok(projects) => {
-                    'scan: for proj in projects {
-                        for archived in [false, true] {
-                            let threads = match ledger.threads(&proj.id, archived) {
-                                Ok(ts) => ts,
-                                Err(_) => {
-                                    scan_failed = true;
-                                    break 'scan;
-                                }
-                            };
-                            for t in threads {
-                                if dropped_set.contains(&t.id) {
-                                    continue;
-                                }
-                                // Check sealed picture index if present.
-                                if let Ok(idx_path) = crate::pictures::index_path(data, &t.id)
-                                    && idx_path.exists()
-                                {
-                                    match crate::pictures::load_index(ledger, data, &t.id) {
-                                        Ok(index) => {
-                                            for entry in index.entries {
-                                                surviving_ids.insert(entry.id);
-                                            }
-                                        }
-                                        Err(_) => {
-                                            scan_failed = true;
-                                            break 'scan;
-                                        }
-                                    }
-                                }
-                                let entries = match ledger.entries(&t.id) {
-                                    Ok(es) => es,
+            match crate::pictures::collect_referenced_picture_ids_except(ledger, data, &dropped_set) {
+                Ok(ids) => surviving_ids.extend(ids),
+                Err(_) => scan_failed = true,
+            }
+            if !scan_failed {
+                match ledger.projects() {
+                    Ok(projects) => {
+                        'scan: for proj in projects {
+                            for archived in [false, true] {
+                                let threads = match ledger.threads(&proj.id, archived) {
+                                    Ok(ts) => ts,
                                     Err(_) => {
                                         scan_failed = true;
                                         break 'scan;
                                     }
                                 };
-                                for e in entries {
-                                    if let super::Body::Message { text, .. } = e.body {
-                                        surviving_text.push_str(&text);
-                                        surviving_text.push('\n');
+                                for t in threads {
+                                    if dropped_set.contains(&t.id) {
+                                        continue;
+                                    }
+                                    let entries = match ledger.entries(&t.id) {
+                                        Ok(es) => es,
+                                        Err(_) => {
+                                            scan_failed = true;
+                                            break 'scan;
+                                        }
+                                    };
+                                    for e in entries {
+                                        if let super::Body::Message { text, .. } = e.body {
+                                            surviving_text.push_str(&text);
+                                            surviving_text.push('\n');
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    Err(_) => scan_failed = true,
                 }
-                Err(_) => scan_failed = true,
             }
         }
         if !scan_failed
