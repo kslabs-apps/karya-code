@@ -43,6 +43,7 @@ struct File {
     helper_model: Option<ModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_reviewer: Option<ModelRef>,
+    peer_partner: Option<ModelRef>,
     logs: Extension,
     voice: Voice,
     #[serde(skip_serializing_if = "ConnectedSwitch::is_off")]
@@ -112,6 +113,8 @@ pub struct Settings {
     pub helper_model: Option<ModelRef>,
     /// Optional fixed model for peer review (`Review` button and second look). `None` auto-picks another provider.
     pub peer_reviewer: Option<ModelRef>,
+    /// Main model paired with `peer_reviewer` so two chats can review each other symmetrically.
+    pub peer_partner: Option<ModelRef>,
     /// The log helper.
     pub logs: Extension,
     /// Dictation.
@@ -206,6 +209,7 @@ impl Settings {
                 helpers_unasked: f.helpers_unasked,
                 helper_model: f.helper_model,
                 peer_reviewer: f.peer_reviewer,
+                peer_partner: f.peer_partner,
                 logs: f.logs,
                 voice: f.voice,
                 connected: f.connected,
@@ -246,6 +250,7 @@ impl Settings {
             helpers_unasked: self.helpers_unasked,
             helper_model: self.helper_model.clone(),
             peer_reviewer: self.peer_reviewer.clone(),
+            peer_partner: self.peer_partner.clone(),
             logs: self.logs,
             voice: self.voice,
             connected: self.connected,
@@ -391,6 +396,7 @@ mod tests {
             helpers_unasked: true,
             helper_model: Some(ModelRef::new("own-1", "model")),
             peer_reviewer: Some(ModelRef::new("claude", "sonnet")),
+            peer_partner: Some(ModelRef::new("gemini", "pro")),
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true },
@@ -515,6 +521,7 @@ mod tests {
             helpers_unasked: true,
             helper_model: Some(ModelRef::new("own-1", "model")),
             peer_reviewer: None,
+            peer_partner: None,
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true },

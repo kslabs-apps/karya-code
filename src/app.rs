@@ -111,13 +111,13 @@ impl Showing {
     }
 }
 
-/// Handles app-level `Quit` (`Cmd+Q` / menu Quit) by asking every open `Shell` window first.
-/// Only quits when every `Shell` approves (or none is open).
-pub(crate) fn handle_quit_action(cx: &mut App) {
+/// Runs the actual per-window quit check after any active `window.update` borrow ends.
+/// Any window update error fails safe (`false` = do NOT quit).
+pub(crate) fn check_and_quit_now(cx: &mut App) {
     let mut blocked = None;
     for handle in cx.windows() {
         if let Some(win) = handle.downcast::<crate::shell::Shell>() {
-            let can_quit = win.update(cx, |this, _, cx| this.request_quit(cx)).unwrap_or(true);
+            let can_quit = win.update(cx, |this, _, cx| this.request_quit(cx)).unwrap_or(false);
             if !can_quit {
                 blocked = Some(win);
             }
@@ -128,6 +128,12 @@ pub(crate) fn handle_quit_action(cx: &mut App) {
         return;
     }
     cx.quit();
+}
+
+/// Handles app-level `Quit` (`Cmd+Q` / menu Quit) by deferring the window-check loop outside
+/// GPUI's active `window.update(...)` borrow during `App::dispatch_action`.
+pub(crate) fn handle_quit_action(cx: &mut App) {
+    cx.defer(check_and_quit_now);
 }
 
 /// Everything from the keys to the window.

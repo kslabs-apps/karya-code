@@ -737,6 +737,22 @@ fn no_git_meta(thread_id: &str, turn_seq: Seq) -> SnapshotMeta {
     }
 }
 
+/// Returns `Some(true)` if the recorded git snapshots for `turn_seq` differ (`before_tree != after_tree`),
+/// `Some(false)` if they are identical, or `None` if unavailable / non-git.
+pub fn turn_changed_files(data_dir: &Path, thread_id: &str, turn_seq: Seq) -> Option<bool> {
+    let store_dir = thread_store_dir(data_dir, thread_id).ok()?;
+    let lock = thread_lock(&store_dir);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let meta = load_meta(&store_dir).ok()?;
+    let turn = meta.turns.get(&turn_seq)?;
+    if turn.no_git {
+        return None;
+    }
+    let before = turn.before_tree.as_deref()?;
+    let after = turn.after_tree.as_deref()?;
+    Some(before != after)
+}
+
 /// Records the pre-turn state of `project_folder` in `<data_dir>/undo/<thread_id>/`.
 ///
 /// Never modifies the user's `.git`, index, or branches. Returns `no_git = true` when

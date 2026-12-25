@@ -17,6 +17,15 @@ pub fn peer_note(other_name: &str) -> String {
     )
 }
 
+/// Returns `true` if `text` matches a message started automatically by Karya (`review_prompt`
+/// or `main_response_prompt`), allowing `"Started by Karya"` markers to survive restarts.
+pub fn is_karya_started_message(text: &str) -> bool {
+    let t = text.trim_start();
+    (t.starts_with("Review the changes ") && t.contains("just made in the files (read-only; do not edit anything)."))
+        || (t.starts_with("Review round ") && t.contains("Look once more at what changed and at "))
+        || (t.starts_with("Your peer reviewer (") && t.contains(") reviewed your work and left these points:"))
+}
+
 /// Computes the next peer reviewer when the user changes the main model (`Spec 40 §1`).
 ///
 /// If the user selects the current reviewer as the main model, the two swap places so the former

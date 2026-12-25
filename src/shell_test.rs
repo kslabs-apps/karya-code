@@ -6017,8 +6017,9 @@ fn b16_app_level_quit_opens_prompt_when_turn_running(cx: &mut gpui::TestAppConte
         })
         .unwrap();
 
-    // Dispatch at App level (outside `update_window`, matching Cmd+Q / menu Quit).
+    // Dispatch at App level (deferred outside `update_window`, matching Cmd+Q / menu Quit).
     cx.update(crate::app::handle_quit_action);
+    cx.run_until_parked();
     window
         .read_with(cx, |s, _| {
             assert_eq!(s.quit_prompt, Some((1, 0)), "App-level Quit must open quit prompt while turn runs");
@@ -6209,6 +6210,81 @@ fn peer_reviewer_mutual_review_and_fallback(cx: &mut gpui::TestAppContext) {
         // Missing/unavailable peer reviewer falls back cleanly to providers.reviewer().
         s.settings.peer_reviewer = Some(ModelRef::new("missing", "ghost"));
         assert_eq!(s.reviewer(), s.providers.reviewer(&s.entries));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn claude_1813_peer_review_read_only_failure_pair_and_queue(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-c1813-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let m_wide = ModelRef::new("fake", "wide");
+    let m_narrow = ModelRef::new("fake", "narrow");
+    let thread = ledger.start_thread(&project, Some(m_wide.clone())).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+
+        // Point 6: symmetric pair memory (Chat A wide -> narrow, Chat B narrow -> wide).
+        s.settings.model = Some(m_wide.clone());
+        s.set_peer_reviewer(Some(m_narrow.clone()));
+        assert_eq!(s.effective_reviewer_for(Some(&m_wide)), Some(m_narrow.clone()));
+        assert_eq!(s.effective_reviewer_for(Some(&m_narrow)), Some(m_wide.clone()));
+
+        // Point 2: read-only tool does NOT start peer review; write tool DOES.
+        assert!(!Shell::is_write_or_command_tool("read_file"));
+        assert!(!Shell::is_write_or_command_tool("grep"));
+        assert!(Shell::is_write_or_command_tool("write_file"));
+        assert!(Shell::is_write_or_command_tool("run_command"));
+
+        let t1 = s.ledger.begin_turn(&thread, "read only question", &m_wide, Mode::Quick).unwrap();
+        s.ledger.append(&[ks_code_core::ledger::Event::ToolCalled {
+            thread: thread.clone(),
+            call: ks_code_core::ledger::CallId("c1".into()),
+            name: "read_file".into(),
+            input: "{}".into(),
+        }]).unwrap();
+        s.ledger.end_turn(&thread, &t1, &m_wide, "read result", TurnOutcome::Done, "").unwrap();
+        assert!(!s.advance_peer_review(&thread, &m_wide, false, None, cx), "read-only tool must NOT trigger review");
+
+        // Point 4: queued human message prevents starting peer review.
+        s.message_queue.push(thread.as_str(), "human follow up".into(), crate::queue_view::QueueKind::AfterAnswer, false).unwrap();
+        let t2 = s.ledger.begin_turn(&thread, "edit file", &m_wide, Mode::Build).unwrap();
+        s.ledger.append(&[ks_code_core::ledger::Event::ToolCalled {
+            thread: thread.clone(),
+            call: ks_code_core::ledger::CallId("c2".into()),
+            name: "write_file".into(),
+            input: "{}".into(),
+        }]).unwrap();
+        s.ledger.end_turn(&thread, &t2, &m_wide, "edited", TurnOutcome::Done, "").unwrap();
+        assert!(!s.advance_peer_review(&thread, &m_wide, false, Some(true), cx), "queued human message must win");
+        let _ = s.message_queue.for_thread(thread.as_str()).into_iter().for_each(|m| { let _ = s.message_queue.remove(m.id); });
+        s.clear_peer_review_interrupted(&thread);
+
+        // Point 2 (positive) + Point 7 (`is_karya_started_message`).
+        assert!(s.advance_peer_review(&thread, &m_wide, false, Some(true), cx), "real change must start review");
+        let review_prompt = ks_code_core::peer_review::PeerReviewMachine::review_prompt(1, "wide");
+        assert!(ks_code_core::peer_review::is_karya_started_message(&review_prompt));
+        assert!(!ks_code_core::peer_review::is_karya_started_message("normal user question"));
+
+        // Point 5: failure mid-review clears status bar and records 1-line notice.
+        let err = ks_code_core::provider::ProviderError {
+            problem: ks_code_core::provider::Problem::LimitReached,
+            detail: "rate limited".into(),
+            reset_at: None,
+            scope: ks_code_core::provider::LimitScope::Provider,
+        };
+        s.failed(&thread, &err, None, 0, None, cx);
+        let st = s.peer_review.get(thread.as_str()).unwrap();
+        assert!(!st.machine.is_active(), "failure must clear active review status bar");
+        assert!(st.unavailable_notice.is_some(), "failure must record unavailable notice");
     });
     let _ = std::fs::remove_dir_all(&dir);
 }

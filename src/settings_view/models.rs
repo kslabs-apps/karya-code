@@ -118,7 +118,7 @@ impl Shell {
             .when(off_chosen, |d| d.bg(c.surface))
             .aria_selected(off_chosen)
             .on_click(cx.listener(|this, _, _, cx| {
-                this.settings.peer_reviewer = None;
+                this.set_peer_reviewer(None);
                 this.save_settings();
                 cx.notify();
             }));
@@ -135,7 +135,7 @@ impl Shell {
                 .when(chosen, |d| d.bg(c.surface))
                 .aria_selected(chosen)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.peer_reviewer = Some(model.clone());
+                    this.set_peer_reviewer(Some(model.clone()));
                     this.save_settings();
                     cx.notify();
                 }))
