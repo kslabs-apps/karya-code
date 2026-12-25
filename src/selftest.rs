@@ -120,6 +120,33 @@ fn screenshot_main(screen: String, dark: bool) -> i32 {
             let p1 = ledger.add_project("Karya Code", Some("/Users/demo/Projects/karya-code")).ok();
             let p2 = ledger.add_project("Griha Hub", Some("/Users/demo/Projects/griha-hub")).ok();
             let t1 = p1.as_ref().and_then(|p| ledger.start_thread(p, None).ok());
+            let t2 = if screen == "side-by-side" {
+                p1.as_ref().and_then(|p| ledger.start_thread(p, None).ok())
+            } else {
+                None
+            };
+            if screen == "side-by-side"
+                && let (Some(th1), Some(th2)) = (&t1, &t2)
+            {
+                let _ = ledger.append(&[
+                    ks_code_core::ledger::Event::ThreadRenamed { thread: th1.clone(), title: "Groups & sidebar layout".into() },
+                    ks_code_core::ledger::Event::ThreadRenamed { thread: th2.clone(), title: "BesideView isolation tests".into() },
+                    ks_code_core::ledger::Event::MessageAdded {
+                        thread: th1.clone(),
+                        message: ks_code_core::ledger::MessageId("shot-m1".into()),
+                        role: Writer::User,
+                        text: "Organize conversations into collapsible groups and keep ungrouped chats below.".into(),
+                        model: None,
+                    },
+                    ks_code_core::ledger::Event::MessageAdded {
+                        thread: th1.clone(),
+                        message: ks_code_core::ledger::MessageId("shot-m2".into()),
+                        role: Writer::Assistant,
+                        text: "Done. Groups are saved in each project's sealed file with collapse state, rename, remove, and move controls. Older 1.5.0 builds open the file unchanged.".into(),
+                        model: Some(ModelRef::new("claude", "claude-opus-4-7")),
+                    },
+                ]);
+            }
             let settings = Settings {
                 theme: if dark { ThemeMode::Dark } else { ThemeMode::Light },
                 thread: t1.as_ref().map(|t| t.0.clone()),
@@ -130,6 +157,13 @@ fn screenshot_main(screen: String, dark: bool) -> i32 {
             pctx.items.push(ks_code_core::projects_store::ContextItem::Folder { path: "/Users/demo/Projects/karya-code".into(), writable: true });
             pctx.items.push(ks_code_core::projects_store::ContextItem::Folder { path: "/Users/demo/Projects/karya-code/docs".into(), writable: false });
             pctx.items.push(ks_code_core::projects_store::ContextItem::GithubLink { url: "github.com/kslabs-apps/karya-code".into() });
+            if screen == "side-by-side"
+                && let (Some(th1), Some(th2)) = (&t1, &t2)
+                && let Ok(gid) = pctx.create_group("Release 1.6.0")
+            {
+                pctx.move_thread_to_group(&th1.0, Some(&gid));
+                pctx.move_thread_to_group(&th2.0, Some(&gid));
+            }
             if let Some(p) = &p1 {
                 let _ = ks_code_core::projects_store::save(&ledger, &dir, p.as_str(), &ks_code_core::projects_store::ProjectFile { context: pctx, area_notes: Default::default() });
             }
@@ -283,6 +317,49 @@ fn screenshot_main(screen: String, dark: bool) -> i32 {
                         let _ = c;
                         let term = cx.new(|_| TerminalPreview { bg, bar_bg, accent, warn, dim, fg });
                         shell.terminal_preview = Some(term);
+                    } else if screen == "side-by-side"
+                        && let Some(th2) = &t2
+                    {
+                        shell.reload_group_files();
+                        let models = vec![
+                            ("claude::claude-opus-4-7".into(), "Claude Opus 4.7".into()),
+                            ("openai::nvidia/llama-3.3-70b".into(), "NVIDIA: Llama 3.3 70B".into()),
+                        ];
+                        let tid2 = th2.clone();
+                        let beside = cx.new(|cx| {
+                            let mut v = crate::beside_view::BesideView::new(tid2, "BesideView isolation tests", dark, Language::English, cx);
+                            v.set_models(models, Some("claude::claude-opus-4-7".into()), "Claude Opus 4.7", cx);
+                            v.set_trust(crate::beside_view::BesideTrust::Files, cx);
+                            v.set_focused_side(true, cx);
+                            v.set_messages(
+                                vec![
+                                    crate::beside_view::BesideMessage {
+                                        role: crate::beside_view::BesideRole::User,
+                                        text: "Check that Enter, Stop, Allow, and Bypass act only on this pane.".into(),
+                                        model_badge: None,
+                                    },
+                                    crate::beside_view::BesideMessage {
+                                        role: crate::beside_view::BesideRole::Assistant,
+                                        text: "Verified: beside_enter_stop_allow_bypass_act_only_on_own_side passes, divider clamps to 0.25..=0.75, and windows under 1,000 px show the single-pane switch.".into(),
+                                        model_badge: Some("Claude Opus 4.7".into()),
+                                    },
+                                ],
+                                cx,
+                            );
+                            v.set_questions(
+                                vec![crate::beside_view::BesideQuestion {
+                                    id: "q-shot-1".into(),
+                                    ask_id: Some("ask-shot-1".into()),
+                                    sentence: "Allow command `cargo test -p ks-code --lib beside_view`?".into(),
+                                    detail: "Runs unit tests in karya-integrate-160".into(),
+                                    choices: Vec::new(),
+                                }],
+                                cx,
+                            );
+                            v
+                        });
+                        shell.beside_view = Some(beside);
+                        shell.side_layout.select_pane(crate::beside_view::ActivePane::Beside);
                     }
                     shell
                 })

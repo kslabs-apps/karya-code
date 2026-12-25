@@ -195,7 +195,9 @@ mod tests {
                         continue;
                     }
                     let text = std::fs::read_to_string(path).unwrap();
-                    out.push_str(text.split("#[cfg(test)]").next().unwrap());
+                    let head = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+                    let head = head.split("\n#[cfg(test)]\n#[path = ").next().unwrap();
+                    out.push_str(head);
                 }
             }
             out

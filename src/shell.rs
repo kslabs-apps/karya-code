@@ -342,6 +342,15 @@ pub struct Shell {
     /// Block 4 (Spec 29 §2 tasks in order).
     chain_view: Option<Entity<crate::chain_view::ChainView>>,
     chain_stores: HashMap<String, ks_code_core::chain::ChainStore>,
+    /// Block 5 (Spec 29 §3 conversation groups & two side by side).
+    group_files: HashMap<String, ks_code_core::projects_store::ProjectFile>,
+    group_new_for: Option<ProjectId>,
+    group_rename: Option<(ProjectId, String)>,
+    group_move_for: Option<(ProjectId, ThreadId)>,
+    group_input: Entity<Field>,
+    beside_view: Option<Entity<crate::beside_view::BesideView>>,
+    side_layout: crate::beside_view::SideBySideLayout,
+    beside_drag_last_x: Option<f32>,
     #[cfg(feature = "ks-selftest")]
     terminal_preview: Option<Entity<selftest::TerminalPreview>>,
     /// 30 ms streaming text delta coalescer to avoid redrawing on every token chunk.
@@ -498,6 +507,21 @@ impl Shell {
             Some(d) => ks_code_core::mail::MailBox::open(d.to_path_buf(), ledger.mail_seal()),
             None => ks_code_core::mail::MailBox::in_memory(),
         };
+        let init_lang = settings.language.language(system);
+        let group_input = cx.new(|cx| {
+            let mut f = Field::new("group-input", 1, cx);
+            f.set_words(init_lang.t("group.placeholder"), init_lang.t("group.placeholder"), cx);
+            f
+        });
+        subscriptions.push(cx.subscribe(&group_input, |this, _, event, cx| match event {
+            FieldEvent::Submit => this.commit_group_input(cx),
+            FieldEvent::Cancel => {
+                this.group_new_for = None;
+                this.group_rename = None;
+                cx.notify();
+            }
+            FieldEvent::Changed | FieldEvent::AltSubmit => {}
+        }));
         let mut shell = Shell {
             ledger,
             providers,
@@ -589,6 +613,14 @@ impl Shell {
             mailbox,
             chain_view: None,
             chain_stores: HashMap::new(),
+            group_files: HashMap::new(),
+            group_new_for: None,
+            group_rename: None,
+            group_move_for: None,
+            group_input,
+            beside_view: None,
+            side_layout: crate::beside_view::SideBySideLayout::new(),
+            beside_drag_last_x: None,
             #[cfg(feature = "ks-selftest")]
             terminal_preview: None,
             stream_coalescer: StreamCoalescer::default(),
@@ -982,6 +1014,7 @@ impl Shell {
             self.background_consents.retain(|tid, _| listed(tid));
             self.rules_pending.retain(|tid, _| listed(tid));
         }
+        self.reload_group_files();
         self.read_elsewhere();
     }
 
@@ -1724,6 +1757,307 @@ impl Shell {
         self.changes_view = None;
         self.project_form = None;
         self.wide_board_shown = false;
+        cx.notify();
+    }
+
+    // --- Block 5 (Spec 29 §3): conversation groups & two side by side ---
+
+    fn reload_group_files(&mut self) {
+        let Some(data) = self.data_folder() else { return };
+        let ids: Vec<String> = self.projects.iter().map(|(p, _)| p.id.0.clone()).collect();
+        self.group_files.retain(|k, _| ids.contains(k));
+        for pid in ids {
+            if let Ok(file) = ks_code_core::projects_store::load(&self.ledger, &data, &pid) {
+                self.group_files.insert(pid, file);
+            }
+        }
+    }
+
+    fn mutate_project_groups<F>(&mut self, project_id: &ProjectId, f: F, cx: &mut Context<Self>) -> bool
+    where
+        F: FnOnce(&mut ks_code_core::projects_store::ProjectFile) -> bool,
+    {
+        let Some(data) = self.data_folder() else { return false };
+        let mut file = self
+            .group_files
+            .get(project_id.as_str())
+            .cloned()
+            .or_else(|| ks_code_core::projects_store::load(&self.ledger, &data, project_id.as_str()).ok())
+            .unwrap_or_default();
+        if !f(&mut file) {
+            return false;
+        }
+        if let Err(e) = ks_code_core::projects_store::save(&self.ledger, &data, project_id.as_str(), &file) {
+            self.error = Some(e.to_string().into());
+            cx.notify();
+            return false;
+        }
+        self.group_files.insert(project_id.0.clone(), file);
+        cx.notify();
+        true
+    }
+
+    fn begin_new_group(&mut self, project_id: &ProjectId, window: &mut Window, cx: &mut Context<Self>) {
+        self.group_new_for = Some(project_id.clone());
+        self.group_rename = None;
+        self.group_input.update(cx, |f, cx| f.set("", cx));
+        let fh = self.group_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn begin_rename_group(&mut self, project_id: &ProjectId, group_id: String, current_name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.group_rename = Some((project_id.clone(), group_id));
+        self.group_new_for = None;
+        self.group_input.update(cx, |f, cx| f.set(&current_name, cx));
+        let fh = self.group_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn commit_group_input(&mut self, cx: &mut Context<Self>) {
+        let name = self.group_input.read(cx).text().trim().to_owned();
+        if let Some(pid) = self.group_new_for.take() {
+            if !name.is_empty() {
+                self.mutate_project_groups(&pid, |file| file.create_group(&name).is_ok(), cx);
+            }
+            cx.notify();
+        } else if let Some((pid, gid)) = self.group_rename.take() {
+            if !name.is_empty() {
+                self.mutate_project_groups(&pid, |file| file.rename_group(&gid, &name).unwrap_or(false), cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn toggle_group_collapsed(&mut self, project_id: &ProjectId, group_id: &str, cx: &mut Context<Self>) {
+        let gid = group_id.to_owned();
+        self.mutate_project_groups(
+            project_id,
+            |file| {
+                let current = file.context.groups.iter().find(|g| g.id == gid).is_some_and(|g| g.collapsed);
+                file.set_group_collapsed(&gid, !current)
+            },
+            cx,
+        );
+    }
+
+    fn remove_group(&mut self, project_id: &ProjectId, group_id: &str, cx: &mut Context<Self>) {
+        let gid = group_id.to_owned();
+        self.mutate_project_groups(project_id, |file| file.remove_group(&gid), cx);
+    }
+
+    fn move_thread_to_group(&mut self, project_id: &ProjectId, thread_id: &ThreadId, group_id: Option<&str>, cx: &mut Context<Self>) {
+        let tid = thread_id.0.clone();
+        let gid = group_id.map(str::to_owned);
+        self.mutate_project_groups(project_id, |file| file.move_thread_to_group(&tid, gid.as_deref()), cx);
+        self.group_move_for = None;
+    }
+
+    fn beside_trust_of(&self, thread_id: &ThreadId) -> crate::beside_view::BesideTrust {
+        match self.trusts.get(thread_id.as_str()).copied().unwrap_or_default() {
+            Trust::Ask => crate::beside_view::BesideTrust::Ask,
+            Trust::Files => crate::beside_view::BesideTrust::Files,
+            Trust::All => crate::beside_view::BesideTrust::Bypass,
+        }
+    }
+
+    fn beside_messages_of(&self, thread_id: &ThreadId) -> Vec<crate::beside_view::BesideMessage> {
+        let Ok(entries) = self.ledger.entries(thread_id) else {
+            return Vec::new();
+        };
+        entries
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Message { role, text, model, .. } => Some(crate::beside_view::BesideMessage {
+                    role: match role {
+                        Writer::User => crate::beside_view::BesideRole::User,
+                        Writer::Assistant => crate::beside_view::BesideRole::Assistant,
+                    },
+                    text,
+                    model_badge: model.map(|m| self.model_name(&m).to_string()),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn beside_questions_of(&self, thread_id: &ThreadId) -> Vec<crate::beside_view::BesideQuestion> {
+        self.attention
+            .pending()
+            .into_iter()
+            .filter(|w| &w.thread == thread_id)
+            .map(|w| crate::beside_view::BesideQuestion {
+                id: w.id,
+                ask_id: w.ask_id,
+                sentence: w.sentence,
+                detail: w.detail,
+                choices: w.choices.into_iter().map(|c| c.label).collect(),
+            })
+            .collect()
+    }
+
+    fn sync_beside_if_open(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
+        let Some(view) = self.beside_view.clone() else { return };
+        if view.read(cx).thread_id != *thread_id {
+            return;
+        }
+        let messages = self.beside_messages_of(thread_id);
+        let questions = self.beside_questions_of(thread_id);
+        let running = self.running.contains_key(thread_id.as_str());
+        let trust = self.beside_trust_of(thread_id);
+        let models = self.available_model_choices();
+        let current_model = self
+            .ledger
+            .thread(thread_id)
+            .ok()
+            .flatten()
+            .and_then(|t| t.model)
+            .or_else(|| self.default_model());
+        let current_id = current_model.as_ref().map(crate::project_form_view::model_ref_id);
+        let current_label = current_model.as_ref().map(|m| self.model_name(m).to_string()).unwrap_or_default();
+        view.update(cx, |v, cx| {
+            v.set_messages(messages, cx);
+            v.set_questions(questions, cx);
+            v.set_running(running, cx);
+            v.set_trust(trust, cx);
+            v.set_models(models, current_id, current_label, cx);
+        });
+    }
+
+    fn sync_beside_text(&mut self, thread_id: &ThreadId, chunk: &str, cx: &mut Context<Self>) {
+        let Some(view) = self.beside_view.clone() else { return };
+        if view.read(cx).thread_id != *thread_id {
+            return;
+        }
+        let badge = self
+            .running
+            .get(thread_id.as_str())
+            .map(|r| self.model_name(&r.turn.model).to_string());
+        view.update(cx, |v, cx| v.append_text_chunk(chunk, badge, cx));
+    }
+
+    fn sync_beside_focus(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.beside_view.clone() else { return };
+        let focused = self.side_layout.active_pane == crate::beside_view::ActivePane::Beside;
+        view.update(cx, |v, cx| v.set_focused_side(focused, cx));
+    }
+
+    fn open_beside(&mut self, thread_id: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.is_none() {
+            self.show(thread_id, window, cx);
+            return;
+        }
+        if self.open.as_ref().is_some_and(|t| &t.id == thread_id) {
+            return;
+        }
+        let title = self
+            .projects
+            .iter()
+            .flat_map(|(_, ts)| ts.iter())
+            .find(|t| &t.id == thread_id)
+            .map(|t| self.title_of(&t.title).to_string())
+            .unwrap_or_else(|| self.language().t("thread.untitled").to_string());
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        let lang = self.language();
+        let tid = thread_id.clone();
+        let view = cx.new(|cx| crate::beside_view::BesideView::new(tid.clone(), title, dark, lang, cx));
+        let sub = cx.subscribe(&view, |this, _, event: &crate::beside_view::BesideEvent, cx| {
+            match event {
+                crate::beside_view::BesideEvent::Focus(_) => {
+                    this.side_layout.select_pane(crate::beside_view::ActivePane::Beside);
+                    this.sync_beside_focus(cx);
+                }
+                crate::beside_view::BesideEvent::Send { thread_id, text } => {
+                    if let Some(model) = this
+                        .ledger
+                        .thread(thread_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|t| t.model)
+                        .or_else(|| this.default_model())
+                    {
+                        let mode = this.modes.get(thread_id.as_str()).copied().unwrap_or_default();
+                        if this.begin_on(thread_id, text, &model, mode, cx) {
+                            this.sync_beside_if_open(thread_id, cx);
+                        }
+                    }
+                }
+                crate::beside_view::BesideEvent::Stop(thread_id) => {
+                    this.stop_thread(thread_id, cx);
+                    this.sync_beside_if_open(thread_id, cx);
+                }
+                crate::beside_view::BesideEvent::Answer { thread_id, question_id, ask_id, allow, choice } => {
+                    let target = this
+                        .attention
+                        .pending()
+                        .into_iter()
+                        .find(|r| {
+                            &r.thread == thread_id
+                                && (r.id == *question_id
+                                    || (ask_id.is_some() && r.ask_id.as_deref() == ask_id.as_deref()))
+                        })
+                        .map(|r| r.id);
+                    if let Some(wid) = target {
+                        let reply = if let Some(ch) = choice {
+                            AnswerReply::Text(ch.clone())
+                        } else if *allow {
+                            AnswerReply::AllowOnce
+                        } else {
+                            AnswerReply::Deny
+                        };
+                        let _ = this.answer_attention_from_at(&wid, reply, Self::current_answer_from(), ks_code_core::attention::now_ms(), cx);
+                        this.sync_beside_if_open(thread_id, cx);
+                    }
+                }
+                crate::beside_view::BesideEvent::SetModel { thread_id, model_id } => {
+                    if let Some(model) = crate::project_form_view::parse_model_ref_id(model_id)
+                        && this.may_write()
+                    {
+                        let switched = this.ledger.switch_model(thread_id, &model);
+                        this.ok(switched);
+                        this.sync_beside_if_open(thread_id, cx);
+                    }
+                }
+                crate::beside_view::BesideEvent::SetTrust { thread_id, trust } => {
+                    let prev = this.trusts.get(thread_id.as_str()).copied().unwrap_or_default();
+                    let next = match trust {
+                        crate::beside_view::BesideTrust::Ask => Trust::Ask,
+                        crate::beside_view::BesideTrust::Files => Trust::Files,
+                        crate::beside_view::BesideTrust::Bypass => Trust::All,
+                    };
+                    if next == Trust::All && prev != Trust::All {
+                        this.bypass_confirm = Some(thread_id.clone());
+                    } else {
+                        this.bypass_confirm = None;
+                        this.trusts.insert(thread_id.0.clone(), next);
+                        if prev == Trust::All && next != Trust::All {
+                            ks_code_core::journal::record_permission_event("bypass-off");
+                            if let Some(running) = this.running.get_mut(thread_id.as_str()) {
+                                running.turn.revoke_bypass_approvals();
+                            }
+                        }
+                        if this.running.contains_key(thread_id.as_str()) {
+                            this.allow_trusted(thread_id);
+                            if let Some(waker) = this.running.get_mut(thread_id.as_str()).and_then(|r| r.decided.take()) {
+                                waker.wake();
+                            }
+                        }
+                    }
+                    this.sync_beside_if_open(thread_id, cx);
+                }
+                crate::beside_view::BesideEvent::Close(_) => {
+                    this.beside_view = None;
+                    this.side_layout.select_pane(crate::beside_view::ActivePane::Primary);
+                }
+            }
+            cx.notify();
+        });
+        self._subscriptions.push(sub);
+        self.beside_view = Some(view);
+        self.side_layout.select_pane(crate::beside_view::ActivePane::Beside);
+        self.sync_beside_if_open(&tid, cx);
+        self.sync_beside_focus(cx);
         cx.notify();
     }
 
@@ -2518,6 +2852,7 @@ impl Shell {
         }
         if good && is_text {
             if let Some(txt) = door_text {
+                self.sync_beside_text(thread, &txt, cx);
                 self.door_broadcast(ks_code_core::door::DoorDeltaKind::Text { text: txt }, Some(thread.clone()));
             }
             self.connected_live(thread, cx);
@@ -2840,6 +3175,7 @@ impl Shell {
             self.reload_thread();
             self.refresh_files(cx);
         }
+        self.sync_beside_if_open(thread, cx);
         self.refresh_needs_you_badge();
         let pending_for_thread: Vec<(String, AnswerReply, AnswerFrom)> = {
             let mut run_now = Vec::new();
@@ -3798,6 +4134,7 @@ impl Shell {
             for (n, (project, threads)) in self.projects.iter().enumerate() {
                 let id = project.id.clone();
                 let id_ctx = project.id.clone();
+                let id_grp = project.id.clone();
                 let name = SharedString::from(project.name.clone());
                 let waiting_for_project = self.attention.count_for_project(&project.id);
                 let project_badge = (waiting_for_project > 0).then(|| {
@@ -3826,6 +4163,11 @@ impl Shell {
                         .child(div().id(("project", n)).role(Role::Heading).aria_label(name.clone()).flex_1().min_w_0().truncate().text_size(px(13.)).text_color(c.subtle).child(name))
                         .children(project_badge)
                         .child(
+                            button(("new-grp-in", n), "⊞".into(), c)
+                                .aria_label(l.t("group.new"))
+                                .on_click(cx.listener(move |this, _, window, cx| this.begin_new_group(&id_grp, window, cx))),
+                        )
+                        .child(
                             button(("ctx-in", n), "⋯".into(), c)
                                 .aria_label(l.t("project_form.edit_title"))
                                 .on_click(cx.listener(move |this, _, window, cx| this.open_project_context_form(&id_ctx, window, cx))),
@@ -3837,19 +4179,43 @@ impl Shell {
                         )
                         .into_any_element(),
                 );
+                if self.group_new_for.as_ref() == Some(&project.id) {
+                    rows.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .child(div().flex_1().min_w_0().child(self.group_input.clone()))
+                            .child(button(("grp-new-save", n), l.t("group.save"), c).on_click(cx.listener(|this, _, _, cx| this.commit_group_input(cx))))
+                            .child(button(("grp-new-cancel", n), l.t("group.cancel"), c).on_click(cx.listener(|this, _, _, cx| {
+                                this.group_new_for = None;
+                                cx.notify();
+                            })))
+                            .into_any_element(),
+                    );
+                }
                 let there = self.there_rows(self.threads_there_in(&project.name), l, c, cx);
                 if threads.is_empty() && there.is_empty() {
                     rows.push(div().px_3().text_color(c.muted).child(text!(id = ("no-threads", n), l.t("sidebar.no_threads"))).into_any_element());
                 }
-                for thread in threads {
-                    let (id, title) = (thread.id.clone(), self.title_of(&thread.title));
+                let groups = self
+                    .group_files
+                    .get(project.id.as_str())
+                    .map(|f| f.context.groups.clone())
+                    .unwrap_or_default();
+                let make_thread_row = |rows: &mut Vec<AnyElement>, project_id: &ProjectId, thread: &Thread, groups: &[ks_code_core::projects_store::ConversationGroup]| {
+                    let (id, id_beside, id_move, title) = (thread.id.clone(), thread.id.clone(), thread.id.clone(), self.title_of(&thread.title));
+                    let pid_move = project_id.clone();
                     let turn = self.running.get(thread.id.as_str()).map(|r| &r.turn);
                     let (busy, waits) = (turn.is_some(), turn.is_some_and(|t| t.asked().is_some()));
-                    // Written on another computer now: its name beside it.
                     let (label, elsewhere) = match self.elsewhere_marker(&thread.id, c) {
                         Some((name, marker)) => (l.with("connected.thread.on", "title", &title).replace("{name}", &name).into(), Some(marker)),
                         None => (title.clone(), None),
                     };
+                    let move_open = self.group_move_for.as_ref().is_some_and(|(p, t)| p == project_id && t == &thread.id);
+                    let tid_str = thread.id.0.clone();
                     rows.push(
                         row(ElementId::Name(format!("thread-{}", thread.id.as_str()).into()), label, open == Some(&thread.id), c)
                             .when(busy, |d| d.aria_description(l.t(if waits { "turn.asks" } else { "turn.waiting" })))
@@ -3858,13 +4224,156 @@ impl Shell {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_1()
                                     .child(div().flex_1().min_w_0().truncate().child(title))
                                     .when(busy, |d| d.child(div().size(px(8.)).rounded_full().bg(if waits { c.warning } else { c.accent })))
-                                    .children(elsewhere),
+                                    .children(elsewhere)
+                                    .when(!groups.is_empty(), |d| {
+                                        d.child(
+                                            button(ElementId::Name(format!("grp-mv-{tid_str}").into()), "⇄".into(), c)
+                                                .aria_label(l.t("group.move"))
+                                                .px_1()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if this.group_move_for.as_ref().is_some_and(|(p, t)| p == &pid_move && t == &id_move) {
+                                                        this.group_move_for = None;
+                                                    } else {
+                                                        this.group_move_for = Some((pid_move.clone(), id_move.clone()));
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .when(open != Some(&thread.id), |d| {
+                                        d.child(
+                                            button(ElementId::Name(format!("beside-open-{tid_str}").into()), "◫".into(), c)
+                                                .aria_label(l.t("beside.open"))
+                                                .px_1()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_beside(&id_beside, window, cx);
+                                                })),
+                                        )
+                                    }),
                             )
                             .into_any_element(),
                     );
+                    if move_open {
+                        let pid_none = project_id.clone();
+                        let tid_none = thread.id.clone();
+                        let mut bar = div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .px_3()
+                            .pb_1()
+                            .child(
+                                button(ElementId::Name(format!("grp-to-none-{tid_str}").into()), l.t("group.none"), c)
+                                    .text_size(px(11.))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.move_thread_to_group(&pid_none, &tid_none, None, cx))),
+                            );
+                        for (gi, g) in groups.iter().enumerate() {
+                            let pid_to = project_id.clone();
+                            let tid_to = thread.id.clone();
+                            let gid_to = g.id.clone();
+                            bar = bar.child(
+                                button(ElementId::Name(format!("grp-to-{tid_str}-{gi}").into()), SharedString::from(g.name.clone()), c)
+                                    .text_size(px(11.))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.move_thread_to_group(&pid_to, &tid_to, Some(&gid_to), cx))),
+                            );
+                        }
+                        rows.push(bar.into_any_element());
+                    }
+                };
+                if groups.is_empty() {
+                    for thread in threads {
+                        make_thread_row(&mut rows, &project.id, thread, &groups);
+                    }
+                } else {
+                    let mut grouped_ids: HashSet<String> = HashSet::new();
+                    for (gi, group) in groups.iter().enumerate() {
+                        let members: Vec<&Thread> = threads
+                            .iter()
+                            .filter(|t| group.thread_ids.iter().any(|id| id == &t.id.0))
+                            .collect();
+                        for m in &members {
+                            grouped_ids.insert(m.id.0.clone());
+                        }
+                        let pid_tog = project.id.clone();
+                        let gid_tog = group.id.clone();
+                        let pid_ren = project.id.clone();
+                        let gid_ren = group.id.clone();
+                        let name_ren = group.name.clone();
+                        let pid_rm = project.id.clone();
+                        let gid_rm = group.id.clone();
+                        let arrow = if group.collapsed { "▸" } else { "▾" };
+                        rows.push(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .pl_2()
+                                .pt_1()
+                                .child(
+                                    button(ElementId::Name(format!("grp-tog-{n}-{gi}").into()), SharedString::from(format!("{arrow} {} ({})", group.name, members.len())), c)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .text_color(c.subtle)
+                                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_group_collapsed(&pid_tog, &gid_tog, cx))),
+                                )
+                                .child(
+                                    button(ElementId::Name(format!("grp-ren-{n}-{gi}").into()), "✎".into(), c)
+                                        .aria_label(l.t("group.rename"))
+                                        .px_1()
+                                        .on_click(cx.listener(move |this, _, window, cx| this.begin_rename_group(&pid_ren, gid_ren.clone(), name_ren.clone(), window, cx))),
+                                )
+                                .child(
+                                    button(ElementId::Name(format!("grp-rm-{n}-{gi}").into()), "×".into(), c)
+                                        .aria_label(l.t("group.remove"))
+                                        .px_1()
+                                        .on_click(cx.listener(move |this, _, _, cx| this.remove_group(&pid_rm, &gid_rm, cx))),
+                                )
+                                .into_any_element(),
+                        );
+                        if self.group_rename.as_ref().is_some_and(|(p, g)| p == &project.id && g == &group.id) {
+                            rows.push(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_1()
+                                    .child(div().flex_1().min_w_0().child(self.group_input.clone()))
+                                    .child(button(ElementId::Name(format!("grp-ren-save-{n}-{gi}").into()), l.t("group.save"), c).on_click(cx.listener(|this, _, _, cx| this.commit_group_input(cx))))
+                                    .child(button(ElementId::Name(format!("grp-ren-cancel-{n}-{gi}").into()), l.t("group.cancel"), c).on_click(cx.listener(|this, _, _, cx| {
+                                        this.group_rename = None;
+                                        cx.notify();
+                                    })))
+                                    .into_any_element(),
+                            );
+                        }
+                        if !group.collapsed {
+                            for thread in members {
+                                make_thread_row(&mut rows, &project.id, thread, &groups);
+                            }
+                        }
+                    }
+                    let ungrouped: Vec<&Thread> = threads.iter().filter(|t| !grouped_ids.contains(&t.id.0)).collect();
+                    if !ungrouped.is_empty() {
+                        rows.push(
+                            div()
+                                .px_3()
+                                .pt_1()
+                                .text_size(px(11.))
+                                .text_color(c.muted)
+                                .child(l.t("group.ungrouped"))
+                                .into_any_element(),
+                        );
+                        for thread in ungrouped {
+                            make_thread_row(&mut rows, &project.id, thread, &groups);
+                        }
+                    }
                 }
                 rows.extend(there);
             }
@@ -4317,6 +4826,7 @@ impl Shell {
             running.turn.revoke_bypass_approvals();
         }
         self.drain_requeued_asks();
+        self.sync_beside_if_open(thread, cx);
         cx.notify();
     }
 
@@ -4330,6 +4840,7 @@ impl Shell {
                 waker.wake();
             }
         }
+        self.sync_beside_if_open(thread, cx);
         self.invalidate_agents_pane();
         self.refresh_needs_you_badge();
         cx.notify();
@@ -4980,9 +5491,10 @@ impl Shell {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().id("thread-title").role(Role::Heading).aria_label(title.clone()).flex_1().min_w_0().truncate().text_size(px(16.)).child(title))
+                    .child(div().id("thread-title").role(Role::Heading).aria_label(title.clone()).flex_1().min_w(px(120.)).truncate().text_size(px(16.)).child(title))
                     .child(div().flex_none().text_size(px(13.)).text_color(c.subtle).child(l.t("thread.private")))
                     .child(switch("private", l.t("thread.private.label"), thread.private, c).on_click(cx.listener(|this, _, _, cx| this.switch_private(cx))))
                     .child(self.agents_button(l, c, cx))
@@ -5538,7 +6050,91 @@ impl Render for Shell {
             } else {
                 self.open.is_some().then(|| self.composer(l, c, window.viewport_size().height, cx))
             };
-            div().flex().flex_col().size_full().child(div().flex_1().min_h_0().child(top)).children(bottom)
+            let primary = div().flex().flex_col().size_full().child(div().flex_1().min_h_0().child(top)).children(bottom);
+            if let Some(beside) = self.beside_view.clone() {
+                let primary_title = self
+                    .open
+                    .as_ref()
+                    .map(|t| self.title_of(&t.title))
+                    .unwrap_or_else(|| l.t("thread.untitled"));
+                let beside_title = SharedString::from(beside.read(cx).title.clone());
+                let primary_focused = self.side_layout.active_pane == crate::beside_view::ActivePane::Primary;
+                let primary_wrap = primary
+                    .when(primary_focused, |d| d.border_2().border_color(c.accent))
+                    .when(!primary_focused, |d| d.border_1().border_color(c.hairline))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        if this.side_layout.active_pane != crate::beside_view::ActivePane::Primary {
+                            this.side_layout.select_pane(crate::beside_view::ActivePane::Primary);
+                            this.sync_beside_focus(cx);
+                            cx.notify();
+                        }
+                    }));
+                if crate::beside_view::SideBySideLayout::is_narrow(viewport_w) {
+                    let shell_entity = cx.entity().clone();
+                    let switch_bar = self.side_layout.render_narrow_switch(primary_title, beside_title, c, l, move |pane, _, cx| {
+                        shell_entity.update(cx, |this, cx| {
+                            this.side_layout.select_pane(pane);
+                            this.sync_beside_focus(cx);
+                            cx.notify();
+                        });
+                    });
+                    let shown = if primary_focused {
+                        primary_wrap.into_any_element()
+                    } else {
+                        beside.into_any_element()
+                    };
+                    div().flex().flex_col().size_full().child(switch_bar).child(div().flex_1().min_h_0().child(shown))
+                } else {
+                    let avail_w = (viewport_w - 240.0).max(400.0);
+                    let usable_w = (avail_w - 10.0).max(390.0);
+                    let left_w = usable_w * crate::beside_view::SideBySideLayout::clamp_ratio(self.side_layout.divider_ratio);
+                    let shell_start = cx.entity().clone();
+                    let shell_reset = cx.entity().clone();
+                    let divider = self.side_layout.render_divider(
+                        c,
+                        l,
+                        move |_, cx| {
+                            shell_start.update(cx, |this, cx| {
+                                this.side_layout.begin_drag();
+                                this.beside_drag_last_x = None;
+                                cx.notify();
+                            });
+                        },
+                        move |_, cx| {
+                            shell_reset.update(cx, |this, cx| {
+                                this.side_layout.set_divider_ratio(0.5);
+                                cx.notify();
+                            });
+                        },
+                    );
+                    div()
+                        .flex()
+                        .flex_row()
+                        .size_full()
+                        .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                            if this.side_layout.is_dragging() {
+                                let x = f32::from(ev.position.x);
+                                if let Some(prev) = this.beside_drag_last_x {
+                                    this.side_layout.apply_drag_delta(x - prev, avail_w);
+                                    cx.notify();
+                                }
+                                this.beside_drag_last_x = Some(x);
+                            }
+                        }))
+                        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if this.side_layout.is_dragging() {
+                                this.side_layout.end_drag();
+                                this.beside_drag_last_x = None;
+                                cx.notify();
+                            }
+                        }))
+                        .child(div().flex_none().w(px(left_w)).min_w_0().h_full().overflow_hidden().child(primary_wrap))
+                        .child(divider)
+                        .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(beside))
+                }
+            } else {
+                primary
+            }
         };
         let error = self.error.clone().map(|said| {
             div()
