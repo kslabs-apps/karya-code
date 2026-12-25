@@ -382,6 +382,7 @@ test("buildPlan uses D45 isolated caches, --locked, cert check after compile, an
   assert.ok(names.indexOf("verify-mac-cert-match") < names.indexOf("sign-app"));
   assert.ok(names.indexOf("sign-app") < names.indexOf("check-app-version"));
   assert.ok(names.indexOf("make-dmg") < names.indexOf("verify-dmg-identity"));
+  assert.ok(mac.steps.find((s) => s.name === "make-dmg").cmd[3].endsWith(".dmg"));
   assert.ok(mac.steps.find((s) => s.name === "cargo-build-app").cmd.includes("--locked"));
 
   const win = buildPlan({ version: "1.6.0", commit: "a".repeat(40), os: "windows", variant: "prod", workRoot: "/tmp/ks-d45" });

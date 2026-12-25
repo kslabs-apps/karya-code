@@ -1086,7 +1086,7 @@ function runLocalMacBuild({ repoDir, version, commit, variant, workRoot, cargoHo
   }).secs;
 
   const makeDmgStep = byName.get("make-dmg");
-  const dmgFile = makeDmgStep.cmd[2];
+  const dmgFile = makeDmgStep.cmd[3];
   timings.mac_make_dmg = timedStep("make-dmg", () => run(makeDmgStep.cmd[0], makeDmgStep.cmd.slice(1))).secs;
 
   // Point 8: release-verify.mjs identity without installing.
