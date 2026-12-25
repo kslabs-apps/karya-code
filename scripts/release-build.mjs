@@ -1428,7 +1428,7 @@ export function buildWindowsRemoteScript({
     '  rm -rf "$CARGO_POSIX/registry/src" "$CARGO_POSIX/git/checkouts"',
     "fi",
     'cd "$RB_POSIX/src"',
-    ...(warmOnly ? [] : ["step npm_ci npm ci"]),
+    'step npm_ci npm ci',
     'step verify_cargo_cache node scripts/release-build.mjs verify-cargo-cache --cargo-home "$WIN_CARGO_HOME" --lock Cargo.lock --prune-stale',
     ...cacheSetupLines,
     ...(warmOnly ? [] : [`step set_version node scripts/set-version.mjs "v${version}"`]),
