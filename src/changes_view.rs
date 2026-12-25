@@ -414,7 +414,7 @@ impl ChangesView {
             FieldEvent::Submit => {
                 this.add_pending_comment(cx);
             }
-            FieldEvent::Cancel => {
+            FieldEvent::Cancel | FieldEvent::AltSubmit => {
                 this.cancel_comment_editor(cx);
             }
             FieldEvent::Changed => {

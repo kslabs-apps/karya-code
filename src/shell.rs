@@ -331,6 +331,8 @@ pub struct Shell {
     /// Block 1B (`@` mention popup & `"Send to…"` picker on answers).
     mention_popup: Option<Entity<crate::mention_view::MentionPopup>>,
     send_to_picker: Option<(usize, Entity<crate::mention_view::SendToPicker>)>,
+    /// Block 1C (comment on a changed line).
+    changes_view: Option<Entity<crate::changes_view::ChangesView>>,
     /// 30 ms streaming text delta coalescer to avoid redrawing on every token chunk.
     stream_coalescer: StreamCoalescer,
     compact_ui: crate::compact_view::CompactViewState,
@@ -547,6 +549,7 @@ impl Shell {
             own_command_show_notice: false,
             mention_popup: None,
             send_to_picker: None,
+            changes_view: None,
             stream_coalescer: StreamCoalescer::default(),
             compact_ui: crate::compact_view::CompactViewState::default(),
             compact_record: None,
@@ -1455,6 +1458,52 @@ impl Shell {
         self._subscriptions.push(sub);
         self.send_to_picker = Some((entry_idx, picker));
         cx.notify();
+    }
+
+    pub(in crate::shell) fn open_changes_view(&mut self, diff: &str, target: crate::changes_view::CommentTarget, window: &Window, cx: &mut Context<Self>) {
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        let root = self.open.as_ref().and_then(|t| self.project_folder_of(&t.project));
+        let view = cx.new(|cx| crate::changes_view::ChangesView::from_diff(diff, target, dark, cx).with_project_root(root));
+        let sub = cx.subscribe(&view, |this, _, event: &crate::changes_view::ChangesViewEvent, cx| {
+            let crate::changes_view::ChangesViewEvent::SendComments { target, message, .. } = event;
+            match target {
+                crate::changes_view::CommentTarget::Helper(helper_id) => {
+                    if let Some(tid) = this.open.as_ref().map(|t| t.id.clone())
+                        && let Some(running) = this.running.get_mut(tid.as_str())
+                    {
+                        let _ = running.turn.redirect_helper(helper_id, message);
+                    }
+                }
+                crate::changes_view::CommentTarget::Conversation => {
+                    this.composer.update(cx, |f, cx| {
+                        f.set("", cx);
+                        f.insert_untyped(message, cx);
+                    });
+                }
+            }
+            this.changes_view = None;
+            cx.notify();
+        });
+        self._subscriptions.push(sub);
+        self.changes_view = Some(view);
+        self.project_form = None;
+        self.wide_board_shown = false;
+        cx.notify();
+    }
+
+    fn open_project_changes(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.open.as_ref().and_then(|t| self.project_folder_of(&t.project)) else {
+            return;
+        };
+        let out = std::process::Command::new("git")
+            .args(["--no-optional-locks", "diff", "--no-color"])
+            .current_dir(&folder)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        self.open_changes_view(&out, crate::changes_view::CommentTarget::Conversation, window, cx);
     }
 
     fn own_command_banner(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
@@ -4576,6 +4625,9 @@ impl Shell {
                     .child(div().flex_none().text_size(px(13.)).text_color(c.subtle).child(l.t("thread.private")))
                     .child(switch("private", l.t("thread.private.label"), thread.private, c).on_click(cx.listener(|this, _, _, cx| this.switch_private(cx))))
                     .child(self.agents_button(l, c, cx))
+                    .when(self.open.as_ref().and_then(|t| self.project_folder_of(&t.project)).is_some(), |d| {
+                        d.child(button("changes-btn", l.t("changes.title"), c).on_click(cx.listener(|this, _, window, cx| this.open_project_changes(window, cx))))
+                    })
                     .child(self.settings_button(l, c, cx)),
             )
             .children(self.parent.as_ref().map(|p| div().truncate().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("thread.branch", "title", p)))))
@@ -5031,6 +5083,27 @@ impl Render for Shell {
                         }))),
                 )
                 .child(div().id("project-form-scroll").flex_1().min_h_0().overflow_y_scroll().child(form))
+        } else if let Some(changes) = self.changes_view.clone() {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(c.hairline)
+                        .child(button("changes-back", l.t("attention.back_to_chat"), c).on_click(cx.listener(|this, _, _, cx| {
+                            this.changes_view = None;
+                            cx.notify();
+                        }))),
+                )
+                .child(div().id("changes-scroll").flex_1().min_h_0().overflow_y_scroll().child(changes))
         } else if self.wide_board_shown
             && let Some(board) = self.wide_board.clone()
         {

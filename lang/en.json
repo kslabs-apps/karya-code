@@ -839,5 +839,6 @@
   "own_command.status_timed_out": "Timed out",
   "own_command.status_exit": "Exit {code}",
   "own_command.status_no_exit": "Ended without exit code",
-  "send_to.button": "Send to…"
+  "send_to.button": "Send to…",
+  "changes.title": "Changes"
 }
