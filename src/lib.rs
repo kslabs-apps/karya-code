@@ -9,6 +9,7 @@ macro_rules! main_key {
 }
 
 pub mod app;
+pub mod birds_view;
 pub mod cli;
 pub mod compact_view;
 pub mod extensions;
@@ -18,9 +19,11 @@ mod keys;
 pub use ks_code_cli::logs;
 pub mod notice;
 pub mod place;
+pub mod project_form_view;
 pub mod settings;
 pub mod shell;
 pub mod strings;
 pub mod theme;
 mod unpack;
 pub mod updates;
+pub mod wide_view;
