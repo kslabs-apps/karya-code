@@ -19,6 +19,7 @@ pub mod compact_view;
 pub mod extensions;
 pub mod field;
 pub use ks_code_cli::handoff;
+pub mod journal_card_view;
 mod keys;
 pub use ks_code_cli::logs;
 pub mod mention_view;

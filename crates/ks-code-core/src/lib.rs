@@ -19,6 +19,7 @@ pub mod files;
 mod git;
 pub mod helpers_store;
 pub mod journal;
+pub mod journal_entry;
 pub mod ledger;
 pub mod link;
 pub mod lookup;

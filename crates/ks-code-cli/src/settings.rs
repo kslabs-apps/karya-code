@@ -56,6 +56,14 @@ struct File {
     fallback: Vec<FallbackEntry>,
     journal_off: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    journal_mirror_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_mirror_folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_mirror_remote: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    journal_mirror_pending_push: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     notices_off: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     suggest_next_message: bool,
@@ -113,6 +121,15 @@ pub struct Settings {
     pub fallback: Vec<FallbackEntry>,
     /// When true, the local problem journal does not record new entries.
     pub journal_off: bool,
+    /// When true, saved journal entries are also written to `journal_mirror_folder` and pushed
+    /// only after checking `journal_mirror_remote` and HTTP 404 without sign-in (`Spec 34 §8`).
+    pub journal_mirror_enabled: bool,
+    /// Private repository folder chosen by the owner (e.g. `<ks-labs-private>/journals`).
+    pub journal_mirror_folder: Option<String>,
+    /// Origin remote URL explicitly confirmed by the owner before pushing.
+    pub journal_mirror_remote: Option<String>,
+    /// True when the last mirrored entry was committed locally but could not be pushed.
+    pub journal_mirror_pending_push: bool,
     /// When true, unfocused-window system notices ("Karya Code needs you") are disabled.
     pub notices_off: bool,
     /// When true, Karya suggests the next message in grey after an answer (`Spec 31`, D109). OFF by default.
@@ -183,6 +200,10 @@ impl Settings {
                 pinned: f.pinned,
                 fallback: f.fallback,
                 journal_off: f.journal_off,
+                journal_mirror_enabled: f.journal_mirror_enabled,
+                journal_mirror_folder: f.journal_mirror_folder,
+                journal_mirror_remote: f.journal_mirror_remote,
+                journal_mirror_pending_push: f.journal_mirror_pending_push,
                 notices_off: f.notices_off,
                 suggest_next_message: f.suggest_next_message,
                 agni_terminal_choice: f.agni_terminal_choice,
@@ -216,6 +237,10 @@ impl Settings {
             pinned: self.pinned.clone(),
             fallback: self.fallback.clone(),
             journal_off: self.journal_off,
+            journal_mirror_enabled: self.journal_mirror_enabled,
+            journal_mirror_folder: self.journal_mirror_folder.clone(),
+            journal_mirror_remote: self.journal_mirror_remote.clone(),
+            journal_mirror_pending_push: self.journal_mirror_pending_push,
             notices_off: self.notices_off,
             suggest_next_message: self.suggest_next_message,
             agni_terminal_choice: self.agni_terminal_choice,
@@ -316,6 +341,10 @@ mod tests {
             pinned: vec!["n1".into()],
             fallback: vec![FallbackEntry::new(ModelRef::new("own-1", "model"), Some(25_000))],
             journal_off: true,
+            journal_mirror_enabled: true,
+            journal_mirror_folder: Some("/tmp/journals".into()),
+            journal_mirror_remote: Some("https://github.com/example/private.git".into()),
+            journal_mirror_pending_push: true,
             notices_off: true,
             suggest_next_message: true,
             agni_terminal_choice: AgniTerminalChoice::UseDefault,
@@ -433,6 +462,10 @@ mod tests {
             pinned: vec!["n1".into()],
             fallback: Vec::new(),
             journal_off: false,
+            journal_mirror_enabled: false,
+            journal_mirror_folder: None,
+            journal_mirror_remote: None,
+            journal_mirror_pending_push: false,
             notices_off: false,
             suggest_next_message: false,
             agni_terminal_choice: AgniTerminalChoice::Unset,
