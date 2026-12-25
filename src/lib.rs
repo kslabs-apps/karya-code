@@ -9,6 +9,7 @@ macro_rules! main_key {
 }
 
 pub mod app;
+pub mod beside_view;
 pub mod birds_view;
 pub mod cli;
 pub mod compact_view;

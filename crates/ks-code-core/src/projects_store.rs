@@ -50,6 +50,18 @@ pub struct AlwaysAllowedCommand {
     pub command: String,
 }
 
+/// A named, collapsible group of conversations within a project (Spec 29 §3).
+/// Each conversation belongs to at most one group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_ids: Vec<String>,
+}
+
 /// Per-project context and defaults stored in `<data>/projects/<project_id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectContext {
@@ -68,6 +80,9 @@ pub struct ProjectContext {
     /// Exact commands permanently allowed in this project folder (`D102`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub always_allowed: Vec<AlwaysAllowedCommand>,
+    /// Named conversation groups (Spec 29 §3). Omitted when empty so 1.5.0 files stay clean.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<ConversationGroup>,
 }
 
 impl Default for ProjectContext {
@@ -80,6 +95,7 @@ impl Default for ProjectContext {
             at_once: None,
             second_look: true,
             always_allowed: Vec::new(),
+            groups: Vec::new(),
         }
     }
 }
@@ -204,6 +220,114 @@ impl ProjectContext {
         self.always_allowed.len() != before
     }
 
+    /// Creates a new conversation group with a unique id and non-empty trimmed name.
+    pub fn create_group(&mut self, name: &str) -> Result<String, &'static str> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err("group name must be non-empty without control characters");
+        }
+        let mut next = self
+            .groups
+            .iter()
+            .filter_map(|g| g.id.strip_prefix("grp-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let id = loop {
+            let candidate = format!("grp-{next}");
+            if !self.groups.iter().any(|g| g.id == candidate) {
+                break candidate;
+            }
+            next = next.saturating_add(1);
+        };
+        self.groups.push(ConversationGroup {
+            id: id.clone(),
+            name: trimmed.to_owned(),
+            collapsed: false,
+            thread_ids: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    /// Renames an existing conversation group. Returns `Ok(true)` if found and renamed,
+    /// `Ok(false)` if no group matched `group_id`.
+    pub fn rename_group(&mut self, group_id: &str, new_name: &str) -> Result<bool, &'static str> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err("group name must be non-empty without control characters");
+        }
+        let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) else {
+            return Ok(false);
+        };
+        group.name = trimmed.to_owned();
+        Ok(true)
+    }
+
+    /// Removes a conversation group only; conversations previously in it stay ungrouped.
+    pub fn remove_group(&mut self, group_id: &str) -> bool {
+        let before = self.groups.len();
+        self.groups.retain(|g| g.id != group_id);
+        self.groups.len() != before
+    }
+
+    /// Moves `thread_id` into `group_id`, or removes it from all groups when `None`.
+    /// Enforces the one-group-or-none invariant by removing `thread_id` from every other group.
+    /// Returns `false` if `thread_id` is empty, `group_id` does not exist, or nothing changed.
+    pub fn move_thread_to_group(&mut self, thread_id: &str, group_id: Option<&str>) -> bool {
+        if thread_id.is_empty() {
+            return false;
+        }
+        if let Some(target) = group_id
+            && !self.groups.iter().any(|g| g.id == target)
+        {
+            return false;
+        }
+        let mut changed = false;
+        for group in &mut self.groups {
+            if Some(group.id.as_str()) == group_id {
+                let mut seen = false;
+                let before = group.thread_ids.len();
+                group.thread_ids.retain(|id| {
+                    if id == thread_id {
+                        if seen {
+                            return false;
+                        }
+                        seen = true;
+                    }
+                    true
+                });
+                if group.thread_ids.len() != before {
+                    changed = true;
+                }
+                if !seen {
+                    group.thread_ids.push(thread_id.to_owned());
+                    changed = true;
+                }
+            } else {
+                let before = group.thread_ids.len();
+                group.thread_ids.retain(|id| id != thread_id);
+                if group.thread_ids.len() != before {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Sets whether a conversation group is collapsed. Returns `true` if the group exists.
+    pub fn set_group_collapsed(&mut self, group_id: &str, collapsed: bool) -> bool {
+        let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) else {
+            return false;
+        };
+        group.collapsed = collapsed;
+        true
+    }
+
+    /// Returns the group containing `thread_id`, if any.
+    pub fn group_of_thread(&self, thread_id: &str) -> Option<&ConversationGroup> {
+        self.groups.iter().find(|g| g.thread_ids.iter().any(|id| id == thread_id))
+    }
+
     /// Derives a [`WritePolicy`] enforcing `"Only read"` folders for this project.
     pub fn write_policy(&self) -> WritePolicy {
         WritePolicy {
@@ -293,6 +417,37 @@ impl ProjectFile {
             sections.push(format!("## Area: {}\n{}", plainly(area), plainly(note)));
         }
         sections.join("\n\n")
+    }
+
+    /// Creates a new conversation group with a unique id and non-empty trimmed name.
+    pub fn create_group(&mut self, name: &str) -> Result<String, &'static str> {
+        self.context.create_group(name)
+    }
+
+    /// Renames an existing conversation group. Returns `Ok(true)` if found and renamed,
+    /// `Ok(false)` if no group matched `group_id`.
+    pub fn rename_group(&mut self, group_id: &str, new_name: &str) -> Result<bool, &'static str> {
+        self.context.rename_group(group_id, new_name)
+    }
+
+    /// Removes a conversation group only; conversations previously in it stay ungrouped.
+    pub fn remove_group(&mut self, group_id: &str) -> bool {
+        self.context.remove_group(group_id)
+    }
+
+    /// Moves `thread_id` into `group_id`, or removes it from all groups when `None`.
+    pub fn move_thread_to_group(&mut self, thread_id: &str, group_id: Option<&str>) -> bool {
+        self.context.move_thread_to_group(thread_id, group_id)
+    }
+
+    /// Sets whether a conversation group is collapsed. Returns `true` if the group exists.
+    pub fn set_group_collapsed(&mut self, group_id: &str, collapsed: bool) -> bool {
+        self.context.set_group_collapsed(group_id, collapsed)
+    }
+
+    /// Returns the group containing `thread_id`, if any.
+    pub fn group_of_thread(&self, thread_id: &str) -> Option<&ConversationGroup> {
+        self.context.group_of_thread(thread_id)
     }
 }
 
@@ -416,6 +571,30 @@ impl ProjectStore {
 
     pub fn write_policy(&self) -> WritePolicy {
         self.file.context.write_policy()
+    }
+
+    pub fn create_group(&mut self, name: &str) -> Result<String, &'static str> {
+        self.file.create_group(name)
+    }
+
+    pub fn rename_group(&mut self, group_id: &str, new_name: &str) -> Result<bool, &'static str> {
+        self.file.rename_group(group_id, new_name)
+    }
+
+    pub fn remove_group(&mut self, group_id: &str) -> bool {
+        self.file.remove_group(group_id)
+    }
+
+    pub fn move_thread_to_group(&mut self, thread_id: &str, group_id: Option<&str>) -> bool {
+        self.file.move_thread_to_group(thread_id, group_id)
+    }
+
+    pub fn set_group_collapsed(&mut self, group_id: &str, collapsed: bool) -> bool {
+        self.file.set_group_collapsed(group_id, collapsed)
+    }
+
+    pub fn group_of_thread(&self, thread_id: &str) -> Option<&ConversationGroup> {
+        self.file.group_of_thread(thread_id)
     }
 
     pub fn persist(&self) -> io::Result<()> {
@@ -607,6 +786,102 @@ mod tests {
 
         remove(&dir, project).unwrap();
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn groups_crud_one_group_invariant_and_old_json_compat() {
+        // 1.5.0 / older JSON without `groups` deserializes cleanly with `groups: vec![]`.
+        let old_json = r#"{"context":{"goal":"Keep 1.5.0 working","items":[]},"area_notes":{"ui":"Clean"}}"#;
+        let mut file: ProjectFile = serde_json::from_str(old_json).expect("old JSON must deserialize");
+        assert!(file.context.groups.is_empty());
+
+        // Serializing with no groups omits the field to stay clean for older readers.
+        let clean_json = serde_json::to_string(&file).unwrap();
+        assert!(!clean_json.contains("\"groups\""));
+
+        // Invalid names are rejected.
+        assert!(file.create_group("").is_err());
+        assert!(file.create_group("   ").is_err());
+        assert!(file.create_group("bad\nname").is_err());
+
+        // Create two groups with unique ids and trimmed names.
+        let g1 = file.create_group("  Backend  ").unwrap();
+        let g2 = file.create_group("Frontend").unwrap();
+        assert_ne!(g1, g2);
+        assert_eq!(file.context.groups[0].name, "Backend");
+        assert!(!file.context.groups[0].collapsed);
+        assert_eq!(file.context.groups[1].name, "Frontend");
+
+        // Rename works and rejects empty names; missing id returns Ok(false).
+        assert_eq!(file.rename_group(&g1, "  API  "), Ok(true));
+        assert_eq!(file.context.groups[0].name, "API");
+        assert!(file.rename_group(&g1, "   ").is_err());
+        assert_eq!(file.context.groups[0].name, "API");
+        assert_eq!(file.rename_group("missing", "Other"), Ok(false));
+
+        // Collapse state is remembered.
+        assert!(file.set_group_collapsed(&g1, true));
+        assert!(file.context.groups[0].collapsed);
+        assert!(!file.set_group_collapsed("missing", true));
+
+        // Moving enforces one-group-or-none invariant.
+        assert!(file.move_thread_to_group("t1", Some(&g1)));
+        assert_eq!(file.group_of_thread("t1").map(|g| g.id.as_str()), Some(g1.as_str()));
+        assert!(!file.move_thread_to_group("t1", Some(&g1))); // already there
+
+        // Moving to unknown group fails without dropping t1 from its current group.
+        assert!(!file.move_thread_to_group("t1", Some("missing")));
+        assert_eq!(file.group_of_thread("t1").map(|g| g.id.as_str()), Some(g1.as_str()));
+
+        // Moving t1 to g2 removes it from g1.
+        assert!(file.move_thread_to_group("t1", Some(&g2)));
+        assert_eq!(file.group_of_thread("t1").map(|g| g.id.as_str()), Some(g2.as_str()));
+        assert!(!file.context.groups[0].thread_ids.contains(&"t1".to_owned()));
+        assert!(file.context.groups[1].thread_ids.contains(&"t1".to_owned()));
+
+        // Hand-edited JSON containing duplicates in two groups is cleaned up on move.
+        file.context.groups[0].thread_ids.push("t1".to_owned());
+        file.context.groups[1].thread_ids.push("t1".to_owned());
+        assert!(file.move_thread_to_group("t1", Some(&g1)));
+        let total_occurrences: usize = file
+            .context
+            .groups
+            .iter()
+            .flat_map(|g| g.thread_ids.iter())
+            .filter(|id| id.as_str() == "t1")
+            .count();
+        assert_eq!(total_occurrences, 1);
+        assert_eq!(file.group_of_thread("t1").map(|g| g.id.as_str()), Some(g1.as_str()));
+
+        // Moving to None ungroups t1.
+        assert!(file.move_thread_to_group("t1", None));
+        assert_eq!(file.group_of_thread("t1"), None);
+        assert!(!file.move_thread_to_group("t1", None));
+
+        // Put t2 in g1, then remove g1: conversation stays ungrouped (g2 untouched).
+        assert!(file.move_thread_to_group("t2", Some(&g1)));
+        assert!(file.move_thread_to_group("t3", Some(&g2)));
+        assert!(file.remove_group(&g1));
+        assert!(!file.remove_group(&g1));
+        assert_eq!(file.group_of_thread("t2"), None);
+        assert_eq!(file.group_of_thread("t3").map(|g| g.id.as_str()), Some(g2.as_str()));
+
+        // Sealed round-trip through ProjectStore preserves groups & collapsed state.
+        let dir = temp_dir("groups-roundtrip");
+        let key = Key::generate().unwrap();
+        let ledger = Ledger::open(&dir, &key).unwrap();
+        let mut store = ProjectStore::open(dir.clone(), "pg".into(), ledger.project_seal("pg"));
+        let sg = store.create_group("Specs").unwrap();
+        assert!(store.move_thread_to_group("thread-a", Some(&sg)));
+        assert!(store.set_group_collapsed(&sg, true));
+        store.persist().unwrap();
+
+        let reloaded = load(&ledger, &dir, "pg").unwrap();
+        assert_eq!(reloaded.context.groups.len(), 1);
+        assert_eq!(reloaded.context.groups[0].name, "Specs");
+        assert!(reloaded.context.groups[0].collapsed);
+        assert_eq!(reloaded.group_of_thread("thread-a").map(|g| g.id.as_str()), Some(sg.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
