@@ -60,7 +60,6 @@
   "btw.copied": "Copied",
   "btw.copy": "Copy",
   "btw.empty_hint": "Ask a quick question about this chat. Nothing here is saved or changes files.",
-  "btw.error.empty": "Type a question after /btw.",
   "btw.error.failed": "Could not answer: {reason}",
   "btw.error.no_model": "No model is available to answer this side question.",
   "btw.hint.esc": "Esc to close",

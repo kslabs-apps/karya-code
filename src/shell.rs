@@ -415,7 +415,8 @@ pub struct Shell {
     compact_record: Option<ks_code_core::compact::CompactRecord>,
     show_earlier_cleared: bool,
     journal_card: Option<Entity<crate::journal_card_view::JournalCardView>>,
-    btw_modal: Option<(Entity<crate::btw_view::BtwModalView>, Subscription)>,
+    btw_view: Option<(Entity<crate::btw_view::BtwView>, Subscription)>,
+    btw_restore_agents: bool,
     undo_modal: crate::undo_view::UndoModalState,
     undo_question: Option<(ThreadId, String)>,
     pending_pictures: crate::pictures_view::PendingPictures,
@@ -795,7 +796,8 @@ impl Shell {
             compact_record: None,
             show_earlier_cleared: false,
             journal_card: None,
-            btw_modal: None,
+            btw_view: None,
+            btw_restore_agents: false,
             undo_modal: crate::undo_view::UndoModalState::default(),
             undo_question: None,
             pending_pictures: crate::pictures_view::PendingPictures::new(),
@@ -1366,45 +1368,114 @@ impl Shell {
         self.open_report_problem(window, cx);
     }
 
-    /// Opens the read-only `/btw` side-question modal (works even while a main answer runs).
+    /// Opens the read-only, multi-turn `/btw` right-hand side pane (works even while a main answer
+    /// runs; uses the main chat's model and never touches `ledger` or `entries`).
     pub(in crate::shell) fn open_btw(&mut self, question: &str, window: &mut Window, cx: &mut Context<Self>) {
         let q = question.trim();
         let l = self.language();
-        let c = cx.global::<Look>().colors;
-        let model_ref = crate::btw_view::pick_btw_model(self.settings.helper_model.as_ref(), self.model().as_ref());
-        let Some(model_ref) = model_ref else {
-            let view = cx.new(|cx| crate::btw_view::BtwModalView::new(q, "", l, c, cx));
-            view.update(cx, |v, cx| v.set_failed(l.t("btw.error.no_model"), cx));
-            let sub = cx.subscribe(&view, |this, _, _: &crate::btw_view::BtwEvent, cx| {
-                this.btw_modal = None;
-                cx.notify();
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        if self.btw_view.is_none() {
+            self.btw_restore_agents = self.swarm_ui.open;
+            self.swarm_ui.open = false;
+            self.invalidate_agents_pane();
+            let model_ref = self.model();
+            let model_label = model_ref
+                .as_ref()
+                .map(|m| self.model_name(m).to_string())
+                .unwrap_or_default();
+            let view = cx.new(|cx| crate::btw_view::BtwView::new_pane(model_label, dark, l, window, cx));
+            let sub = cx.subscribe_in(&view, window, |this, _, event: &crate::btw_view::BtwEvent, window, cx| match event {
+                crate::btw_view::BtwEvent::Ask(next_q) => this.ask_in_btw(next_q, cx),
+                crate::btw_view::BtwEvent::Close | crate::btw_view::BtwEvent::Closed => {
+                    this.close_btw(window, cx);
+                }
             });
-            self.btw_modal = Some((view, sub));
-            cx.notify();
+            self.btw_view = Some((view, sub));
+        } else if let Some((view, _)) = self.btw_view.as_ref().map(|(v, _)| (v.clone(), ())) {
+            view.update(cx, |v, cx| v.focus_composer(window, cx));
+        }
+        if !q.is_empty() {
+            self.ask_in_btw(q, cx);
+        }
+        cx.notify();
+    }
+
+    fn ask_in_btw(&mut self, question: &str, cx: &mut Context<Self>) {
+        let q = question.trim();
+        if q.is_empty() {
+            return;
+        }
+        let Some(view) = self.btw_view.as_ref().map(|(v, _)| v.clone()) else { return };
+        let l = self.language();
+        let Some(model_ref) = self.model() else {
+            view.update(cx, |v, cx| v.set_error_on_new(q, l.t("btw.error.no_model"), cx));
             return;
         };
-        let model_label = self
-            .providers
-            .find(&model_ref)
-            .map(|(_, d)| d.name.clone())
-            .unwrap_or_else(|| model_ref.model.clone());
-        let view = cx.new(|cx| crate::btw_view::BtwModalView::new(q, model_label, l, c, cx));
-        let sub = cx.subscribe(&view, |this, _, _: &crate::btw_view::BtwEvent, cx| {
-            this.btw_modal = None;
-            cx.notify();
-        });
-        if q.is_empty() {
-            view.update(cx, |v, cx| v.set_failed(l.t("btw.error.empty"), cx));
-        } else if let Some((adapter, desc)) = self.providers.find(&model_ref).map(|(a, d)| (a.clone(), d.clone())) {
-            match crate::btw_view::build_btw_request(&self.entries, &desc, &model_ref, q, &l.t("btw.system_note")) {
-                Ok(req) => view.update(cx, |v, cx| v.start_stream(adapter, req, cx)),
-                Err(e) => view.update(cx, |v, cx| v.set_failed(e.to_string(), cx)),
-            }
+        let Some((adapter, desc)) = self.providers.find(&model_ref).map(|(a, d)| (a.clone(), d.clone())) else {
+            view.update(cx, |v, cx| v.set_error_on_new(q, l.t("btw.error.no_model"), cx));
+            return;
+        };
+        let history = view.read(cx).completed_history();
+        let summary = self
+            .compact_record
+            .as_ref()
+            .filter(|r| !r.is_clear() && !r.summary.trim().is_empty())
+            .map(|r| r.summary.as_str());
+        match crate::btw_view::build_btw_request_with_history(
+            &self.entries,
+            &history,
+            &desc,
+            &model_ref,
+            q,
+            &l.t("btw.system_note"),
+            summary,
+        ) {
+            Ok(req) => view.update(cx, |v, cx| v.start_question(q, req, adapter, cx)),
+            Err(e) => view.update(cx, |v, cx| v.set_error_on_new(q, e.to_string(), cx)),
         }
-        let handle = view.focus_handle(cx);
-        window.focus(&handle, cx);
-        self.btw_modal = Some((view, sub));
-        cx.notify();
+    }
+
+    pub(in crate::shell) fn close_btw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((view, _)) = self.btw_view.take() {
+            view.update(cx, |v, cx| v.stop_stream(cx));
+            self.swarm_ui.open = self.btw_restore_agents;
+            self.btw_restore_agents = false;
+            self.invalidate_agents_pane();
+            self.focus_main(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn btw_side_pane(&self, viewport_w: f32, _window: &Window, _cx: &Context<Self>) -> Option<AnyElement> {
+        let (view, _) = self.btw_view.as_ref()?;
+        let pane_w = self.agents_pane_width(viewport_w);
+        if viewport_w < swarm_view::NARROW_VIEWPORT {
+            Some(
+                deferred(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .h_full()
+                        .w(px(pane_w))
+                        .shadow_lg()
+                        .occlude()
+                        .child(view.clone()),
+                )
+                .with_priority(3)
+                .into_any_element(),
+            )
+        } else {
+            Some(
+                div()
+                    .flex_none()
+                    .h_full()
+                    .w(px(pane_w))
+                    .child(view.clone())
+                    .into_any_element(),
+            )
+        }
     }
 
     fn report_problem_action(&mut self, _: &ReportProblem, window: &mut Window, cx: &mut Context<Self>) {
@@ -1907,6 +1978,9 @@ impl Shell {
     }
 
     fn show(&mut self, id: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.btw_view.is_some() {
+            self.close_btw(window, cx);
+        }
         if self.open_thread(id, cx) {
             self.set_title(window);
             self.focus_main(window, cx);
@@ -6196,10 +6270,8 @@ impl Shell {
             cx.notify();
         } else if self.updating.popup {
             self.not_now(window, cx);
-        } else if let Some((view, _)) = self.btw_modal.take() {
-            view.update(cx, |v, cx| v.close(cx));
-            self.focus_main(window, cx);
-            cx.notify();
+        } else if self.btw_view.is_some() {
+            self.close_btw(window, cx);
         } else if self.compact_ui.handle_escape() {
             self.composer.update(cx, |f, _| f.set_intercept_arrows(self.mention_popup.is_some()));
             cx.notify();
@@ -9534,11 +9606,11 @@ impl Render for Shell {
                     .child(div().flex_1().min_h_0().child(main)),
             )
             .children(self.agents_pane(viewport_w, c, window, cx))
+            .children(self.btw_side_pane(viewport_w, window, cx))
             .children(self.quit_prompt_panel(l, c, cx))
             .children(self.bypass_confirm_panel(l, c, cx))
             .children(self.delete_confirm_panel(l, c, cx))
             .children(self.summary_modal_element(l, c, cx).map(|m| deferred(div().absolute().inset_0().flex().items_center().justify_center().occlude().child(m)).with_priority(3)))
-            .children(self.btw_modal.as_ref().map(|(v, _)| deferred(div().absolute().inset_0().flex().items_center().justify_center().p_4().bg(gpui::black().opacity(0.35)).occlude().child(v.clone())).with_priority(3)))
             .children({
                 let weak = cx.entity().downgrade();
                 crate::undo_view::render_undo_modal(&self.undo_modal, c, l, move |action, window, cx| {

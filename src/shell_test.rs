@@ -6265,7 +6265,7 @@ fn claude_1813_peer_review_read_only_failure_pair_and_queue(cx: &mut gpui::TestA
         }]).unwrap();
         s.ledger.end_turn(&thread, &t2, &m_wide, "edited", TurnOutcome::Done, "").unwrap();
         assert!(!s.advance_peer_review(&thread, &m_wide, false, Some(true), cx), "queued human message must win");
-        let _ = s.message_queue.for_thread(thread.as_str()).into_iter().for_each(|m| { let _ = s.message_queue.remove(m.id); });
+        s.message_queue.for_thread(thread.as_str()).into_iter().for_each(|m| { let _ = s.message_queue.remove(m.id); });
         s.clear_peer_review_interrupted(&thread);
 
         // Point 2 (positive) + Point 7 (`is_karya_started_message`).
@@ -6285,6 +6285,43 @@ fn claude_1813_peer_review_read_only_failure_pair_and_queue(cx: &mut gpui::TestA
         let st = s.peer_review.get(thread.as_str()).unwrap();
         assert!(!st.machine.is_active(), "failure must clear active review status bar");
         assert!(st.unavailable_notice.is_some(), "failure must record unavailable notice");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn btw_side_pane_toggles_agents_uses_main_model_and_closes_on_switch(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-btw-pane-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", None).unwrap();
+    let m_wide = ModelRef::new("fake", "wide");
+    let m_narrow = ModelRef::new("fake", "narrow");
+    let t1 = ledger.start_thread(&project, Some(m_wide.clone())).unwrap();
+    let t2 = ledger.start_thread(&project, Some(m_wide.clone())).unwrap();
+    let mut settings = Settings::default();
+    settings.helper_model = Some(m_narrow);
+    let (shell, cx) = open_with(cx, ledger, fake(), settings, Some(data.join("settings.toml")));
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&t1, window, cx);
+        s.swarm_ui.open = true;
+
+        // Bare `/btw` opens empty right-hand pane using main chat model (`wide`), hiding Agents pane.
+        s.open_btw("", window, cx);
+        assert!(s.btw_view.is_some());
+        assert!(!s.swarm_ui.open, "opening /btw must hide Agents pane");
+        assert!(s.btw_restore_agents);
+        assert_eq!(s.model(), Some(m_wide.clone()));
+
+        // Switching chats closes `/btw` and restores the Agents pane.
+        s.show(&t2, window, cx);
+        assert!(s.btw_view.is_none());
+        assert!(s.swarm_ui.open, "closing /btw must restore Agents pane");
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
