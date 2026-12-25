@@ -704,7 +704,7 @@ mod tests {
     }
 
     fn request(messages: Vec<Message>) -> Request {
-        Request { model: ModelRef::new("claude", "haiku"), max_output: 100, system: "Help.".into(), messages, folder: None, may_change: false, connectors: false, tools: Vec::new() }
+        Request { model: ModelRef::new("claude", "haiku"), max_output: 100, system: "Help.".into(), messages, folder: None, may_change: false, connectors: false, tools: Vec::new(), write_policy: None }
     }
 
     fn message(role: Role, text: &str) -> Message {

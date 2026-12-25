@@ -323,6 +323,11 @@ pub struct Shell {
     ended: bool,
     /// The looks left out since the last one.
     skipped: u32,
+    /// One-shot late-answer permits keyed by `thread_id`: `(ask_kind, ask_what, ask_detail, reply)`.
+    /// Consumed once on an exact match so a restarted agent runs the approved command once (`07:59` point 3).
+    late_permits: HashMap<String, (String, String, String, Reply)>,
+    /// Late answers queued while their conversation was still busy; drained in `after_turn`.
+    queued_late_answers: Vec<(String, AnswerReply, AnswerFrom)>,
     /// Last time `look_around` ran, used to detect UI stalls >= `FREEZE_SECS` (`journal::record_freeze`).
     last_tick: Instant,
     #[cfg(test)]
@@ -499,6 +504,8 @@ impl Shell {
             error: None,
             ended: false,
             skipped: 0,
+            late_permits: HashMap::new(),
+            queued_late_answers: Vec::new(),
             last_tick: Instant::now(),
             #[cfg(test)]
             render_count: std::cell::Cell::new(0),
@@ -1374,12 +1381,71 @@ impl Shell {
         self.open.as_ref().and_then(|t| self.trusts.get(t.id.as_str())).copied().unwrap_or_default()
     }
 
+    fn project_folder_of(&self, project: &ProjectId) -> Option<PathBuf> {
+        self.projects
+            .iter()
+            .find(|(p, _)| &p.id == project)
+            .and_then(|(p, _)| p.folder.as_deref())
+            .map(PathBuf::from)
+    }
+
+    /// Loads the project's write policy (`"Only read"` roots, or `deny_all()` if the sealed file
+    /// cannot be read). Returns `None` when no data folder or no `"Only read"` restriction exists.
+    fn project_write_policy(&self, project: &ProjectId) -> Option<ks_code_core::files::WritePolicy> {
+        let data = self.ledger.data_folder()?;
+        match ks_code_core::projects_store::load(&self.ledger, data, project.as_str()) {
+            Ok(file) => (!file.context.readonly_roots().is_empty()).then(|| file.context.write_policy()),
+            Err(_) => Some(ks_code_core::files::WritePolicy::deny_all()),
+        }
+    }
+
+    fn ask_kind_word(kind: AskKind) -> &'static str {
+        match kind {
+            AskKind::Command => "command",
+            AskKind::Change => "change",
+            AskKind::Helper => "helper",
+            AskKind::TakeOver => "takeover",
+            AskKind::Other => "other",
+        }
+    }
+
     /// Allows what the person allowed beforehand for this thread.
+    /// Enforces `"Only read"` / fail-closed write policy FIRST before any trust setting runs.
     fn allow_trusted(&mut self, thread: &ThreadId) {
         let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
+        let Some(project) = self.running.get(thread.as_str()).map(|r| r.turn.project().clone()) else {
+            return;
+        };
+        let policy = self.project_write_policy(&project);
+        let working_root = self.project_folder_of(&project);
+        let blocks_allow_files = match (&policy, &working_root) {
+            (Some(p), Some(root)) => p.has_readonly_inside(root),
+            (Some(p), None) => p.deny_all,
+            _ => false,
+        };
         let Some(running) = self.running.get_mut(thread.as_str()) else { return };
-        while let Some(id) = running.turn.asked().filter(|a| trust.allows(a)).map(|a| a.id.clone()) {
-            if !running.turn.allow_beforehand(&id) {
+        while let Some(ask) = running.turn.asked().cloned() {
+            if let Some(p) = &policy
+                && let Err(reason) = p.check_ask(working_root.as_deref(), &ask)
+            {
+                let _ = running.turn.deny_ask(&ask.id);
+                self.error = Some(reason.into());
+                continue;
+            }
+            if let Some(permit) = self.late_permits.get(thread.as_str())
+                && permit.0 == Self::ask_kind_word(ask.kind)
+                && permit.1 == ask.what
+                && permit.2 == ask.detail
+            {
+                let (_, _, _, reply) = self.late_permits.remove(thread.as_str()).unwrap();
+                let _ = running.turn.decide(&ask.id, reply);
+                continue;
+            }
+            let effective_trust = if blocks_allow_files && trust == Trust::Files { Trust::Ask } else { trust };
+            if !effective_trust.allows(&ask) {
+                break;
+            }
+            if !running.turn.allow_beforehand(&ask.id) {
                 break; // it waits for the person
             }
         }
@@ -1492,26 +1558,66 @@ impl Shell {
         let added = running.turn.add(&mut self.ledger, piece);
         let good = self.ok(added).is_some();
         let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
+        let policy = self.project_write_policy(&project);
+        let working_root = self.project_folder_of(&project);
+        let blocks_allow_files = match (&policy, &working_root) {
+            (Some(p), Some(root)) => p.has_readonly_inside(root),
+            (Some(p), None) => p.deny_all,
+            _ => false,
+        };
         if good {
-            self.allow_trusted(thread);
-            if let Some(ask) = ask_snapshot {
-                let auto_allowed = trust.allows(&ask) && ask.server.is_none() && ask.kind != AskKind::Other;
-                if !auto_allowed {
-                    let _ = self.attention.push_ask(
-                        project,
-                        thread.clone(),
-                        None,
-                        &ask,
-                        ks_code_core::attention::now_ms(),
-                    );
-                    self.invalidate_agents_pane();
-                    self.notify_attention_if_due();
-                    self.refresh_needs_you_badge();
+            let mut ask_already_handled = false;
+            if let Some(mut ask) = ask_snapshot {
+                let denied_by_policy = policy
+                    .as_ref()
+                    .and_then(|p| p.check_ask(working_root.as_deref(), &ask).err());
+                if let Some(reason) = denied_by_policy {
+                    if let Some(running) = self.running.get_mut(thread.as_str()) {
+                        let _ = running.turn.deny_ask(&ask.id);
+                    }
+                    self.error = Some(reason.into());
+                    ask_already_handled = true;
+                } else {
+                    let consumed_permit = self
+                        .late_permits
+                        .get(thread.as_str())
+                        .is_some_and(|p| p.0 == Self::ask_kind_word(ask.kind) && p.1 == ask.what && p.2 == ask.detail);
+                    if consumed_permit {
+                        let (_, _, _, reply) = self.late_permits.remove(thread.as_str()).unwrap();
+                        if let Some(running) = self.running.get_mut(thread.as_str()) {
+                            let _ = running.turn.decide(&ask.id, reply);
+                            if let Some(waker) = running.decided.take() {
+                                waker.wake();
+                            }
+                        }
+                        ask_already_handled = true;
+                    } else {
+                        let effective_trust = if blocks_allow_files && trust == Trust::Files { Trust::Ask } else { trust };
+                        let auto_allowed = effective_trust.allows(&ask) && ask.server.is_none() && ask.kind != AskKind::Other;
+                        if !auto_allowed {
+                            if blocks_allow_files {
+                                ask.files = false;
+                            }
+                            let _ = self.attention.push_ask(
+                                project,
+                                thread.clone(),
+                                None,
+                                &ask,
+                                ks_code_core::attention::now_ms(),
+                            );
+                            self.invalidate_agents_pane();
+                            self.notify_attention_if_due();
+                            self.refresh_needs_you_badge();
+                        }
+                    }
                 }
             }
+            if !ask_already_handled {
+                self.allow_trusted(thread);
+            }
             if let Some(gone_id) = ask_gone_id {
-                // Spec 24 §2: never drop a waiting row when the provider stops waiting.
-                let _ = self.attention.mark_ask_gone(&gone_id);
+                // Spec 24 §2 / 07:59 point 2: scope by BOTH thread and ask_id.
+                let _ = self.attention.mark_ask_gone(thread, &gone_id);
                 self.invalidate_agents_pane();
                 self.refresh_needs_you_badge();
             }
@@ -1824,6 +1930,26 @@ impl Shell {
             self.refresh_files(cx);
         }
         self.refresh_needs_you_badge();
+        let pending_for_thread: Vec<(String, AnswerReply, AnswerFrom)> = {
+            let mut run_now = Vec::new();
+            let mut keep = Vec::new();
+            for item in std::mem::take(&mut self.queued_late_answers) {
+                if self
+                    .attention
+                    .peek_pending(&item.0)
+                    .is_some_and(|w| &w.thread == thread)
+                {
+                    run_now.push(item);
+                } else {
+                    keep.push(item);
+                }
+            }
+            self.queued_late_answers = keep;
+            run_now
+        };
+        for (id, reply, from) in pending_for_thread {
+            let _ = self.answer_attention_from_at(&id, reply, from, ks_code_core::attention::now_ms(), cx);
+        }
         cx.notify();
     }
 
@@ -1888,7 +2014,109 @@ impl Shell {
 
     /// Single answer door for every surface (`Spec 24 §6`). Routes through `AttentionHub::answer`.
     pub(in crate::shell) fn answer_attention(&mut self, id: &str, reply: AnswerReply, cx: &mut Context<Self>) -> Option<AnswerOutcome> {
-        let outcome = self.ok(self.attention.answer(id, reply, Self::current_answer_from()))?;
+        self.answer_attention_from_at(id, reply, Self::current_answer_from(), ks_code_core::attention::now_ms(), cx)
+    }
+
+    pub(in crate::shell) fn answer_attention_from_at(
+        &mut self,
+        id: &str,
+        reply: AnswerReply,
+        from: AnswerFrom,
+        at_ms: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<AnswerOutcome> {
+        if let Some(pending) = self.attention.peek_pending(id) {
+            // Point 3: never drop a stopped-waiting row before restart succeeds.
+            if pending.agent_stopped_waiting && matches!(pending.reason, Reason::Permission | Reason::Question | Reason::Release) {
+                if self.running.contains_key(pending.thread.as_str()) {
+                    if !self.queued_late_answers.iter().any(|(qid, _, _)| qid == id) {
+                        self.queued_late_answers.push((id.to_owned(), reply, from));
+                    }
+                    self.invalidate_agents_pane();
+                    cx.notify();
+                    return None;
+                }
+                let model = self
+                    .ledger
+                    .thread(&pending.thread)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.model)
+                    .or_else(|| self.default_model());
+                let Some(m) = model else {
+                    ks_code_core::journal::record_late_answer_restart(false);
+                    self.error = Some("No model is available to continue this conversation.".into());
+                    return None;
+                };
+                let installed_permit = if pending.reason == Reason::Permission
+                    && matches!(reply, AnswerReply::AllowOnce | AnswerReply::AllowFiles | AnswerReply::Approve)
+                    && let (Some(k), Some(w), Some(d)) = (&pending.ask_kind, &pending.ask_what, &pending.ask_detail)
+                {
+                    let provider_reply = match reply {
+                        AnswerReply::AllowFiles => Reply::AllowFiles,
+                        _ => Reply::Allow,
+                    };
+                    self.late_permits.insert(pending.thread.0.clone(), (k.clone(), w.clone(), d.clone(), provider_reply));
+                    true
+                } else {
+                    false
+                };
+                let answer_word = match &reply {
+                    AnswerReply::AllowOnce => "allow once",
+                    AnswerReply::AllowFiles => "allow files",
+                    AnswerReply::Approve => "approve",
+                    AnswerReply::NotNow => "not now",
+                    AnswerReply::Deny => "deny",
+                    AnswerReply::Choice(s) | AnswerReply::Text(s) | AnswerReply::SendBack(s) => s.as_str(),
+                    AnswerReply::TakeAndSettle => "take and settle",
+                    AnswerReply::SettleWithout => "settle without",
+                };
+                let prompt = format!("Late answer ({answer_word}): {}", pending.sentence);
+                let started = self.begin_on(&pending.thread, &prompt, &m, Mode::Quick, cx);
+                if !started {
+                    if installed_permit {
+                        self.late_permits.remove(pending.thread.as_str());
+                    }
+                    ks_code_core::journal::record_late_answer_restart(false);
+                    return None;
+                }
+                let outcome = self.ok(self.attention.answer_at(id, reply, from, at_ms))?;
+                ks_code_core::journal::record_late_answer_restart(true);
+                self.invalidate_agents_pane();
+                self.refresh_needs_you_badge();
+                cx.notify();
+                return Some(outcome);
+            }
+            // Point 4: apply the real git branch BEFORE settling or removing the Review row.
+            if pending.reason == Reason::Review
+                && matches!(reply, AnswerReply::TakeAndSettle)
+                && let Some(task_id) = pending.task.as_deref()
+                && let Some(store) = self.helper_store(&pending.thread)
+            {
+                let needs_apply = store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record(task_id)
+                    .is_some_and(|r| r.branch.is_some() && !r.applied);
+                if needs_apply {
+                    let Some(project_folder) = self.project_folder_of(&pending.project) else {
+                        self.error = Some("The project folder could not be found.".into());
+                        return None;
+                    };
+                    let helpers_folder = self
+                        .data_folder()
+                        .map(|d| d.join("helpers"))
+                        .unwrap_or_else(|| std::env::temp_dir().join("ks-code-helpers"));
+                    if let Err(msg) = ks_code_core::workers::apply_helper_branch(&project_folder, &helpers_folder, &store, task_id) {
+                        self.error = Some(msg.into());
+                        self.invalidate_agents_pane();
+                        cx.notify();
+                        return None;
+                    }
+                }
+            }
+        }
+        let outcome = self.ok(self.attention.answer_at(id, reply, from, at_ms))?;
         match &outcome {
             AnswerOutcome::Accepted { waiting, reply, .. } => {
                 self.apply_attention_reply(waiting, reply, cx);
@@ -3355,12 +3583,23 @@ impl Shell {
         let row = || div().flex().flex_wrap().gap_2();
         if let Some(ask) = self.open_turn().and_then(Turn::asked) {
             let question = l.question(ask.kind);
-            let waiting_id = self
-                .attention
-                .pending()
-                .into_iter()
-                .find(|w| w.ask_id.as_deref() == Some(ask.id.as_str()))
-                .map(|w| w.id);
+            let open_thread = self.open.as_ref().map(|t| (&t.id, &t.project));
+            let blocks_allow_files = open_thread.is_some_and(|(_, proj)| {
+                let policy = self.project_write_policy(proj);
+                let root = self.project_folder_of(proj);
+                match (&policy, &root) {
+                    (Some(p), Some(r)) => p.has_readonly_inside(r),
+                    (Some(p), None) => p.deny_all,
+                    _ => false,
+                }
+            });
+            let waiting_id = open_thread.and_then(|(tid, _)| {
+                self.attention
+                    .pending()
+                    .into_iter()
+                    .find(|w| &w.thread == tid && w.ask_id.as_deref() == Some(ask.id.as_str()) && !w.agent_stopped_waiting)
+                    .map(|w| w.id)
+            });
             let act = |id: &'static str, text: SharedString, reply: Reply| {
                 let ask = ask.id.clone();
                 let wid = waiting_id.clone();
@@ -3392,7 +3631,7 @@ impl Shell {
                     .child(
                         row()
                             .child(act("allow", l.t("ask.allow"), Reply::Allow))
-                            .when(ask.files, |d| d.child(act("allow-files", l.t("ask.allow_files"), Reply::AllowFiles)))
+                            .when(ask.files && !blocks_allow_files, |d| d.child(act("allow-files", l.t("ask.allow_files"), Reply::AllowFiles)))
                             .child(act("deny", l.t("ask.deny"), Reply::Deny)),
                     ),
             );

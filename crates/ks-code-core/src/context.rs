@@ -25,6 +25,8 @@ pub struct Request {
     pub connectors: bool,
     /// The app's own tools, for a provider whose program can call them.
     pub tools: Vec<&'static Tool>,
+    /// Optional `"Only read"` write policy derived from project context.
+    pub write_policy: Option<Box<crate::files::WritePolicy>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,7 +369,7 @@ fn render(all: &[Exchange<'_>], savings: &[Saving], tools: bool) -> Compiled {
             }
         }
     }
-    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages, folder: None, may_change: false, connectors: false, tools: Vec::new() };
+    let request = Request { model: ModelRef::new("", ""), max_output: 0, system: String::new(), messages: out.messages, folder: None, may_change: false, connectors: false, tools: Vec::new(), write_policy: None };
     Compiled { request, left_out, shortened }
 }
 

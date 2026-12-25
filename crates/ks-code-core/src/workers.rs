@@ -280,6 +280,8 @@ pub struct Workers {
     swarm: Option<SwarmConfig>,
     /// Approved project/parent rules (placed after memory as untrusted text).
     rules: Vec<RuleDoc>,
+    /// Optional `"Only read"` / fail-closed write policy applied to every spawned helper.
+    write_policy: Option<crate::files::WritePolicy>,
 }
 
 /// What a call of one of the tools needs next.
@@ -365,12 +367,18 @@ impl Workers {
             fallback_list: Vec::new(),
             swarm: None,
             rules: Vec::new(),
+            write_policy: None,
         }
     }
 
     /// Sets approved project/parent rules to pass to spawned helpers as untrusted text.
     pub fn set_rules(&mut self, rules: Vec<RuleDoc>) {
         self.rules = rules;
+    }
+
+    /// Sets the project's `"Only read"` / fail-closed write policy passed to every helper request.
+    pub fn set_write_policy(&mut self, write_policy: Option<crate::files::WritePolicy>) {
+        self.write_policy = write_policy;
     }
 
     /// Enables or clears `/swarm` mode on this pool.
@@ -925,6 +933,7 @@ impl Workers {
                 // Nobody watches a helper: it gets no more than it needs.
                 connectors: false,
                 tools,
+                write_policy: self.write_policy.clone().map(Box::new),
             },
             copy: copy_plan,
             title,
@@ -1214,6 +1223,52 @@ impl Workers {
 /// updates matching persisted records (`base`, `branch`, `head_sha`, `Running` -> `Stopped`),
 /// removes cleanly recovered folders, and prunes stale git worktree entries.
 /// Returns any `(path, error)` pairs whose recovery commit failed and were kept intact.
+/// Applies a finished helper's git branch into `project_folder` using the real
+/// `Repository::diff_branch` + `Repository::apply` path (`07:59` point 4).
+///
+/// Updates `record.applied = true` ONLY after `Repository::apply` succeeds.
+/// Returns a clear error string on missing branch, stale diff, or merge conflict so
+/// the caller can keep the Review row pending with the reason.
+pub fn apply_helper_branch(
+    project_folder: &Path,
+    helpers_folder: &Path,
+    store: &Arc<Mutex<HelperStore>>,
+    id: &str,
+) -> Result<(), String> {
+    let record = lock_store(store)
+        .record(id)
+        .cloned()
+        .ok_or_else(|| "There is no such helper.".to_owned())?;
+    match &record.state {
+        HelperRecordState::Running => return Err("This helper is not done yet.".into()),
+        HelperRecordState::HandedOver { to } => return Err(format!("This helper was handed over to {to}.")),
+        _ => {}
+    }
+    if record.applied {
+        return Err("This helper has changed nothing, or its changes are in the project already.".into());
+    }
+    let (Some(base), Some(branch)) = (&record.base, &record.branch) else {
+        return Err("This helper has changed nothing, or its changes are in the project already.".into());
+    };
+    let repo = Repository::of(project_folder).map_err(|e| format!("Cannot read repository: {e}"))?;
+    let change = repo
+        .diff_branch(base, branch, record.head_sha.as_deref())
+        .map_err(|e| format!("The branch {branch} could not be read: {e}"))?;
+    if change.diff.is_empty() {
+        return Err("This helper has changed nothing, or its changes are in the project already.".into());
+    }
+    let room = helpers_folder.join(format!("apply-{id}-{}", std::process::id()));
+    std::fs::create_dir_all(&room).map_err(|e| format!("Could not prepare apply folder: {e}"))?;
+    let res = repo.apply(&change, &room);
+    let _ = std::fs::remove_dir_all(&room);
+    res.map_err(|e| format!("The changes do not fit the project's files as they are now, and nothing was changed. They are kept on the branch {branch}.\n{e}"))?;
+    let _ = lock_store(store).update(id, |r| {
+        r.applied = true;
+        r.head_sha = Some(change.head_sha.clone());
+    });
+    Ok(())
+}
+
 pub fn recover_leftovers_in(
     helpers_folder: &Path,
     project_folder: &Path,

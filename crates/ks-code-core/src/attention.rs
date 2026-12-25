@@ -98,6 +98,16 @@ pub struct Waiting {
     /// Original provider `Ask.id` when this row came from a live `Ask`, kept for routing the reply back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_id: Option<String>,
+    /// Optional exact ask kind word (`"command"`, `"change"`, `"helper"`, `"other"`, `"takeover"`)
+    /// used to match a one-shot late-answer permit (`07:59` point 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_kind: Option<String>,
+    /// Optional exact `Ask.what` snapshot for one-shot late-answer permit matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_what: Option<String>,
+    /// Optional exact `Ask.detail` snapshot for one-shot late-answer permit matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_detail: Option<String>,
 }
 
 /// Where an answer came from (`Spec 24 §6`).
@@ -294,12 +304,22 @@ fn file_path(data: &Path) -> PathBuf {
     data.join(FILE)
 }
 
+const ANSWERED_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AttentionFile {
     #[serde(default)]
     pending: Vec<Waiting>,
     #[serde(default)]
     answered: HashMap<String, AnsweredRecord>,
+    /// Monotonic counter appended to each new question id so identical repeated commands
+    /// and brought-back reviews never collide with an earlier answer (`07:59` point 1).
+    #[serde(default)]
+    next_seq: u64,
+}
+
+fn prune_answered(file: &mut AttentionFile, at_ms: u64) {
+    file.answered.retain(|_, rec| at_ms.saturating_sub(rec.at_ms) <= ANSWERED_TTL_MS);
 }
 
 fn load_file(seal: &AttentionSeal, data: &Path) -> io::Result<AttentionFile> {
@@ -377,6 +397,7 @@ impl AttentionHub {
                 changed.push(row.reason);
             }
         }
+        prune_answered(&mut file, now_ms());
         let inner = HubInner { disk: Some((data, seal)), file, writable, corrupt };
         if !changed.is_empty() && writable {
             let _ = inner.persist();
@@ -385,6 +406,18 @@ impl AttentionHub {
             }
         }
         AttentionHub { inner: Mutex::new(inner) }
+    }
+
+    /// Opens `<data>/attention.sealed` strictly read-only: never modifies `agent_stopped_waiting`
+    /// and never writes anything to disk (`07:59` point 6).
+    pub fn open_readonly(data: PathBuf, seal: AttentionSeal) -> AttentionHub {
+        let (file, corrupt) = match load_file(&seal, &data) {
+            Ok(file) => (file, false),
+            Err(_) => (AttentionFile::default(), true),
+        };
+        AttentionHub {
+            inner: Mutex::new(HubInner { disk: None, file, writable: false, corrupt }),
+        }
     }
 
     pub fn in_memory() -> AttentionHub {
@@ -406,11 +439,18 @@ impl AttentionHub {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn push_row(&self, row: Waiting) -> io::Result<Waiting> {
+    fn push_row(&self, mut row: Waiting) -> io::Result<Waiting> {
         let mut inner = self.lock();
-        if let Some(existing) = inner.file.pending.iter().find(|r| r.id == row.id) {
+        prune_answered(&mut inner.file, row.since_ms);
+        if row.reason == Reason::Review
+            && let Some(task) = row.task.as_deref()
+            && let Some(existing) = inner.file.pending.iter().find(|r| r.reason == Reason::Review && r.thread == row.thread && r.task.as_deref() == Some(task))
+        {
             return Ok(existing.clone());
         }
+        inner.file.next_seq = inner.file.next_seq.saturating_add(1);
+        let seq = inner.file.next_seq;
+        row.id = format!("{}-{seq}", row.id);
         inner.file.pending.push(row.clone());
         inner.persist()?;
         journal::record_waiting_started(row.reason.word());
@@ -458,6 +498,13 @@ impl AttentionHub {
             format!("{}\nAlso: {}", ask.detail, ask.also.join(", "))
         };
         choices.shrink_to_fit();
+        let ask_kind_word = match ask.kind {
+            AskKind::Command => "command",
+            AskKind::Change => "change",
+            AskKind::Helper => "helper",
+            AskKind::TakeOver => "takeover",
+            AskKind::Other => "other",
+        };
         let id = waiting_id(&project, &thread, task.as_deref(), reason, &sentence, &detail, &choices);
         self.push_row(Waiting {
             id,
@@ -471,6 +518,9 @@ impl AttentionHub {
             choices,
             agent_stopped_waiting: false,
             ask_id: Some(ask.id.clone()),
+            ask_kind: Some(ask_kind_word.into()),
+            ask_what: Some(ask.what.clone()),
+            ask_detail: Some(ask.detail.clone()),
         })
     }
 
@@ -481,6 +531,19 @@ impl AttentionHub {
         thread: ThreadId,
         task: Option<String>,
         call: &AskPersonCall,
+        since_ms: u64,
+    ) -> io::Result<Waiting> {
+        self.push_ask_person_with_call(project, thread, task, call, None, since_ms)
+    }
+
+    /// Adds a parsed `ask_person` tool call linked to a live tool call `ask_id`.
+    pub fn push_ask_person_with_call(
+        &self,
+        project: ProjectId,
+        thread: ThreadId,
+        task: Option<String>,
+        call: &AskPersonCall,
+        ask_id: Option<String>,
         since_ms: u64,
     ) -> io::Result<Waiting> {
         let reason = match call.kind {
@@ -507,7 +570,10 @@ impl AttentionHub {
             since_ms,
             choices: call.choices.clone(),
             agent_stopped_waiting: false,
-            ask_id: None,
+            ask_id,
+            ask_kind: None,
+            ask_what: None,
+            ask_detail: None,
         })
     }
 
@@ -538,6 +604,9 @@ impl AttentionHub {
             choices,
             agent_stopped_waiting: false,
             ask_id: None,
+            ask_kind: None,
+            ask_what: None,
+            ask_detail: None,
         })
     }
 
@@ -568,6 +637,9 @@ impl AttentionHub {
             choices,
             agent_stopped_waiting: false,
             ask_id: None,
+            ask_kind: None,
+            ask_what: None,
+            ask_detail: None,
         })
     }
 
@@ -588,18 +660,57 @@ impl AttentionHub {
 
     /// Keeps the waiting row alive when a provider withdraws an ask (`Delta::AskGone`),
     /// marking it `"the agent stopped waiting"` (`Spec 24 §2`, Claude `07:32`).
-    pub fn mark_ask_gone(&self, ask_id: &str) -> io::Result<bool> {
+    /// Always scopes by BOTH `thread` and `ask_id` so two conversations reusing small
+    /// provider ask numbers can never cross-match (`07:59` point 2).
+    pub fn mark_ask_gone(&self, thread: &ThreadId, ask_id: &str) -> io::Result<bool> {
         let mut inner = self.lock();
-        let Some(row) = inner.file.pending.iter_mut().find(|r| r.ask_id.as_deref() == Some(ask_id)) else {
+        let Some(row) = inner
+            .file
+            .pending
+            .iter_mut()
+            .find(|r| &r.thread == thread && r.ask_id.as_deref() == Some(ask_id) && !r.agent_stopped_waiting)
+        else {
             return Ok(false);
         };
-        if !row.agent_stopped_waiting {
-            row.agent_stopped_waiting = true;
-            let reason = row.reason.word();
-            inner.persist()?;
-            journal::record_agent_stopped_waiting(reason);
-        }
+        row.agent_stopped_waiting = true;
+        let reason = row.reason.word();
+        inner.persist()?;
+        journal::record_agent_stopped_waiting(reason);
         Ok(true)
+    }
+
+    /// Removes pending `Permission` / `Question` / `Release` rows belonging to `thread` when the
+    /// person explicitly presses Stop (`07:59` small point).
+    pub fn remove_for_thread(&self, thread: &ThreadId) -> io::Result<usize> {
+        let mut inner = self.lock();
+        let before = inner.file.pending.len();
+        inner
+            .file
+            .pending
+            .retain(|r| !(&r.thread == thread && matches!(r.reason, Reason::Permission | Reason::Question | Reason::Release)));
+        let removed = before.saturating_sub(inner.file.pending.len());
+        if removed > 0 {
+            inner.persist()?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes a specific pending row without recording an answer (used when an `"Only read"`
+    /// policy denies an ask immediately).
+    pub fn drop_pending(&self, id: &str) -> io::Result<bool> {
+        let mut inner = self.lock();
+        let before = inner.file.pending.len();
+        inner.file.pending.retain(|r| r.id != id);
+        let removed = inner.file.pending.len() != before;
+        if removed {
+            inner.persist()?;
+        }
+        Ok(removed)
+    }
+
+    /// Returns a clone of a pending waiting row without mutating it.
+    pub fn peek_pending(&self, id: &str) -> Option<Waiting> {
+        self.lock().file.pending.iter().find(|r| r.id == id).cloned()
     }
 
     /// Marks all open `Permission` rows of `thread` as `"the agent stopped waiting"` when its program ends.
@@ -631,6 +742,7 @@ impl AttentionHub {
     /// can advance the clock without sleeping.
     pub fn answer_at(&self, id: &str, reply: AnswerReply, from: AnswerFrom, at_ms: u64) -> io::Result<AnswerOutcome> {
         let mut inner = self.lock();
+        prune_answered(&mut inner.file, at_ms);
         if let Some(prev) = inner.file.answered.get(id) {
             return Ok(AnswerOutcome::AlreadyAnswered {
                 by: prev.by,

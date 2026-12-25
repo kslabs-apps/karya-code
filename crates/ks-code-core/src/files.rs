@@ -14,17 +14,93 @@ use crate::lookup::inside;
 pub struct WritePolicy {
     pub writable_roots: Vec<PathBuf>,
     pub readonly_roots: Vec<PathBuf>,
+    /// True when the project's sealed file could not be read; fails closed (blocks all writes).
+    pub deny_all: bool,
 }
 
 const SYMLINK_HOPS: usize = 16;
 
 impl WritePolicy {
+    /// Fail-closed policy used when a project's sealed context file is corrupt or unreadable.
+    pub fn deny_all() -> Self {
+        Self {
+            writable_roots: Vec::new(),
+            readonly_roots: Vec::new(),
+            deny_all: true,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.deny_all || !self.readonly_roots.is_empty()
+    }
+
+    /// Returns true if `deny_all` is set or any `"Only read"` root lies inside `working_root`
+    /// (meaning `"Allow all file changes"` must NOT be offered).
+    pub fn has_readonly_inside(&self, working_root: &Path) -> bool {
+        if self.deny_all {
+            return true;
+        }
+        let resolved_work = resolve_for_write(working_root);
+        self.readonly_roots.iter().any(|ro| {
+            let resolved_ro = resolve_for_write(ro);
+            resolved_ro.starts_with(&resolved_work) || ro.starts_with(working_root)
+        })
+    }
+
+    /// Checks whether a provider `Ask` (`Change` including `also`, or `Command`) violates this
+    /// policy before any trust setting or `"allow beforehand"` check runs.
+    pub fn check_ask(&self, working_root: Option<&Path>, ask: &crate::provider::Ask) -> Result<(), String> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        match ask.kind {
+            crate::provider::AskKind::Change => {
+                if self.deny_all {
+                    return Err("Project settings could not be read; writing is blocked.".into());
+                }
+                let check_one = |raw: &str| -> Result<(), String> {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Ok(());
+                    }
+                    let p = Path::new(trimmed);
+                    let candidate = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else if let Some(root) = working_root {
+                        root.join(p)
+                    } else {
+                        p.to_path_buf()
+                    };
+                    self.check_write_path(&candidate).map_err(|e| e.to_owned())
+                };
+                check_one(&ask.what)?;
+                for extra in &ask.also {
+                    check_one(extra)?;
+                }
+                Ok(())
+            }
+            crate::provider::AskKind::Command => {
+                if self.deny_all {
+                    return Err("Project settings could not be read; writing is blocked.".into());
+                }
+                if let Some(matched) = self.command_targets_readonly(&ask.what) {
+                    return Err(format!("This folder is set to Only read: {matched}"));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Checks whether writing to `target` would touch an `"Only read"` folder.
     ///
     /// Resolves symlinks (including dangling leaf symlinks) and canonicalizes the nearest
     /// existing ancestor for new files so a symlink inside a writable folder pointing into
     /// an `"Only read"` folder is also refused.
     pub fn check_write_path(&self, target: &Path) -> Result<(), &'static str> {
+        if self.deny_all {
+            return Err("Project settings could not be read; writing is blocked.");
+        }
         if self.readonly_roots.is_empty() {
             return Ok(());
         }
@@ -44,6 +120,9 @@ impl WritePolicy {
     /// Uses shell/path boundary checks so sibling names (e.g. `/tmp/ro-other`) do not
     /// falsely match `/tmp/ro`.
     pub fn command_targets_readonly(&self, cmd: &str) -> Option<String> {
+        if self.deny_all {
+            return Some("<project settings unreadable>".into());
+        }
         if self.readonly_roots.is_empty() || cmd.trim().is_empty() {
             return None;
         }
@@ -418,6 +497,7 @@ mod tests {
         let policy = WritePolicy {
             writable_roots: vec![place.project()],
             readonly_roots: vec![ro.clone()],
+            deny_all: false,
         };
 
         assert!(policy.check_write_path(&place.project().join("ok.txt")).is_ok());

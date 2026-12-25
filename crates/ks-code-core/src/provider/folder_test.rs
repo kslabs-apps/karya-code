@@ -6,7 +6,7 @@ use crate::ledger::Role;
 
 fn asking(folder: std::path::PathBuf) -> Request {
     let messages = vec![Message { role: Role::User, parts: vec![Part::Text("a".into())] }];
-    Request { model: ModelRef::new("claude", "haiku"), max_output: 100, system: "Help.".into(), messages, folder: Some(folder), may_change: true, connectors: false, tools: Vec::new() }
+    Request { model: ModelRef::new("claude", "haiku"), max_output: 100, system: "Help.".into(), messages, folder: Some(folder), may_change: true, connectors: false, tools: Vec::new(), write_policy: None }
 }
 
 // issue: CD-026

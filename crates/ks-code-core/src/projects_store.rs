@@ -173,6 +173,7 @@ impl ProjectContext {
         WritePolicy {
             writable_roots: self.writable_roots(),
             readonly_roots: self.readonly_roots(),
+            deny_all: false,
         }
     }
 

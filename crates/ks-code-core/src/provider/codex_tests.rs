@@ -52,7 +52,7 @@ get; say '{{"id":4,"result":{{"turn":{{"id":"u1","status":"inProgress","items":[
 
     fn request(&self, may_change: bool) -> Request {
         let question = Message { role: Role::User, parts: vec![Part::Text("do it".into())] };
-        Request { model: ModelRef::new("codex", "gpt-6.2-sol"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(self.0.join("project")), may_change, connectors: false, tools: vec![&LOOK] }
+        Request { model: ModelRef::new("codex", "gpt-6.2-sol"), max_output: 1, system: "Help.".into(), messages: vec![question], folder: Some(self.0.join("project")), may_change, connectors: false, tools: vec![&LOOK], write_policy: None }
     }
 
     /// Asks and replies; the pieces and how it ended.

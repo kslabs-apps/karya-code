@@ -62,6 +62,7 @@ fn question(text: &str) -> Request {
         may_change: false,
         connectors: false,
         tools: vec![&LOOK],
+        write_policy: None,
     }
 }
 

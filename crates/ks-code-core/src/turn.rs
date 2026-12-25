@@ -91,6 +91,12 @@ pub struct Turn {
     workers: Option<Workers>,
     /// Calls of the app's own tools that wait for the person, by the id of the question.
     uses: HashMap<String, Use>,
+    /// Live `ask_person` tool calls waiting for the person's reply, keyed by tool call `id`.
+    person_uses: HashMap<String, Use>,
+    /// Formatted project context and area notes loaded at turn start (empty when none exist).
+    project_context_prompt: String,
+    /// Optional `"Only read"` / fail-closed write policy derived from project context.
+    write_policy: Option<crate::files::WritePolicy>,
     /// The name of the browser helper, when this turn has it.
     helper: Option<String>,
     /// External providers agreed for this project when the turn began.
@@ -192,6 +198,26 @@ impl Turn {
             None => None,
         };
         let folder = ledger.projects()?.into_iter().find(|p| Some(&p.id) == project.as_ref()).and_then(|p| p.folder);
+        let (project_context_prompt, write_policy) = match (ledger.data_folder(), project.as_ref()) {
+            (Some(data), Some(proj_id)) => match crate::projects_store::load(ledger, data, proj_id.as_str()) {
+                Ok(file) => {
+                    let mut parts = Vec::new();
+                    let ctx_text = file.context.format_for_prompt();
+                    if !ctx_text.is_empty() {
+                        parts.push(ctx_text);
+                    }
+                    let notes_text = file.format_area_notes();
+                    if !notes_text.is_empty() {
+                        parts.push(notes_text);
+                    }
+                    let policy = (!file.context.readonly_roots().is_empty()).then(|| file.context.write_policy());
+                    (parts.join("\n\n"), policy)
+                }
+                // Fail closed: an unreadable or corrupt project file blocks all writes in this project.
+                Err(_) => (String::new(), Some(crate::files::WritePolicy::deny_all())),
+            },
+            _ => (String::new(), None),
+        };
         let agreed = project.as_ref().map_or(Ok(Vec::new()), |p| ledger.agreed(p))?;
         let memory = providers.memory().snapshot(ledger, thread)?;
         let id = ledger.begin_turn(thread, question, model, mode)?;
@@ -221,6 +247,9 @@ impl Turn {
             replier: None,
             workers: None,
             uses: HashMap::new(),
+            person_uses: HashMap::new(),
+            project_context_prompt,
+            write_policy: write_policy.clone(),
             helper,
             agreed: agreed.clone(),
             project: project.clone().unwrap_or_else(|| ProjectId(String::new())),
@@ -246,6 +275,9 @@ impl Turn {
             }
             if !approved_rules.is_empty() {
                 w.set_rules(approved_rules);
+            }
+            if write_policy.is_some() {
+                w.set_write_policy(write_policy);
             }
             turn.workers = Some(w);
         }
@@ -278,8 +310,11 @@ impl Turn {
         // Keep `system` static for the whole turn so prompt caching holds across rounds and helper updates.
         let rule_refs: Vec<&RuleDoc> = self.rules.iter().collect();
         let mut system = rules::append_after_memory(&instructions(self.mode, spec.is_some(), file.as_deref()), &self.memory, &rule_refs);
+        if !self.project_context_prompt.is_empty() {
+            system = format!("{system}\n\n{}", self.project_context_prompt);
+        }
         if let Some(workers) = &self.workers {
-            system = format!("{system}\n\n{}", workers.limits());
+            system = format!("{system}\n\n{}\n\n{}", workers.limits(), crate::attention::LEAD_ASK_PERSON_INSTRUCTION);
         }
         let entries = ledger.entries(&self.thread)?;
         let mut notices = Vec::new();
@@ -353,7 +388,7 @@ impl Turn {
                     self.pending_subfolder_rules.clear();
                 }
                 self.last_request_tokens = compiled.request.estimate() as u64;
-                Ok(Next::Ask(self.adapter.clone(), Request { folder: self.folder.clone(), may_change: self.mode.may_change(), connectors: self.providers.connectors().of(&self.model.provider), tools: self.tools(), ..compiled.request }))
+                Ok(Next::Ask(self.adapter.clone(), Request { folder: self.folder.clone(), may_change: self.mode.may_change(), connectors: self.providers.connectors().of(&self.model.provider), tools: self.tools(), write_policy: self.write_policy.clone().map(Box::new), ..compiled.request }))
             }
             Err(e) => {
                 let word = match e {
@@ -373,7 +408,7 @@ impl Turn {
             return Vec::new();
         }
         let files = if self.folder.is_some() { &lookup::FILES[..] } else { &[] };
-        let helpers: &[&Tool] = if self.workers.is_some() { &[&workers::SPAWN, &workers::WAIT, &workers::APPLY] } else { &[] };
+        let helpers: &[&Tool] = if self.workers.is_some() { &[&workers::SPAWN, &workers::WAIT, &workers::APPLY, &crate::attention::ASK_PERSON] } else { &[] };
         lookup::CHATS.iter().chain(files).chain(helpers.iter().copied()).collect()
     }
 
@@ -603,6 +638,15 @@ impl Turn {
             });
             return Ok(());
         }
+        if call.name == crate::attention::ASK_PERSON.name {
+            match crate::attention::parse_ask_person(&call.input) {
+                Ok(_) => {
+                    self.person_uses.insert(call.id.clone(), call);
+                }
+                Err(msg) => self.after(call, Wants::Said(false, msg.into())),
+            }
+            return Ok(());
+        }
         let wants = match &mut self.workers {
             Some(workers) if [workers::SPAWN.name, workers::WAIT.name, workers::APPLY.name].contains(&call.name.as_str()) => workers.call(&call, &self.providers, self.replier.as_ref()),
             _ => Wants::Said(false, "There is no such tool.".into()),
@@ -677,6 +721,23 @@ impl Turn {
     /// What the person allowed beforehand decides about `id`. Never about a tool of a server.
     pub fn allow_beforehand(&mut self, id: &str) -> bool {
         self.asks.iter().any(|a| a.id == id && a.kind != AskKind::Other && a.server.is_none()) && self.decide(id, Reply::Allow)
+    }
+
+    /// Resolves a waiting `ask_person` tool call with the person's reply text.
+    /// Returns `true` if a matching live call was found and answered.
+    pub fn answer_person_ask(&mut self, call_id: &str, reply_text: &str) -> bool {
+        let Some(call) = self.person_uses.remove(call_id) else {
+            return false;
+        };
+        if let Some(replier) = &self.replier {
+            replier.result(&call.id, true, reply_text);
+        }
+        true
+    }
+
+    /// Denies an incoming provider `Ask` immediately before any trust setting runs (e.g. `"Only read"`).
+    pub fn deny_ask(&mut self, id: &str) -> bool {
+        self.decide(id, Reply::Deny)
     }
 
     /// The person has decided about `id`, and whoever waits is told. False when nothing waits under it.
@@ -2169,6 +2230,48 @@ mod tests {
             .expect_err("parent thread read error must propagate, not be swallowed");
         assert!(err.contains("could not read parent thread"), "unexpected error: {err}");
         assert!(err.contains("parent lookup failed"), "original error must be preserved: {err}");
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn point5_turn_propagates_write_policy_and_corrupt_file_denies_all() {
+        let data = std::env::temp_dir().join(format!("ks-code-pt5-turn-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let work = data.join("work");
+        let ro = work.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+
+        let key = crate::ledger::Key::generate().unwrap();
+        let mut ledger = Ledger::open(&data, &key).unwrap();
+        let proj = ledger.add_project("pt5-turn", Some(work.to_str().unwrap())).unwrap();
+        let thread = ledger.start_thread(&proj, None).unwrap();
+
+        let mut pctx = crate::projects_store::ProjectContext::default();
+        pctx.set_goal("Only-read enforced in Turn").unwrap();
+        pctx.items.push(crate::projects_store::ContextItem::Folder { path: work.to_string_lossy().into_owned(), writable: true });
+        pctx.items.push(crate::projects_store::ContextItem::Folder { path: ro.to_string_lossy().into_owned(), writable: false });
+        crate::projects_store::save(&ledger, &data, proj.as_str(), &crate::projects_store::ProjectFile { context: pctx, area_notes: Default::default() }).unwrap();
+
+        let providers = Providers::new(vec![Arc::new(Fake::instant())]);
+        let (_, Next::Ask(_, req)) = Turn::start(&mut ledger, &providers, &thread, "check", &fake("wide"), Mode::Build).unwrap().unwrap() else {
+            panic!("expected Next::Ask");
+        };
+        assert!(req.system.contains("Only-read enforced in Turn"), "goal must reach system prompt");
+        let policy = req.write_policy.expect("request must carry write_policy");
+        assert!(policy.has_readonly_inside(&work));
+        assert!(policy.check_write_path(&ro.join("x.txt")).is_err());
+
+        // Corrupt project file -> fail-closed deny_all policy on a new turn.
+        let path = crate::projects_store::file_path(&data, proj.as_str()).unwrap();
+        std::fs::write(&path, b"BAD_SEAL").unwrap();
+        let thread2 = ledger.start_thread(&proj, None).unwrap();
+        let (_, Next::Ask(_, req2)) = Turn::start(&mut ledger, &providers, &thread2, "after corrupt", &fake("wide"), Mode::Build).unwrap().unwrap() else {
+            panic!("expected Next::Ask");
+        };
+        let p2 = req2.write_policy.expect("corrupt project file must attach deny_all write_policy");
+        assert!(p2.deny_all);
+        assert!(p2.check_write_path(&work.join("ok.txt")).is_err());
 
         let _ = std::fs::remove_dir_all(&data);
     }

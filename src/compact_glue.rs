@@ -409,6 +409,7 @@ impl Shell {
                     may_change: false,
                     connectors: false,
                     tools: Vec::new(),
+                    write_policy: None,
                 };
                 let adapter_call = adapter.clone();
                 let asked = background.spawn(async move { adapter_call.ask(&request) }).await;

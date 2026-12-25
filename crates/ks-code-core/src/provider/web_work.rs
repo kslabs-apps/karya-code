@@ -104,8 +104,6 @@ impl Work {
     }
 
     /// Attaches an optional [`WritePolicy`] to enforce `"Only read"` project folders.
-    /// Kept ready for Step 4b request wiring.
-    #[allow(dead_code)]
     pub fn with_write_policy(mut self, write_policy: Option<WritePolicy>) -> Work {
         self.write_policy = write_policy;
         self

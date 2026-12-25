@@ -368,7 +368,7 @@ impl Adapter for Web {
         let source = self.source.models().into_iter().find(|(id, _)| *id == request.model.model).map(|(_, s)| s);
         let source = source.ok_or_else(|| error(Problem::NoModel, "it was removed"))?;
         let (send, replies) = channel();
-        let work = request.folder.clone().filter(|_| request.may_change).map(Work::new);
+        let work = request.folder.clone().filter(|_| request.may_change).map(|f| Work::new(f).with_write_policy(request.write_policy.as_deref().cloned()));
         let mut talk = Talk {
             source,
             key: self.key.clone(),

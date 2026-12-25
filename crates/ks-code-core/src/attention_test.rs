@@ -266,14 +266,14 @@ fn ask_gone_keeps_row_and_marks_agent_stopped_waiting() {
     let p = ProjectId("p1".into());
     let t = ThreadId("t1".into());
     let ask = sample_ask("ask-gone-1", "rm -f temp.txt");
-    let row = hub.push_ask(p, t, None, &ask, 1_000).unwrap();
+    let row = hub.push_ask(p, t.clone(), None, &ask, 1_000).unwrap();
     assert!(!hub.get(&row.id).unwrap().agent_stopped_waiting);
 
-    assert!(hub.mark_ask_gone("ask-gone-1").unwrap());
+    assert!(hub.mark_ask_gone(&t, "ask-gone-1").unwrap());
     let still = hub.get(&row.id).expect("row must remain after AskGone");
     assert!(still.agent_stopped_waiting);
     assert_eq!(hub.total_count(), 1);
-    assert!(!hub.mark_ask_gone("does-not-exist").unwrap());
+    assert!(!hub.mark_ask_gone(&t, "does-not-exist").unwrap());
 }
 
 #[test]
@@ -320,8 +320,8 @@ fn journal_entries_contain_only_fixed_words_and_numbers_never_secrets_or_text() 
     let t = ThreadId("t-sec".into());
     let mut ask = sample_ask("a-sec", "curl -H 'Authorization: Bearer sk-secret123456' https://example.com");
     ask.detail = "SUPER_PRIVATE_PROMPT_TEXT sk-secret123456".into();
-    let row = hub.push_ask(p, t, None, &ask, 1_000).unwrap();
-    assert!(hub.mark_ask_gone("a-sec").unwrap());
+    let row = hub.push_ask(p, t.clone(), None, &ask, 1_000).unwrap();
+    assert!(hub.mark_ask_gone(&t, "a-sec").unwrap());
     let _ = hub.answer_at(&row.id, AnswerReply::AllowOnce, AnswerFrom::Mac, 4_500).unwrap();
     journal::record_late_answer_restart(true);
     journal::record_app_start(0.27);
@@ -339,4 +339,28 @@ fn journal_entries_contain_only_fixed_words_and_numbers_never_secrets_or_text() 
     assert!(!raw.contains("secret-project-name"), "project name leaked into journal: {raw}");
     assert!(!raw.contains("curl"), "command leaked into journal: {raw}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn point1_same_command_allowed_twice_and_bring_back_settles_twice() {
+    let hub = AttentionHub::in_memory();
+    let p = ProjectId("p1".into());
+    let t = ThreadId("t1".into());
+    let now = 1_700_000_000_000u64;
+
+    let r1 = hub.push_ask(p.clone(), t.clone(), None, &sample_ask("a1", "cargo test"), now).unwrap();
+    let out1 = hub.answer_at(&r1.id, AnswerReply::AllowOnce, AnswerFrom::Mac, now + 100).unwrap();
+    assert!(matches!(out1, AnswerOutcome::Accepted { .. }), "first allow must succeed: {out1:?}");
+
+    let r2 = hub.push_ask(p.clone(), t.clone(), None, &sample_ask("a2", "cargo test"), now + 200).unwrap();
+    let out2 = hub.answer_at(&r2.id, AnswerReply::AllowOnce, AnswerFrom::Mac, now + 300).unwrap();
+    assert!(matches!(out2, AnswerOutcome::Accepted { .. }), "second identical command must be allowed: {out2:?}");
+
+    let rev1 = hub.push_review(p.clone(), t.clone(), "w1".into(), "Review w1".into(), "diff".into(), now + 400).unwrap();
+    let rout1 = hub.answer_at(&rev1.id, AnswerReply::TakeAndSettle, AnswerFrom::Mac, now + 500).unwrap();
+    assert!(matches!(rout1, AnswerOutcome::Accepted { .. }), "first settle must succeed: {rout1:?}");
+
+    let rev2 = hub.push_review(p, t, "w1".into(), "Review w1".into(), "diff".into(), now + 600).unwrap();
+    let rout2 = hub.answer_at(&rev2.id, AnswerReply::TakeAndSettle, AnswerFrom::Mac, now + 700).unwrap();
+    assert!(matches!(rout2, AnswerOutcome::Accepted { .. }), "bring-back second settle must succeed: {rout2:?}");
 }

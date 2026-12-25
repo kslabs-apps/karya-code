@@ -4648,13 +4648,318 @@ fn ask_gone_keeps_row_marked_stopped_and_late_answer_records_restart(cx: &mut Te
     let a11y = spoken(cx);
     assert!(a11y.contains("the agent stopped waiting"), "pane must display stopped-waiting badge: {a11y}");
 
-    // Answering routes through AttentionHub::answer and writes late-answer journal entry.
+    // End the agent's turn first so the late answer restarts an idle conversation (07:59 point 3).
     shell.update_in(cx, |s, _, cx| {
+        if let Some(mut r) = s.running.remove(&id.0) {
+            let _ = r.turn.cancel(&mut s.ledger);
+        }
         let out = s.answer_attention(&waiting_id, ks_code_core::attention::AnswerReply::AllowOnce, cx);
         assert!(matches!(out, Some(ks_code_core::attention::AnswerOutcome::Accepted { .. })));
     });
     let raw = std::fs::read_to_string(ks_code_core::journal::file_of(&dir)).expect("journal must record late answer restart");
     assert!(raw.contains("late-answer-"), "expected late-answer-* journal entry: {raw}");
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn point2_same_ask_id_across_two_threads_answers_only_active_thread(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    cx.simulate_input("/ask");
+    let t1 = shell.update_in(cx, |s, window, cx| {
+        s.send(window, cx);
+        s.open.as_ref().unwrap().id.clone()
+    });
+    cx.run_until_parked();
+    let t2 = shell.update_in(cx, |s, window, cx| {
+        let proj = s.open.as_ref().unwrap().project.clone();
+        let _ = proj;
+        s.new_thread(&NewThread, window, cx);
+        s.open.as_ref().unwrap().id.clone()
+    });
+    cx.simulate_input("/ask");
+    shell.update_in(cx, |s, window, cx| {
+        s.send(window, cx);
+        let proj = s.open.as_ref().unwrap().project.clone();
+        let ask_a = Ask {
+            id: "1".into(),
+            call: "call-a".into(),
+            kind: AskKind::Command,
+            what: "cmd A".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        let ask_b = Ask {
+            id: "1".into(),
+            call: "call-b".into(),
+            kind: AskKind::Command,
+            what: "cmd B".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        s.attention.push_ask(proj.clone(), t1.clone(), None, &ask_a, 1_000).unwrap();
+        s.attention.push_ask(proj, t2.clone(), None, &ask_b, 2_000).unwrap();
+        // AskGone on t2 with ask_id="1" must NOT mark t1's row as stopped waiting.
+        assert!(s.arrived(&t2, Delta::AskGone("1".into()), cx));
+        let rows = s.attention.pending();
+        let row_t1 = rows.iter().find(|r| r.thread == t1).expect("t1 row must exist");
+        let row_t2 = rows.iter().find(|r| r.thread == t2).expect("t2 row must exist");
+        assert!(!row_t1.agent_stopped_waiting, "AskGone on t2 must NOT touch t1's row");
+        assert!(row_t2.agent_stopped_waiting, "AskGone on t2 must mark t2's row");
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+    });
+}
+
+#[gpui::test]
+fn point3_late_answer_keeps_row_when_busy_and_allows_exact_ask_once(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    cx.simulate_input("/ask");
+    let t = shell.update_in(cx, |s, window, cx| {
+        s.send(window, cx);
+        s.open.as_ref().unwrap().id.clone()
+    });
+    cx.run_until_parked();
+
+    let wid = shell.update_in(cx, |s, _, cx| {
+        let ask = Ask {
+            id: "late-1".into(),
+            call: "call-late-1".into(),
+            kind: AskKind::Command,
+            what: "echo late-ok".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        assert!(s.arrived(&t, Delta::Asks(ask), cx));
+        assert!(s.arrived(&t, Delta::AskGone("late-1".into()), cx));
+        let row = s.attention.pending().into_iter().find(|r| r.ask_id.as_deref() == Some("late-1")).unwrap();
+        // While thread is busy, answering a stopped-waiting row must keep it pending.
+        let _ = s.answer_attention(&row.id, ks_code_core::attention::AnswerReply::AllowOnce, cx);
+        assert!(
+            s.attention.get(&row.id).is_some(),
+            "late answer while conversation is busy must keep row pending, not lose it"
+        );
+        row.id
+    });
+    // Now end the running turn, advance clock 2 hours, and verify late answer restarts the turn
+    // and allows the exact same Ask ONCE without creating a new waiting row, then re-asks on a second Ask.
+    shell.update_in(cx, |s, _, cx| {
+        if let Some(mut r) = s.running.remove(t.as_str()) {
+            let _ = r.turn.cancel(&mut s.ledger);
+        }
+        s.queued_late_answers.clear();
+        let two_hours_later = ks_code_core::attention::now_ms() + 2 * 60 * 60 * 1_000;
+        let out = s.answer_attention_from_at(
+            &wid,
+            ks_code_core::attention::AnswerReply::AllowOnce,
+            ks_code_core::attention::AnswerFrom::Mac,
+            two_hours_later,
+            cx,
+        );
+        assert!(matches!(out, Some(ks_code_core::attention::AnswerOutcome::Accepted { .. })), "late answer after idle must restart & accept: {out:?}");
+        assert!(s.running.contains_key(t.as_str()), "late answer must restart thread");
+        let before_pending = s.attention.pending().len();
+        let same_ask = Ask {
+            id: "late-2".into(),
+            call: "call-late-2".into(),
+            kind: AskKind::Command,
+            what: "echo late-ok".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        assert!(s.arrived(&t, Delta::Asks(same_ask), cx));
+        assert_eq!(s.attention.pending().len(), before_pending, "one-shot permit must allow exact ask without re-asking");
+        let second_ask = Ask {
+            id: "late-3".into(),
+            call: "call-late-3".into(),
+            kind: AskKind::Command,
+            what: "echo late-ok".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        assert!(s.arrived(&t, Delta::Asks(second_ask), cx));
+        assert_eq!(s.attention.pending().len(), before_pending + 1, "permit must be consumed after one use so second ask waits");
+    });
+    shell.update_in(cx, |s, window, cx| {
+        let _ = wid;
+        s.dismiss(window, cx);
+    });
+}
+
+#[gpui::test]
+fn point4_take_and_settle_applies_real_branch_and_keeps_row_on_conflict(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-pt4-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "t@example.com"]);
+    std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "base"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-b", "helper/w1"]);
+    std::fs::write(repo.join("a.txt"), "from-helper\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "helper change"]);
+    let head_sha = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "main"]);
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("pt4", Some(repo.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+    let store = ks_code_core::helpers_store::HelperStore::open(data.clone(), thread.as_str().into(), ledger.helpers_seal(thread.as_str()));
+    let mut store = store;
+    store
+        .upsert(ks_code_core::helpers_store::HelperRecord {
+            id: "w1".into(),
+            title: "edit a.txt".into(),
+            task: "change a.txt".into(),
+            model: ModelRef::new("fake", "wide"),
+            steps: Vec::new(),
+            last_report: "changed a.txt".into(),
+            base: Some(base_sha),
+            branch: Some("helper/w1".into()),
+            state: ks_code_core::helpers_store::HelperRecordState::Done,
+            may_change: true,
+            applied: false,
+            head_sha: Some(head_sha),
+            review_state: Some("review".into()),
+            second_look: None,
+            settled_at_ms: None,
+            settled_took_changes: None,
+            needs_review: Some(true),
+            work_folder: None,
+        })
+        .unwrap();
+    drop(store);
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, _, cx| {
+        let rev = s.attention.push_review(proj.clone(), thread.clone(), "w1".into(), "Review w1".into(), "diff".into(), 1_000).unwrap();
+        let _ = s.answer_attention(&rev.id, ks_code_core::attention::AnswerReply::TakeAndSettle, cx);
+        let content = std::fs::read_to_string(repo.join("a.txt")).unwrap();
+        assert_eq!(content, "from-helper\n", "TakeAndSettle must apply real branch changes to repo/a.txt");
+    });
+    // Now create a conflicting helper branch w2 and verify TakeAndSettle keeps the row pending with error.
+    let base_w2 = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-b", "helper/w2"]);
+    std::fs::write(repo.join("a.txt"), "helper-conflict\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "conflict change"]);
+    let head_w2 = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "main"]);
+    // Write conflicting local change in working tree.
+    std::fs::write(repo.join("a.txt"), "local-conflict\n").unwrap();
+    shell.update_in(cx, |s, _, cx| {
+        let store = s.helper_store(&thread).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .upsert(ks_code_core::helpers_store::HelperRecord {
+                id: "w2".into(),
+                title: "conflict edit".into(),
+                task: "conflict".into(),
+                model: ModelRef::new("fake", "wide"),
+                steps: Vec::new(),
+                last_report: "conflict".into(),
+                base: Some(base_w2),
+                branch: Some("helper/w2".into()),
+                state: ks_code_core::helpers_store::HelperRecordState::Done,
+                may_change: true,
+                applied: false,
+                head_sha: Some(head_w2),
+                review_state: Some("review".into()),
+                second_look: None,
+                settled_at_ms: None,
+                settled_took_changes: None,
+                needs_review: Some(true),
+                work_folder: None,
+            })
+            .unwrap();
+        s.error = None;
+        let rev2 = s.attention.push_review(proj.clone(), thread.clone(), "w2".into(), "Review w2".into(), "diff".into(), 2_000).unwrap();
+        let out2 = s.answer_attention(&rev2.id, ks_code_core::attention::AnswerReply::TakeAndSettle, cx);
+        assert!(out2.is_none(), "conflicting TakeAndSettle must NOT accept/settle");
+        assert!(s.attention.get(&rev2.id).is_some(), "conflicting Review row must stay pending");
+        assert!(!store.lock().unwrap().record("w2").unwrap().applied, "applied must remain false on conflict");
+        assert!(s.error.is_some(), "error reason must be shown on conflict");
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn point5_only_read_blocks_provider_ask_under_trust_all_and_corrupt_file(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-pt5-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let work = dir.join("work");
+    let ro = work.join("ro");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&ro).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("pt5", Some(work.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+    let mut pctx = ks_code_core::projects_store::ProjectContext::default();
+    pctx.items.push(ks_code_core::projects_store::ContextItem::Folder { path: work.to_string_lossy().into_owned(), writable: true });
+    pctx.items.push(ks_code_core::projects_store::ContextItem::Folder { path: ro.to_string_lossy().into_owned(), writable: false });
+    ks_code_core::projects_store::save(&ledger, &data, proj.as_str(), &ks_code_core::projects_store::ProjectFile { context: pctx, area_notes: Default::default() }).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, _, cx| {
+        s.open_thread(&thread, cx);
+        s.trusts.insert(thread.0.clone(), Trust::All);
+        assert!(s.begin_on(&thread, "/ask", &ModelRef::new("fake", "wide"), Mode::Build, cx), "begin_on must start turn");
+        let ask = Ask {
+            id: "pt5-ro-1".into(),
+            call: "call-pt5-1".into(),
+            kind: AskKind::Change,
+            what: ro.join("secret.txt").to_string_lossy().into_owned(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: true,
+            server: None,
+        };
+        assert!(s.running.contains_key(thread.as_str()), "turn must be running");
+        assert!(s.arrived(&thread, Delta::Asks(ask), cx));
+        // Even with Trust::All, an Ask touching an Only-read folder must be refused immediately (not allowed!).
+        let err = s.error.as_deref().unwrap_or("");
+        assert!(err.contains("Only read"), "Only-read Ask under Trust::All must be refused with reason, got error={err:?}");
+
+        // Verify corrupting the sealed project file fails closed (deny_all).
+        let proj_file = ks_code_core::projects_store::file_path(&data, proj.as_str()).unwrap();
+        std::fs::write(&proj_file, b"CORRUPTED_SEALED_PROJECT").unwrap();
+        let policy = s.project_write_policy(&proj).expect("corrupt project file must produce fail-closed policy");
+        assert!(policy.deny_all, "corrupt project file must set deny_all=true");
+        assert!(policy.check_write_path(&work.join("anything.txt")).is_err(), "corrupt project file must block all writes");
+    });
     shell.update_in(cx, |s, window, cx| {
         s.dismiss(window, cx);
     });

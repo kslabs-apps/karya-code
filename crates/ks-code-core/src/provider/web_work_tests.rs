@@ -347,6 +347,7 @@ fn d101_edit_and_write_inside_readonly_folder_are_refused() {
     let policy = WritePolicy {
         writable_roots: vec![place.project()],
         readonly_roots: vec![ro.clone()],
+        deny_all: false,
     };
     let work = Work::new(place.project()).with_write_policy(Some(policy));
 
@@ -371,6 +372,7 @@ fn d101_shell_command_referencing_readonly_folder_is_blocked() {
     let policy = WritePolicy {
         writable_roots: vec![place.project()],
         readonly_roots: vec![ro.clone()],
+        deny_all: false,
     };
     assert!(policy.command_targets_readonly(&format!("echo bad > {}", target.display())).is_some());
 
@@ -404,6 +406,7 @@ fn d101_symlink_in_writable_pointing_to_readonly_is_refused() {
     let policy = WritePolicy {
         writable_roots: vec![place.project()],
         readonly_roots: vec![ro.clone()],
+        deny_all: false,
     };
     let work = Work::new(place.project()).with_write_policy(Some(policy));
 
