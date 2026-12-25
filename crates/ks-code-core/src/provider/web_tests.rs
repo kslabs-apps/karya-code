@@ -99,6 +99,53 @@ fn ended(all: &[Delta]) -> Vec<&str> {
 }
 
 #[test]
+fn openais_way_with_image_url_and_other_providers() {
+    let parts = vec![
+        Part::Text("What is here?".into()),
+        Part::Image {
+            name: "shot.png".into(),
+            media_type: "image/png".into(),
+            data_base64: "iVBORw0KGgo=".into(),
+        },
+    ];
+    assert_eq!(
+        message_parts(Kind::OpenAi, true, &parts),
+        json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "What is here?" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }
+            ]
+        })
+    );
+    assert_eq!(
+        message_parts(Kind::Anthropic, true, &parts),
+        json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "What is here?" },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } }
+            ]
+        })
+    );
+    assert_eq!(
+        message_parts(Kind::Google, true, &parts),
+        json!({
+            "role": "user",
+            "parts": [
+                { "text": "What is here?" },
+                { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } }
+            ]
+        })
+    );
+    // Text-only OpenAI messages remain plain strings for maximum server compatibility.
+    assert_eq!(
+        message_parts(Kind::OpenAi, true, &[Part::Text("plain".into())]),
+        json!({ "role": "user", "content": "plain" })
+    );
+}
+
+#[test]
 fn openais_way_with_two_tools_and_a_second_round() {
     let delta = |d: Value, end: Value| json!({ "choices": [{ "delta": d, "finish_reason": end }] });
     let call = |n: u32, d: Value| delta(json!({ "tool_calls": [{ "index": n, "id": d["id"], "function": { "name": d["name"], "arguments": d["arguments"] } }] }), Value::Null);

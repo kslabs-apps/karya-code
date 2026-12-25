@@ -1017,5 +1017,19 @@
   "problem_report.failed_a11y": "Report a problem with this failed answer. Opens GitHub with only the version, system, provider, and model.",
   "slash.btw.desc": "Ask a quick read-only side question",
   "project_form.pick_folder": "Choose folder",
-  "project_form.pick_files": "Choose files"
+  "project_form.pick_files": "Choose files",
+  "pictures.add": "Add picture",
+  "pictures.add_aria": "Add a picture",
+  "pictures.strip_aria": "Attached pictures",
+  "pictures.remove_aria": "Remove {name}",
+  "pictures.model_cannot_see": "This model cannot see pictures.",
+  "pictures.switch_model": "Switch to {model}",
+  "pictures.no_vision_model": "No vision-capable model is available right now.",
+  "pictures.error.empty": "That picture file is empty.",
+  "pictures.error.unsupported": "Only PNG, JPEG, and WebP pictures are supported.",
+  "pictures.error.format_mismatch": "The file extension does not match the picture format.",
+  "pictures.error.too_large": "Each picture must be 5 MB or smaller. Please resize it and try again.",
+  "pictures.error.too_many": "You can attach up to 5 pictures per message.",
+  "pictures.error.missing": "Picture file is missing.",
+  "pictures.error.read_failed": "Could not read that picture."
 }

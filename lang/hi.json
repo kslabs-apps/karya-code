@@ -1017,5 +1017,19 @@
   "problem_report.failed_a11y": "इस असफल जवाब की दिक्कत बताएं। GitHub फ़ॉर्म में केवल वर्ज़न, सिस्टम, प्रदाता और मॉडल भरे जाते हैं।",
   "slash.btw.desc": "छोटा और सिर्फ पढ़ने वाला अलग सवाल पूछें",
   "project_form.pick_folder": "फ़ोल्डर चुनें",
-  "project_form.pick_files": "फ़ाइलें चुनें"
+  "project_form.pick_files": "फ़ाइलें चुनें",
+  "pictures.add": "तस्वीर जोड़ें",
+  "pictures.add_aria": "तस्वीर जोड़ें",
+  "pictures.strip_aria": "जोड़ी गई तस्वीरें",
+  "pictures.remove_aria": "{name} हटाएं",
+  "pictures.model_cannot_see": "यह मॉडल तस्वीरें नहीं देख सकता।",
+  "pictures.switch_model": "{model} पर बदलें",
+  "pictures.no_vision_model": "अभी कोई भी तस्वीर देखने वाला मॉडल उपलब्ध नहीं है।",
+  "pictures.error.empty": "यह तस्वीर फ़ाइल खाली है।",
+  "pictures.error.unsupported": "सिर्फ़ PNG, JPEG और WebP तस्वीरें समर्थित हैं।",
+  "pictures.error.format_mismatch": "फ़ाइल का एक्सटेंशन तस्वीर के प्रकार से मेल नहीं खाता।",
+  "pictures.error.too_large": "हर तस्वीर 5 MB या उससे छोटी होनी चाहिए। कृपया आकार छोटा करके फिर कोशिश करें।",
+  "pictures.error.too_many": "एक संदेश में ज़्यादा से ज़्यादा 5 तस्वीरें जोड़ी जा सकती हैं।",
+  "pictures.error.missing": "तस्वीर की फ़ाइल नहीं मिली।",
+  "pictures.error.read_failed": "यह तस्वीर पढ़ी नहीं जा सकी।"
 }

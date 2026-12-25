@@ -537,20 +537,68 @@ impl Script {
 
 /// Sends one text block per non-empty message so prior blocks stay byte-for-byte
 /// identical across turns and Anthropic's prompt cache hits on the unchanged prefix.
+/// Messages containing `Part::Image` emit Anthropic base64 image blocks inline.
 fn content_blocks(request: &Request) -> Vec<Value> {
     let mut blocks = Vec::new();
     for message in &request.messages {
-        let body = super::text(&message.parts);
-        if body.is_empty() {
+        let has_image = message.parts.iter().any(|p| matches!(p, crate::context::Part::Image { .. }));
+        if !has_image {
+            let body = super::text(&message.parts);
+            if body.is_empty() {
+                continue;
+            }
+            let text = if blocks.is_empty() {
+                body
+            } else {
+                let who = if message.role == Role::User { "Person" } else { "You" };
+                format!("{who}:\n{body}")
+            };
+            blocks.push(json!({ "type": "text", "text": text }));
             continue;
         }
-        let text = if blocks.is_empty() {
-            body
-        } else {
-            let who = if message.role == Role::User { "Person" } else { "You" };
-            format!("{who}:\n{body}")
+        let mut need_prefix = !blocks.is_empty();
+        let who = if message.role == Role::User { "Person" } else { "You" };
+        let mut text_parts: Vec<String> = Vec::new();
+        let flush_text = |text_parts: &mut Vec<String>, blocks: &mut Vec<Value>, need_prefix: &mut bool| {
+            if text_parts.is_empty() {
+                return;
+            }
+            let body = text_parts.join("\n\n");
+            text_parts.clear();
+            let text = if *need_prefix {
+                *need_prefix = false;
+                format!("{who}:\n{body}")
+            } else {
+                body
+            };
+            blocks.push(json!({ "type": "text", "text": text }));
         };
-        blocks.push(json!({ "type": "text", "text": text }));
+        for part in &message.parts {
+            match part {
+                crate::context::Part::Image { media_type, data_base64, .. } => {
+                    flush_text(&mut text_parts, &mut blocks, &mut need_prefix);
+                    if need_prefix {
+                        need_prefix = false;
+                        blocks.push(json!({ "type": "text", "text": format!("{who}:") }));
+                    }
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": data_base64,
+                        }
+                    }));
+                }
+                other => {
+                    let s = super::text(std::slice::from_ref(other));
+                    if !s.is_empty() {
+                        text_parts.push(s);
+                    }
+                }
+            }
+        }
+        flush_text(&mut text_parts, &mut blocks, &mut need_prefix);
     }
     blocks
 }
@@ -875,6 +923,41 @@ mod tests {
     }
 
     #[test]
+    fn content_blocks_encode_part_image_as_anthropic_base64_block() {
+        let req = request(vec![
+            message(Role::User, "hello"),
+            message(Role::Assistant, "hi"),
+            Message {
+                role: Role::User,
+                parts: vec![
+                    Part::Text("Look at this:".into()),
+                    Part::Image {
+                        name: "shot.png".into(),
+                        media_type: "image/png".into(),
+                        data_base64: "iVBORw0KGgo=".into(),
+                    },
+                ],
+            },
+        ]);
+        let blocks = content_blocks(&req);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0], json!({ "type": "text", "text": "hello" }));
+        assert_eq!(blocks[1], json!({ "type": "text", "text": "You:\nhi" }));
+        assert_eq!(blocks[2], json!({ "type": "text", "text": "Person:\nLook at this:" }));
+        assert_eq!(
+            blocks[3],
+            json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "iVBORw0KGgo="
+                }
+            })
+        );
+    }
+
+    #[test]
     fn content_blocks_skip_empty_messages_and_produce_valid_stream_json() {
         let req = request(vec![
             message(Role::User, ""),
@@ -907,7 +990,7 @@ mod tests {
         let tool = Body::Tool { id: CallId("c1".into()), name: "Read".into(), input: "{\"path\":\"a.rs\"}".into(), result: Some((ToolStatus::Done, big_output)) };
 
         // Model window fits everything above LEAN once the old tool result is shortened.
-        let model = Model { id: "haiku".into(), name: "Haiku".into(), context_window: 20_000, max_output: 4_000, tools: false, tier: Default::default() };
+        let model = Model { id: "haiku".into(), name: "Haiku".into(), context_window: 20_000, max_output: 4_000, tools: false, sees: true, tier: Default::default() };
         let target = ModelRef::new("claude", "haiku");
 
         let entries_n = vec![
