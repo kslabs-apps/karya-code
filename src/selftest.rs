@@ -120,9 +120,11 @@ fn screenshot_main(screen: String, dark: bool) -> i32 {
             let p1 = ledger.add_project("Karya Code", Some("/Users/demo/Projects/karya-code")).ok();
             let p2 = ledger.add_project("Griha Hub", Some("/Users/demo/Projects/griha-hub")).ok();
             let t1 = p1.as_ref().and_then(|p| ledger.start_thread(p, None).ok());
-            let mut settings = Settings::default();
-            settings.theme = if dark { ThemeMode::Dark } else { ThemeMode::Light };
-            settings.thread = t1.as_ref().map(|t| t.0.clone());
+            let settings = Settings {
+                theme: if dark { ThemeMode::Dark } else { ThemeMode::Light },
+                thread: t1.as_ref().map(|t| t.0.clone()),
+                ..Default::default()
+            };
             let mut pctx = ks_code_core::projects_store::ProjectContext::default();
             let _ = pctx.set_goal("Ship 1.6.0 with clean UI, live terminal, and tasks in order");
             pctx.items.push(ks_code_core::projects_store::ContextItem::Folder { path: "/Users/demo/Projects/karya-code".into(), writable: true });
