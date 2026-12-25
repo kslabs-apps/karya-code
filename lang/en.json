@@ -1010,5 +1010,9 @@
   "btw.error.empty": "Type a question after /btw.",
   "btw.error.no_model": "No model is available to answer this side question.",
   "btw.error.failed": "Could not answer: {reason}",
-  "btw.hint.esc": "Esc to close"
+  "btw.hint.esc": "Esc to close",
+"wait_sound.title": "Wait sound",
+  "wait_sound.text": "Play a short sound when an agent waits for your answer.",
+  "wait_sound.toggle": "Play a sound when an agent waits",
+  "problem_report.failed_a11y": "Report a problem with this failed answer. Opens GitHub with only the version, system, provider, and model."
 }
