@@ -1058,6 +1058,12 @@ fn crashed_running_helper_becomes_stopped_and_recovered_head_sha_applies() {
                 state: crate::helpers_store::HelperRecordState::Running,
                 may_change: true,
                 applied: false,
+                review_state: None,
+                second_look: None,
+                settled_at_ms: None,
+                settled_took_changes: None,
+                needs_review: None,
+                work_folder: None,
             })
             .unwrap();
     }
@@ -1117,6 +1123,12 @@ fn crash_before_first_checkpoint_recovers_base_branch_and_head_sha() {
                 state: crate::helpers_store::HelperRecordState::Running,
                 may_change: true,
                 applied: false,
+                review_state: None,
+                second_look: None,
+                settled_at_ms: None,
+                settled_took_changes: None,
+                needs_review: None,
+                work_folder: None,
             })
             .unwrap();
     }
@@ -1250,6 +1262,12 @@ fn cross_conversation_recovery_allows_apply_and_handover() {
             state: crate::helpers_store::HelperRecordState::Stopped,
             may_change: true,
             applied: false,
+            review_state: None,
+            second_look: None,
+            settled_at_ms: None,
+            settled_took_changes: None,
+            needs_review: None,
+            work_folder: None,
         })
         .unwrap();
     }
@@ -1624,6 +1642,12 @@ fn make_record(id: &str, title: &str, model: ModelRef, state: HelperRecordState,
         state,
         may_change: false,
         applied: false,
+        review_state: None,
+        second_look: None,
+        settled_at_ms: None,
+        settled_took_changes: None,
+        needs_review: None,
+        work_folder: None,
     }
 }
 

@@ -215,6 +215,12 @@ impl Worker {
             state,
             may_change: self.may_change,
             applied: self.helper.applied,
+            review_state: None,
+            second_look: None,
+            settled_at_ms: None,
+            settled_took_changes: None,
+            needs_review: None,
+            work_folder: None,
         }
     }
 }

@@ -469,6 +469,21 @@ impl Ledger {
         HelpersSeal { seal: Arc::clone(&self.seal), thread: thread.into() }
     }
 
+    /// Encrypts the unified "Waiting for you" queue with this ledger's key.
+    pub fn close_attention(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_attention(text)
+    }
+
+    /// None when it was changed or belongs to another ledger.
+    pub fn open_attention(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_attention(record)
+    }
+
+    /// A thread-safe sealer bound to this ledger for `<data>/attention.sealed`.
+    pub fn attention_seal(&self) -> AttentionSeal {
+        AttentionSeal { seal: Arc::clone(&self.seal) }
+    }
+
     /// The app's data folder for this ledger; `None` for in-memory ledgers.
     pub fn data_folder(&self) -> Option<&Path> {
         self.folder.as_deref()
@@ -1125,6 +1140,22 @@ impl HelpersSeal {
 
     pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         self.seal.open_helpers(&self.thread, record)
+    }
+}
+
+/// Thread-safe handle to seal and unseal `<data>/attention.sealed` without borrowing [`Ledger`].
+#[derive(Clone)]
+pub struct AttentionSeal {
+    seal: Arc<Seal>,
+}
+
+impl AttentionSeal {
+    pub fn close(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_attention(text)
+    }
+
+    pub fn open(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_attention(record)
     }
 }
 

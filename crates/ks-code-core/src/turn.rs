@@ -2048,6 +2048,12 @@ mod tests {
                     may_change: false,
                     applied: false,
                     head_sha: None,
+                    review_state: None,
+                    second_look: None,
+                    settled_at_ms: None,
+                    settled_took_changes: None,
+                    needs_review: None,
+                    work_folder: None,
                 }],
                 ..Default::default()
             },

@@ -3,6 +3,7 @@
 //! can be replaced without it. Nothing here opens a network connection or reads a key.
 #![forbid(unsafe_code)]
 
+pub mod attention;
 pub mod compact;
 pub mod connected;
 pub mod context;
