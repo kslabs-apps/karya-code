@@ -17,6 +17,79 @@ pub fn only_whitespace_changed(before: &str, after: &str) -> bool {
         .eq(after.chars().filter(|c| !c.is_whitespace()))
 }
 
+/// Checks whether the project configures Prettier, ESLint, or Biome.
+/// When detected, formatting stays off while checks continue to run.
+pub fn detect_external_formatter(folder: &Path) -> bool {
+    const CONFIG_FILES: &[&str] = &[
+        ".prettierrc",
+        ".prettierrc.json",
+        ".prettierrc.yml",
+        ".prettierrc.yaml",
+        ".prettierrc.js",
+        ".prettierrc.cjs",
+        ".prettierrc.mjs",
+        ".prettierrc.toml",
+        "prettier.config.js",
+        "prettier.config.cjs",
+        "prettier.config.mjs",
+        "prettier.config.ts",
+        ".eslintrc",
+        ".eslintrc.json",
+        ".eslintrc.yml",
+        ".eslintrc.yaml",
+        ".eslintrc.js",
+        ".eslintrc.cjs",
+        "eslint.config.js",
+        "eslint.config.mjs",
+        "eslint.config.cjs",
+        "eslint.config.ts",
+        "biome.json",
+        "biome.jsonc",
+    ];
+    if CONFIG_FILES.iter().any(|name| folder.join(name).is_file()) {
+        return true;
+    }
+    let pkg = folder.join("package.json");
+    if let Ok(text) = std::fs::read_to_string(pkg)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && (val.get("prettier").is_some() || val.get("eslintConfig").is_some())
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` for extensions that receive light formatting (trim trailing spaces + final newline).
+pub fn is_light_format_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "kt" | "kts"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "yml"
+            | "yaml"
+            | "xml"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "css"
+            | "html"
+            | "toml"
+    )
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown"))
+}
+
 #[derive(Debug, Clone, Default)]
 struct EditorConfig {
     indent_style: Option<IndentStyle>,
@@ -174,7 +247,7 @@ pub fn format_text(
     tree: Option<&Tree>,
     changed_lines: Option<&[LineRange]>,
 ) -> Option<String> {
-    if lang == Lang::Markdown {
+    if lang == Lang::Markdown || is_markdown_path(file) {
         return None;
     }
 
@@ -194,14 +267,23 @@ pub fn format_text(
         };
         let re_protected = lang.parse(&spaced).map(|t| collect_protected_ranges(t.root_node())).unwrap_or(protected);
         let indented = reindent_js(&spaced, &unit, &re_protected, changed_lines);
-        light_format(&indented, &re_protected, trim_trailing, final_newline, changed_lines)
+        light_format(&indented, &re_protected, trim_trailing, true, final_newline, changed_lines)
     } else if lang == Lang::Python {
         let protected = tree
             .map(|t| collect_protected_ranges(t.root_node()))
             .unwrap_or_default();
-        light_format(original, &protected, trim_trailing, final_newline, changed_lines)
+        light_format(original, &protected, trim_trailing, true, final_newline, changed_lines)
+    } else if is_light_format_extension(file) {
+        if file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+        {
+            return crate::toml_support::format_toml(original, changed_lines);
+        }
+        light_format(original, &[], trim_trailing, false, final_newline, changed_lines)
     } else {
-        light_format(original, &[], trim_trailing, final_newline, changed_lines)
+        return None;
     };
 
     if only_whitespace_changed(original, &candidate) {
@@ -289,7 +371,7 @@ fn apply_js_spacing(text: &str, root: Node<'_>, changed_lines: Option<&[LineRang
                     ensure_space_after(bytes, op.end_byte(), &mut edits);
                 }
             }
-            "variable_declarator" => {
+            "variable_declarator" | "assignment_pattern" => {
                 if line_in_ranges(line_no, changed_lines) {
                     let mut c = node.walk();
                     for child in node.children(&mut c) {
@@ -297,6 +379,17 @@ fn apply_js_spacing(text: &str, root: Node<'_>, changed_lines: Option<&[LineRang
                             ensure_space_before(bytes, child.start_byte(), &mut edits);
                             ensure_space_after(bytes, child.end_byte(), &mut edits);
                             break;
+                        }
+                    }
+                }
+            }
+            "ternary_expression" => {
+                if line_in_ranges(line_no, changed_lines) {
+                    let mut c = node.walk();
+                    for child in node.children(&mut c) {
+                        if matches!(child.kind(), "?" | ":") {
+                            ensure_space_before(bytes, child.start_byte(), &mut edits);
+                            ensure_space_after(bytes, child.end_byte(), &mut edits);
                         }
                     }
                 }
@@ -460,14 +553,15 @@ fn reindent_js(
     out
 }
 
-/// Applies the 3 light formatting rules:
+/// Applies the light formatting rules:
 /// 1. Trim trailing spaces on lines (outside protected ranges)
-/// 2. At most one blank line in a row (outside protected ranges)
+/// 2. Optionally collapse multiple blank lines to at most one in a row (outside protected ranges)
 /// 3. Single trailing newline at end of file
 fn light_format(
     text: &str,
     protected: &[(usize, usize)],
     trim_trailing: bool,
+    collapse_blank_lines: bool,
     final_newline: bool,
     changed_lines: Option<&[LineRange]>,
 ) -> String {
@@ -495,7 +589,7 @@ fn light_format(
 
         if is_blank && !in_protected {
             blank_run += 1;
-            if editable && blank_run > 1 {
+            if collapse_blank_lines && editable && blank_run > 1 {
                 continue;
             }
             result_lines.push(if editable && trim_trailing {
@@ -518,4 +612,61 @@ fn light_format(
         out.push_str(eol);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_spaces_changed_across_languages() {
+        let root = std::env::temp_dir().join(format!("ks-codesweep-fmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // JS/TS
+        let js = "function f(a,b){  \nconst s=\"a+b,c\";\nreturn a+b;\n\n\n}";
+        let js_tree = Lang::Js.parse(js).unwrap();
+        let js_out = format_text(&root, &root.join("a.js"), Lang::Js, js, Some(&js_tree), None).unwrap();
+        assert!(only_whitespace_changed(js, &js_out));
+        assert!(js_out.contains("function f(a, b)"));
+        assert!(js_out.contains("  const s = \"a+b,c\";"));
+        assert!(!js_out.contains("\n\n\n"));
+
+        // Python preserves indent and applies only the last 3 rules
+        let py = "def f():   \n    if True:\n        return 1   \n\n\n    return 2";
+        let py_tree = Lang::Python.parse(py).unwrap();
+        let py_out = format_text(&root, &root.join("a.py"), Lang::Python, py, Some(&py_tree), None).unwrap();
+        assert!(only_whitespace_changed(py, &py_out));
+        assert!(py_out.contains("    if True:\n        return 1\n"));
+        assert!(!py_out.contains("\n\n\n"));
+        assert!(py_out.ends_with('\n') && !py_out.ends_with("\n\n"));
+
+        // Light-format extensions trim trailing spaces and add single final newline
+        for ext in ["kt", "kts", "sh", "bash", "zsh", "yml", "yaml", "xml", "c", "cc", "cpp", "h", "hpp", "css", "html", "toml"] {
+            let sample = if ext == "toml" {
+                "a = 1   \n\nb = 2  "
+            } else {
+                "line1   \n\n\nline2  "
+            };
+            let path = root.join(format!("sample.{ext}"));
+            let out = format_text(&root, &path, Lang::Other, sample, None, None)
+                .unwrap_or_else(|| panic!("expected light format for .{ext}"));
+            assert!(only_whitespace_changed(sample, &out), "failed for .{ext}");
+            assert!(!out.contains("  \n"), "trailing spaces left for .{ext}");
+            assert!(out.ends_with('\n') && !out.ends_with("\n\n"), "bad final newline for .{ext}");
+        }
+
+        // Markdown is untouched
+        let md = "# Title   \n\n\nBody  ";
+        assert!(format_text(&root, &root.join("README.md"), Lang::Markdown, md, None, None).is_none());
+        assert!(format_text(&root, &root.join("NOTES.markdown"), Lang::Other, md, None, None).is_none());
+
+        // External formatter detection
+        assert!(!detect_external_formatter(&root));
+        std::fs::write(root.join("biome.json"), "{}").unwrap();
+        assert!(detect_external_formatter(&root));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
