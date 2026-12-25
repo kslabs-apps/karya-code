@@ -840,5 +840,7 @@
   "own_command.status_exit": "एग्ज़िट {code}",
   "own_command.status_no_exit": "एग्ज़िट कोड के बिना बंद हुआ",
   "send_to.button": "यहाँ भेजें…",
-  "changes.title": "बदलाव"
+  "changes.title": "बदलाव",
+  "command.install": "CLI कमांड इंस्टॉल करें",
+  "command.path_warning": "~/.local/bin अभी आपके शेल PATH में नहीं है। किसी भी टर्मिनल में karya चलाने के लिए इसे जोड़ें।"
 }

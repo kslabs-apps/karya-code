@@ -333,6 +333,12 @@ pub struct Shell {
     send_to_picker: Option<(usize, Entity<crate::mention_view::SendToPicker>)>,
     /// Block 1C (comment on a changed line).
     changes_view: Option<Entity<crate::changes_view::ChangesView>>,
+    /// Block 2 (Spec 28 local viewer door for live `karya` terminal attachment).
+    door_server: Option<ks_code_core::door::DoorServer>,
+    door_snapshot: Arc<Mutex<ks_code_core::door::DoorSnapshot>>,
+    door_rx: std::sync::mpsc::Receiver<DoorCmd>,
+    #[cfg(feature = "ks-selftest")]
+    terminal_preview: Option<Entity<selftest::TerminalPreview>>,
     /// 30 ms streaming text delta coalescer to avoid redrawing on every token chunk.
     stream_coalescer: StreamCoalescer,
     compact_ui: crate::compact_view::CompactViewState,
@@ -465,6 +471,24 @@ impl Shell {
                 FieldEvent::Cancel => this.dismiss(window, cx),
             })
         }));
+        let door_snapshot = Arc::new(Mutex::new(ks_code_core::door::DoorSnapshot {
+            owner: ks_code_core::door::DoorOwnerKind::App,
+            seq: 0,
+            conversations: Vec::new(),
+            waiting: Vec::new(),
+            active_thread: None,
+            active_text: String::new(),
+            active_running: false,
+            recent_lines: Vec::new(),
+        }));
+        let (door_tx, door_rx) = std::sync::mpsc::channel::<DoorCmd>();
+        let door_server = ledger.data_folder().and_then(|d| {
+            let handler = Arc::new(AppDoorHandler {
+                snapshot: Arc::clone(&door_snapshot),
+                tx: door_tx,
+            });
+            ks_code_core::door::DoorServer::start(d, ks_code_core::door::DoorOwnerKind::App, env!("CARGO_PKG_VERSION"), handler).ok()
+        });
         let mut shell = Shell {
             ledger,
             providers,
@@ -550,6 +574,11 @@ impl Shell {
             mention_popup: None,
             send_to_picker: None,
             changes_view: None,
+            door_server,
+            door_snapshot,
+            door_rx,
+            #[cfg(feature = "ks-selftest")]
+            terminal_preview: None,
             stream_coalescer: StreamCoalescer::default(),
             compact_ui: crate::compact_view::CompactViewState::default(),
             compact_record: None,
@@ -711,6 +740,8 @@ impl Shell {
         }
         self.window_focused = is_active;
         self.drain_requeued_asks();
+        self.drain_door_commands(window, cx);
+        self.sync_door_snapshot();
         self.sync_attention_inputs(cx);
         self.notify_attention_if_due();
         if window.is_window_active() || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
@@ -834,10 +865,96 @@ impl Shell {
     fn open_terminal(&mut self, cx: &mut Context<Self>) {
         let (Some(thread), Some(data)) = (&self.open, self.settings_path.as_deref().and_then(Path::parent)) else { return };
         let project = self.projects.iter().find(|(p, _)| p.id == thread.project).and_then(|(p, _)| p.folder.as_deref());
-        if let Err(e) = handoff::open_terminal(data, project, &thread.id) {
+        // Spec 28 §7: offers Agni Forge first when installed.
+        if let Err(e) = handoff::open_in_terminal(data, project, &thread.id, None) {
             self.error = Some(self.language().with("terminal.failed", "reason", &e.to_string()));
         }
         cx.notify();
+    }
+
+    fn drain_door_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Ok(cmd) = self.door_rx.try_recv() {
+            match cmd {
+                DoorCmd::Send { thread_id, text } => {
+                    if self.open_thread(&thread_id, cx)
+                        && let Some(model) = self.model()
+                    {
+                        if self.open_turn().is_some() {
+                            self.composer.update(cx, |f, cx| f.set(&text, cx));
+                            self.send_queued(crate::queue_view::QueueKind::NextStep, cx);
+                        } else {
+                            let _ = self.begin(&text, &model, self.mode(), window, cx);
+                        }
+                    }
+                }
+                DoorCmd::Answer { thread_id, ask_id, reply, from } => {
+                    let target = self
+                        .attention
+                        .pending()
+                        .into_iter()
+                        .find(|r| r.thread == thread_id && (r.id == ask_id || r.ask_id.as_deref() == Some(ask_id.as_str())))
+                        .map(|r| r.id);
+                    if let Some(wid) = target {
+                        let _ = self.answer_attention_from_at(&wid, reply, from, ks_code_core::attention::now_ms(), cx);
+                    }
+                }
+                DoorCmd::Stop { thread_id } => {
+                    self.stop_thread(&thread_id, cx);
+                }
+                DoorCmd::BypassOff { thread_id } => {
+                    self.turn_off_bypass(&thread_id, cx);
+                }
+                DoorCmd::OpenFolder { path } => {
+                    self.add_folder(path, window, cx);
+                    window.activate_window();
+                }
+            }
+        }
+    }
+
+    fn sync_door_snapshot(&self) {
+        let active_thread = self.open.as_ref().map(|t| t.id.clone());
+        let active_text = self.open_turn().map(|t| t.text.clone()).unwrap_or_default();
+        let active_running = self.open_turn().is_some();
+        let waiting = self.attention.pending();
+        let waiting_ref = &waiting;
+        let conversations = self
+            .projects
+            .iter()
+            .flat_map(|(p, ts)| {
+                ts.iter().map(move |t| ks_code_core::door::DoorConversationSummary {
+                    thread_id: t.id.clone(),
+                    project_id: p.id.clone(),
+                    project_name: p.name.clone(),
+                    project_folder: p.folder.clone(),
+                    updated_ms: ks_code_core::attention::now_ms(),
+                    title: self.title_of(&t.title).to_string(),
+                    model: t.model.as_ref().map(|m| self.model_name(m).to_string()),
+                    trust_label: self.trusts.get(t.id.as_str()).copied().unwrap_or_default().word().to_string(),
+                    running: self.running.contains_key(t.id.as_str()),
+                    waiting_count: waiting_ref.iter().filter(|w| w.thread == t.id).count(),
+                })
+            })
+            .collect();
+        let seq = self.door_server.as_ref().map_or(0, |s| s.current_seq());
+        if let Ok(mut snap) = self.door_snapshot.lock() {
+            *snap = ks_code_core::door::DoorSnapshot {
+                owner: ks_code_core::door::DoorOwnerKind::App,
+                seq,
+                conversations,
+                waiting,
+                active_thread,
+                active_text,
+                active_running,
+                recent_lines: Vec::new(),
+            };
+        }
+    }
+
+    fn door_broadcast(&self, kind: ks_code_core::door::DoorDeltaKind, thread_id: Option<ThreadId>) {
+        if let Some(server) = &self.door_server {
+            server.broadcast_delta(kind, thread_id);
+        }
     }
 
     // ---- Projects and threads ----
@@ -2029,6 +2146,10 @@ impl Shell {
         let Some(running) = self.running.get_mut(thread.as_str()) else { return false };
         let project = running.turn.project().clone();
         let is_text = matches!(piece, Delta::Text(_));
+        let door_text = match &piece {
+            Delta::Text(t) => Some(t.clone()),
+            _ => None,
+        };
         let ask_snapshot = match &piece {
             Delta::Asks(a) => Some(a.clone()),
             _ => None,
@@ -2159,6 +2280,9 @@ impl Shell {
             self.running.remove(thread.as_str());
         }
         if good && is_text {
+            if let Some(txt) = door_text {
+                self.door_broadcast(ks_code_core::door::DoorDeltaKind::Text { text: txt }, Some(thread.clone()));
+            }
             self.connected_live(thread, cx);
         }
         if self.is_open(thread) {
@@ -5062,6 +5186,13 @@ impl Render for Shell {
             self.settings_page(settings_view::nav::is_narrow(f32::from(window.viewport_size().width)), l, c, cx)
         } else if self.logs_page.shown {
             div().size_full().child(self.logs_page(l, c, cx))
+        } else if let Some(tp) = {
+            #[cfg(feature = "ks-selftest")]
+            { self.terminal_preview.clone() }
+            #[cfg(not(feature = "ks-selftest"))]
+            { Option::<AnyElement>::None }
+        } {
+            div().flex().flex_col().size_full().child(tp)
         } else if let Some(form) = self.project_form.clone() {
             div()
                 .flex()
@@ -5317,6 +5448,73 @@ pub mod updates_view;
 mod voice_settings;
 #[path = "voice_view.rs"]
 mod voice_view;
+
+enum DoorCmd {
+    Send { thread_id: ThreadId, text: String },
+    Answer { thread_id: ThreadId, ask_id: String, reply: AnswerReply, from: AnswerFrom },
+    Stop { thread_id: ThreadId },
+    BypassOff { thread_id: ThreadId },
+    OpenFolder { path: PathBuf },
+}
+
+struct AppDoorHandler {
+    snapshot: Arc<Mutex<ks_code_core::door::DoorSnapshot>>,
+    tx: std::sync::mpsc::Sender<DoorCmd>,
+}
+
+impl ks_code_core::door::DoorHandler for AppDoorHandler {
+    fn snapshot(&self, thread_id: Option<&ThreadId>) -> ks_code_core::door::DoorSnapshot {
+        let mut snap = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(tid) = thread_id {
+            snap.active_thread = Some(tid.clone());
+        }
+        snap
+    }
+
+    fn send(&self, thread_id: &ThreadId, text: &str) -> ks_code_core::door::CommandStatus {
+        match self.tx.send(DoorCmd::Send { thread_id: thread_id.clone(), text: text.to_owned() }) {
+            Ok(()) => ks_code_core::door::CommandStatus::Ok,
+            Err(_) => ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() },
+        }
+    }
+
+    fn answer(&self, thread_id: &ThreadId, ask_id: &str, reply: AnswerReply, from: AnswerFrom) -> ks_code_core::door::CommandStatus {
+        match self.tx.send(DoorCmd::Answer {
+            thread_id: thread_id.clone(),
+            ask_id: ask_id.to_owned(),
+            reply,
+            from,
+        }) {
+            Ok(()) => ks_code_core::door::CommandStatus::Ok,
+            Err(_) => ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() },
+        }
+    }
+
+    fn stop(&self, thread_id: &ThreadId) -> ks_code_core::door::CommandStatus {
+        match self.tx.send(DoorCmd::Stop { thread_id: thread_id.clone() }) {
+            Ok(()) => ks_code_core::door::CommandStatus::Ok,
+            Err(_) => ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() },
+        }
+    }
+
+    fn bypass_off(&self, thread_id: &ThreadId) -> ks_code_core::door::CommandStatus {
+        match self.tx.send(DoorCmd::BypassOff { thread_id: thread_id.clone() }) {
+            Ok(()) => ks_code_core::door::CommandStatus::Ok,
+            Err(_) => ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() },
+        }
+    }
+
+    fn open_folder(&self, path: &Path) -> ks_code_core::door::CommandStatus {
+        match self.tx.send(DoorCmd::OpenFolder { path: path.to_path_buf() }) {
+            Ok(()) => ks_code_core::door::CommandStatus::Ok,
+            Err(_) => ks_code_core::door::CommandStatus::Refused { reason: "App closed.".into() },
+        }
+    }
+}
 
 #[cfg(feature = "ks-selftest")]
 #[path = "selftest.rs"]

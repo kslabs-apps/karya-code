@@ -53,7 +53,25 @@ impl Shell {
             _ if cfg!(windows) => part.child(note(l.with("command.windows", "command", handoff::COMMAND))),
             Ok(line) => part
                 .child(note(l.with("command.macos", "command", handoff::COMMAND)))
-                .child(div().flex().child(button("command-copy", l.t("command.copy"), c).border_color(c.border).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(line.clone()))))),
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button("command-install", l.t("command.install"), c)
+                                .border_color(c.accent)
+                                .on_click(move |_, _, cx| {
+                                    if let Ok(res) = handoff::install_mac_cli() {
+                                        let _ = (res, cx);
+                                    }
+                                }),
+                        )
+                        .child(button("command-copy", l.t("command.copy"), c).border_color(c.border).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(line.clone())))),
+                )
+                .when(!ks_code_core::door::dir_in_path(&std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/bin"), std::env::var_os("PATH").as_deref()), |d| {
+                    d.child(note(l.t("command.path_warning")))
+                }),
             Err(_) => part,
         }
     }

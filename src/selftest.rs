@@ -272,6 +272,17 @@ fn screenshot_main(screen: String, dark: bool) -> i32 {
                         let view = cx.new(|_| crate::wide_view::WideView::new(data, dark, Language::English));
                         shell.wide_board = Some(view);
                         shell.wide_board_shown = true;
+                    } else if screen == "terminal" {
+                        let c = Colors::new(dark);
+                        let bg = if dark { gpui::rgb(0x1e1e1e) } else { gpui::rgb(0xfafaf8) };
+                        let bar_bg = if dark { gpui::rgb(0x303030) } else { gpui::rgb(0xe8e8e4) };
+                        let accent = if dark { gpui::rgb(0x5fd7af) } else { gpui::rgb(0x005f5f) };
+                        let warn = if dark { gpui::rgb(0xffaf00) } else { gpui::rgb(0xaf5f00) };
+                        let dim = if dark { gpui::rgb(0x8a8a8a) } else { gpui::rgb(0x6c6c6c) };
+                        let fg = if dark { gpui::rgb(0xe4e4e4) } else { gpui::rgb(0x262626) };
+                        let _ = c;
+                        let term = cx.new(|_| TerminalPreview { bg, bar_bg, accent, warn, dim, fg });
+                        shell.terminal_preview = Some(term);
                     }
                     shell
                 })
@@ -290,6 +301,74 @@ fn screenshot_main(screen: String, dark: bool) -> i32 {
         .detach();
     });
     0
+}
+
+pub(in crate::shell) struct TerminalPreview {
+    bg: gpui::Rgba,
+    bar_bg: gpui::Rgba,
+    accent: gpui::Rgba,
+    warn: gpui::Rgba,
+    dim: gpui::Rgba,
+    fg: gpui::Rgba,
+}
+
+impl Render for TerminalPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let status = ks_code_cli::view::format_status_plain("Karya Code", "Claude Opus 4.7", "Ask", "joined", 88);
+        let font = crate::theme::code_font();
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(self.bg)
+            .text_color(self.fg)
+            .font(font)
+            .text_size(px(14.))
+            .line_height(relative(1.5))
+            .p_6()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().font_weight(gpui::FontWeight::BOLD).text_color(self.accent).child("karya"))
+                    .child(div().text_color(self.dim).child("joined live session · Ctrl+C leaves · Esc stops")),
+            )
+            .child(div().text_color(self.dim).child("──────────────────────────────────────────────────────────────────────────────"))
+            .child(div().pt_2().font_weight(gpui::FontWeight::BOLD).child("You:"))
+            .child(div().pl_3().child("Check the waiting queue and wrap Hindi lines cleanly in the terminal view."))
+            .child(div().pt_2().font_weight(gpui::FontWeight::BOLD).text_color(self.accent).child("Claude Opus 4.7:"))
+            .child(div().pl_3().child("I updated the terminal view with grapheme-safe wrapping for Devanagari:"))
+            .child(div().pl_3().child("हिन्दी और English दोनों लाइनें साफ़ तरीके से जुड़ती हैं।"))
+            .child(div().pt_1().pl_3().text_color(self.dim).child("• cargo test -p ks-code-cli view  -> 3 passed (0.01s)"))
+            .child(div().pl_3().text_color(self.dim).child("• cargo test -p ks-code-core door -> 8 passed (0.54s)"))
+            .child(
+                div()
+                    .mt_4()
+                    .p_3()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(self.warn)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().font_weight(gpui::FontWeight::BOLD).text_color(self.warn).child("Waiting for you (Permission)"))
+                    .child(div().child("Run command: cargo clippy --workspace -- -D warnings"))
+                    .child(div().text_color(self.dim).child("[1] Allow once    [2] Allow files    [3] Don't allow")),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(4.))
+                    .bg(self.bar_bg)
+                    .text_color(self.fg)
+                    .text_size(px(13.))
+                    .child(format!("{status}     Esc stop  ^C leave")),
+            )
+    }
 }
 
 // ---- The real key store ----
