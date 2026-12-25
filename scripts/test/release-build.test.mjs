@@ -11,12 +11,21 @@ import {
   assertEmptyOrNewDir,
   buildPlan,
   buildWindowsRemoteScript,
+  cargoBuildAllArgs,
+  cargoBuildFeatures,
   checkPowerStatus,
+  checkPreTagDeviceRound,
   checkReferencedWorkflows,
+  computeTargetCacheKey,
+  DEFAULT_WIN_TARGET_CACHE_ROOT,
   defaultBuildPaths,
+  DEVICE_ROUND_CONTEXT,
   evaluateReleaseFilesStatus,
   expectedPrimaryFiles,
+  extractReleaseProfiles,
+  formatDeviceRoundDescription,
   formatReleaseFilesDescription,
+  formatReleaseMetrics,
   isSafeRemoteBuildDir,
   isolatedBuildEnv,
   MIN_BATTERY_PERCENT,
@@ -26,10 +35,13 @@ import {
   parseKeychainList,
   parseReleaseFilesDescription,
   preflightMacSigningCert,
+  pruneTargetCacheDirs,
+  recordDeviceRoundStatus,
   RELEASE_FILES_CONTEXT,
   resolveKeychainSigningIdentity,
   runDryRunSelfCheck,
   runPreflight,
+  TARGET_CACHE_MARKER,
   uploadDraftRelease,
   verifyCargoCrateCache,
   verifyDraftDir,
@@ -37,8 +49,11 @@ import {
   verifyOwnBuildFiles,
   withReleaseVerifyTool,
   withSigningKeychain,
+  WORKSPACE_CRATES,
   writeChecksums,
+  writeTargetCacheMarker,
 } from "../release-build.mjs";
+import { extractTreeSha, hasExactPlatformPass } from "../../node_modules/ks-utility/typescript/tools/check-release-proofs.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const withTemp = (fn) => {
@@ -547,16 +562,24 @@ test("buildPlan uses D45 isolated caches, --locked, cert check after compile, an
 
   const mac = buildPlan({ version: "1.6.0", commit: "a".repeat(40), os: "macos", variant: "prod", workRoot: "/tmp/ks-d45" });
   const names = mac.steps.map((s) => s.name);
-  assert.ok(names.indexOf("cargo-build-extensions") < names.indexOf("verify-mac-cert-match"));
+  assert.ok(names.indexOf("cargo-build-all") < names.indexOf("verify-mac-cert-match"));
+  assert.ok(!names.includes("cargo-build-app"));
+  assert.ok(!names.includes("cargo-build-extensions"));
   assert.ok(names.indexOf("verify-mac-cert-match") < names.indexOf("sign-app"));
   assert.ok(names.indexOf("sign-app") < names.indexOf("check-app-version"));
   assert.ok(names.indexOf("make-dmg") < names.indexOf("verify-dmg-identity"));
   assert.ok(mac.steps.find((s) => s.name === "make-dmg").cmd[3].endsWith(".dmg"));
-  assert.ok(mac.steps.find((s) => s.name === "cargo-build-app").cmd.includes("--locked"));
+  assert.deepEqual(mac.steps.find((s) => s.name === "cargo-build-all").cmd, ["cargo", ...cargoBuildAllArgs("prod")]);
+  assert.ok(mac.steps.find((s) => s.name === "cargo-build-all").cmd.includes("--locked"));
+
+  const splitMac = buildPlan({ version: "1.6.0", commit: "a".repeat(40), os: "macos", variant: "prod", workRoot: "/tmp/ks-d45", splitCargoBuild: true });
+  assert.ok(splitMac.steps.some((s) => s.name === "cargo-build-app"));
+  assert.ok(splitMac.steps.some((s) => s.name === "cargo-build-extensions"));
 
   const win = buildPlan({ version: "1.6.0", commit: "a".repeat(40), os: "windows", variant: "prod", workRoot: "/tmp/ks-d45" });
   assert.equal(win.steps.find((s) => s.name === "make-msi").cmd[0], "C:\\Program Files\\Git\\bin\\bash.exe");
   assert.ok(win.steps.some((s) => s.name === "verify-msi-identity"));
+  assert.ok(win.steps.some((s) => s.name === "cargo-build-all"));
 });
 
 test("release-build dry-run CLI passes all 9 self-checks", () => {
@@ -601,4 +624,188 @@ test("withReleaseVerifyTool runs release-verify outside node_modules and cleans 
   assert.equal(result, "ok");
   assert.ok(!existsSync(capturedTool), "temp release-verify copy must be cleaned up");
   assert.ok(!existsSync(capturedAppUpdate), "temp appUpdate.ts copy must be cleaned up");
+});
+
+test("Spec 43: target cache key isolates prod/dev and reacts to Cargo.lock, rustc, config, profile, and features", () => {
+  const sampleToml = `
+[package]
+name = "ks-code"
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+[profile.release.package.ks-code-logs]
+opt-level = "s"
+[dev-dependencies]
+foo = "1"
+`;
+  const extracted = extractReleaseProfiles(sampleToml);
+  assert.ok(extracted.includes("[profile.release]"));
+  assert.ok(extracted.includes("[profile.release.package.ks-code-logs]"));
+  assert.ok(!extracted.includes("[dev-dependencies]"));
+
+  const base = {
+    cargoLock: "lock-v1",
+    rustcVersion: "rustc 1.100.0\nhost: x86_64-pc-windows-msvc",
+    cargoConfig: "rustflags = [\"-C\", \"target-feature=+crt-static\"]",
+    cargoToml: sampleToml,
+    features: cargoBuildFeatures("prod"),
+    variant: "prod",
+  };
+  const kProd = computeTargetCacheKey(base);
+  assert.match(kProd, /^v1-prod-[0-9a-f]{16}$/);
+  assert.equal(computeTargetCacheKey({ ...base }), kProd);
+  const kDev = computeTargetCacheKey({ ...base, variant: "dev", features: cargoBuildFeatures("dev") });
+  assert.match(kDev, /^v1-dev-[0-9a-f]{16}$/);
+  assert.notEqual(kProd, kDev);
+  assert.notEqual(computeTargetCacheKey({ ...base, variant: "dev" }), kProd);
+  assert.notEqual(computeTargetCacheKey({ ...base, cargoLock: "lock-v2" }), kProd);
+  assert.notEqual(computeTargetCacheKey({ ...base, rustcVersion: "rustc 1.101.0" }), kProd);
+  assert.notEqual(computeTargetCacheKey({ ...base, cargoConfig: "rustflags = []" }), kProd);
+  assert.notEqual(computeTargetCacheKey({ ...base, cargoToml: sampleToml.replace("codegen-units = 1", "codegen-units = 2") }), kProd);
+  assert.notEqual(computeTargetCacheKey({ ...base, features: "other" }), kProd);
+});
+
+test("Spec 43: pruneTargetCacheDirs keeps 2 newest script-managed dirs per variant and ignores foreign/other-variant dirs", () => {
+  withTemp((cacheRoot) => {
+    const p1 = `v1-prod-${"1".repeat(16)}`;
+    const p2 = `v1-prod-${"2".repeat(16)}`;
+    const p3 = `v1-prod-${"3".repeat(16)}`;
+    const d1 = `v1-dev-${"a".repeat(16)}`;
+    const foreign = `v1-prod-${"f".repeat(16)}`; // no marker!
+    const unrelated = "my-custom-folder";
+
+    writeTargetCacheMarker(join(cacheRoot, p1), { key: p1, variant: "prod", now: "2026-12-25T10:00:00.000Z" });
+    writeTargetCacheMarker(join(cacheRoot, p2), { key: p2, variant: "prod", now: "2026-12-25T11:00:00.000Z" });
+    writeTargetCacheMarker(join(cacheRoot, p3), { key: p3, variant: "prod", now: "2026-12-25T12:00:00.000Z" });
+    writeTargetCacheMarker(join(cacheRoot, d1), { key: d1, variant: "dev", now: "2026-12-25T09:00:00.000Z" });
+    mkdirSync(join(cacheRoot, foreign), { recursive: true });
+    mkdirSync(join(cacheRoot, unrelated), { recursive: true });
+    assert.ok(existsSync(join(cacheRoot, p1, TARGET_CACHE_MARKER)));
+
+    const res = pruneTargetCacheDirs(cacheRoot, "prod", { keep: 2, activeName: p3 });
+    assert.deepEqual(res.kept.sort(), [p2, p3]);
+    assert.deepEqual(res.pruned, [p1]);
+    assert.equal(existsSync(join(cacheRoot, p1)), false);
+    assert.equal(existsSync(join(cacheRoot, p2)), true);
+    assert.equal(existsSync(join(cacheRoot, p3)), true);
+    assert.equal(existsSync(join(cacheRoot, d1)), true);
+    assert.equal(existsSync(join(cacheRoot, foreign)), true);
+    assert.equal(existsSync(join(cacheRoot, unrelated)), true);
+  });
+});
+
+test("Spec 43: buildWindowsRemoteScript uses persistent target cache, cleans all workspace crates, checks prod isolation, and supports --no-target-cache / warmOnly", () => {
+  const cached = buildWindowsRemoteScript({
+    remoteBase: "C:/ks-release-build/karya-prod-1.6.2-abcdef123456-1700000000000",
+    version: "1.6.2",
+    variant: "prod",
+  });
+  assert.ok(!cached.includes("\r"));
+  assert.ok(cached.includes(DEFAULT_WIN_TARGET_CACHE_ROOT));
+  assert.ok(cached.includes("target-cache-key"));
+  assert.ok(cached.indexOf("target-cache-key") < cached.indexOf("set_version"), "cache key must be computed BEFORE set-version.mjs modifies Cargo.lock");
+  assert.ok(cached.includes("cargo clean --release"));
+  for (const crate of WORKSPACE_CRATES) {
+    assert.ok(cached.includes(`-p ${crate}`), `clean list must include ${crate}`);
+  }
+  assert.ok(cached.includes("cargo_build_all"));
+  assert.ok(!cached.includes("cargo_build_app"));
+  assert.ok(cached.includes("check-production.mjs"));
+  assert.ok(cached.includes("karya-voice.exe missing ggml"));
+  assert.ok(cached.includes("cleanup_junction"));
+  assert.ok(cached.includes("win-metrics.json"));
+  assert.ok(cached.includes("prune-target-cache"));
+  assert.equal(spawnSync("bash", ["-n"], { input: cached, encoding: "utf8" }).status, 0);
+
+  const fromZero = buildWindowsRemoteScript({
+    remoteBase: "C:/ks-release-build/karya-prod-1.6.2-abcdef123456-1700000000000",
+    version: "1.6.2",
+    variant: "prod",
+    useTargetCache: false,
+  });
+  assert.ok(!fromZero.includes("target-cache-key"));
+  assert.ok(fromZero.includes('$RB_WIN/cargo-target'));
+  assert.equal(spawnSync("bash", ["-n"], { input: fromZero, encoding: "utf8" }).status, 0);
+
+  const warm = buildWindowsRemoteScript({
+    remoteBase: "C:/ks-release-build/karya-prod-0.0.0-abcdef123456-1700000000000",
+    version: "0.0.0",
+    variant: "prod",
+    warmOnly: true,
+  });
+  assert.ok(!warm.includes("make-msi.sh"));
+  assert.ok(!warm.includes("pack-archives.mjs"));
+  assert.ok(warm.includes("cargo_build_all"));
+  assert.equal(spawnSync("bash", ["-n"], { input: warm, encoding: "utf8" }).status, 0);
+});
+
+test("Spec 43 / 21:18: recordDeviceRoundStatus and checkPreTagDeviceRound match check-release-proofs.mjs format", () => {
+  const tree = "a".repeat(40);
+  const sha = "b".repeat(40);
+  const { description, anyFail } = formatDeviceRoundDescription(tree, ["mac=pass", "windows=pass"]);
+  assert.equal(anyFail, false);
+  assert.equal(description, `tree=${tree} mac=pass windows=pass`);
+  assert.equal(extractTreeSha(description), tree);
+  assert.equal(hasExactPlatformPass(description, "mac"), true);
+  assert.equal(hasExactPlatformPass(description, "windows"), true);
+  assert.throws(() => formatDeviceRoundDescription("short", ["mac=pass"]), /40-char/);
+  assert.throws(() => formatDeviceRoundDescription(tree, ["bogus=pass"]), /unknown platform/);
+
+  const calls = [];
+  const fakeExec = (cmd, args) => {
+    calls.push([cmd, ...args]);
+    if (cmd === "git" && args.includes("--porcelain")) return "";
+    if (cmd === "git" && args.at(-1).endsWith("^{tree}")) return `${tree}\n`;
+    if (cmd === "git" && args.includes("rev-parse")) return `${sha}\n`;
+    if (cmd === "git" && args.includes("rev-list")) return `${sha}\n`;
+    if (cmd === "gh" && args[1] === "--method") return "";
+    if (cmd === "gh") return JSON.stringify([{ context: DEVICE_ROUND_CONTEXT, state: "success", description }]);
+    return "";
+  };
+  const rec = recordDeviceRoundStatus({ repo: "kslabs-apps/karya-code", commit: sha, results: ["mac=pass", "windows=pass"], exec: fakeExec });
+  assert.equal(rec.state, "success");
+  assert.equal(rec.description, `tree=${tree} mac=pass windows=pass`);
+  const postCall = calls.find((c) => c[0] === "gh" && c.includes("POST"));
+  assert.ok(postCall.includes(`context=${DEVICE_ROUND_CONTEXT}`));
+  assert.ok(postCall.includes(`description=tree=${tree} mac=pass windows=pass`));
+
+  assert.equal(checkPreTagDeviceRound({ repo: "kslabs-apps/karya-code", commit: sha, platforms: ["mac", "windows"], exec: fakeExec }).ok, true);
+  const miss = checkPreTagDeviceRound({ repo: "kslabs-apps/karya-code", commit: sha, platforms: ["mac", "windows", "chrome"], exec: fakeExec });
+  assert.equal(miss.ok, false);
+  assert.match(miss.reason, /chrome=pass/);
+
+  assert.throws(
+    () => recordDeviceRoundStatus({
+      repo: "kslabs-apps/karya-code",
+      commit: sha,
+      results: ["mac=pass"],
+      exec: (_c, a) => (a.includes("--porcelain") ? " M file.rs\n" : ""),
+    }),
+    /dirty/,
+  );
+});
+
+test("Spec 43 §3: formatReleaseMetrics emits one privacy-safe JSON line", () => {
+  const line = formatReleaseMetrics({
+    version: "1.6.2",
+    variant: "prod",
+    platform: "windows",
+    commit: "abcdef1234567890abcdef1234567890abcdef12",
+    targetCache: { enabled: true, hit: true, key: `v1-prod-${"c".repeat(16)}` },
+    steps: { win_upload: 14.2, win: { cargo_build_all: 175 } },
+    sizes: { "ks-code.exe": 22742016 },
+    stops: [],
+    totalSeconds: 229.4,
+  });
+  assert.ok(!line.includes("\n"));
+  const parsed = JSON.parse(line);
+  assert.equal(parsed.schema, 1);
+  assert.equal(parsed.app, "karya-code");
+  assert.equal(parsed.version, "1.6.2");
+  assert.equal(parsed.commit, "abcdef123456");
+  assert.equal(parsed.targetCache.hit, true);
+  assert.equal(parsed.sizes["ks-code.exe"], 22742016);
+  assert.equal(parsed.totalSeconds, 229.4);
+  assert.ok(!line.includes("/Users/") && !line.includes("C:\\Users\\"));
 });
