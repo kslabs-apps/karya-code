@@ -4300,3 +4300,72 @@ fn look_around_records_ui_freeze_into_journal_without_free_text(cx: &mut TestApp
     assert!(raw.contains("\"place\":\"freeze\""), "{raw}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Win 2 (Spec 27 §3): deterministic render counter verifies idle frames do not redraw
+/// and a real state change redraws cleanly. Serves as the baseline before Step 3 splits cached parts.
+#[gpui::test]
+fn render_counts_are_deterministic_and_idle_draws_zero(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    // Initial frame settles any startup notifications.
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let base = shell.read_with(cx, |s, _| s.render_count.get());
+    assert!(base >= 1, "initial draw must render Shell at least once");
+
+    // Idle event-loop turn with zero state changes must NOT re-render Shell.
+    cx.run_until_parked();
+    let after_idle = shell.read_with(cx, |s, _| s.render_count.get());
+    assert_eq!(after_idle, base, "idle turn must not re-render Shell");
+
+    // Today's uncached root Shell renders once on an explicit frame draw; Step 3 adds
+    // per-part counters (`PartView`) so unchanged cached parts stay at +0.
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let after_frame = shell.read_with(cx, |s, _| s.render_count.get());
+    assert_eq!(after_frame, base + 1, "explicit frame draw renders root Shell once");
+
+    // Opening the Agents pane notifies and re-renders Shell.
+    shell.update_in(cx, |s, _, cx| {
+        s.swarm_ui.open = true;
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let after_toggle = shell.read_with(cx, |s, _| s.render_count.get());
+    assert!(after_toggle > after_frame, "state change must re-render Shell (before={after_frame}, after={after_toggle})");
+}
+
+/// Trap B (Spec 27 §3a / scan-rscode): unlike `spoken()`, which calls `window.refresh()` first
+/// and hides missing accessibility nodes on cached views, this test draws TWICE WITHOUT calling
+/// `window.refresh()` and asserts both the side list and conversation labels remain present.
+#[gpui::test]
+fn a11y_labels_survive_two_draws_without_window_refresh(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    say(cx, "Accessibility persistence check");
+    cx.simulate_accessibility_activation();
+
+    let first_tree = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.debug_a11y_tree_json().unwrap()
+    });
+    assert!(first_tree.contains("demo"), "first draw must include side-list project label: {first_tree}");
+    assert!(
+        first_tree.contains("Accessibility persistence check"),
+        "first draw must include conversation text: {first_tree}"
+    );
+
+    // Second draw WITHOUT window.refresh() — catches any `.cached()` view left active under a11y.
+    let second_tree = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.debug_a11y_tree_json().unwrap()
+    });
+    assert!(second_tree.contains("demo"), "second draw without refresh must keep side-list label: {second_tree}");
+    assert!(
+        second_tree.contains("Accessibility persistence check"),
+        "second draw without refresh must keep conversation text: {second_tree}"
+    );
+    let _ = shell;
+}

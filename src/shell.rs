@@ -317,6 +317,8 @@ pub struct Shell {
     skipped: u32,
     /// Last time `look_around` ran, used to detect UI stalls >= `FREEZE_SECS` (`journal::record_freeze`).
     last_tick: Instant,
+    #[cfg(test)]
+    render_count: std::cell::Cell<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -479,6 +481,8 @@ impl Shell {
             ended: false,
             skipped: 0,
             last_tick: Instant::now(),
+            #[cfg(test)]
+            render_count: std::cell::Cell::new(0),
             _subscriptions: subscriptions,
         };
         let activation = cx.observe_window_activation(window, |this, window, cx| {
@@ -3301,6 +3305,8 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.render_count.set(self.render_count.get() + 1);
         self.window_focused = window.is_window_active();
         if self.last_titled_badge != self.last_badge {
             self.set_title(window);
