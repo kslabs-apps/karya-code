@@ -766,6 +766,7 @@
   "swarm.bar.helper": "हेल्पर",
   "swarm.bar.reviewer": "पीयर रिव्यूअर",
   "swarm.bar.at_once": "एक साथ",
+  "swarm.bar.antigravity_own_agents": "Antigravity अपने एजेंट खुद चलाता है",
   "swarm.bar.limit": "सीमा",
   "swarm.bar.on": "चालू",
   "swarm.bar.off": "बंद",
@@ -1059,7 +1060,14 @@
   "undo.confirm": "यहां से पूर्ववत करें",
   "undo.cancel": "रद्द करें",
   "undo.more": "+{count} और",
-  "peer_reviewer.auto": "अपने आप (दूसरा प्रोवाइडर)",
+  "peer_reviewer.off": "बंद",
   "peer_reviewer.about": "मुख्य मॉडल के काम का गहराई से रिव्यू करता है: दावों को असली कोड से जांचता है, कमियों पर सवाल उठाता है और बेहतर विकल्प सुझाता है। जब दोनों मॉडल बारी-बारी से काम करते हैं, तो हर एक दूसरे के काम का रिव्यू करता है।",
-  "peer_reviewer.current_missing": "{model} (उपलब्ध नहीं)"
+  "peer_reviewer.current_missing": "{model} (उपलब्ध नहीं)",
+  "peer_review.pill": "रिव्यूअर: {name}",
+  "peer_review.status.reviewing": "{name} रिव्यू कर रहा है ({max} में से {round})",
+  "peer_review.status.responding": "{name} रिव्यू का जवाब दे रहा है ({max} में से {round})",
+  "peer_review.stop": "रोकें",
+  "peer_review.started_by_karya": "कार्य द्वारा शुरू",
+  "peer_review.unavailable": "{name} तैयार नहीं है। जवाब वैसा ही रहेगा।",
+  "peer_review.unavailable_reason": "{name} तैयार नहीं है ({reason})। जवाब वैसा ही रहेगा।"
 }
