@@ -241,10 +241,73 @@ impl DividerState {
     }
 }
 
-/// Formats a UTC unix timestamp as `HH:MM` beside `"New start"`.
+fn parse_hhmm_offset(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() != 5 {
+        return None;
+    }
+    let sign = match s.as_bytes()[0] {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return None,
+    };
+    let hours: i64 = s[1..3].parse().ok()?;
+    let mins: i64 = s[3..5].parse().ok()?;
+    if hours > 23 || mins > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + mins * 60))
+}
+
+fn local_utc_offset_secs() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            std::process::Command::new("date")
+                .arg("+%z")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| parse_hhmm_offset(&s))
+                .unwrap_or(0)
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new(crate::notice::windows_powershell_path());
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "[int][TimeZoneInfo]::Local.GetUtcOffset((Get-Date)).TotalSeconds",
+            ]);
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::notice::CREATE_NO_WINDOW);
+            cmd.output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            0
+        }
+    })
+}
+
+/// Formats a unix timestamp as local `HH:MM` beside `"New start"` (without `"UTC"`).
 pub fn format_cleared_time(cleared_at_secs: u64) -> String {
-    let (_, _, _, hour, minute, _) = ks_code_core::journal_entry::utc_parts(cleared_at_secs);
-    format!("{hour:02}:{minute:02} UTC")
+    format_cleared_time_with_offset(cleared_at_secs, local_utc_offset_secs())
+}
+
+fn format_cleared_time_with_offset(cleared_at_secs: u64, offset_secs: i64) -> String {
+    let adjusted = (cleared_at_secs as i128 + offset_secs as i128).max(0) as u64;
+    let (_, _, _, hour, minute, _) = ks_code_core::journal_entry::utc_parts(adjusted);
+    format!("{hour:02}:{minute:02}")
 }
 
 /// State of the Show/Edit modal opened from a `/compact` divider.
@@ -952,7 +1015,7 @@ mod tests {
         // Every item in the menu is available (no planned slots left).
         assert_eq!(
             popup.accept_selected(),
-            Some(CompactViewAction::SelectSlash(CommandKind::Swarm))
+            Some(CompactViewAction::SelectSlash(CommandKind::Btw))
         );
         popup.update_from_input("/");
         assert!(popup.open);
@@ -1026,6 +1089,10 @@ mod tests {
         let hi = divider_summary_text(Language::Hindi, 90_000, 2_000);
         assert!(en.contains("90K") && en.contains("2K"), "{en}");
         assert!(hi.contains("90K") && hi.contains("2K"), "{hi}");
+        assert_eq!(parse_hhmm_offset("+0530"), Some(19_800));
+        assert_eq!(parse_hhmm_offset("-0400"), Some(-14_400));
+        assert_eq!(format_cleared_time_with_offset(0, 19_800), "05:30");
+        assert!(!format_cleared_time(0).contains("UTC"));
     }
 
     #[test]

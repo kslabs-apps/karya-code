@@ -997,7 +997,7 @@
   "copy.selection": "Copy",
   "copy.whole_message": "Copy whole message",
   "copy.code_block": "Copy",
-"btw.title": "Side question (/btw)",
+  "btw.title": "Side question (/btw)",
   "btw.note": "Read-only · not saved · no tools",
   "btw.system_note": "This is a quick read-only side question (/btw) about the conversation. You have no tools, cannot change any files, and this exchange will not be saved. Answer briefly and directly.",
   "btw.question_label": "Question",
@@ -1011,8 +1011,11 @@
   "btw.error.no_model": "No model is available to answer this side question.",
   "btw.error.failed": "Could not answer: {reason}",
   "btw.hint.esc": "Esc to close",
-"wait_sound.title": "Wait sound",
+  "wait_sound.title": "Wait sound",
   "wait_sound.text": "Play a short sound when an agent waits for your answer.",
   "wait_sound.toggle": "Play a sound when an agent waits",
-  "problem_report.failed_a11y": "Report a problem with this failed answer. Opens GitHub with only the version, system, provider, and model."
+  "problem_report.failed_a11y": "Report a problem with this failed answer. Opens GitHub with only the version, system, provider, and model.",
+  "slash.btw.desc": "Ask a quick read-only side question",
+  "project_form.pick_folder": "Choose folder",
+  "project_form.pick_files": "Choose files"
 }

@@ -401,6 +401,9 @@ pub struct Shell {
     compact_record: Option<ks_code_core::compact::CompactRecord>,
     show_earlier_cleared: bool,
     journal_card: Option<Entity<crate::journal_card_view::JournalCardView>>,
+    btw_modal: Option<(Entity<crate::btw_view::BtwModalView>, Subscription)>,
+    chat_drag_y: Option<Pixels>,
+    chat_scroll_timer_active: bool,
     compact_override: HashMap<String, ks_code_core::compact::CompactThreshold>,
     compact_running: HashMap<String, CompactJob>,
     /// Monotonic per-thread generation bumped on any compact/clear/undo/threshold change so stale
@@ -756,6 +759,9 @@ impl Shell {
             compact_record: None,
             show_earlier_cleared: false,
             journal_card: None,
+            btw_modal: None,
+            chat_drag_y: None,
+            chat_scroll_timer_active: false,
             compact_override: HashMap::new(),
             compact_running: HashMap::new(),
             compact_gen: HashMap::new(),
@@ -1297,6 +1303,68 @@ impl Shell {
         cx.notify();
     }
 
+    /// Opens the in-app `"Report a problem"` form for a failed answer, pre-filled with only
+    /// provider and model (ZERO chat text).
+    pub(in crate::shell) fn open_report_problem_for(
+        &mut self,
+        ctx: &crate::failed_report::FailedReportContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (provider, model) = ctx.sanitized();
+        let note = match (provider, model) {
+            (Some(p), Some(m)) => format!("Failed answer ({p}/{m}): "),
+            (Some(p), None) => format!("Failed answer ({p}): "),
+            (None, Some(m)) => format!("Failed answer ({m}): "),
+            (None, None) => String::new(),
+        };
+        if !note.is_empty() {
+            self.journal_note.update(cx, |f, cx| f.set(&note, cx));
+        }
+        self.open_report_problem(window, cx);
+    }
+
+    /// Opens the read-only `/btw` side-question modal (works even while a main answer runs).
+    pub(in crate::shell) fn open_btw(&mut self, question: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let q = question.trim();
+        let l = self.language();
+        let c = cx.global::<Look>().colors;
+        let model_ref = crate::btw_view::pick_btw_model(self.settings.helper_model.as_ref(), self.model().as_ref());
+        let Some(model_ref) = model_ref else {
+            let view = cx.new(|cx| crate::btw_view::BtwModalView::new(q, "", l, c, cx));
+            view.update(cx, |v, cx| v.set_failed(l.t("btw.error.no_model"), cx));
+            let sub = cx.subscribe(&view, |this, _, _: &crate::btw_view::BtwEvent, cx| {
+                this.btw_modal = None;
+                cx.notify();
+            });
+            self.btw_modal = Some((view, sub));
+            cx.notify();
+            return;
+        };
+        let model_label = self
+            .providers
+            .find(&model_ref)
+            .map(|(_, d)| d.name.clone())
+            .unwrap_or_else(|| model_ref.model.clone());
+        let view = cx.new(|cx| crate::btw_view::BtwModalView::new(q, model_label, l, c, cx));
+        let sub = cx.subscribe(&view, |this, _, _: &crate::btw_view::BtwEvent, cx| {
+            this.btw_modal = None;
+            cx.notify();
+        });
+        if q.is_empty() {
+            view.update(cx, |v, cx| v.set_failed(l.t("btw.error.empty"), cx));
+        } else if let Some((adapter, desc)) = self.providers.find(&model_ref).map(|(a, d)| (a.clone(), d.clone())) {
+            match crate::btw_view::build_btw_request(&self.entries, &desc, &model_ref, q, &l.t("btw.system_note")) {
+                Ok(req) => view.update(cx, |v, cx| v.start_stream(adapter, req, cx)),
+                Err(e) => view.update(cx, |v, cx| v.set_failed(e.to_string(), cx)),
+            }
+        }
+        let handle = view.focus_handle(cx);
+        window.focus(&handle, cx);
+        self.btw_modal = Some((view, sub));
+        cx.notify();
+    }
+
     fn report_problem_action(&mut self, _: &ReportProblem, window: &mut Window, cx: &mut Context<Self>) {
         self.open_report_problem(window, cx);
     }
@@ -1493,11 +1561,13 @@ impl Shell {
         };
 
         if let Some(data) = self.data_folder() {
+            let protected_pics = HashSet::new();
             let _ = ks_code_core::ledger::cleanup_deleted_thread_files(
                 &self.ledger,
                 &data,
                 &report.dropped_threads,
                 remove_projects,
+                &protected_pics,
             );
         }
 
@@ -4808,6 +4878,8 @@ impl Shell {
             })
             .collect();
         let now_ms = ks_code_core::attention::now_ms();
+        let sound_ids: Vec<&str> = items.iter().map(|i| i.id).collect();
+        crate::sound::play_wait_sound_for_items(&sound_ids, self.settings.wait_sound_on);
         if let Some(msg) = self.notice_tracker.plan(&items, now_ms, !self.settings.notices_off, self.window_focused) {
             crate::notice::notify_message(!self.settings.notices_off, self.window_focused, &msg.title, &msg.body);
         }
@@ -5333,6 +5405,10 @@ impl Shell {
             cx.notify();
         } else if self.updating.popup {
             self.not_now(window, cx);
+        } else if let Some((view, _)) = self.btw_modal.take() {
+            view.update(cx, |v, cx| v.close(cx));
+            self.focus_main(window, cx);
+            cx.notify();
         } else if self.compact_ui.handle_escape() {
             self.composer.update(cx, |f, _| f.set_intercept_arrows(self.mention_popup.is_some()));
             cx.notify();
@@ -7313,6 +7389,20 @@ impl Shell {
                     let line = note(said.into())
                         .text_color(if *outcome == TurnOutcome::Failed { c.text } else { c.subtle })
                         .when(*outcome == TurnOutcome::Failed, |d| d.pl_2().border_l_2().border_color(c.warning));
+                    let failed_report = (*outcome == TurnOutcome::Failed).then(|| {
+                        let model_ref = self.open.as_ref().and_then(|t| t.model.clone()).or_else(|| self.model());
+                        let ctx = crate::failed_report::FailedReportContext::from_model_ref(model_ref.as_ref());
+                        let l_btn = l;
+                        crate::failed_report::failed_answer_report_button_with(
+                            ("failed-report", n),
+                            l_btn.t("problem_report.title"),
+                            l_btn.t("problem_report.failed_a11y"),
+                            c,
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_report_problem_for(&ctx, window, cx);
+                            }),
+                        )
+                    });
                     if is_latest_limit {
                         let reset_msg = self
                             .open
@@ -7335,8 +7425,17 @@ impl Shell {
                                     .text_size(px(13.))
                                     .text_color(c.subtle)
                                     .child(text!(id = ("limit-reset", n), reset_msg))
-                                    .child(self.handover_button("limit-go-on", l.t("handover.go_on"), HandOverTarget::Leader, cx)),
+                                    .child(self.handover_button("limit-go-on", l.t("handover.go_on"), HandOverTarget::Leader, cx))
+                                    .children(failed_report),
                             )
+                    } else if let Some(report_btn) = failed_report {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(line)
+                            .child(report_btn)
                     } else {
                         line
                     }
@@ -7676,34 +7775,20 @@ impl Shell {
                 if this.chat_selection.borrow_mut().clear() {
                     cx.notify();
                 }
-            }))
-            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
-                let (changed, delta) = {
-                    let mut st = this.chat_selection.borrow_mut();
-                    if !st.is_dragging() {
-                        (false, 0.0)
-                    } else {
-                        let ch = st.hit_test_and_update_drag(ev.position);
-                        let d = st.viewport_auto_scroll_delta(ev.position.y);
-                        (ch, d)
-                    }
-                };
-                if delta != 0.0 {
-                    this.list.scroll_by(px(delta));
-                }
-                if changed || delta != 0.0 {
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.chat_selection.borrow_mut().end_drag() {
-                    cx.notify();
-                }
             }));
+        let sel_for_bounds = std::rc::Rc::clone(&self.chat_selection);
+        let bounds_probe = gpui::canvas(
+            move |bounds, _, _| {
+                sel_for_bounds.borrow_mut().set_viewport_bounds(bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
         let middle = if self.rows() == 0 {
-            middle.flex().items_center().justify_center().p_4().text_color(c.subtle).child(text!(l.t("thread.empty")))
+            middle.child(bounds_probe).flex().items_center().justify_center().p_4().text_color(c.subtle).child(text!(l.t("thread.empty")))
         } else {
-            middle.child(list(self.list.clone(), cx.processor(|this, n: usize, window, cx| this.entry(n, window, cx))).size_full())
+            middle.child(bounds_probe).child(list(self.list.clone(), cx.processor(|this, n: usize, window, cx| this.entry(n, window, cx))).size_full())
         };
         div()
             .flex()
@@ -8157,6 +8242,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         self.render_count.set(self.render_count.get() + 1);
+        self.chat_selection.borrow_mut().begin_frame();
         self.window_focused = window.is_window_active();
         if self.last_titled_badge != self.last_badge {
             self.set_title(window);
@@ -8432,6 +8518,63 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| if this.updating.popup { this.step_update_focus(2, window, cx) } else { window.focus_prev(cx) }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                let (dragging, changed, delta) = {
+                    let mut st = this.chat_selection.borrow_mut();
+                    if !st.is_dragging() {
+                        (false, false, 0.0)
+                    } else {
+                        let ch = st.hit_test_and_update_drag(ev.position);
+                        let d = st.viewport_auto_scroll_delta(ev.position.y);
+                        (true, ch, d)
+                    }
+                };
+                if dragging {
+                    this.chat_drag_y = Some(ev.position.y);
+                    if delta != 0.0 {
+                        this.list.scroll_by(px(delta));
+                        if !this.chat_scroll_timer_active {
+                            this.chat_scroll_timer_active = true;
+                            cx.spawn(async move |this, cx| {
+                                loop {
+                                    cx.background_executor().timer(Duration::from_millis(30)).await;
+                                    let keep = this.update(cx, |this, cx| {
+                                        let Some(y) = this.chat_drag_y else {
+                                            this.chat_scroll_timer_active = false;
+                                            return false;
+                                        };
+                                        let (still, d) = {
+                                            let st = this.chat_selection.borrow();
+                                            (st.is_dragging(), st.viewport_auto_scroll_delta(y))
+                                        };
+                                        if !still || d == 0.0 {
+                                            this.chat_scroll_timer_active = false;
+                                            return false;
+                                        }
+                                        this.list.scroll_by(px(d));
+                                        cx.notify();
+                                        true
+                                    });
+                                    if !matches!(keep, Ok(true)) {
+                                        break;
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                    }
+                    if changed || delta != 0.0 {
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.chat_drag_y = None;
+                this.chat_scroll_timer_active = false;
+                if this.chat_selection.borrow_mut().end_drag() {
+                    cx.notify();
+                }
+            }))
             .child(self.sidebar(l, c, cx))
             .child(
                 div()
@@ -8449,6 +8592,7 @@ impl Render for Shell {
             .children(self.bypass_confirm_panel(l, c, cx))
             .children(self.delete_confirm_panel(l, c, cx))
             .children(self.summary_modal_element(l, c, cx).map(|m| deferred(div().absolute().inset_0().flex().items_center().justify_center().occlude().child(m)).with_priority(3)))
+            .children(self.btw_modal.as_ref().map(|(v, _)| deferred(div().absolute().inset_0().flex().items_center().justify_center().p_4().bg(gpui::black().opacity(0.35)).occlude().child(v.clone())).with_priority(3)))
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
             .children(self.agni_popup.as_ref().map(|p| deferred(p.clone()).with_priority(4)))
             .children(self.journal_card.clone().map(|card| {

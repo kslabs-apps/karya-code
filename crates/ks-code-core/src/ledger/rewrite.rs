@@ -602,6 +602,14 @@ fn prepare_before_connected(
 }
 
 fn swap_file(target: &Path, rewriting: &Path) -> Result<()> {
+    swap_file_inner(target, rewriting, None)
+}
+
+fn swap_file_inner(
+    target: &Path,
+    rewriting: &Path,
+    before_second_rename: Option<&dyn Fn() -> Result<()>>,
+) -> Result<()> {
     let old = side_path(target, OLD_SUFFIX);
     remove_if_exists(&old)?;
     remove_wal_shm(&old)?;
@@ -609,6 +617,9 @@ fn swap_file(target: &Path, rewriting: &Path) -> Result<()> {
     rename_with_retry(target, &old)?;
     if let Some(parent) = target.parent() {
         sync_dir(parent)?;
+    }
+    if let Some(hook) = before_second_rename {
+        hook()?;
     }
     rename_with_retry(rewriting, target)?;
     if let Some(parent) = target.parent() {
@@ -633,6 +644,27 @@ impl Ledger {
         &mut self,
         drop_threads: &HashSet<ThreadId>,
         remove_all_projects: bool,
+    ) -> Result<RewriteReport> {
+        self.rewrite_deleting_inner(drop_threads, remove_all_projects, None)
+    }
+
+    fn restore_conn_after_failed_swap(&mut self, folder: &Path, db_path: &Path) {
+        let _ = recover_rewrite_files(folder);
+        if let Ok(mut restored) = attach(db_path)
+            && Locked::prepare(&restored).is_ok()
+            && let Ok(restored_end) = views::rebuild(&mut restored, &self.seal)
+        {
+            self.seen = schema::pragma(&restored, "data_version").unwrap_or(self.seen);
+            self.end = restored_end;
+            self.conn = restored;
+        }
+    }
+
+    fn rewrite_deleting_inner(
+        &mut self,
+        drop_threads: &HashSet<ThreadId>,
+        remove_all_projects: bool,
+        before_second_rename: Option<&dyn Fn() -> Result<()>>,
     ) -> Result<RewriteReport> {
         if !self.is_owner() {
             return Err(LedgerError::NotOwner);
@@ -761,10 +793,11 @@ impl Ledger {
         let old_conn = std::mem::replace(&mut self.conn, Connection::open_in_memory()?);
         let _ = old_conn.close();
 
-        if let Err(e) = swap_file(&db_path, &rewriting) {
+        if let Err(e) = swap_file_inner(&db_path, &rewriting, before_second_rename) {
             if let BackupPlan::Replace { rewriting: ref b_rw, .. } = backup_plan {
                 let _ = remove_if_exists(b_rw);
             }
+            self.restore_conn_after_failed_swap(&folder, &db_path);
             return Err(e);
         }
 
@@ -777,7 +810,7 @@ impl Ledger {
                 sync_dir(&folder)?;
             }
             BackupPlan::Replace { rewriting: b_rw, target: b_target } => {
-                swap_file(&b_target, &b_rw)?;
+                let _ = swap_file(&b_target, &b_rw);
             }
         }
 
@@ -818,6 +851,7 @@ pub fn cleanup_deleted_thread_files(
     data: &Path,
     dropped_threads: &[ThreadId],
     remove_all_projects: bool,
+    protected_picture_ids: &HashSet<String>,
 ) -> Result<()> {
     let dropped_set: HashSet<ThreadId> = dropped_threads.iter().cloned().collect();
 
@@ -838,21 +872,35 @@ pub fn cleanup_deleted_thread_files(
         remove_path_any(&data.join("chains"))?;
     }
 
-    // Remove unreferenced pictures.
+    // Remove unreferenced pictures. On ANY read error while scanning surviving threads
+    // (both active and archived), delete ZERO picture files to avoid data loss.
     let pictures_dir = data.join("pictures");
     if pictures_dir.is_dir() {
         let mut surviving_text = String::new();
-        if !remove_all_projects
-            && let Ok(projects) = ledger.projects()
-        {
-            for proj in projects {
-                for archived in [false, true] {
-                    if let Ok(threads) = ledger.threads(&proj.id, archived) {
-                        for t in threads {
-                            if dropped_set.contains(&t.id) {
-                                continue;
-                            }
-                            if let Ok(entries) = ledger.entries(&t.id) {
+        let mut scan_failed = false;
+        if !remove_all_projects {
+            match ledger.projects() {
+                Ok(projects) => {
+                    'scan: for proj in projects {
+                        for archived in [false, true] {
+                            let threads = match ledger.threads(&proj.id, archived) {
+                                Ok(ts) => ts,
+                                Err(_) => {
+                                    scan_failed = true;
+                                    break 'scan;
+                                }
+                            };
+                            for t in threads {
+                                if dropped_set.contains(&t.id) {
+                                    continue;
+                                }
+                                let entries = match ledger.entries(&t.id) {
+                                    Ok(es) => es,
+                                    Err(_) => {
+                                        scan_failed = true;
+                                        break 'scan;
+                                    }
+                                };
                                 for e in entries {
                                     if let super::Body::Message { text, .. } = e.body {
                                         surviving_text.push_str(&text);
@@ -863,11 +911,24 @@ pub fn cleanup_deleted_thread_files(
                         }
                     }
                 }
+                Err(_) => scan_failed = true,
             }
         }
-        if let Ok(entries) = fs::read_dir(&pictures_dir) {
+        if !scan_failed
+            && let Ok(entries) = fs::read_dir(&pictures_dir)
+        {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
+                let stem = entry
+                    .path()
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let protected = protected_picture_ids.contains(&name)
+                    || (!stem.is_empty() && protected_picture_ids.contains(&stem));
+                if protected {
+                    continue;
+                }
                 if remove_all_projects || !surviving_text.contains(&name) {
                     let _ = remove_path_any(&entry.path());
                 }
@@ -1032,7 +1093,7 @@ mod tests {
             let drop_set: HashSet<ThreadId> = all_threads.iter().cloned().collect();
             let report = l.rewrite_deleting(&drop_set, false).unwrap();
             assert_eq!(report.dropped_threads.len(), 3);
-            cleanup_deleted_thread_files(&l, &dir.0, &report.dropped_threads, false).unwrap();
+            cleanup_deleted_thread_files(&l, &dir.0, &report.dropped_threads, false, &HashSet::new()).unwrap();
 
             assert_eq!(l.projects().unwrap().len(), 2);
             assert!(l.threads(&p1, false).unwrap().is_empty());
@@ -1093,7 +1154,7 @@ mod tests {
             drop_set.insert(t3.clone());
             let report = l.rewrite_deleting(&drop_set, false).unwrap();
             assert_eq!(report.dropped_threads, vec![t3.clone()]);
-            cleanup_deleted_thread_files(&l, &dir.0, &report.dropped_threads, false).unwrap();
+            cleanup_deleted_thread_files(&l, &dir.0, &report.dropped_threads, false, &HashSet::new()).unwrap();
 
             // `new_end.seq` did NOT go backwards thanks to the idempotent anchor event.
             assert!(l.last().seq >= old_end_seq, "new_end {} < old_end {}", l.last().seq, old_end_seq);
@@ -1258,9 +1319,63 @@ mod tests {
 
         let report = l.rewrite_deleting(&HashSet::new(), true).unwrap();
         assert_eq!(report.dropped_threads, vec![t]);
-        cleanup_deleted_thread_files(&l, &dir.0, &report.dropped_threads, true).unwrap();
+        cleanup_deleted_thread_files(&l, &dir.0, &report.dropped_threads, true, &HashSet::new()).unwrap();
         assert!(l.projects().unwrap().is_empty());
         assert_eq!(l.last(), End::default());
         assert!(!dir.0.join("projects").exists());
+    }
+
+    #[test]
+    fn failed_second_rename_restores_original_ledger_without_restart() {
+        let dir = TempDir::new("swap-fail");
+        let k = key();
+        let mut l = Ledger::open(&dir.0, &k).unwrap();
+        let p = l.add_project("App", None).unwrap();
+        let t1 = l.start_thread(&p, Some(model())).unwrap();
+        let t2 = l.start_thread(&p, Some(model())).unwrap();
+        ask(&mut l, &t1, "keep one", "answer one");
+        ask(&mut l, &t2, "drop two", "answer two");
+
+        let hook = || Err(LedgerError::File(io::Error::other("simulated second rename failure")));
+        let err = l
+            .rewrite_deleting_inner(&HashSet::from([t2.clone()]), false, Some(&hook))
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated second rename failure"));
+
+        // Same `Ledger` instance still has ALL original chats without restarting!
+        assert!(l.thread(&t1).unwrap().is_some());
+        assert!(l.thread(&t2).unwrap().is_some());
+        assert_eq!(l.entries(&t1).unwrap().len(), 2);
+        assert_eq!(l.entries(&t2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cleanup_preserves_surviving_archived_and_protected_pictures() {
+        let dir = TempDir::new("pic-keep");
+        let k = key();
+        let mut l = Ledger::open(&dir.0, &k).unwrap();
+        let p = l.add_project("App", None).unwrap();
+        let ta = l.start_thread(&p, Some(model())).unwrap();
+        let tb = l.start_thread(&p, Some(model())).unwrap();
+        let tc = l.start_thread(&p, Some(model())).unwrap();
+        ask(&mut l, &ta, "pic-a.png", "done");
+        ask(&mut l, &tb, "pic-b.png", "done");
+        ask(&mut l, &tc, "pic-c.png", "done");
+        l.append(&[Event::ThreadArchived { thread: tc.clone(), archived: true }]).unwrap();
+
+        let pics = dir.0.join("pictures");
+        fs::create_dir_all(&pics).unwrap();
+        for name in ["pic-a.png", "pic-b.png", "pic-c.png", "pic-draft.png"] {
+            fs::write(pics.join(name), b"png").unwrap();
+        }
+
+        let report = l.rewrite_deleting(&HashSet::from([ta]), false).unwrap();
+        let protected = HashSet::from(["pic-draft.png".to_owned()]);
+        cleanup_deleted_thread_files(&l, &dir.0, &report.dropped_threads, false, &protected).unwrap();
+
+        assert!(!pics.join("pic-a.png").exists(), "deleted chat's unreferenced picture goes");
+        assert!(pics.join("pic-b.png").exists(), "surviving active chat's picture stays");
+        assert!(pics.join("pic-c.png").exists(), "surviving archived chat's picture stays");
+        assert!(pics.join("pic-draft.png").exists(), "unsent protected picture stays");
     }
 }

@@ -388,6 +388,8 @@ pub struct BesideView {
     scroll_handle: ScrollHandle,
     chat_focus: FocusHandle,
     chat_selection: Rc<RefCell<crate::selectable_text::ChatSelectionState>>,
+    chat_drag_y: Option<gpui::Pixels>,
+    chat_scroll_timer_active: bool,
     _composer_sub: Subscription,
 }
 
@@ -436,6 +438,8 @@ impl BesideView {
             scroll_handle: ScrollHandle::new(),
             chat_focus: cx.focus_handle(),
             chat_selection: Rc::new(RefCell::new(crate::selectable_text::ChatSelectionState::new())),
+            chat_drag_y: None,
+            chat_scroll_timer_active: false,
             _composer_sub: sub,
         }
     }
@@ -912,31 +916,17 @@ impl BesideView {
                 if this.chat_selection.borrow_mut().clear() {
                     cx.notify();
                 }
-            }))
-            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
-                let (changed, delta) = {
-                    let mut st = this.chat_selection.borrow_mut();
-                    if !st.is_dragging() {
-                        (false, 0.0)
-                    } else {
-                        let ch = st.hit_test_and_update_drag(ev.position);
-                        let d = st.viewport_auto_scroll_delta(ev.position.y);
-                        (ch, d)
-                    }
-                };
-                if delta != 0.0 {
-                    let cur = this.scroll_handle.offset();
-                    this.scroll_handle.set_offset(gpui::point(cur.x, cur.y - px(delta)));
-                }
-                if changed || delta != 0.0 {
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.chat_selection.borrow_mut().end_drag() {
-                    cx.notify();
-                }
             }));
+        let sel_for_bounds = Rc::clone(&self.chat_selection);
+        let bounds_probe = gpui::canvas(
+            move |bounds, _, _| {
+                sel_for_bounds.borrow_mut().set_viewport_bounds(bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+        list = list.child(bounds_probe);
 
         if self.messages.is_empty() && !self.running {
             list = list.child(
@@ -1577,6 +1567,7 @@ impl BesideView {
 impl Render for BesideView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.redraw_count.set(self.redraw_count.get().saturating_add(1));
+        self.chat_selection.borrow_mut().begin_frame();
         let c = Colors::new(self.dark);
         let border_color = if self.focused_side { c.accent } else { c.hairline };
 
@@ -1600,6 +1591,65 @@ impl Render for BesideView {
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.focus_side(cx);
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                let (dragging, changed, delta) = {
+                    let mut st = this.chat_selection.borrow_mut();
+                    if !st.is_dragging() {
+                        (false, false, 0.0)
+                    } else {
+                        let ch = st.hit_test_and_update_drag(ev.position);
+                        let d = st.viewport_auto_scroll_delta(ev.position.y);
+                        (true, ch, d)
+                    }
+                };
+                if dragging {
+                    this.chat_drag_y = Some(ev.position.y);
+                    if delta != 0.0 {
+                        let cur = this.scroll_handle.offset();
+                        this.scroll_handle.set_offset(gpui::point(cur.x, cur.y - px(delta)));
+                        if !this.chat_scroll_timer_active {
+                            this.chat_scroll_timer_active = true;
+                            cx.spawn(async move |this, cx| {
+                                loop {
+                                    cx.background_executor().timer(std::time::Duration::from_millis(30)).await;
+                                    let keep = this.update(cx, |this, cx| {
+                                        let Some(y) = this.chat_drag_y else {
+                                            this.chat_scroll_timer_active = false;
+                                            return false;
+                                        };
+                                        let (still, d) = {
+                                            let st = this.chat_selection.borrow();
+                                            (st.is_dragging(), st.viewport_auto_scroll_delta(y))
+                                        };
+                                        if !still || d == 0.0 {
+                                            this.chat_scroll_timer_active = false;
+                                            return false;
+                                        }
+                                        let cur = this.scroll_handle.offset();
+                                        this.scroll_handle.set_offset(gpui::point(cur.x, cur.y - px(d)));
+                                        cx.notify();
+                                        true
+                                    });
+                                    if !matches!(keep, Ok(true)) {
+                                        break;
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                    }
+                    if changed || delta != 0.0 {
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.chat_drag_y = None;
+                this.chat_scroll_timer_active = false;
+                if this.chat_selection.borrow_mut().end_drag() {
+                    cx.notify();
+                }
             }))
             .child(self.render_header(c, cx))
             .child(self.render_messages(c, cx))

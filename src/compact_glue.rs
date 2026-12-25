@@ -1,7 +1,7 @@
 //! Glue connecting `compact_view.rs`, `compact.rs`, `context_view.rs`, `slash.rs`, and `rules.rs`
 //! into `Shell` without bloating `shell.rs`.
 
-use ks_code_core::compact::{self, CompactRecord, CompactThreshold};
+use ks_code_core::compact::{self, CompactRecord};
 use ks_code_core::context_view::{self, ContextInput, ContextView, FileOrToolItem};
 use ks_code_core::rules::{self, ConsentStore, ProjectRules};
 use ks_code_core::slash::{CommandKind, SlashCommand};
@@ -62,7 +62,7 @@ impl Shell {
                 karya_instructions_and_tools: 1_000,
                 provider_reported_total: None,
                 last_question: None,
-                global_threshold: CompactThreshold::Auto80,
+                global_threshold: self.settings.global_compact_threshold(),
                 thread_threshold_override: None,
             }),
         }
@@ -123,7 +123,7 @@ impl Shell {
             karya_instructions_and_tools: 1_000,
             provider_reported_total: None,
             last_question: None,
-            global_threshold: CompactThreshold::Auto80,
+            global_threshold: self.settings.global_compact_threshold(),
             thread_threshold_override: override_t,
         })
     }
@@ -160,6 +160,11 @@ impl Shell {
                     CommandKind::Journal => {
                         self.open_journal_card(None, window, cx);
                     }
+                    CommandKind::Btw => {
+                        self.composer.update(cx, |f, cx| f.set("/btw ", cx));
+                        let handle = self.composer.focus_handle(cx);
+                        window.focus(&handle, cx);
+                    }
                 }
             }
             CompactViewAction::RunSlash(cmd) => {
@@ -167,6 +172,7 @@ impl Shell {
                 self.composer.update(cx, |f, _| f.set_intercept_arrows(self.mention_popup.is_some()));
                 match cmd {
                     SlashCommand::Clear => self.apply_clear_now(cx),
+                    SlashCommand::ClearAll => self.prompt_clear_all(window, cx),
                     SlashCommand::New(_) => self.new_chat_same_project_and_model(window, cx),
                     SlashCommand::Compact { focus } => self.apply_compact_now(focus.as_deref(), cx),
                     SlashCommand::Archive => {
@@ -187,6 +193,9 @@ impl Shell {
                     }
                     SlashCommand::Journal { sentence } => {
                         self.open_journal_card(sentence, window, cx);
+                    }
+                    SlashCommand::Btw { question } => {
+                        self.open_btw(question.as_deref().unwrap_or(""), window, cx);
                     }
                     SlashCommand::Swarm { .. } => {}
                 }
@@ -229,6 +238,8 @@ impl Shell {
                 self.compact_ui.context_open = false;
             }
             CompactViewAction::SetCompactThreshold(threshold) => {
+                self.settings.set_compact_threshold(threshold);
+                self.save_settings();
                 if let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) {
                     self.stop_compact(&thread, cx);
                     self.compact_override.insert(thread.0.clone(), threshold);

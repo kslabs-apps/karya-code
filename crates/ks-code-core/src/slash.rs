@@ -35,6 +35,7 @@ pub enum CommandKind {
     Problem,
     Journal,
     Swarm,
+    Btw,
 }
 
 /// One entry in the composer `/` autocomplete menu.
@@ -98,7 +99,7 @@ pub const MENU: &[MenuItem] = &[
         name: "clear",
         hint_key: None,
         description_key: "slash.clear.desc",
-        args: ArgRule::None,
+        args: ArgRule::Optional,
         status: CommandStatus::Available,
     },
     MenuItem {
@@ -157,6 +158,14 @@ pub const MENU: &[MenuItem] = &[
         args: ArgRule::Optional,
         status: CommandStatus::Available,
     },
+    MenuItem {
+        kind: CommandKind::Btw,
+        name: "btw",
+        hint_key: None,
+        description_key: "slash.btw.desc",
+        args: ArgRule::Optional,
+        status: CommandStatus::Available,
+    },
 ];
 
 /// A parsed, validated slash command.
@@ -164,6 +173,8 @@ pub const MENU: &[MenuItem] = &[
 pub enum SlashCommand {
     /// T3 Code-style clear: stays in the same conversation and writes an empty-summary cutoff.
     Clear,
+    /// `/clear all`: opens the `"Clear all chats"` confirmation modal.
+    ClearAll,
     /// Starts a new session or child session in the same project (old thread stays in the list).
     New(NewChoice),
     Compact { focus: Option<String> },
@@ -172,6 +183,7 @@ pub enum SlashCommand {
     Problem { note: Option<String> },
     Journal { sentence: Option<String> },
     Swarm { task: Option<String> },
+    Btw { question: Option<String> },
 }
 
 /// Which required argument is missing.
@@ -291,7 +303,11 @@ pub fn parse(input: &str) -> Option<Result<SlashCommand, SlashError>> {
         Err(err) => return Some(Err(err)),
     };
     let command = match item.kind {
-        CommandKind::Clear => SlashCommand::Clear,
+        CommandKind::Clear => match arg {
+            None => SlashCommand::Clear,
+            Some(s) if s == "all" => SlashCommand::ClearAll,
+            Some(args) => return Some(Err(SlashError::UnexpectedArgs { command: item.name, args })),
+        },
         CommandKind::New => return Some(parse_new(arg).map(SlashCommand::New)),
         CommandKind::Compact => SlashCommand::Compact { focus: arg },
         CommandKind::Archive => SlashCommand::Archive,
@@ -299,6 +315,7 @@ pub fn parse(input: &str) -> Option<Result<SlashCommand, SlashError>> {
         CommandKind::Problem => SlashCommand::Problem { note: arg },
         CommandKind::Journal => SlashCommand::Journal { sentence: arg },
         CommandKind::Swarm => SlashCommand::Swarm { task: arg },
+        CommandKind::Btw => SlashCommand::Btw { question: arg },
     };
     Some(Ok(command))
 }
@@ -332,6 +349,8 @@ mod tests {
     #[test]
     fn parses_all_available_commands_including_new_choices_and_planned_btw() {
         assert_eq!(parse("/clear"), Some(Ok(SlashCommand::Clear)));
+        assert_eq!(parse("/clear all"), Some(Ok(SlashCommand::ClearAll)));
+        assert_eq!(parse("/clear all"), Some(Ok(SlashCommand::ClearAll)));
         assert_eq!(parse("/new"), Some(Ok(SlashCommand::New(NewChoice::Menu))));
         assert_eq!(parse("/new session"), Some(Ok(SlashCommand::New(NewChoice::Session))));
         assert_eq!(
@@ -383,7 +402,13 @@ mod tests {
                 task: Some("audit tests".into())
             }))
         );
-        assert_eq!(parse("/btw"), None);
+        assert_eq!(parse("/btw"), Some(Ok(SlashCommand::Btw { question: None })));
+        assert_eq!(
+            parse("/btw quick question"),
+            Some(Ok(SlashCommand::Btw {
+                question: Some("quick question".into())
+            }))
+        );
     }
 
     #[test]
@@ -467,10 +492,10 @@ mod tests {
     #[test]
     fn autocomplete_menu_filters_and_ignores_paths() {
         let all = autocomplete("/");
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 9);
         assert_eq!(
             all.iter().map(|i| i.name).collect::<Vec<_>>(),
-            vec!["clear", "new", "compact", "archive", "delete", "problem", "journal", "swarm"]
+            vec!["clear", "new", "compact", "archive", "delete", "problem", "journal", "swarm", "btw"]
         );
         assert!(all.iter().all(|i| i.status == CommandStatus::Available));
         assert_eq!(
@@ -494,11 +519,11 @@ mod tests {
 
     #[test]
     fn validate_args_matches_menu_rules() {
-        let clear = find("clear").unwrap();
-        assert_eq!(validate_args(clear, ""), Ok(None));
+        let archive = find("archive").unwrap();
+        assert_eq!(validate_args(archive, ""), Ok(None));
         assert!(matches!(
-            validate_args(clear, "extra"),
-            Err(SlashError::UnexpectedArgs { command: "clear", .. })
+            validate_args(archive, "extra"),
+            Err(SlashError::UnexpectedArgs { command: "archive", .. })
         ));
 
         let compact = find("compact").unwrap();
