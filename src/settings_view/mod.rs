@@ -12,7 +12,7 @@ mod ext_computer;
 mod ext_connected;
 mod ext_dictation;
 mod ext_logs;
-mod ext_tidy;
+mod ext_codesweep;
 mod general;
 mod models;
 pub mod nav;

@@ -172,9 +172,9 @@ impl Shell {
         let was_installed = self.extension(kind).is_some_and(|s| s.version.is_some());
         let ended = self.let_go_of(kind);
         let done = move |this: &mut Shell| {
-            // Karya Tidy turns on right away after a fresh install (Spec 30 §2).
-            if kind == Kind::Tidy && !was_installed {
-                this.settings.tidy = Default::default();
+            // Karya CodeSweep turns on right away after a fresh install (Spec 30 §2).
+            if kind == Kind::CodeSweep && !was_installed {
+                this.settings.codesweep = Default::default();
                 this.save_settings();
             }
         };
@@ -200,8 +200,8 @@ impl Shell {
                 this.settings.connected.on = false;
                 this.save_settings();
             }
-            if kind == Kind::Tidy {
-                this.settings.tidy = Default::default();
+            if kind == Kind::CodeSweep {
+                this.settings.codesweep = Default::default();
                 this.save_settings();
             }
             let left = match kind {
@@ -234,8 +234,8 @@ impl Shell {
             let on = self.settings.connected.on;
             return self.connected_ask(ConnectedAsk::TurnOn(!on), cx);
         }
-        if kind == Kind::Tidy {
-            self.settings.tidy.on ^= true;
+        if kind == Kind::CodeSweep {
+            self.settings.codesweep.on ^= true;
             self.save_settings();
             return cx.notify();
         }
@@ -345,7 +345,7 @@ impl Shell {
             Kind::Computer => (l.t("extensions.computer"), l.t("extensions.computer.about")),
             Kind::Voice => (l.t("extensions.voice"), l.t("extensions.voice.about")),
             Kind::Connected => (l.t("settings.extensions.connected"), l.t("connected.about")),
-            Kind::Tidy => (l.t("extensions.tidy"), l.t("extensions.tidy.about")),
+            Kind::CodeSweep => (l.t("extensions.codesweep"), l.t("extensions.codesweep.about")),
         };
         let id = |what: &str| ElementId::Name(format!("{word}-{what}").into());
         let small = |what: &str, said: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id(what), said));
@@ -357,7 +357,7 @@ impl Shell {
         let on = match kind {
             Kind::Voice => self.settings.voice.is_on(),
             Kind::Connected => self.settings.connected.on,
-            Kind::Tidy => self.settings.tidy.on,
+            Kind::CodeSweep => self.settings.codesweep.on,
             _ => state.is_some_and(State::is_on),
         };
         let left = state.is_some_and(|s| s.left);
@@ -368,7 +368,7 @@ impl Shell {
             Kind::Computer => "extension-computer",
             Kind::Voice => "extension-voice",
             Kind::Connected => "extension-connected",
-            Kind::Tidy => "extension-tidy",
+            Kind::CodeSweep => "extension-codesweep",
         };
         // It stands alone on its page, so its name is the page's heading.
         let title = div().flex().items_center().justify_between().gap_4().child(heading(id("name"), name.clone()).flex_1().min_w_0()).when(there.is_some_and(|s| s.trouble.is_none()), |d| {

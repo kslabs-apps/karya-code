@@ -1,4 +1,4 @@
-//! Rust support for Karya Tidy (Spec 30 §2 & §5):
+//! Rust support for Karya CodeSweep (Spec 30 §2 & §5):
 //! - Runs `rustfmt` on changed files (reading edition from nearest `Cargo.toml`)
 //! - Runs `cargo check --message-format=json` ONLY for `whole_project` mode to surface unused warnings
 

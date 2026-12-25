@@ -1600,7 +1600,7 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
     };
     let said = again(cx);
     // What a release does not offer has no card, and the section does not speak of it.
-    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation", "Connected Computers", "Karya Tidy"]) {
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation", "Connected Computers", "Karya CodeSweep"]) {
         assert_eq!(said.contains(name), kind.is_offered(), "{name}: {said}");
     }
     let offers = Kind::ALL.into_iter().any(Kind::is_offered);
@@ -1627,7 +1627,7 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
         assert!(said.contains(text), "{text}: {said}");
     }
     // One that came with an earlier version has its card also when this version does not offer it, but no Update.
-    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation", "Connected Computers", "Karya Tidy"]) {
+    for (kind, name) in Kind::ALL.into_iter().zip(["Browser helper", "Computer helper", "Dictation", "Connected Computers", "Karya CodeSweep"]) {
         assert!(said.contains(&format!("Uninstall: {name}")), "{name}: {said}");
         assert_eq!(said.contains(&format!("Update: {name}")), kind.is_offered(), "{name}: {said}");
     }
@@ -1642,7 +1642,7 @@ fn extensions_are_installed_switched_and_uninstalled_in_settings(cx: &mut TestAp
     // Computer has no app and dictation no model yet: they stay off, and the page says why. Connected Computers has
     // no entry: its switch is in the settings (CD-160).
     assert_eq!(on(cx), [true, false, false, false, false]);
-    assert!(shell.read_with(cx, |s, _| s.settings.connected.on && !s.settings.tidy.on));
+    assert!(shell.read_with(cx, |s, _| s.settings.connected.on && !s.settings.codesweep.on));
     assert!(shell.read_with(cx, |s, _| s.settings.voice.off) && extension_pages(&shell, cx).contains("Download the model first"));
     assert_eq!(ks_code_core::mcp::enabled(&data).len(), 1);
     // Off and gone, with a word on what only the person can remove.

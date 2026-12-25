@@ -1,9 +1,13 @@
-//! Karya Tidy (`specs/karya-tidy.md`): checks code for unused items and common faults in plain words,
+//! Karya CodeSweep (`specs/karya-codesweep.md`): checks code for unused items and common faults in plain words,
 //! and formats changed lines safely while guaranteeing only whitespace changes.
 
 pub mod checks;
 pub mod format;
+pub mod json_support;
+pub mod python_support;
+pub mod remove;
 pub mod rust_support;
+pub mod toml_support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -12,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Parser, Tree};
 
 /// The one place holding the display name of this extension.
-pub const KARYA_TIDY_NAME: &str = "Karya Tidy";
+pub const KARYA_CODESWEEP_NAME: &str = "Karya CodeSweep";
 
 /// Files larger than this are skipped to keep runs fast.
 const MAX_FILE_BYTES: u64 = 1 << 20;
@@ -189,7 +193,7 @@ fn resolve_file(folder: &Path, rel: &str) -> Option<PathBuf> {
     Some(canon_file)
 }
 
-/// Runs Karya Tidy on a single request and returns the structured response.
+/// Runs Karya CodeSweep on a single request and returns the structured response.
 pub fn run(request: Request) -> Response {
     let folder = Path::new(&request.folder);
     let mut response = Response {

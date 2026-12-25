@@ -73,12 +73,12 @@ pub enum Page {
     Browser,
     Computer,
     Connected,
-    Tidy,
+    CodeSweep,
 }
 
 impl Page {
     /// In the order of the overview.
-    pub const ALL: [Page; 6] = [Page::Logs, Page::Dictation, Page::Browser, Page::Computer, Page::Connected, Page::Tidy];
+    pub const ALL: [Page; 6] = [Page::Logs, Page::Dictation, Page::Browser, Page::Computer, Page::Connected, Page::CodeSweep];
 
     pub fn word(self) -> &'static str {
         match self {
@@ -87,7 +87,7 @@ impl Page {
             Page::Browser => "browser",
             Page::Computer => "computer",
             Page::Connected => "connected",
-            Page::Tidy => "tidy",
+            Page::CodeSweep => "codesweep",
         }
     }
 
@@ -98,7 +98,7 @@ impl Page {
             Page::Browser => Some(Kind::Browser),
             Page::Computer => Some(Kind::Computer),
             Page::Connected => Some(Kind::Connected),
-            Page::Tidy => Some(Kind::Tidy),
+            Page::CodeSweep => Some(Kind::CodeSweep),
             Page::Logs => None,
         }
     }
