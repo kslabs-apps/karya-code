@@ -6302,8 +6302,7 @@ fn btw_side_pane_toggles_agents_uses_main_model_and_closes_on_switch(cx: &mut gp
     let m_narrow = ModelRef::new("fake", "narrow");
     let t1 = ledger.start_thread(&project, Some(m_wide.clone())).unwrap();
     let t2 = ledger.start_thread(&project, Some(m_wide.clone())).unwrap();
-    let mut settings = Settings::default();
-    settings.helper_model = Some(m_narrow);
+    let settings = Settings { helper_model: Some(m_narrow), ..Settings::default() };
     let (shell, cx) = open_with(cx, ledger, fake(), settings, Some(data.join("settings.toml")));
 
     shell.update_in(cx, |s, window, cx| {
