@@ -8,7 +8,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const ERROR_BROKEN_PIPE: i32 = 109;
@@ -17,6 +17,7 @@ const ERROR_NO_DATA: i32 = 232;
 const ERROR_PIPE_CONNECTED: i32 = 535;
 /// The other end may learn who we are, and never act as us.
 const SECURITY_IDENTIFICATION: u32 = 0x1_0000;
+const DEFAULT_PIPE_PREFIX: &str = r"\\.\pipe\karya-browser-";
 
 #[allow(unsafe_code, non_snake_case)]
 mod calls {
@@ -143,7 +144,11 @@ mod calls {
     pub fn there(pipe: &impl AsRawHandle) -> Result<u32> {
         let mut there = 0;
         // SAFETY: as above, with a place for the number; nothing is copied.
-        if unsafe { PeekNamedPipe(pipe.as_raw_handle(), null::<c_void>().cast_mut(), 0, null_mut(), &mut there, null_mut()) } != 0 { Ok(there) } else { Err(Error::last_os_error()) }
+        if unsafe { PeekNamedPipe(pipe.as_raw_handle(), null::<c_void>().cast_mut(), 0, null_mut(), &mut there, null_mut()) } != 0 {
+            Ok(there)
+        } else {
+            Err(Error::last_os_error())
+        }
     }
 }
 
@@ -168,14 +173,18 @@ pub struct Listener {
 impl Listener {
     pub fn open(_: &Path) -> io::Result<(Listener, String)> {
         let name: String = calls::random().iter().map(|b| format!("{b:02x}")).collect();
-        let name = format!(r"\\.\pipe\karya-browser-{name}");
-        let free = Mutex::new(calls::create(&name, true)?);
-        Ok((Listener { name: name.clone(), free }, name))
+        Self::open_pipe(&format!("{DEFAULT_PIPE_PREFIX}{name}"))
+    }
+
+    /// Opens a user-only named pipe at an explicit pipe name (must start with `\\.\pipe\`).
+    pub fn open_pipe(pipe_name: &str) -> io::Result<(Listener, String)> {
+        let free = Mutex::new(calls::create(pipe_name, true)?);
+        Ok((Listener { name: pipe_name.to_owned(), free }, pipe_name.to_owned()))
     }
 
     /// For one thread: it keeps the free place while it waits.
     pub fn accept(&self) -> io::Result<Stream> {
-        let mut free = crate::lock(&self.free);
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match calls::connect(&free) {
                 Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA) => *free = calls::create(&self.name, false)?, // came and went
@@ -195,8 +204,13 @@ pub struct Stream(File, u64);
 impl Stream {
     /// `None` when every place is taken for the moment.
     pub fn to(at: &str) -> io::Result<Option<Stream>> {
-        // The name comes from a file: nothing but a pipe of this computer is opened.
-        if !at.starts_with(r"\\.\pipe\karya-browser-") {
+        Self::to_with_prefix(at, DEFAULT_PIPE_PREFIX)
+    }
+
+    /// Connects to a local named pipe whose name starts with `prefix`.
+    pub fn to_with_prefix(at: &str, prefix: &str) -> io::Result<Option<Stream>> {
+        // The name comes from a file or hash: nothing but a pipe of this computer is opened.
+        if !at.starts_with(prefix) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         match OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(at) {
@@ -205,10 +219,15 @@ impl Stream {
         }
     }
 
+    /// Clones the underlying pipe handle.
+    pub fn try_clone(&self) -> io::Result<Stream> {
+        Ok(Stream(self.0.try_clone()?, self.1))
+    }
+
     /// Whether the program at the other end is the installed app, by its whole path: the installer knows only this one
     /// (`desktop/windows/installer.wxs`). Our programs are not signed for Windows.
-    fn is_app(&self) -> bool {
-        let folder = if cfg!(feature = "dev") { "Karya Code DEV" } else { "Karya Code" };
+    fn is_app(&self, dev: bool) -> bool {
+        let folder = if dev { "Karya Code DEV" } else { "Karya Code" };
         std::env::var_os("LOCALAPPDATA").is_some_and(|l| self.is(&Path::new(&l).join(folder).join("ks-code.exe"), false))
     }
 
@@ -245,7 +264,7 @@ impl Door {
     }
 
     /// The app's side: gives `line` to the helper, when it is the installed one. `folder`: `browser` in the app's data.
-    pub fn tell(&self, host: &mut Stream, folder: &Path, line: &[u8]) -> io::Result<()> {
+    pub fn tell_app(&self, host: &mut Stream, folder: &Path, line: &[u8]) -> io::Result<()> {
         if !folder.parent().is_some_and(|data| host.is(&data.join("extensions/karya-browser/karya-browser.exe"), true)) {
             return Err(io::Error::other("not_the_helper"));
         }
@@ -253,10 +272,10 @@ impl Door {
     }
 
     /// The helper's side: what the installed app has to say, and nobody else.
-    pub fn told(app: &mut Stream, _: &str) -> Option<Vec<u8>> {
-        let ours = app.is_app();
+    pub fn told_by_app(app: &mut Stream, dev: bool, max_len: usize, timeout: Duration) -> Option<Vec<u8>> {
+        let ours = app.is_app(dev);
         // Read in any case: what is left in the pipe would end the line before the other one has our answer.
-        let line = super::read_line(app, super::LONGEST_CALL, super::TO_SAY_IT).ok();
+        let line = super::read_line(app, max_len, timeout).ok();
         line.filter(|_| ours)
     }
 }
@@ -294,7 +313,7 @@ mod tests {
         let met = listener.accept().unwrap();
         assert_eq!(calls::other_end(&met.0, before, false), None);
         assert_eq!(calls::other_end(&met.0, met.1, false).map(|p| std::fs::canonicalize(p).unwrap()), Some(std::fs::canonicalize(&here).unwrap()));
-        assert!(!met.is_app());
+        assert!(!met.is_app(false));
         // Who made the pipe is this program.
         let mut back = Stream::to(&at).unwrap().unwrap();
         let _second = listener.accept().unwrap();

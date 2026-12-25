@@ -10,14 +10,14 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::APP_ID;
+use crate::{APP_ID, HOST_NAME};
 use crate::message::Call;
 
 #[cfg(unix)]
-#[path = "link/unix.rs"]
+#[path = "../../ks-code-core/src/link/unix.rs"]
 mod system;
 #[cfg(windows)]
-#[path = "link/windows.rs"]
+#[path = "../../ks-code-core/src/link/windows.rs"]
 mod system;
 
 pub use system::{Listener, Stream};
@@ -44,8 +44,16 @@ pub enum Answer {
 
 /// The folder of the browser helper in the app's data folder. It is not made here.
 pub fn folder() -> io::Result<PathBuf> {
-    let base = if cfg!(windows) { std::env::var_os("LOCALAPPDATA").map(PathBuf::from) } else { std::env::var_os("HOME").map(|h| Path::new(&h).join("Library/Application Support")) };
-    Ok(base.filter(|b| b.is_absolute()).ok_or_else(|| io::Error::other("no home folder"))?.join(APP_ID).join("browser"))
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("HOME").map(|h| Path::new(&h).join("Library/Application Support"))
+    };
+    Ok(base
+        .filter(|b| b.is_absolute())
+        .ok_or_else(|| io::Error::other("no home folder"))?
+        .join(APP_ID)
+        .join("browser"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -190,7 +198,11 @@ pub fn approve(folder: &Path, answer: &str, call: &Call) -> io::Result<Held> {
     let door = Door::open()?;
     let (said, host) = say(folder, "", &Wish::Approve(door.name().into()), TO_SAY_IT)?;
     let (Answer::Done(_), Some(mut host)) = (said, host) else { return Err(io::ErrorKind::ConnectionAborted.into()) };
-    door.tell(&mut host, folder, &serde_json::to_vec(&Approval { answer: answer.into(), call: call.clone() })?)?;
+    let line = serde_json::to_vec(&Approval { answer: answer.into(), call: call.clone() })?;
+    #[cfg(unix)]
+    door.tell_named(&line, HOST_NAME, cfg!(feature = "dev"), LONGEST_CALL, TO_SAY_IT.as_millis() as u32)?;
+    #[cfg(windows)]
+    door.tell_app(&mut host, folder, &line)?;
     match serde_json::from_slice(&read_line(&mut host, LONGEST_ANSWER, TO_SAY_IT)?)? {
         Answer::Done(_) => Ok(Held(host)),
         Answer::Refused(why) => Err(io::Error::other(why)),
@@ -200,7 +212,11 @@ pub fn approve(folder: &Path, answer: &str, call: &Call) -> io::Result<Held> {
 /// The host's side of it: the answer and the call that the installed app said at `door`.
 pub fn approval(app: &mut Stream, door: &str) -> Option<(String, Call)> {
     noted(app).ok()?;
-    let said: Approval = serde_json::from_slice(&Door::told(app, door)?).ok()?;
+    #[cfg(unix)]
+    let bytes = Door::told_named(door, APP_ID, cfg!(feature = "dev"), LONGEST_CALL, TO_SAY_IT.as_millis() as u32)?;
+    #[cfg(windows)]
+    let bytes = Door::told_by_app(app, cfg!(feature = "dev"), LONGEST_CALL, TO_SAY_IT)?;
+    let said: Approval = serde_json::from_slice(&bytes).ok()?;
     Some((said.answer, said.call))
 }
 
@@ -292,7 +308,10 @@ mod tests {
         assert_eq!((with("0".repeat(64)), with(String::new())), (no.clone(), no.clone()));
         assert_eq!(place().key, key, "a wrong one spends nothing");
         assert_eq!((with(key.clone()), with(key)), (Answer::Done(serde_json::json!({ "tool": "tabs" })), no));
-        let many: Vec<_> = (1..=12).map(|ms| (ms, folder.clone())).map(|(ms, f)| std::thread::spawn(move || (ms, ask(&f, "", &Call::Read { tab: ms, site: String::new(), tree: false })))).collect();
+        let many: Vec<_> = (1..=12)
+            .map(|ms| (ms, folder.clone()))
+            .map(|(ms, f)| std::thread::spawn(move || (ms, ask(&f, "", &Call::Read { tab: ms, site: String::new(), tree: false }))))
+            .collect();
         for caller in many {
             let (ms, answer) = caller.join().unwrap();
             assert!(matches!(answer.unwrap(), Answer::Done(said) if said["tab"] == ms));

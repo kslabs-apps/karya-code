@@ -7,11 +7,8 @@
 
 use std::ffi::{CString, c_char, c_void};
 use std::io;
-use std::path::Path;
 use std::ptr::{NonNull, null};
 use std::sync::OnceLock;
-
-use crate::{APP_ID, HOST_NAME};
 
 type Ref = *const c_void;
 /// `audit_token_t`.
@@ -71,8 +68,10 @@ const HEAR_IN_TIME: i32 = 0x100;
 /// `MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT)`.
 const WITH_TOKEN: i32 = 3 << 24;
 const LONGEST_NAME: usize = 128;
-const LONGEST: usize = super::super::LONGEST_CALL;
-const TO_SAY_IT: u32 = super::super::TO_SAY_IT.as_millis() as u32;
+#[cfg(test)]
+const DEFAULT_LONGEST: usize = 256 << 10;
+#[cfg(test)]
+const DEFAULT_TIMEOUT_MS: u32 = 5_000;
 const UTF8: u32 = 0x0800_0100;
 const SIGNING_INFORMATION: u32 = 1 << 1;
 
@@ -109,7 +108,11 @@ pub struct Door {
 
 impl Door {
     pub fn open() -> io::Result<Door> {
-        let name = format!("karya-browser-{}", super::random()?.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        Self::open_named("karya-browser-")
+    }
+
+    pub fn open_named(prefix: &str) -> io::Result<Door> {
+        let name = format!("{prefix}{}", super::random()?.iter().map(|b| format!("{b:02x}")).collect::<String>());
         let mut door = Door { port: 0, name };
         let called = door.c_name(&door.name)?;
         // SAFETY: there is a place for the port, which is ours alone, and the name lives through the call.
@@ -126,25 +129,35 @@ impl Door {
     }
 
     /// The app's side: gives `line` to the helper, when it is the installed one that answers here.
-    pub fn tell(&self, _: &mut super::Stream, _: &Path, line: &[u8]) -> io::Result<()> {
+    pub fn tell_named(&self, line: &[u8], host_name: &str, dev: bool, max_len: usize, timeout_ms: u32) -> io::Result<()> {
         static HELPER: OnceLock<Option<String>> = OnceLock::new();
-        let theirs = self.hear(HELPER.get_or_init(|| wanted(HOST_NAME)).as_deref()).and_then(|t| String::from_utf8(t).ok());
-        self.send(&theirs.ok_or_else(|| io::Error::other("not_the_helper"))?, line)
+        let theirs = self
+            .hear_with(HELPER.get_or_init(|| wanted(host_name, dev)).as_deref(), max_len, timeout_ms)
+            .and_then(|t| String::from_utf8(t).ok());
+        self.send_with(&theirs.ok_or_else(|| io::Error::other("not_the_helper"))?, line, timeout_ms)
     }
 
     /// The helper's side: what the installed app has to say, and nobody else.
-    pub fn told(_: &mut super::Stream, theirs: &str) -> Option<Vec<u8>> {
+    pub fn told_named(theirs: &str, app_id: &str, dev: bool, max_len: usize, timeout_ms: u32) -> Option<Vec<u8>> {
         static APP: OnceLock<Option<String>> = OnceLock::new();
         let mine = Door::open().ok()?;
-        mine.send(theirs, mine.name.as_bytes()).ok()?;
-        mine.hear(APP.get_or_init(|| wanted(APP_ID)).as_deref())
+        mine.send_with(theirs, mine.name.as_bytes(), timeout_ms).ok()?;
+        mine.hear_with(APP.get_or_init(|| wanted(app_id, dev)).as_deref(), max_len, timeout_ms)
     }
 
     fn c_name(&self, name: &str) -> io::Result<CString> {
-        CString::new(name).ok().filter(|n| n.as_bytes().len() < LONGEST_NAME).ok_or_else(|| io::ErrorKind::InvalidInput.into())
+        CString::new(name)
+            .ok()
+            .filter(|n| n.as_bytes().len() < LONGEST_NAME)
+            .ok_or_else(|| io::ErrorKind::InvalidInput.into())
     }
 
+    #[cfg(test)]
     fn send(&self, to: &str, bytes: &[u8]) -> io::Result<()> {
+        self.send_with(to, bytes, DEFAULT_TIMEOUT_MS)
+    }
+
+    fn send_with(&self, to: &str, bytes: &[u8], timeout_ms: u32) -> io::Result<()> {
         let (to, mut port) = (self.c_name(to)?, 0);
         // A header, how many bytes, and these up to the next four.
         let size = HEADER + 4 + bytes.len().next_multiple_of(4);
@@ -160,18 +173,31 @@ impl Door {
             for (to, from) in message[HEADER / 4 + 1..].iter_mut().zip(bytes.chunks(4)) {
                 *to = u32::from_ne_bytes(std::array::from_fn(|n| from.get(n).copied().unwrap_or(0)));
             }
-            let done = mach_msg(message.as_mut_ptr().cast(), SEND | SEND_IN_TIME, size as u32, 0, 0, TO_SAY_IT, 0);
+            let done = mach_msg(message.as_mut_ptr().cast(), SEND | SEND_IN_TIME, size as u32, 0, 0, timeout_ms, 0);
             mach_port_deallocate(mach_task_self_, port);
             if done == 0 { Ok(()) } else { Err(io::ErrorKind::BrokenPipe.into()) }
         }
     }
 
-    /// The first message, when its sender is what is wanted. `None` for any other: nobody else has the name.
+    #[cfg(test)]
     fn hear(&self, wanted: Option<&str>) -> Option<Vec<u8>> {
-        let mut message = vec![0_u32; (LONGEST + 1024) / 4];
+        self.hear_with(wanted, DEFAULT_LONGEST, DEFAULT_TIMEOUT_MS)
+    }
+
+    /// The first message, when its sender is what is wanted. `None` for any other: nobody else has the name.
+    fn hear_with(&self, wanted: Option<&str>, max_len: usize, timeout_ms: u32) -> Option<Vec<u8>> {
+        let mut message = vec![0_u32; (max_len + 1024) / 4];
         // SAFETY: the place is as large as said. What came with the message beside its bytes is given back.
         let (good, simple) = unsafe {
-            let good = mach_msg(message.as_mut_ptr().cast(), HEAR | HEAR_IN_TIME | WITH_TOKEN, 0, (message.len() * 4) as u32, self.port, TO_SAY_IT, 0) == 0;
+            let good = mach_msg(
+                message.as_mut_ptr().cast(),
+                HEAR | HEAR_IN_TIME | WITH_TOKEN,
+                0,
+                (message.len() * 4) as u32,
+                self.port,
+                timeout_ms,
+                0,
+            ) == 0;
             let simple = message[0] >> 31 == 0;
             if good {
                 mach_msg_destroy(message.as_mut_ptr().cast());
@@ -201,8 +227,8 @@ impl Drop for Door {
 
 /// What the signature of the program called `name` has to say: that, and the certificate that this program was signed
 /// with.
-fn wanted(name: &str) -> Option<String> {
-    requirement(name, own_certificate().as_deref(), cfg!(feature = "dev"))
+fn wanted(name: &str, dev: bool) -> Option<String> {
+    requirement(name, own_certificate().as_deref(), dev)
 }
 
 /// Without a certificate of our own nobody is believed. Only a DEV program that was signed with none takes one that
@@ -238,7 +264,14 @@ fn fits(token: Token, wanted: &str) -> Option<()> {
     unsafe {
         let token = Held::made(CFDataCreate(null(), token.as_ptr().cast(), size_of::<Token>() as isize))?;
         let (keys, values) = ([kSecGuestAttributeAudit], [token.at()]);
-        let who = Held::made(CFDictionaryCreate(null(), keys.as_ptr(), values.as_ptr(), 1, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks))?;
+        let who = Held::made(CFDictionaryCreate(
+            null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        ))?;
         let it = Held::got(|to| SecCodeCopyGuestWithAttributes(null(), who.at(), 0, to))?;
         let text = Held::made(CFStringCreateWithBytes(null(), wanted.as_ptr(), wanted.len() as isize, UTF8, 0))?;
         let wanted = Held::got(|to| SecRequirementCreateWithString(text.at(), 0, to))?;
@@ -255,10 +288,11 @@ mod tests {
 
     #[test]
     fn without_a_certificate_only_a_dev_program_takes_a_name() {
+        let app_id = "com.ks.code";
         let leaf = "a".repeat(40);
-        let with = format!("identifier \"{APP_ID}\" and certificate leaf = H\"{leaf}\"");
-        assert_eq!((requirement(APP_ID, Some(&leaf), true), requirement(APP_ID, Some(&leaf), false)), (Some(with.clone()), Some(with)));
-        assert_eq!((requirement(APP_ID, None, false), requirement(APP_ID, None, true)), (None, Some(format!("identifier \"{APP_ID}\""))));
+        let with = format!("identifier \"{app_id}\" and certificate leaf = H\"{leaf}\"");
+        assert_eq!((requirement(app_id, Some(&leaf), true), requirement(app_id, Some(&leaf), false)), (Some(with.clone()), Some(with)));
+        assert_eq!((requirement(app_id, None, false), requirement(app_id, None, true)), (None, Some(format!("identifier \"{app_id}\""))));
     }
 
     /// A program says yes and lets the genuine app be there when it is looked who said it. This test is all of them:
@@ -268,10 +302,10 @@ mod tests {
     fn who_spoke_is_believed_and_not_who_is_there_afterwards() {
         const ROLE: &str = "KARYA_TEST_ROLE";
         const GENUINE: &str = "identifier \"com.test.genuine\"";
-        let name = "link::system::door::tests::who_spoke_is_believed_and_not_who_is_there_afterwards";
+        let name = std::thread::current().name().unwrap().to_owned();
         let program = |path: &std::ffi::OsStr, role: &str| {
             let mut program = Command::new(path);
-            program.args(["--exact", name, "--nocapture"]).env(ROLE, role);
+            program.args(["--exact", &name, "--nocapture"]).env(ROLE, role);
             program
         };
         if let Ok(role) = std::env::var(ROLE) {
@@ -302,11 +336,28 @@ mod tests {
         let here = std::env::current_exe().unwrap();
         let app = std::env::temp_dir().join(format!("kb-door-{}", std::process::id()));
         std::fs::copy(&here, &app).unwrap();
-        let signed = Command::new("/usr/bin/codesign").args(["-f", "-s", "-", "-o", "runtime", "-i", "com.test.genuine"]).arg(&app).stderr(Stdio::null()).status().unwrap();
+        let signed = Command::new("/usr/bin/codesign")
+            .args(["-f", "-s", "-", "-o", "runtime", "-i", "com.test.genuine"])
+            .arg(&app)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
         assert!(signed.success());
-        for (path, role, believed) in [(&app, "speaks", true), (&here, "speaks", false), (&here, "exec", false), (&here, "starts it after", false), (&here, "starts it before", false)] {
+        for (path, role, believed) in [
+            (&app, "speaks", true),
+            (&here, "speaks", false),
+            (&here, "exec", false),
+            (&here, "starts it after", false),
+            (&here, "starts it before", false),
+        ] {
             let door = Door::open().unwrap();
-            let mut child = program(path.as_os_str(), role).env("KARYA_TEST_DOOR", door.name()).env("KARYA_TEST_APP", &app).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut child = program(path.as_os_str(), role)
+                .env("KARYA_TEST_DOOR", door.name())
+                .env("KARYA_TEST_APP", &app)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
             let (mut said, mut piece) = (Vec::new(), [0; 256]);
             while !String::from_utf8_lossy(&said).contains("IT IS THERE") {
                 let n = child.stdout.as_mut().unwrap().read(&mut piece).unwrap();
@@ -323,12 +374,12 @@ mod tests {
     #[test]
     fn the_longest_call_passes_and_nothing_without_a_name() {
         let (one, two) = (Door::open().unwrap(), Door::open().unwrap());
-        let mut line = vec![b'x'; LONGEST];
-        line[LONGEST - 1] = b'y';
+        let mut line = vec![b'x'; DEFAULT_LONGEST];
+        line[DEFAULT_LONGEST - 1] = b'y';
         let at = two.name().to_owned();
         std::thread::scope(|s| {
             s.spawn(|| one.send(&at, &line).unwrap());
-            assert_eq!(two.hear(Some("!anchor apple")).map(|l| l.len()), Some(LONGEST));
+            assert_eq!(two.hear(Some("!anchor apple")).map(|l| l.len()), Some(DEFAULT_LONGEST));
         });
         assert!(one.send("karya-browser-nobody", b"x").is_err());
         drop(two);
