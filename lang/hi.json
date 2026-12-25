@@ -805,7 +805,7 @@
   "project_form.error.empty_name": "प्रोजेक्ट को एक नाम दें।",
   "project_form.error.goal_too_long": "लक्ष्य 4,000 अक्षरों या उससे कम का होना चाहिए।",
   "project_form.error.empty_item": "पहले कुछ लिखें या पेस्ट करें।",
-  "project_form.error.duplicate_item": "यह पहले से सूची में है।",
+  "project_form.error.duplicate_item": "यह पहले से यहाँ है।",
   "wide_view.bucket.waiting": "आपकी प्रतीक्षा में",
   "wide_view.bucket.running": "चल रहे हैं",
   "wide_view.bucket.settled": "निपटे हुए",

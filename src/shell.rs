@@ -322,7 +322,7 @@ pub struct Shell {
     project_form: Option<Entity<crate::project_form_view::ProjectFormView>>,
     /// Whether the 3-column wide board view is currently shown (`Step 4c`).
     wide_board_shown: bool,
-    wide_board: Option<Entity<crate::wide_view::WideBoardView>>,
+    wide_board: Option<Entity<crate::wide_view::WideView>>,
     /// 30 ms streaming text delta coalescer to avoid redrawing on every token chunk.
     stream_coalescer: StreamCoalescer,
     compact_ui: crate::compact_view::CompactViewState,
@@ -3045,6 +3045,7 @@ impl Shell {
         } else {
             for (n, (project, threads)) in self.projects.iter().enumerate() {
                 let id = project.id.clone();
+                let id_ctx = project.id.clone();
                 let name = SharedString::from(project.name.clone());
                 let waiting_for_project = self.attention.count_for_project(&project.id);
                 let project_badge = (waiting_for_project > 0).then(|| {
@@ -3072,6 +3073,11 @@ impl Shell {
                         .pl_3()
                         .child(div().id(("project", n)).role(Role::Heading).aria_label(name.clone()).flex_1().min_w_0().truncate().text_size(px(13.)).text_color(c.subtle).child(name))
                         .children(project_badge)
+                        .child(
+                            button(("ctx-in", n), "⋯".into(), c)
+                                .aria_label(l.t("project_form.edit_title"))
+                                .on_click(cx.listener(move |this, _, window, cx| this.open_project_context_form(&id_ctx, window, cx))),
+                        )
                         .child(
                             button(("new-in", n), "+".into(), c)
                                 .aria_label(l.with("sidebar.new_thread_in", "project", &project.name))
@@ -3148,22 +3154,46 @@ impl Shell {
             )
     }
 
-    fn open_project_form(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let dark = self.settings.theme.is_dark(system_is_dark(window));
-        let mut draft = crate::project_form_view::ProjectFormDraft::empty();
-        if let Some(proj) = self.open.as_ref().map(|t| t.project.clone())
-            && let Some(data) = self.ledger.data_folder()
-            && let Ok(file) = ks_code_core::projects_store::load(&self.ledger, data, proj.as_str())
-        {
-            draft.always_allowed = file.context.always_allowed.iter().map(|e| e.command.clone()).collect();
-        }
-        let view = cx.new(|_| crate::project_form_view::ProjectFormView::new(draft, dark));
-        let sub = cx.subscribe(&view, |this, _, event, cx| match event {
+    fn available_model_choices(&self) -> Vec<(String, String)> {
+        self.ordered_models()
+            .into_iter()
+            .map(|(m, d)| (crate::project_form_view::model_ref_id(&m), d.name.clone()))
+            .collect()
+    }
+
+    fn subscribe_project_form(&mut self, view: &Entity<crate::project_form_view::ProjectFormView>, edit_project: Option<ProjectId>, window: &Window, cx: &mut Context<Self>) {
+        let view_for_pick = view.clone();
+        let view_for_err = view.clone();
+        let window_handle = window.window_handle();
+        let sub = cx.subscribe(view, move |this, _, event, cx| match event {
             crate::project_form_view::ProjectFormEvent::Create(draft) => {
                 this.create_project_from_draft(draft, cx);
             }
+            crate::project_form_view::ProjectFormEvent::SaveContext { project_id, draft } => {
+                this.save_project_context_from_draft(project_id, draft, cx);
+            }
+            crate::project_form_view::ProjectFormEvent::PickFolder | crate::project_form_view::ProjectFormEvent::PickFiles => {
+                let is_folder = matches!(event, crate::project_form_view::ProjectFormEvent::PickFolder);
+                let prompt = Some(this.language().t(if is_folder { "project_form.pick_folder" } else { "project_form.pick_files" }));
+                let answer = cx.prompt_for_paths(PathPromptOptions {
+                    files: !is_folder,
+                    directories: is_folder,
+                    multiple: !is_folder,
+                    prompt,
+                });
+                let v = view_for_pick.clone();
+                let wh = window_handle;
+                cx.spawn(async move |_, cx| {
+                    let Ok(Ok(Some(paths))) = answer.await else { return };
+                    let _ = cx.update_window(wh, |_, _, cx| {
+                        v.update(cx, |form, cx| form.add_picked_paths(paths, cx));
+                    });
+                })
+                .detach();
+            }
             crate::project_form_view::ProjectFormEvent::AlwaysAllowedRemoved(cmd) => {
-                if let Some(proj) = this.open.as_ref().map(|t| t.project.clone())
+                let target_proj = edit_project.clone();
+                if let Some(proj) = target_proj
                     && let Some(folder) = this.project_folder_of(&proj)
                     && let Some(data) = this.ledger.data_folder().map(Path::to_path_buf)
                     && let Ok(mut file) = ks_code_core::projects_store::load(&this.ledger, &data, proj.as_str())
@@ -3171,19 +3201,91 @@ impl Shell {
                     let folder_str = folder.to_string_lossy();
                     if file.context.remove_always_allowed(&folder_str, cmd) {
                         if let Err(e) = ks_code_core::projects_store::save(&this.ledger, &data, proj.as_str(), &file) {
-                            this.error = Some(e.to_string().into());
+                            let msg = e.to_string();
+                            view_for_err.update(cx, |form, cx| form.set_error(Some(msg.clone()), cx));
+                            this.error = Some(msg.into());
                         }
                         cx.notify();
                     }
                 }
             }
+            crate::project_form_view::ProjectFormEvent::ValidationError(msg) => {
+                this.error = Some(msg.clone().into());
+                cx.notify();
+            }
             _ => {}
         });
         self._subscriptions.push(sub);
+    }
+
+    fn open_project_form(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        let lang = self.language();
+        let models = self.available_model_choices();
+        let view = cx.new(|cx| crate::project_form_view::ProjectFormView::for_new(models, dark, lang, cx));
+        self.subscribe_project_form(&view, None, window, cx);
         self.project_form = Some(view);
         self.wide_board_shown = false;
         self.settings_shown = false;
         self.logs_page.shown = false;
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn open_project_context_form(&mut self, project_id: &ProjectId, window: &Window, cx: &mut Context<Self>) {
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        let lang = self.language();
+        let models = self.available_model_choices();
+        let name = self
+            .projects
+            .iter()
+            .find(|(p, _)| &p.id == project_id)
+            .map(|(p, _)| p.name.clone())
+            .unwrap_or_default();
+        let pctx = self
+            .ledger
+            .data_folder()
+            .and_then(|d| ks_code_core::projects_store::load(&self.ledger, d, project_id.as_str()).ok())
+            .map(|f| f.context)
+            .unwrap_or_default();
+        let pid_str = project_id.as_str().to_owned();
+        let view = cx.new(|cx| crate::project_form_view::ProjectFormView::for_editing_context(pid_str, name, &pctx, models, dark, lang, cx));
+        self.subscribe_project_form(&view, Some(project_id.clone()), window, cx);
+        self.project_form = Some(view);
+        self.wide_board_shown = false;
+        self.settings_shown = false;
+        self.logs_page.shown = false;
+        cx.notify();
+    }
+
+    fn save_project_context_from_draft(&mut self, project_id: &str, draft: &crate::project_form_view::ProjectFormDraft, cx: &mut Context<Self>) {
+        let pctx = match draft.to_context() {
+            Ok(c) => c,
+            Err(msg) => {
+                if let Some(form) = self.project_form.clone() {
+                    form.update(cx, |v, cx| v.set_error(Some(msg.to_owned()), cx));
+                }
+                self.error = Some(msg.into());
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(data_dir) = self.ledger.data_folder().map(Path::to_path_buf) {
+            let existing_notes = ks_code_core::projects_store::load(&self.ledger, &data_dir, project_id)
+                .map(|f| f.area_notes)
+                .unwrap_or_default();
+            let file = ks_code_core::projects_store::ProjectFile { context: pctx, area_notes: existing_notes };
+            if let Err(e) = ks_code_core::projects_store::save(&self.ledger, &data_dir, project_id, &file) {
+                let msg = e.to_string();
+                if let Some(form) = self.project_form.clone() {
+                    form.update(cx, |v, cx| v.set_error(Some(msg.clone()), cx));
+                }
+                self.error = Some(msg.into());
+                cx.notify();
+                return;
+            }
+        }
+        self.project_form = None;
+        self.reload_sidebar();
         cx.notify();
     }
 
@@ -3192,41 +3294,44 @@ impl Shell {
         if name.is_empty() {
             return;
         }
-        // Point 5: validate goal and build ProjectContext BEFORE creating project;
-        // surface any error and keep the form open on failure.
-        let mut pctx = ks_code_core::projects_store::ProjectContext {
-            at_once: Some(draft.at_once),
-            second_look: draft.second_look,
-            ..Default::default()
+        // Point 7: validate context BEFORE creating the project; keep form open with error on failure.
+        let pctx = match draft.to_context() {
+            Ok(c) => c,
+            Err(msg) => {
+                if let Some(form) = self.project_form.clone() {
+                    form.update(cx, |v, cx| v.set_error(Some(msg.to_owned()), cx));
+                }
+                self.error = Some(msg.into());
+                cx.notify();
+                return;
+            }
         };
-        if let Err(msg) = pctx.set_goal(&draft.goal) {
-            self.error = Some(msg.into());
-            cx.notify();
-            return;
-        }
-        for it in &draft.items {
-            let item = match it.kind {
-                crate::project_form_view::FormItemKind::Folder => ks_code_core::projects_store::ContextItem::Folder { path: it.value.clone(), writable: it.writable },
-                crate::project_form_view::FormItemKind::Github => ks_code_core::projects_store::ContextItem::GithubLink { url: it.value.clone() },
-                crate::project_form_view::FormItemKind::Link => ks_code_core::projects_store::ContextItem::Link { url: it.value.clone() },
-                crate::project_form_view::FormItemKind::File => ks_code_core::projects_store::ContextItem::File { path: it.value.clone() },
-            };
-            pctx.items.push(item);
-        }
         let first_folder = draft
             .items
             .iter()
             .find(|it| it.kind == crate::project_form_view::FormItemKind::Folder && it.writable)
             .or_else(|| draft.items.iter().find(|it| it.kind == crate::project_form_view::FormItemKind::Folder))
             .map(|it| it.value.as_str());
-        let added = self.ledger.add_project(name, first_folder);
-        let Some(project_id) = self.ok(added) else {
-            return;
+        // Reuse existing project of same name if a previous context save failed so retries don't duplicate.
+        let existing_id = self.projects.iter().find(|(p, _)| p.name == name).map(|(p, _)| p.id.clone());
+        let project_id = match existing_id {
+            Some(id) => id,
+            None => {
+                let added = self.ledger.add_project(name, first_folder);
+                let Some(id) = self.ok(added) else {
+                    return;
+                };
+                id
+            }
         };
         if let Some(data_dir) = self.ledger.data_folder().map(Path::to_path_buf) {
             let file = ks_code_core::projects_store::ProjectFile { context: pctx, area_notes: Default::default() };
             if let Err(e) = ks_code_core::projects_store::save(&self.ledger, &data_dir, project_id.as_str(), &file) {
-                self.error = Some(e.to_string().into());
+                let msg = e.to_string();
+                if let Some(form) = self.project_form.clone() {
+                    form.update(cx, |v, cx| v.set_error(Some(msg.clone()), cx));
+                }
+                self.error = Some(msg.into());
                 cx.notify();
                 return;
             }
@@ -3248,19 +3353,43 @@ impl Shell {
 
     fn refresh_wide_board_if_open(&mut self, cx: &mut Context<Self>) {
         if self.wide_board_shown && let Some(existing) = self.wide_board.clone() {
-            let model = self.wide_board_model();
+            let data = self.wide_view_data();
+            let lang = self.language();
             existing.update(cx, |v, cx| {
-                v.model = model;
+                v.data = data;
+                v.language = lang;
                 cx.notify();
             });
         }
     }
 
-    fn wide_board_model(&self) -> crate::wide_view::WideBoardModel {
-        use crate::birds_view::AreaKind;
-        use crate::wide_view::{WideBoardModel, WideBucket, WideReason, WideTaskCard};
+    fn wide_view_data(&self) -> crate::wide_view::WideViewData {
+        use crate::wide_view::{WideBucket, WideReason, WideTaskRow, WideViewData, wait_minutes_since};
 
-        let mut cards = Vec::new();
+        let now_ms = ks_code_core::attention::now_ms() as i64;
+        let project_name_of = |pid: &ProjectId| {
+            self.projects
+                .iter()
+                .find(|(p, _)| &p.id == pid)
+                .map(|(p, _)| p.name.clone())
+                .unwrap_or_default()
+        };
+        let open_proj_id = self.open.as_ref().map(|t| t.project.clone());
+        let open_proj_name = open_proj_id
+            .as_ref()
+            .map(project_name_of)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Karya Code".into());
+        let open_goal = open_proj_id
+            .as_ref()
+            .and_then(|pid| {
+                let data = self.ledger.data_folder()?;
+                ks_code_core::projects_store::load(&self.ledger, data, pid.as_str()).ok()
+            })
+            .map(|f| f.context.goal)
+            .unwrap_or_default();
+
+        let mut rows = Vec::new();
         let mut next_id = 1u64;
         for w in self.attention.pending() {
             let reason = match w.reason {
@@ -3269,29 +3398,39 @@ impl Shell {
                 ks_code_core::attention::Reason::Question => WideReason::Question,
                 ks_code_core::attention::Reason::Review => WideReason::Review,
             };
-            cards.push(WideTaskCard {
+            let p_name = project_name_of(&w.project);
+            rows.push(WideTaskRow {
                 id: next_id,
-                area: AreaKind::Lead,
+                thread_id: w.thread.0.clone(),
+                helper_id: w.task.clone(),
+                project_id: w.project.0.clone(),
+                project_name: p_name,
+                area: None,
                 title: w.sentence.clone(),
-                model: w.task.clone().unwrap_or_default(),
+                model: String::new(),
                 bucket: WideBucket::Waiting,
                 reason: Some(reason),
-                wait_minutes: 0,
+                wait_minutes: wait_minutes_since(w.since_ms as i64, now_ms),
                 step_done: 0,
                 step_total: 0,
                 now_doing: None,
                 ask: Some(w.sentence),
                 summary: (!w.detail.is_empty()).then_some(w.detail),
-                elapsed: None,
             });
             next_id += 1;
         }
+        let open_tid = self.open.as_ref().map(|t| t.id.0.clone()).unwrap_or_default();
+        let open_pid = open_proj_id.as_ref().map(|p| p.0.clone()).unwrap_or_default();
         for h in self.current_helpers() {
             let rec = self.thread_helper_records.iter().find(|r| r.id == h.id);
             if rec.and_then(|r| r.review_state.as_deref()) == Some("settled") {
-                cards.push(WideTaskCard {
+                rows.push(WideTaskRow {
                     id: next_id,
-                    area: AreaKind::Tests,
+                    thread_id: open_tid.clone(),
+                    helper_id: Some(h.id.clone()),
+                    project_id: open_pid.clone(),
+                    project_name: open_proj_name.clone(),
+                    area: None,
                     title: h.title,
                     model: self.model_name(&h.model).to_string(),
                     bucket: WideBucket::Settled,
@@ -3302,14 +3441,17 @@ impl Shell {
                     now_doing: None,
                     ask: None,
                     summary: (!h.report.is_empty()).then_some(h.report),
-                    elapsed: None,
                 });
                 next_id += 1;
             } else if h.state == HelperState::Running {
                 let done = h.steps.iter().filter(|(_, d)| *d).count();
-                cards.push(WideTaskCard {
+                rows.push(WideTaskRow {
                     id: next_id,
-                    area: AreaKind::Player,
+                    thread_id: open_tid.clone(),
+                    helper_id: Some(h.id.clone()),
+                    project_id: open_pid.clone(),
+                    project_name: open_proj_name.clone(),
+                    area: None,
                     title: h.title,
                     model: self.model_name(&h.model).to_string(),
                     bucket: WideBucket::Running,
@@ -3320,44 +3462,46 @@ impl Shell {
                     now_doing: (!h.current_action.is_empty()).then_some(h.current_action),
                     ask: None,
                     summary: None,
-                    elapsed: None,
                 });
                 next_id += 1;
             }
         }
-        let project_name = self
-            .open
-            .as_ref()
-            .and_then(|t| self.projects.iter().find(|(p, _)| p.id == t.project))
-            .map(|(p, _)| p.name.clone())
-            .unwrap_or_else(|| "Karya Code".into());
-        WideBoardModel {
-            project_name: project_name.clone(),
-            goal: project_name,
+        WideViewData {
+            open_project_id: open_proj_id.map(|p| p.0),
+            project_name: open_proj_name,
+            project_goal: open_goal,
             queued_count: 0,
             thread_count: self.projects.iter().map(|(_, ts)| ts.len()).sum(),
-            tasks: cards,
+            filter_to_open_project: false,
+            tasks: rows,
         }
     }
 
-    fn build_wide_board(&mut self, dark: bool, cx: &mut Context<Self>) -> Entity<crate::wide_view::WideBoardView> {
-        let model = self.wide_board_model();
+    fn build_wide_board(&mut self, dark: bool, cx: &mut Context<Self>) -> Entity<crate::wide_view::WideView> {
+        let data = self.wide_view_data();
+        let lang = self.language();
         match self.wide_board.clone() {
             Some(existing) => {
                 existing.update(cx, |v, cx| {
-                    v.model = model;
+                    v.data = data;
                     v.dark = dark;
+                    v.language = lang;
                     cx.notify();
                 });
                 existing
             }
             None => {
-                let created = cx.new(|_| crate::wide_view::WideBoardView::new(model, dark));
-                let sub = cx.subscribe(&created, |this, _, event: &crate::wide_view::WideBoardEvent, cx| {
-                    let crate::wide_view::WideBoardEvent::OpenCard(_) = event;
+                let created = cx.new(|_| crate::wide_view::WideView::new(data, dark, lang));
+                let sub = cx.subscribe(&created, |this, _, event: &crate::wide_view::WideViewEvent, cx| {
+                    let crate::wide_view::WideViewEvent::OpenTask { thread_id, helper_id } = event;
                     this.wide_board_shown = false;
-                    this.swarm_ui.open = true;
-                    this.invalidate_agents_pane();
+                    if !thread_id.is_empty() && this.ledger.thread(&ThreadId(thread_id.clone())).is_ok_and(|t| t.is_some()) {
+                        this.open_thread(&ThreadId(thread_id.clone()), cx);
+                    }
+                    if helper_id.is_some() {
+                        this.swarm_ui.open = true;
+                        this.invalidate_agents_pane();
+                    }
                     cx.notify();
                 });
                 self._subscriptions.push(sub);

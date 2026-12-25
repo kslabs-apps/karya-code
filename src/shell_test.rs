@@ -5165,14 +5165,28 @@ fn step4c_form_error_keeps_open_and_wide_board_shows_waiting(cx: &mut TestAppCon
     });
     shell.update_in(cx, |s, window, cx| {
         let ask = Ask { id: "wb-1".into(), call: "cw-1".into(), kind: AskKind::Command, what: "Allow wide check".into(), detail: String::new(), also: Vec::new(), files: false, server: None };
-        s.attention.push_ask(proj_id, ThreadId("t-wb".into()), None, &ask, ks_code_core::attention::now_ms()).unwrap();
+        let ten_min_ago = ks_code_core::attention::now_ms().saturating_sub(10 * 60 * 1_000);
+        s.attention.push_ask(proj_id.clone(), ThreadId("t-wb".into()), None, &ask, ten_min_ago).unwrap();
         s.toggle_wide_board(window, cx);
         assert!(s.wide_board_shown);
         let board = s.wide_board.clone().unwrap();
-        assert!(board.read(cx).model.tasks.iter().any(|c| c.title.contains("Allow wide check")));
+        let data = &board.read(cx).data;
+        let row = data.tasks.iter().find(|c| c.title.contains("Allow wide check")).unwrap();
+        assert!(row.wait_minutes >= 9, "expected real elapsed wait minutes, got {}", row.wait_minutes);
+        assert_eq!(row.area, None, "unknown area must not be invented");
     });
     cx.run_until_parked();
     assert!(spoken(cx).contains("Allow wide check"));
+    shell.update_in(cx, |s, window, cx| {
+        // Point 7: Edit existing project context opens pre-populated without leaking into New Project.
+        s.open_project_context_form(&proj_id, window, cx);
+        let form = s.project_form.clone().unwrap();
+        assert_eq!(form.read(cx).draft.goal, "Finish 1.6.0");
+        s.open_project_form(window, cx);
+        let new_form = s.project_form.clone().unwrap();
+        assert!(new_form.read(cx).draft.always_allowed.is_empty(), "New project must start empty");
+    });
+    cx.run_until_parked();
     shell.update_in(cx, |s, window, cx| {
         s.dismiss(window, cx);
     });

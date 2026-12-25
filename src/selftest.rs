@@ -75,6 +75,10 @@ pub fn run() -> Option<i32> {
     if std::env::var_os(KEY_STORE).is_some_and(|v| v == "1") {
         return Some(key_store());
     }
+    if let Ok(screen) = std::env::var("KS_SCREENSHOT_SCREEN") {
+        let dark = std::env::var("KS_SCREENSHOT_THEME").is_ok_and(|t| t == "dark");
+        return Some(screenshot_main(screen, dark));
+    }
     let config = Config::from_env(None)?;
     let mut report = match Report::new("ks-code", env!("CARGO_PKG_VERSION")) {
         Ok(report) => report,
@@ -90,6 +94,200 @@ pub fn run() -> Option<i32> {
     }
     let published = report.publish(config.out.as_deref());
     Some(i32::from(!(report.passed() && published.is_ok())))
+}
+
+fn screenshot_main(screen: String, dark: bool) -> i32 {
+    let dir = std::env::temp_dir().join(format!("karya-shot-{}-{}", screen, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let app = gpui_platform::application();
+    app.run(move |cx| {
+        cx.spawn(async move |cx| {
+            let key = match Key::generate() {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("shot key err: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let mut ledger = match Ledger::open(&dir, &key) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("shot ledger err: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let p1 = ledger.add_project("Karya Code", Some("/Users/demo/Projects/karya-code")).ok();
+            let p2 = ledger.add_project("Griha Hub", Some("/Users/demo/Projects/griha-hub")).ok();
+            let t1 = p1.as_ref().and_then(|p| ledger.start_thread(p, None).ok());
+            let mut settings = Settings::default();
+            settings.theme = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+            settings.thread = t1.as_ref().map(|t| t.0.clone());
+            let mut pctx = ks_code_core::projects_store::ProjectContext::default();
+            let _ = pctx.set_goal("Ship 1.6.0 with clean UI, live terminal, and tasks in order");
+            pctx.items.push(ks_code_core::projects_store::ContextItem::Folder { path: "/Users/demo/Projects/karya-code".into(), writable: true });
+            pctx.items.push(ks_code_core::projects_store::ContextItem::Folder { path: "/Users/demo/Projects/karya-code/docs".into(), writable: false });
+            pctx.items.push(ks_code_core::projects_store::ContextItem::GithubLink { url: "github.com/kslabs-apps/karya-code".into() });
+            if let Some(p) = &p1 {
+                let _ = ks_code_core::projects_store::save(&ledger, &dir, p.as_str(), &ks_code_core::projects_store::ProjectFile { context: pctx, area_notes: Default::default() });
+            }
+            let providers = Providers::new(Vec::new());
+            let opts = gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                    gpui::point(px(80.), px(80.)),
+                    gpui::size(px(1220.), px(780.)),
+                ))),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(gpui::SharedString::from(format!("KaryaShot-{screen}"))),
+                    ..Default::default()
+                }),
+                focus: false,
+                show: true,
+                ..Default::default()
+            };
+            let title_pid = std::process::id();
+            let shot_dir = dir.clone();
+            let opened = cx.update(|cx| {
+                app::bind_keys(cx);
+                cx.set_global(Look::new(Language::English, dark));
+                cx.open_window(opts, move |window, cx| {
+                    cx.new(move |cx| {
+                    let updater = Updater::of_this_build(&shot_dir);
+                    let mut shell = Shell::new(ledger, providers, updater, settings, Some(shot_dir.join("settings.toml")), Language::English, window, cx);
+                    if screen == "new-project" {
+                        let models = vec![
+                            ("claude::claude-opus-4-7".into(), "Claude Opus 4.7".into()),
+                            ("openai::nvidia/llama-3.3-70b".into(), "NVIDIA: Llama 3.3 70B".into()),
+                        ];
+                        let form = cx.new(|cx| {
+                            let mut f = crate::project_form_view::ProjectFormView::for_new(models, dark, Language::English, cx);
+                            f.draft.name = "Karya Code".into();
+                            f.draft.goal = "Build a fast, calm workspace for daily coding.".into();
+                            f.name_field(cx).update(cx, |t, cx| t.set("Karya Code", cx));
+                            f.goal_field(cx).update(cx, |t, cx| t.set("Build a fast, calm workspace for daily coding.", cx));
+                            f.draft.items.push(crate::project_form_view::FormItem {
+                                kind: crate::project_form_view::FormItemKind::Folder,
+                                value: "~/Projects/karya-code".into(),
+                                writable: true,
+                            });
+                            f.draft.items.push(crate::project_form_view::FormItem {
+                                kind: crate::project_form_view::FormItemKind::Folder,
+                                value: "~/Projects/karya-code/docs".into(),
+                                writable: false,
+                            });
+                            f.draft.items.push(crate::project_form_view::FormItem {
+                                kind: crate::project_form_view::FormItemKind::Github,
+                                value: "github.com/kslabs-apps/karya-code".into(),
+                                writable: false,
+                            });
+                            f
+                        });
+                        shell.project_form = Some(form);
+                    } else if screen == "wide-view" {
+                        let tasks = vec![
+                            crate::wide_view::WideTaskRow {
+                                id: 1,
+                                thread_id: t1.as_ref().map(|t| t.0.clone()).unwrap_or_default(),
+                                helper_id: None,
+                                project_id: p1.as_ref().map(|p| p.0.clone()).unwrap_or_default(),
+                                project_name: "Karya Code".into(),
+                                area: None,
+                                title: "Run cargo test for attention queue".into(),
+                                model: "Claude Opus 4.7".into(),
+                                bucket: crate::wide_view::WideBucket::Waiting,
+                                reason: Some(crate::wide_view::WideReason::Permission),
+                                wait_minutes: 14,
+                                step_done: 0,
+                                step_total: 0,
+                                now_doing: None,
+                                ask: Some("Allow command `cargo test -p ks-code-core`?".into()),
+                                summary: None,
+                            },
+                            crate::wide_view::WideTaskRow {
+                                id: 2,
+                                thread_id: t1.as_ref().map(|t| t.0.clone()).unwrap_or_default(),
+                                helper_id: Some("h-ui".into()),
+                                project_id: p2.as_ref().map(|p| p.0.clone()).unwrap_or_default(),
+                                project_name: "Griha Hub".into(),
+                                area: Some(crate::birds_view::AreaKind::Player),
+                                title: "Review smooth seeking changes".into(),
+                                model: "Llama 3.3 70B".into(),
+                                bucket: crate::wide_view::WideBucket::Waiting,
+                                reason: Some(crate::wide_view::WideReason::Review),
+                                wait_minutes: 4,
+                                step_done: 4,
+                                step_total: 4,
+                                now_doing: None,
+                                ask: None,
+                                summary: Some("2 files changed, +48/-12".into()),
+                            },
+                            crate::wide_view::WideTaskRow {
+                                id: 3,
+                                thread_id: t1.as_ref().map(|t| t.0.clone()).unwrap_or_default(),
+                                helper_id: Some("h-term".into()),
+                                project_id: p1.as_ref().map(|p| p.0.clone()).unwrap_or_default(),
+                                project_name: "Karya Code".into(),
+                                area: None,
+                                title: "Build live terminal status line".into(),
+                                model: "Claude Sonnet".into(),
+                                bucket: crate::wide_view::WideBucket::Running,
+                                reason: None,
+                                wait_minutes: 0,
+                                step_done: 2,
+                                step_total: 4,
+                                now_doing: Some("Wrapping Devanagari lines".into()),
+                                ask: None,
+                                summary: None,
+                            },
+                            crate::wide_view::WideTaskRow {
+                                id: 4,
+                                thread_id: t1.as_ref().map(|t| t.0.clone()).unwrap_or_default(),
+                                helper_id: Some("h-done".into()),
+                                project_id: p1.as_ref().map(|p| p.0.clone()).unwrap_or_default(),
+                                project_name: "Karya Code".into(),
+                                area: Some(crate::birds_view::AreaKind::Tests),
+                                title: "Fix late answer restart prompt".into(),
+                                model: "Claude Opus 4.7".into(),
+                                bucket: crate::wide_view::WideBucket::Settled,
+                                reason: None,
+                                wait_minutes: 0,
+                                step_done: 3,
+                                step_total: 3,
+                                now_doing: None,
+                                ask: None,
+                                summary: Some("All 3 tests passing".into()),
+                            },
+                        ];
+                        let data = crate::wide_view::WideViewData {
+                            open_project_id: p1.as_ref().map(|p| p.0.clone()),
+                            project_name: "Karya Code".into(),
+                            project_goal: "Ship 1.6.0 with clean UI, live terminal, and tasks in order".into(),
+                            queued_count: 1,
+                            thread_count: 4,
+                            filter_to_open_project: false,
+                            tasks,
+                        };
+                        let view = cx.new(|_| crate::wide_view::WideView::new(data, dark, Language::English));
+                        shell.wide_board = Some(view);
+                        shell.wide_board_shown = true;
+                    }
+                    shell
+                })
+                })
+            });
+            match opened.await {
+                Ok(_) => println!("SHOT_OPENED ok"),
+                Err(e) => eprintln!("SHOT_OPEN_ERR: {e:#}"),
+            }
+            cx.background_executor().timer(Duration::from_millis(900)).await;
+            println!("SHOT_READY pid={title_pid}");
+            cx.background_executor().timer(Duration::from_secs(12)).await;
+            let _ = std::fs::remove_dir_all(&dir);
+            std::process::exit(0);
+        })
+        .detach();
+    });
+    0
 }
 
 // ---- The real key store ----
