@@ -22,7 +22,7 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,8 @@ pub const MAX_PREVIEW_BYTES: usize = 64 * 1024;
 
 const STORE_GIT_DIR: &str = "git";
 const STORE_INDEX_FILE: &str = "index";
+const STORE_ATTRIBUTES: &str = "* -text -filter -ident -working-tree-encoding\n";
+const STORE_EXCLUDE: &str = ".git\n";
 
 const GIT_SAFETY_CONFIG: &[&str] = &[
     "core.hooksPath=/nowhere/karya",
@@ -302,6 +304,36 @@ pub fn thread_store_dir(data_dir: &Path, thread_id: &str) -> Result<PathBuf, Und
     Ok(data_dir.join(FOLDER).join(thread_id))
 }
 
+fn canonical_lock_key(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        if !existing.pop() {
+            return path.to_path_buf();
+        }
+    }
+    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+fn thread_lock(store_dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = canonical_lock_key(store_dir);
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 fn meta_path(store_dir: &Path) -> PathBuf {
     store_dir.join(META_FILE)
 }
@@ -448,6 +480,23 @@ fn is_git_project(program: &Path, project_folder: &Path) -> bool {
     }
 }
 
+fn write_if_changed(path: &Path, content: &str) -> io::Result<()> {
+    if fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(());
+    }
+    fs::write(path, content)
+}
+
+fn ensure_store_info_files(git_dir: &Path) -> Result<(), UndoError> {
+    let info_dir = git_dir.join("info");
+    ensure_private_dir(&info_dir)?;
+    write_if_changed(&info_dir.join("exclude"), STORE_EXCLUDE)?;
+    // Highest-precedence gitattributes in our isolated store: disables text/CRLF, LFS/filters,
+    // ident expansion, and working-tree encoding so snapshots stay byte-identical.
+    write_if_changed(&info_dir.join("attributes"), STORE_ATTRIBUTES)?;
+    Ok(())
+}
+
 fn ensure_store_git(program: &Path, store_dir: &Path) -> Result<PathBuf, UndoError> {
     ensure_private_dir(store_dir)?;
     let git_dir = store_git_dir(store_dir);
@@ -464,10 +513,9 @@ fn ensure_store_git(program: &Path, store_dir: &Path) -> Result<PathBuf, UndoErr
                 String::from_utf8_lossy(&out.stderr).trim().to_owned(),
             ));
         }
-        let info_dir = git_dir.join("info");
-        ensure_private_dir(&info_dir)?;
-        fs::write(info_dir.join("exclude"), ".git\n")?;
     }
+    // Always enforce info/exclude and info/attributes idempotently, including pre-existing stores.
+    ensure_store_info_files(&git_dir)?;
     Ok(git_dir)
 }
 
@@ -700,6 +748,8 @@ pub fn snapshot_before_turn(
     project_folder: &Path,
 ) -> Result<SnapshotMeta, UndoError> {
     let store_dir = thread_store_dir(data_dir, thread_id)?;
+    let lock = thread_lock(&store_dir);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(program) = git_program() else {
         return Ok(no_git_meta(thread_id, turn_seq));
     };
@@ -756,6 +806,8 @@ pub fn snapshot_after_turn(
     project_folder: &Path,
 ) -> Result<SnapshotMeta, UndoError> {
     let store_dir = thread_store_dir(data_dir, thread_id)?;
+    let lock = thread_lock(&store_dir);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(program) = git_program() else {
         return Ok(no_git_meta(thread_id, turn_seq));
     };
@@ -995,11 +1047,17 @@ pub fn no_git_plan(thread_id: &str, turn_seq: Seq, project_folder: &Path) -> Und
     }
 }
 
-/// Computes an [`UndoPlan`] for rolling back `turn_seq` on `project_folder`.
+/// Computes an [`UndoPlan`] for rolling back `turn_seq` (and all subsequent recorded turns
+/// `>= turn_seq`) on `project_folder`.
 ///
-/// Compares `before_tree`, `after_tree`, and the current files on disk:
-/// - Files changed by the turn and unchanged since -> `will_restore` / `will_delete`.
-/// - Files changed both by the turn and externally afterwards -> `conflicts` (never auto-overwritten).
+/// Compares the full sequence `[T_k, T_{k+1}, ..., T_last]` against the current disk:
+/// - Target state is `T_k.before_tree`.
+/// - Any file whose hash differs between `T_i.after_tree` and `T_{i+1}.before_tree` was edited
+///   externally between answers -> flagged as a conflict (never auto-overwritten).
+/// - Any file touched by `[T_k..=T_last]` whose current disk content differs from
+///   `T_last.after_tree` -> flagged as a conflict.
+/// - Files touched only by `[T_k..=T_last]` with no manual edit between or after ->
+///   `will_restore` (to `T_k.before_tree`) or `will_delete` (if absent in `T_k.before_tree`).
 /// - Non-git folders (or missing `git` / missing folder) return `no_git = true`.
 pub fn plan_undo(
     data_dir: &Path,
@@ -1008,6 +1066,8 @@ pub fn plan_undo(
     project_folder: &Path,
 ) -> Result<UndoPlan, UndoError> {
     let store_dir = thread_store_dir(data_dir, thread_id)?;
+    let lock = thread_lock(&store_dir);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let git_dir = store_git_dir(&store_dir);
 
     let empty_no_git = || UndoPlan {
@@ -1033,36 +1093,71 @@ pub fn plan_undo(
     }
 
     let meta = load_meta(&store_dir)?;
-    let Some(turn) = meta.turns.get(&turn_seq) else {
+    let Some(target_turn) = meta.turns.get(&turn_seq) else {
         return Err(UndoError::MissingSnapshot { turn_seq });
     };
-    if turn.no_git {
+    if target_turn.no_git {
         return Ok(empty_no_git());
     }
 
-    let before_sha = turn
-        .before_tree
-        .as_deref()
-        .ok_or(UndoError::MissingSnapshot { turn_seq })?;
-    let after_sha = turn
-        .after_tree
-        .as_deref()
-        .ok_or(UndoError::MissingSnapshot { turn_seq })?;
-
-    let before_map = read_tree_map(&program, &git_dir, before_sha)?;
-    let after_map = read_tree_map(&program, &git_dir, after_sha)?;
-
-    let excluded_too_large: HashSet<&str> = turn
-        .before_skipped_too_large
-        .iter()
-        .chain(turn.after_skipped_too_large.iter())
-        .chain(turn.skipped_too_large.iter())
-        .map(String::as_str)
+    // Collect target turn and all subsequent recorded non-`no_git` turns in ascending order.
+    let turns: Vec<&TurnSnapshot> = meta
+        .turns
+        .range(turn_seq..)
+        .map(|(_, t)| t)
+        .filter(|t| !t.no_git)
         .collect();
+    if turns.is_empty() {
+        return Err(UndoError::MissingSnapshot { turn_seq });
+    }
+    if target_turn.before_tree.is_none() || target_turn.after_tree.is_none() {
+        return Err(UndoError::MissingSnapshot { turn_seq });
+    }
 
-    let mut all_paths: BTreeSet<&String> = BTreeSet::new();
-    all_paths.extend(before_map.keys());
-    all_paths.extend(after_map.keys());
+    struct TurnTreePair {
+        before: BTreeMap<String, TreeEntry>,
+        after: BTreeMap<String, TreeEntry>,
+        has_after: bool,
+    }
+
+    let mut range_maps: Vec<TurnTreePair> = Vec::with_capacity(turns.len());
+    let mut skipped_ignored: BTreeSet<String> = BTreeSet::new();
+    let mut skipped_too_large: BTreeSet<String> = BTreeSet::new();
+    let mut excluded_too_large: HashSet<String> = HashSet::new();
+    let mut all_paths: BTreeSet<String> = BTreeSet::new();
+
+    for turn in &turns {
+        let Some(before_sha) = turn.before_tree.as_deref() else {
+            return Err(UndoError::MissingSnapshot { turn_seq: turn.turn_seq });
+        };
+        let before = read_tree_map(&program, &git_dir, before_sha)?;
+        let (after, has_after) = match turn.after_tree.as_deref() {
+            Some(after_sha) => (read_tree_map(&program, &git_dir, after_sha)?, true),
+            // Incomplete later turn (e.g. interrupted before after-snapshot): never silently
+            // assume what it touched; flag any difference from before_tree as a conflict.
+            None => (before.clone(), false),
+        };
+        all_paths.extend(before.keys().cloned());
+        all_paths.extend(after.keys().cloned());
+        for item in &turn.skipped_ignored {
+            skipped_ignored.insert(item.clone());
+        }
+        for item in &turn.skipped_too_large {
+            skipped_too_large.insert(item.clone());
+            excluded_too_large.insert(item.clone());
+        }
+        for item in &turn.before_skipped_too_large {
+            excluded_too_large.insert(item.clone());
+        }
+        for item in &turn.after_skipped_too_large {
+            excluded_too_large.insert(item.clone());
+        }
+        range_maps.push(TurnTreePair { before, after, has_after });
+    }
+
+    let target_map = &range_maps[0].before;
+    let last_after_map = &range_maps[range_maps.len() - 1].after;
+    let last_turn_complete = range_maps[range_maps.len() - 1].has_after;
 
     let mut will_restore = Vec::new();
     let mut will_delete = Vec::new();
@@ -1070,83 +1165,81 @@ pub fn plan_undo(
     let mut restore_entries = HashMap::new();
     let mut delete_entries = HashMap::new();
 
-    for rel_str in all_paths {
-        // Never touch files excluded for exceeding MAX_UNTRACKED_BYTES in either snapshot.
+    for rel_str in &all_paths {
+        // Never touch files excluded for exceeding MAX_UNTRACKED_BYTES in any turn of the range.
         if excluded_too_large.contains(rel_str.as_str()) {
             continue;
         }
-        let before = before_map.get(rel_str);
-        let after = after_map.get(rel_str);
-        if before == after {
+        let target_entry = target_map.get(rel_str);
+        let last_after_entry = last_after_map.get(rel_str);
+        let touched_by_any_turn = range_maps
+            .iter()
+            .any(|t| !t.has_after || t.before.get(rel_str) != t.after.get(rel_str));
+        let edited_between_turns = range_maps
+            .windows(2)
+            .any(|w| w[0].after.get(rel_str) != w[1].before.get(rel_str));
+
+        // Check whether any complete turn or gap touched this path; for an incomplete tail turn,
+        // inspect disk against before_tree so any unrecorded change is flagged as a conflict.
+        let possibly_changed_in_incomplete_tail = !last_turn_complete;
+        if !touched_by_any_turn && !edited_between_turns && !possibly_changed_in_incomplete_tail {
             continue;
         }
+
         let rel = PathBuf::from(rel_str);
         if !is_safe_relative_path(&rel) {
             return Err(UndoError::UnsafePath(rel));
         }
         let current = inspect_disk_entry(&program, project_folder, &rel)?;
+        let edited_after_last = current.as_ref() != last_after_entry;
 
-        match (before, after) {
-            (Some(b), Some(a)) => {
-                // Turn modified the file.
-                if current.as_ref() == Some(a) {
-                    will_restore.push(rel.clone());
-                    restore_entries.insert(rel, (b.clone(), Some(a.clone())));
-                } else if current.as_ref() == Some(b) {
-                    // Already matches pre-turn state.
-                } else {
-                    let kind = if current.is_none() {
-                        ConflictKind::ModifiedAndDeleted
-                    } else {
-                        ConflictKind::ModifiedAndChanged
-                    };
-                    conflicts.push(UndoConflict {
-                        path: rel.clone(),
-                        kind,
-                        undo_version: preview_from_blob(&program, &git_dir, Some(b)),
-                        current_version: preview_from_disk(project_folder, &rel),
-                        before_entry: Some(b.clone()),
-                        current_entry: current,
-                    });
-                }
+        // If the only reason we looked was an incomplete tail turn and nothing changed, skip.
+        if !edited_between_turns
+            && !edited_after_last
+            && range_maps.iter().all(|t| t.before.get(rel_str) == t.after.get(rel_str))
+        {
+            continue;
+        }
+
+        if edited_between_turns || edited_after_last || !last_turn_complete {
+            // Already matches target pre-turn state -> nothing to do.
+            if current.as_ref() == target_entry {
+                continue;
             }
-            (None, Some(a)) => {
-                // Turn created the file.
-                if current.as_ref() == Some(a) {
+            let kind = match (target_entry, last_after_entry, current.as_ref()) {
+                (None, _, Some(_)) => ConflictKind::CreatedAndModified,
+                (Some(_), None, Some(_)) => ConflictKind::DeletedAndRecreated,
+                (Some(_), _, None) => ConflictKind::ModifiedAndDeleted,
+                (Some(_), _, Some(_)) => ConflictKind::ModifiedAndChanged,
+                (None, _, None) => continue,
+            };
+            conflicts.push(UndoConflict {
+                path: rel.clone(),
+                kind,
+                undo_version: preview_from_blob(&program, &git_dir, target_entry),
+                current_version: preview_from_disk(project_folder, &rel),
+                before_entry: target_entry.cloned(),
+                current_entry: current,
+            });
+            continue;
+        }
+
+        // Safe rollback: no manual edit between turns or after the last turn.
+        if current.as_ref() == target_entry {
+            // Net change across [T_k..=T_last] is zero.
+            continue;
+        }
+        match target_entry {
+            Some(b) => {
+                will_restore.push(rel.clone());
+                restore_entries.insert(rel, (b.clone(), last_after_entry.cloned()));
+            }
+            None => {
+                if let Some(a) = last_after_entry {
                     will_delete.push(rel.clone());
                     delete_entries.insert(rel, a.clone());
-                } else if current.is_none() {
-                    // Already removed.
-                } else {
-                    conflicts.push(UndoConflict {
-                        path: rel.clone(),
-                        kind: ConflictKind::CreatedAndModified,
-                        undo_version: FilePreview::Missing,
-                        current_version: preview_from_disk(project_folder, &rel),
-                        before_entry: None,
-                        current_entry: current,
-                    });
                 }
             }
-            (Some(b), None) => {
-                // Turn deleted the file.
-                if current.is_none() {
-                    will_restore.push(rel.clone());
-                    restore_entries.insert(rel, (b.clone(), None));
-                } else if current.as_ref() == Some(b) {
-                    // Already restored externally.
-                } else {
-                    conflicts.push(UndoConflict {
-                        path: rel.clone(),
-                        kind: ConflictKind::DeletedAndRecreated,
-                        undo_version: preview_from_blob(&program, &git_dir, Some(b)),
-                        current_version: preview_from_disk(project_folder, &rel),
-                        before_entry: Some(b.clone()),
-                        current_entry: current,
-                    });
-                }
-            }
-            (None, None) => {}
         }
     }
 
@@ -1158,8 +1251,8 @@ pub fn plan_undo(
         will_restore,
         will_delete,
         conflicts,
-        skipped_ignored: turn.skipped_ignored.clone(),
-        skipped_too_large: turn.skipped_too_large.clone(),
+        skipped_ignored: skipped_ignored.into_iter().collect(),
+        skipped_too_large: skipped_too_large.into_iter().collect(),
         no_git: false,
         restore_entries,
         delete_entries,
@@ -1303,6 +1396,12 @@ pub fn apply_undo(
     if plan.no_git {
         return Ok(UndoOutcome { no_git: true, ..UndoOutcome::default() });
     }
+    let store_dir = plan
+        .store_git_dir
+        .parent()
+        .ok_or(UndoError::InvalidThreadId)?;
+    let lock = thread_lock(store_dir);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let program = git_program()
         .ok_or_else(|| UndoError::Git("git is not on this computer".into()))?;
 
@@ -1667,5 +1766,163 @@ mod tests {
         assert!(plan.will_delete.is_empty());
         assert!(plan.conflicts.is_empty());
         assert_eq!(plan.skipped_too_large, vec!["grow.bin".to_owned()]);
+    }
+
+    #[test]
+    fn concurrent_after_and_next_before_serialize_per_thread() {
+        let data = TempDir::new("data-concurrent");
+        let repo = TempDir::new("repo-concurrent");
+        init_repo(&repo.0);
+
+        snapshot_before_turn(&data.0, "thread-conc", 1, &repo.0).unwrap();
+        fs::write(repo.0.join("hello.txt"), "turn 1 edit\n").unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let d1 = data.0.clone();
+        let r1 = repo.0.clone();
+        let b1 = barrier.clone();
+        let h1 = std::thread::spawn(move || {
+            b1.wait();
+            snapshot_after_turn(&d1, "thread-conc", 1, &r1)
+        });
+
+        let d2 = data.0.clone();
+        let r2 = repo.0.clone();
+        let b2 = barrier.clone();
+        let h2 = std::thread::spawn(move || {
+            b2.wait();
+            snapshot_before_turn(&d2, "thread-conc", 2, &r2)
+        });
+
+        let after_1 = h1.join().unwrap().unwrap();
+        let before_2 = h2.join().unwrap().unwrap();
+        assert!(after_1.tree.is_some());
+        assert!(before_2.tree.is_some());
+
+        let store_dir = thread_store_dir(&data.0, "thread-conc").unwrap();
+        let meta = load_meta(&store_dir).unwrap();
+        assert!(meta.turns.contains_key(&1));
+        assert!(meta.turns.contains_key(&2));
+        assert!(meta.turns[&1].before_tree.is_some());
+        assert!(meta.turns[&1].after_tree.is_some());
+        assert!(meta.turns[&2].before_tree.is_some());
+    }
+
+    #[test]
+    fn preserves_crlf_byte_identically_with_text_auto_gitattributes() {
+        let data = TempDir::new("data-crlf");
+        let repo = TempDir::new("repo-crlf");
+        run_user_git(&repo.0, &["init", "-b", "main"]);
+        fs::write(repo.0.join(".gitattributes"), "* text=auto\n").unwrap();
+        let original = b"line one\r\nline two\r\n";
+        fs::write(repo.0.join("win.txt"), original).unwrap();
+        run_user_git(&repo.0, &["add", "--all"]);
+        run_user_git(&repo.0, &["commit", "-m", "init crlf"]);
+
+        // First snapshot creates the store; simulate a pre-existing store missing info/attributes.
+        snapshot_before_turn(&data.0, "thread-crlf", 1, &repo.0).unwrap();
+        let attrs_path = store_git_dir(&thread_store_dir(&data.0, "thread-crlf").unwrap())
+            .join("info")
+            .join("attributes");
+        assert_eq!(fs::read_to_string(&attrs_path).unwrap(), STORE_ATTRIBUTES);
+        fs::remove_file(&attrs_path).unwrap();
+
+        // Next snapshot must re-create info/attributes idempotently.
+        snapshot_before_turn(&data.0, "thread-crlf", 2, &repo.0).unwrap();
+        assert_eq!(fs::read_to_string(&attrs_path).unwrap(), STORE_ATTRIBUTES);
+
+        // Turn modifies CRLF file; rollback must show clean will_restore (no false conflict)
+        // and restore exact CRLF bytes.
+        fs::write(repo.0.join("win.txt"), b"changed\r\nline two\r\n").unwrap();
+        snapshot_after_turn(&data.0, "thread-crlf", 2, &repo.0).unwrap();
+
+        let plan = plan_undo(&data.0, "thread-crlf", 2, &repo.0).unwrap();
+        assert_eq!(plan.will_restore, vec![PathBuf::from("win.txt")]);
+        assert!(plan.conflicts.is_empty());
+
+        let outcome = apply_undo(&plan, &HashMap::new()).unwrap();
+        assert_eq!(outcome.restored, vec![PathBuf::from("win.txt")]);
+        assert_eq!(fs::read(repo.0.join("win.txt")).unwrap(), original);
+
+        // Also verify conflict preview / Restore old preserves CRLF byte-identically.
+        snapshot_before_turn(&data.0, "thread-crlf", 3, &repo.0).unwrap();
+        fs::write(repo.0.join("win.txt"), b"ai\r\nline two\r\n").unwrap();
+        snapshot_after_turn(&data.0, "thread-crlf", 3, &repo.0).unwrap();
+        fs::write(repo.0.join("win.txt"), b"user\r\nline two\r\n").unwrap();
+        let conflict_plan = plan_undo(&data.0, "thread-crlf", 3, &repo.0).unwrap();
+        assert_eq!(conflict_plan.conflicts.len(), 1);
+        let mut pick_old = HashMap::new();
+        pick_old.insert(PathBuf::from("win.txt"), ConflictChoice::UseUndoVersion);
+        apply_undo(&conflict_plan, &pick_old).unwrap();
+        assert_eq!(fs::read(repo.0.join("win.txt")).unwrap(), original);
+    }
+
+    #[test]
+    fn multi_turn_undo_flags_manual_edit_between_answers_and_rolls_back_ai_changes() {
+        let data = TempDir::new("data-multiturn");
+        let repo = TempDir::new("repo-multiturn");
+        init_repo(&repo.0);
+        fs::write(repo.0.join("ai_a.txt"), "a0\n").unwrap();
+        fs::write(repo.0.join("ai_b.txt"), "b0\n").unwrap();
+        fs::write(repo.0.join("manual.txt"), "m0\n").unwrap();
+        run_user_git(&repo.0, &["add", "--all"]);
+        run_user_git(&repo.0, &["commit", "-m", "multi-turn base"]);
+
+        // T1: AI edits ai_a.txt and creates ai_new.txt.
+        snapshot_before_turn(&data.0, "thread-multi", 10, &repo.0).unwrap();
+        fs::write(repo.0.join("ai_a.txt"), "a1\n").unwrap();
+        fs::write(repo.0.join("ai_new.txt"), "created in t1\n").unwrap();
+        snapshot_after_turn(&data.0, "thread-multi", 10, &repo.0).unwrap();
+
+        // T2: AI edits ai_b.txt.
+        snapshot_before_turn(&data.0, "thread-multi", 20, &repo.0).unwrap();
+        fs::write(repo.0.join("ai_b.txt"), "b2\n").unwrap();
+        snapshot_after_turn(&data.0, "thread-multi", 20, &repo.0).unwrap();
+
+        // Person manually edits manual.txt between T2 and T3.
+        fs::write(repo.0.join("manual.txt"), "user edit between t2 and t3\n").unwrap();
+
+        // T3: AI edits ai_a.txt again.
+        snapshot_before_turn(&data.0, "thread-multi", 30, &repo.0).unwrap();
+        fs::write(repo.0.join("ai_a.txt"), "a3\n").unwrap();
+        snapshot_after_turn(&data.0, "thread-multi", 30, &repo.0).unwrap();
+
+        // Undo from T1: rolls back T1/T2/T3 AI-only changes, flags manual.txt as conflict!
+        let plan = plan_undo(&data.0, "thread-multi", 10, &repo.0).unwrap();
+        assert_eq!(
+            plan.will_restore,
+            vec![PathBuf::from("ai_a.txt"), PathBuf::from("ai_b.txt")]
+        );
+        assert_eq!(plan.will_delete, vec![PathBuf::from("ai_new.txt")]);
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(plan.conflicts[0].path, PathBuf::from("manual.txt"));
+        assert_eq!(plan.conflicts[0].kind, ConflictKind::ModifiedAndChanged);
+        assert_eq!(
+            plan.conflicts[0].undo_version,
+            FilePreview::Text { content: "m0\n".into(), truncated: false }
+        );
+        assert_eq!(
+            plan.conflicts[0].current_version,
+            FilePreview::Text {
+                content: "user edit between t2 and t3\n".into(),
+                truncated: false
+            }
+        );
+
+        let outcome = apply_undo(&plan, &HashMap::new()).unwrap();
+        assert_eq!(
+            outcome.restored,
+            vec![PathBuf::from("ai_a.txt"), PathBuf::from("ai_b.txt")]
+        );
+        assert_eq!(outcome.deleted, vec![PathBuf::from("ai_new.txt")]);
+        assert_eq!(outcome.kept_current, vec![PathBuf::from("manual.txt")]);
+
+        assert_eq!(fs::read_to_string(repo.0.join("ai_a.txt")).unwrap(), "a0\n");
+        assert_eq!(fs::read_to_string(repo.0.join("ai_b.txt")).unwrap(), "b0\n");
+        assert!(!repo.0.join("ai_new.txt").exists());
+        assert_eq!(
+            fs::read_to_string(repo.0.join("manual.txt")).unwrap(),
+            "user edit between t2 and t3\n"
+        );
     }
 }

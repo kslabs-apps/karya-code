@@ -1014,6 +1014,7 @@
   "undo.more": "+{count} more",
   "undo.no_file_changes": "No project files need to be changed.",
   "undo.no_git_note": "This folder is not in Git, so only the conversation goes back. No files are changed.",
+  "undo.skipped_changed_since": "Left alone because they changed meanwhile: {files}",
   "undo.skipped_ignored": "Not saved (ignored by Git): {count} ({items})",
   "undo.skipped_too_large": "Not saved (untracked, over 2 MB): {count} ({items})",
   "undo.title": "Undo from here",

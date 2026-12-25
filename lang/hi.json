@@ -1014,6 +1014,7 @@
   "undo.more": "+{count} और",
   "undo.no_file_changes": "प्रोजेक्ट की किसी फ़ाइल को बदलने की ज़रूरत नहीं है।",
   "undo.no_git_note": "यह फ़ोल्डर Git में नहीं है, इसलिए सिर्फ़ बातचीत वापस जाएगी। कोई फ़ाइल नहीं बदली जाएगी।",
+  "undo.skipped_changed_since": "इन्हें वैसा ही छोड़ा गया क्योंकि इस बीच ये बदल गईं: {files}",
   "undo.skipped_ignored": "सेव नहीं की गईं (Git द्वारा छोड़ी गईं): {count} ({items})",
   "undo.skipped_too_large": "सेव नहीं की गईं (अनट्रैक्ड, 2 MB से बड़ी): {count} ({items})",
   "undo.title": "यहां से पूर्ववत करें",
