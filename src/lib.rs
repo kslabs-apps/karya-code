@@ -17,6 +17,7 @@ pub mod field;
 pub use ks_code_cli::handoff;
 mod keys;
 pub use ks_code_cli::logs;
+pub mod mention_view;
 pub mod notice;
 pub mod own_command;
 pub mod place;
