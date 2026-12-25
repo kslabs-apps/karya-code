@@ -4307,18 +4307,22 @@ fn arriving_text_draws_when_agents_pane_is_open_40ms_apart(cx: &mut TestAppConte
     });
 }
 
+static JOURNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[gpui::test]
 fn look_around_records_ui_freeze_into_journal_without_free_text(cx: &mut TestAppContext) {
+    let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = std::env::temp_dir().join(format!("ks-code-freeze-{}-{:?}", std::process::id(), std::thread::current().id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    ks_code_core::journal::configure(dir.clone(), true);
 
     assert_eq!(detect_ui_freeze(Duration::from_millis(1_000), LOOK_EVERY), None);
     assert_eq!(detect_ui_freeze(Duration::from_millis(2_999), LOOK_EVERY), None);
     assert!(detect_ui_freeze(Duration::from_millis(3_100), LOOK_EVERY).is_some_and(|s| s >= 2.0));
 
     let (shell, cx) = demo(cx);
+    // Configure after demo() so Shell::new's app-started entry doesn't pre-create the journal file.
+    ks_code_core::journal::configure(dir.clone(), true);
     // Normal 1 s tick records nothing.
     shell.update_in(cx, |s, window, cx| {
         s.last_tick = Instant::now() - Duration::from_secs(1);
@@ -4334,5 +4338,256 @@ fn look_around_records_ui_freeze_into_journal_without_free_text(cx: &mut TestApp
     let raw = std::fs::read_to_string(ks_code_core::journal::file_of(&dir)).expect("freeze entry must be written");
     assert!(raw.contains("\"freeze-2s\""), "{raw}");
     assert!(raw.contains("\"place\":\"freeze\""), "{raw}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn non_open_project_shows_waiting_badge_notice_and_routes_answer(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-nonopen-att-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let p1 = ledger.add_project("OpenProj", Some(dir.join("p1").to_str().unwrap())).unwrap();
+    let p2 = ledger.add_project("OtherProj", Some(dir.join("p2").to_str().unwrap())).unwrap();
+    let t1 = ledger.start_thread(&p1, Some(ModelRef::new("fake", "wide"))).unwrap();
+    let t2 = ledger.start_thread(&p2, Some(ModelRef::new("fake", "wide"))).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    let waiting_id = shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&t1, window, cx);
+        s.window_focused = false;
+        s.swarm_ui.open = true;
+        let ask = Ask {
+            id: "ask-p2-1".into(),
+            call: "call-1".into(),
+            kind: AskKind::Command,
+            what: "echo hi".into(),
+            detail: "runs in OtherProj".into(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        let row = s
+            .attention
+            .push_ask(p2.clone(), t2.clone(), None, &ask, ks_code_core::attention::now_ms() - 65_000)
+            .expect("push ask");
+        s.refresh_needs_you_badge();
+        s.invalidate_agents_pane();
+        cx.notify();
+        row.id
+    });
+    cx.run_until_parked();
+
+    let a11y = spoken(cx);
+    assert!(a11y.contains("1 for you"), "non-open project row must show amber badge: {a11y}");
+    assert!(a11y.contains("Waiting for you (1)"), "pane must show waiting header: {a11y}");
+    assert!(a11y.contains("Permission"), "waiting card must show reason tag: {a11y}");
+    assert!(cx.window_title().unwrap().contains("(1)"), "window title must include total across all projects: {:?}", cx.window_title());
+
+    // Repeat notice tracker fires once with reason word when unfocused.
+    shell.update_in(cx, |s, _, _| {
+        let pending = s.attention.pending();
+        let items: Vec<_> = pending
+            .iter()
+            .map(|w| crate::notice::WaitingNoticeItem { id: &w.id, reason: w.reason.word(), since_ms: w.since_ms })
+            .collect();
+        let msg = s.notice_tracker.plan(&items, ks_code_core::attention::now_ms(), true, false).expect("notice must fire");
+        assert!(msg.title.contains("Permission"), "{}", msg.title);
+    });
+
+    // Answering goes strictly through AttentionHub::answer; second caller gets already answered.
+    shell.update_in(cx, |s, _, cx| {
+        let first = s.answer_attention(&waiting_id, ks_code_core::attention::AnswerReply::AllowOnce, cx);
+        assert!(matches!(first, Some(ks_code_core::attention::AnswerOutcome::Accepted { .. })));
+        let second = s.answer_attention(&waiting_id, ks_code_core::attention::AnswerReply::Deny, cx);
+        assert!(matches!(second, Some(ks_code_core::attention::AnswerOutcome::AlreadyAnswered { .. })));
+        assert_eq!(s.attention.count_for_project(&p2), 0);
+        assert_eq!(s.attention.total_count(), 0);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn agents_pane_trap_b_keeps_labels_across_two_draws_without_refresh(cx: &mut TestAppContext) {
+    let (shell, cx) = demo(cx);
+    shell.update_in(cx, |s, _, cx| {
+        s.swarm_ui.open = true;
+        let project = s.projects[0].0.id.clone();
+        let thread = s.open.as_ref().unwrap().id.clone();
+        let _ = s.attention.push_release(
+            project,
+            thread,
+            None,
+            "Publish 1.6.0?".into(),
+            "tag v1.6.0".into(),
+            ks_code_core::attention::now_ms() - 5_000,
+        );
+        s.invalidate_agents_pane();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_accessibility_activation();
+
+    let tree1 = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.debug_a11y_tree_json().unwrap()
+    });
+    assert!(tree1.contains("Waiting for you (1)"), "draw 1 missing pane label: {tree1}");
+    assert!(tree1.contains("Publish 1.6.0?"), "draw 1 missing card label: {tree1}");
+    assert!(tree1.contains("demo"), "draw 1 missing side-list project label: {tree1}");
+
+    // Draw a SECOND time WITHOUT window.refresh() — Trap A/B guarantees no labels vanish.
+    let tree2 = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.debug_a11y_tree_json().unwrap()
+    });
+    assert!(tree2.contains("Waiting for you (1)"), "draw 2 missing pane label: {tree2}");
+    assert!(tree2.contains("Publish 1.6.0?"), "draw 2 missing card label: {tree2}");
+    assert!(tree2.contains("demo"), "draw 2 missing side-list project label: {tree2}");
+}
+
+#[gpui::test]
+fn fifteen_tasks_settle_and_bring_back_returns_one_to_review(cx: &mut TestAppContext) {
+    use ks_code_core::helpers_store::{self, HelperFile, HelperRecord, HelperRecordState};
+    let dir = std::env::temp_dir().join(format!("ks-code-15-settle-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let project = ledger.add_project("p", Some(dir.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&project, Some(ModelRef::new("fake", "wide"))).unwrap();
+    let model = ModelRef::new("fake", "wide");
+    let records: Vec<HelperRecord> = (1..=15)
+        .map(|i| HelperRecord {
+            id: format!("w{i}"),
+            title: format!("Task {i}"),
+            task: format!("Do task {i}"),
+            model: model.clone(),
+            steps: Vec::new(),
+            last_report: format!("Done {i}"),
+            base: Some("abc".into()),
+            branch: Some(format!("karya/t-w{i}")),
+            head_sha: Some("def".into()),
+            state: HelperRecordState::Done,
+            may_change: true,
+            applied: false,
+            review_state: None,
+            second_look: Some(format!("Second look {i}: ok")),
+            settled_at_ms: None,
+            settled_took_changes: None,
+            needs_review: Some(true),
+            work_folder: None,
+        })
+        .collect();
+    helpers_store::save(
+        &ledger,
+        &data,
+        thread.as_str(),
+        &HelperFile { next_id: 16, records, fallback_override: None, fallback_usage: std::collections::BTreeMap::new() },
+    )
+    .unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        s.swarm_ui.open = true;
+    });
+    cx.run_until_parked();
+
+    let review_ids: Vec<String> = shell.read_with(cx, |s, _| {
+        let p = s.attention.pending();
+        assert_eq!(p.len(), 15, "all 15 tasks must enter Review");
+        p.into_iter().map(|w| w.id).collect()
+    });
+
+    shell.update_in(cx, |s, _, cx| {
+        for (i, id) in review_ids.iter().enumerate() {
+            let reply = if i % 2 == 0 {
+                ks_code_core::attention::AnswerReply::TakeAndSettle
+            } else {
+                ks_code_core::attention::AnswerReply::SettleWithout
+            };
+            let out = s.answer_attention(id, reply, cx);
+            assert!(matches!(out, Some(ks_code_core::attention::AnswerOutcome::Accepted { .. })));
+        }
+        assert!(s.attention.pending().is_empty(), "waiting queue must be empty after settling all 15");
+        assert_eq!(
+            s.thread_helper_records.iter().filter(|r| r.review_state.as_deref() == Some("settled")).count(),
+            15
+        );
+    });
+    cx.run_until_parked();
+    let a11y = spoken(cx);
+    assert!(a11y.contains("15 settled tasks are put away. Show them"), "collapsed settled line missing: {a11y}");
+
+    // Bring back w1 -> returns to Review.
+    shell.update_in(cx, |s, _, cx| {
+        s.bring_back_task(&thread, "w1", cx);
+        assert_eq!(s.attention.pending().len(), 1);
+        assert_eq!(s.attention.pending()[0].reason, ks_code_core::attention::Reason::Review);
+        assert_eq!(s.attention.pending()[0].task.as_deref(), Some("w1"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn ask_gone_keeps_row_marked_stopped_and_late_answer_records_restart(cx: &mut TestAppContext) {
+    let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!("ks-code-askgone-late-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    ks_code_core::journal::configure(dir.clone(), true);
+
+    let (shell, cx) = demo(cx);
+    cx.simulate_input("/ask");
+    let id = shell.update_in(cx, |s, window, cx| {
+        s.swarm_ui.open = true;
+        s.send(window, cx);
+        s.open.as_ref().unwrap().id.clone()
+    });
+    cx.run_until_parked();
+
+    let waiting_id = shell.update_in(cx, |s, _, cx| {
+        let ask = Ask {
+            id: "gone-ask-1".into(),
+            call: "call-gone-1".into(),
+            kind: AskKind::Command,
+            what: "cargo test --lib ask_gone".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        assert!(s.arrived(&id, Delta::Asks(ask), cx));
+        // Simulate provider withdrawing the ask after timeout.
+        assert!(s.arrived(&id, Delta::AskGone("gone-ask-1".into()), cx));
+        let rows = s.attention.pending();
+        let row = rows
+            .iter()
+            .find(|r| r.ask_id.as_deref() == Some("gone-ask-1"))
+            .expect("AskGone must NOT drop the waiting row");
+        assert!(row.agent_stopped_waiting, "AskGone must mark agent_stopped_waiting");
+        row.id.clone()
+    });
+    cx.run_until_parked();
+
+    let a11y = spoken(cx);
+    assert!(a11y.contains("the agent stopped waiting"), "pane must display stopped-waiting badge: {a11y}");
+
+    // Answering routes through AttentionHub::answer and writes late-answer journal entry.
+    shell.update_in(cx, |s, _, cx| {
+        let out = s.answer_attention(&waiting_id, ks_code_core::attention::AnswerReply::AllowOnce, cx);
+        assert!(matches!(out, Some(ks_code_core::attention::AnswerOutcome::Accepted { .. })));
+    });
+    let raw = std::fs::read_to_string(ks_code_core::journal::file_of(&dir)).expect("journal must record late answer restart");
+    assert!(raw.contains("late-answer-"), "expected late-answer-* journal entry: {raw}");
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,12 +1,17 @@
 //! Cross-platform OS notification helper that only fires when the app window is unfocused.
 //! Uses built-in OS tools (`osascript`, PowerShell toast, `notify-send`) with no extra crates.
 
+use std::collections::HashMap;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Fixed short notification title.
 pub const DEFAULT_TITLE: &str = "Karya Code";
 /// Fixed short notice body (no conversation content is leaked).
 pub const NEEDS_YOU_BODY: &str = "Karya Code needs you";
+/// Time before an unanswered waiting item repeats its OS notice once (10 minutes, Spec 24 §2).
+pub const REPEAT_AFTER: Duration = Duration::from_secs(600);
+const REPEAT_AFTER_MS: u64 = 600_000;
 
 /// Windows `CREATE_NO_WINDOW` flag so PowerShell never flashes a console window (matches `program.rs`).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -260,15 +265,107 @@ pub fn notify_with<S: NoticeSender>(
 
 /// Sends the default `"Karya Code needs you"` notice using the non-blocking system sender when unfocused.
 pub fn notify_needs_you(enabled: bool, window_focused: bool) -> bool {
+    notify_message(enabled, window_focused, DEFAULT_TITLE, NEEDS_YOU_BODY)
+}
+
+/// Sends a prepared title/body notice using the non-blocking system sender when unfocused.
+pub fn notify_message(enabled: bool, window_focused: bool, title: &str, body: &str) -> bool {
     let mut sender = SystemSender;
-    notify_with(
-        enabled,
-        window_focused,
-        Platform::current(),
-        DEFAULT_TITLE,
-        NEEDS_YOU_BODY,
-        &mut sender,
-    )
+    notify_with(enabled, window_focused, Platform::current(), title, body, &mut sender)
+}
+
+/// One waiting item evaluated by [`RepeatNoticeTracker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingNoticeItem<'a> {
+    pub id: &'a str,
+    pub reason: &'a str,
+    pub since_ms: u64,
+}
+
+/// Coalesced notification message returned by [`RepeatNoticeTracker::plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeMessage {
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SentState {
+    first_sent_at_ms: Option<u64>,
+    repeated: bool,
+}
+
+/// Enforces Spec 24 §2 notice rules:
+/// - notifies when an item starts waiting while unfocused (reason word in title),
+/// - batches multiple items due at once into a single notice with their count,
+/// - repeats **once** after 10 minutes (`REPEAT_AFTER`) per item,
+/// - never notifies a third time for that item.
+#[derive(Debug, Default)]
+pub struct RepeatNoticeTracker {
+    items: HashMap<String, SentState>,
+}
+
+impl RepeatNoticeTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evaluates `waiting` at `now_ms`. Prunes answered items and returns at most one
+    /// coalesced [`NoticeMessage`] when `enabled && !window_focused`.
+    pub fn plan(
+        &mut self,
+        waiting: &[WaitingNoticeItem<'_>],
+        now_ms: u64,
+        enabled: bool,
+        window_focused: bool,
+    ) -> Option<NoticeMessage> {
+        self.items.retain(|id, _| waiting.iter().any(|w| w.id == id));
+        if !should_notify(enabled, window_focused) || waiting.is_empty() {
+            return None;
+        }
+        let mut due: Vec<&WaitingNoticeItem<'_>> = Vec::new();
+        for item in waiting {
+            let state = self.items.entry(item.id.to_owned()).or_default();
+            match state.first_sent_at_ms {
+                None => due.push(item),
+                Some(first) if !state.repeated && now_ms.saturating_sub(first) >= REPEAT_AFTER_MS => {
+                    due.push(item);
+                }
+                Some(_) => {}
+            }
+        }
+        if due.is_empty() {
+            return None;
+        }
+        for item in &due {
+            let state = self.items.entry(item.id.to_owned()).or_default();
+            if state.first_sent_at_ms.is_none() {
+                state.first_sent_at_ms = Some(now_ms);
+            } else {
+                state.repeated = true;
+            }
+        }
+        if due.len() == 1 {
+            let item = due[0];
+            Some(NoticeMessage {
+                title: format!("{DEFAULT_TITLE} · {}", item.reason),
+                body: NEEDS_YOU_BODY.to_owned(),
+            })
+        } else {
+            let count = due.len();
+            let first_reason = due[0].reason;
+            let same_reason = due.iter().all(|item| item.reason == first_reason);
+            let title = if same_reason {
+                format!("{DEFAULT_TITLE} · {first_reason} ({count})")
+            } else {
+                format!("{DEFAULT_TITLE} · {count} waiting")
+            };
+            Some(NoticeMessage {
+                title,
+                body: format!("{count} items waiting for you"),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -396,5 +493,39 @@ mod tests {
         assert_eq!(format_badge_label(1), Some("1".into()));
         assert_eq!(format_badge_label(99), Some("99".into()));
         assert_eq!(format_badge_label(140), Some("99+".into()));
+    }
+
+    #[test]
+    fn repeat_notice_tracker_fires_once_repeats_once_at_10m_and_batches() {
+        let mut tracker = RepeatNoticeTracker::new();
+        let item_a = WaitingNoticeItem { id: "a", reason: "Permission", since_ms: 1_000 };
+        let item_b = WaitingNoticeItem { id: "b", reason: "Release", since_ms: 2_000 };
+
+        // Focused or disabled: suppressed, not consumed.
+        assert_eq!(tracker.plan(std::slice::from_ref(&item_a), 1_000, true, true), None);
+        assert_eq!(tracker.plan(std::slice::from_ref(&item_a), 1_000, false, false), None);
+
+        // First unfocused check fires with reason word in title.
+        let first = tracker.plan(std::slice::from_ref(&item_a), 10_000, true, false).expect("first notice");
+        assert!(first.title.contains("Permission"), "title missing reason: {}", first.title);
+
+        // Before 10 minutes: suppressed.
+        assert_eq!(tracker.plan(std::slice::from_ref(&item_a), 10_000 + REPEAT_AFTER_MS - 1, true, false), None);
+
+        // At 10 minutes: repeats once.
+        let second = tracker.plan(std::slice::from_ref(&item_a), 10_000 + REPEAT_AFTER_MS, true, false).expect("repeat notice");
+        assert!(second.title.contains("Permission"), "repeat title missing reason: {}", second.title);
+
+        // Never repeats a third time (even much later).
+        assert_eq!(tracker.plan(std::slice::from_ref(&item_a), 10_000 + REPEAT_AFTER_MS * 5, true, false), None);
+
+        // Multiple new items at once collapse into a single notice with count.
+        let item_c = WaitingNoticeItem { id: "c", reason: "Question", since_ms: 3_000 };
+        let batch = tracker.plan(&[item_a.clone(), item_b.clone(), item_c.clone()], 20_000, true, false).expect("batched notice");
+        assert!(batch.title.contains('2') && batch.body.contains('2'), "batch must carry count 2: {batch:?}");
+
+        // Answered item is pruned when omitted from subsequent plan.
+        assert_eq!(tracker.plan(&[], 30_000, true, false), None);
+        assert!(tracker.items.is_empty());
     }
 }

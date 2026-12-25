@@ -12,13 +12,14 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FollowMode, Global, KeyBinding, ListAlignment, ListState, MouseButton, PathPromptOptions, Pixels,
     Role, SharedString, Stateful, Subscription, Task, Window, WindowAppearance, actions, anchored, deferred, div, list, prelude::*, px, relative, text,
 };
+use ks_code_core::attention::{AnswerFrom, AnswerOutcome, AnswerReply, AttentionHub, Reason, Waiting};
 use ks_code_core::fallback::{self, FallbackDecision, FallbackEntry, FallbackState};
 use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, SpecChange, Standing, Thread, ThreadId, TurnOutcome};
 use ks_code_core::provider::{Approver, Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::swarm::{self, AT_ONCE_CHOICES, BudgetPreset};
 use ks_code_core::tool_summary::{self, ToolSummary};
 use ks_code_core::turn::{Next, Turn};
-use ks_code_core::helpers_store::HelperStore;
+use ks_code_core::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
 use ks_code_core::workers::{AT_ONCE, Helper, HelperState, Workers};
 use std::sync::Mutex;
 use ks_code_voice_wire::model::Model;
@@ -268,10 +269,16 @@ pub struct Shell {
     limit_resets: HashMap<String, Option<String>>,
     /// Persisted helpers loaded for the currently open thread.
     thread_helpers: Vec<Helper>,
+    /// Raw helper records for the currently open thread (optional 1.6.0+ review/settle metadata).
+    thread_helper_records: Vec<HelperRecord>,
     /// Single shared `HelperStore` per thread so `Turn` and `standalone_workers` never diverge.
     helper_stores: HashMap<String, Arc<Mutex<HelperStore>>>,
     /// Helpers handed over after a turn ended, kept alive per thread until done.
     standalone_workers: HashMap<String, Workers>,
+    /// Unified "Waiting for you" queue and single answer door (`Spec 24 §6`).
+    attention: AttentionHub,
+    /// Per-item repeat notice tracker (fires once unfocused, repeats once at 10m, then never).
+    notice_tracker: crate::notice::RepeatNoticeTracker,
     /// Per-thread automatic fallback runtime state (in memory only; never in `conversations.db`).
     fallback_states: HashMap<String, FallbackState>,
     /// Per-thread fallback list override loaded from sealed `<data>/helpers/<thread>`.
@@ -288,6 +295,7 @@ pub struct Shell {
     fallback_token_field: Entity<Field>,
     fallback_error: Option<SharedString>,
     swarm_ui: swarm_view::SwarmUi,
+    agents_view: Entity<swarm_view::AgentsPaneView>,
     swarm_tell: Entity<Field>,
     expanded_tools: HashSet<Seq>,
     window_focused: bool,
@@ -323,8 +331,15 @@ pub struct Shell {
 impl Shell {
     #[allow(clippy::too_many_arguments)]
     pub fn new(ledger: Ledger, providers: Providers, updater: Updater, settings: Settings, settings_path: Option<PathBuf>, system: Language, window: &mut Window, cx: &mut Context<Self>) -> Shell {
+        let startup_t0 = Instant::now();
         // The fields read the look when they are drawn, so it is there before them.
         cx.set_global(Look::new(settings.language.language(system), false));
+        let attention = match ledger.data_folder() {
+            Some(dir) => AttentionHub::open(dir.to_path_buf(), ledger.attention_seal()),
+            None => AttentionHub::in_memory(),
+        };
+        let shell_entity = cx.entity().clone();
+        let agents_view = cx.new(|cx| swarm_view::AgentsPaneView::new(&shell_entity, cx));
         let composer = cx.new(|cx| Field::new("composer", 10, cx).with_end_room(voice_view::MIC_ROOM));
         let search = cx.new(|cx| Field::new("search", 1, cx));
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
@@ -448,8 +463,11 @@ impl Shell {
             handover_target: None,
             limit_resets: HashMap::new(),
             thread_helpers: Vec::new(),
+            thread_helper_records: Vec::new(),
             helper_stores: HashMap::new(),
             standalone_workers: HashMap::new(),
+            attention,
+            notice_tracker: crate::notice::RepeatNoticeTracker::new(),
             fallback_states: HashMap::new(),
             fallback_overrides: HashMap::new(),
             fallback_notices: HashMap::new(),
@@ -459,6 +477,7 @@ impl Shell {
             fallback_token_field,
             fallback_error: None,
             swarm_ui: swarm_view::SwarmUi::default(),
+            agents_view,
             swarm_tell,
             expanded_tools: HashSet::new(),
             window_focused: true,
@@ -520,6 +539,8 @@ impl Shell {
             }
         })
         .detach();
+        shell.refresh_needs_you_badge();
+        ks_code_core::journal::record_app_start(startup_t0.elapsed().as_secs_f64());
         shell
     }
 
@@ -615,6 +636,7 @@ impl Shell {
         if let Some(stall_secs) = detect_ui_freeze(elapsed, LOOK_EVERY) {
             ks_code_core::journal::record_freeze(stall_secs);
         }
+        self.notify_attention_if_due();
         if window.is_window_active() || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
             self.skipped = 0;
             self.look_at_ledger(cx);
@@ -688,6 +710,7 @@ impl Shell {
         if self.has_running_helpers() {
             cx.notify();
         }
+        self.notify_attention_if_due();
     }
 
     /// True while the open thread has at least one helper still `Running`.
@@ -828,7 +851,7 @@ impl Shell {
             .and_then(|(p, _)| p.folder.as_deref())
             .map(PathBuf::from);
         let helpers_folder = self.data_folder().and_then(|d| self.settings.helpers(&d)).map(|h| h.folder);
-        self.thread_helpers = match self.helper_store(&id) {
+        let (helpers, records) = match self.helper_store(&id) {
             Some(store) => {
                 if let (Some(hf), Some(pf)) = (helpers_folder.as_deref(), project_folder.as_deref())
                     && !self.running.contains_key(id.as_str())
@@ -845,10 +868,16 @@ impl Shell {
                     self.fallback_overrides.remove(id.as_str());
                 }
                 self.fallback_states.entry(id.0.clone()).or_default().load_usage(guard.fallback_usage());
-                guard.file.records.iter().map(Helper::from_record).collect()
+                let recs = guard.file.records.clone();
+                let hs = recs.iter().map(Helper::from_record).collect();
+                (hs, recs)
             }
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
+        self.thread_helpers = helpers;
+        self.thread_helper_records = records;
+        self.sync_open_thread_helpers_to_attention();
+        self.refresh_needs_you_badge();
         let rows = self.rows();
         self.list.splice(same..self.list.item_count(), rows - same);
     }
@@ -1446,14 +1475,40 @@ impl Shell {
     /// False when the turn cannot go on.
     fn arrived(&mut self, thread: &ThreadId, piece: Delta, cx: &mut Context<Self>) -> bool {
         let Some(running) = self.running.get_mut(thread.as_str()) else { return false };
+        let project = running.turn.project().clone();
         let is_text = matches!(piece, Delta::Text(_));
-        let is_ask = matches!(piece, Delta::Asks(_));
+        let ask_snapshot = match &piece {
+            Delta::Asks(a) => Some(a.clone()),
+            _ => None,
+        };
+        let ask_gone_id = match &piece {
+            Delta::AskGone(id) => Some(id.clone()),
+            _ => None,
+        };
         let added = running.turn.add(&mut self.ledger, piece);
         let good = self.ok(added).is_some();
+        let trust = self.trusts.get(thread.as_str()).copied().unwrap_or_default();
         if good {
             self.allow_trusted(thread);
-            if is_ask && self.running.get(thread.as_str()).is_some_and(|r| r.turn.asked().is_some()) {
-                crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
+            if let Some(ask) = ask_snapshot {
+                let auto_allowed = trust.allows(&ask) && ask.server.is_none() && ask.kind != AskKind::Other;
+                if !auto_allowed {
+                    let _ = self.attention.push_ask(
+                        project,
+                        thread.clone(),
+                        None,
+                        &ask,
+                        ks_code_core::attention::now_ms(),
+                    );
+                    self.invalidate_agents_pane();
+                    self.notify_attention_if_due();
+                    self.refresh_needs_you_badge();
+                }
+            }
+            if let Some(gone_id) = ask_gone_id {
+                // Spec 24 §2: never drop a waiting row when the provider stops waiting.
+                let _ = self.attention.mark_ask_gone(&gone_id);
+                self.invalidate_agents_pane();
                 self.refresh_needs_you_badge();
             }
         } else {
@@ -1489,6 +1544,9 @@ impl Shell {
             }
             self.stream_coalescer.reset();
             self.reload_thread();
+            cx.notify();
+        } else if good && (ask_snapshot_present_in_attention(&self.attention, thread)) {
+            // Non-open project received a waiting item: update sidebar badge and title immediately.
             cx.notify();
         }
         good
@@ -1606,6 +1664,8 @@ impl Shell {
                 fb.finish_answer();
             }
             self.running.remove(thread.as_str());
+            let _ = self.attention.mark_thread_process_ended(thread);
+            self.invalidate_agents_pane();
             if !self.window_focused {
                 self.unread_done = self.unread_done.saturating_add(1);
             }
@@ -1723,6 +1783,8 @@ impl Shell {
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.fail(&mut self.ledger, error);
             self.ok(written);
+            let _ = self.attention.mark_thread_process_ended(thread);
+            self.invalidate_agents_pane();
             self.after_turn(thread, cx);
         }
         self.refresh_needs_you_badge();
@@ -1740,6 +1802,8 @@ impl Shell {
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let written = running.turn.cancel(&mut self.ledger);
             self.ok(written);
+            let _ = self.attention.mark_thread_process_ended(thread);
+            self.invalidate_agents_pane();
             self.after_turn(thread, cx);
         }
     }
@@ -1788,15 +1852,264 @@ impl Shell {
         false
     }
 
-    /// Recomputes and updates the OS Dock/taskbar "needs you" badge (`4e.1`) only when changed.
+    /// Recomputes and updates the OS Dock/taskbar "needs you" badge across ALL projects (`Spec 24 §2`).
     pub(in crate::shell) fn refresh_needs_you_badge(&mut self) {
-        let pending_asks = self.running.values().filter(|r| r.turn.asked().is_some()).count();
-        let waiting_helpers = self.thread_helpers.iter().filter(|h| h.state == HelperState::Waiting).count();
-        let count = crate::notice::needs_you_count(pending_asks, waiting_helpers, self.unread_done);
+        let count = self.attention.total_count().saturating_add(self.unread_done);
         if count != self.last_badge {
             self.last_badge = count;
             crate::notice::set_dock_badge(count);
         }
+    }
+
+    pub(in crate::shell) fn current_answer_from() -> AnswerFrom {
+        if cfg!(target_os = "windows") { AnswerFrom::Windows } else { AnswerFrom::Mac }
+    }
+
+    /// Evaluates Spec 24 §2 repeat notices for all currently waiting items across all projects.
+    pub(in crate::shell) fn notify_attention_if_due(&mut self) {
+        let pending = self.attention.pending();
+        let items: Vec<crate::notice::WaitingNoticeItem<'_>> = pending
+            .iter()
+            .map(|w| crate::notice::WaitingNoticeItem {
+                id: w.id.as_str(),
+                reason: w.reason.word(),
+                since_ms: w.since_ms,
+            })
+            .collect();
+        let now_ms = ks_code_core::attention::now_ms();
+        if let Some(msg) = self.notice_tracker.plan(&items, now_ms, !self.settings.notices_off, self.window_focused) {
+            crate::notice::notify_message(!self.settings.notices_off, self.window_focused, &msg.title, &msg.body);
+        }
+    }
+
+    /// Single answer door for every surface (`Spec 24 §6`). Routes through `AttentionHub::answer`.
+    pub(in crate::shell) fn answer_attention(&mut self, id: &str, reply: AnswerReply, cx: &mut Context<Self>) -> Option<AnswerOutcome> {
+        let outcome = self.ok(self.attention.answer(id, reply, Self::current_answer_from()))?;
+        match &outcome {
+            AnswerOutcome::Accepted { waiting, reply, .. } => {
+                self.apply_attention_reply(waiting, reply, cx);
+            }
+            AnswerOutcome::AlreadyAnswered { message, .. } => {
+                self.error = Some(message.clone().into());
+            }
+            AnswerOutcome::NotFound => {}
+        }
+        self.invalidate_agents_pane();
+        self.refresh_needs_you_badge();
+        cx.notify();
+        Some(outcome)
+    }
+
+    fn apply_attention_reply(&mut self, waiting: &Waiting, reply: &AnswerReply, cx: &mut Context<Self>) {
+        match waiting.reason {
+            Reason::Permission => {
+                let provider_reply = match reply {
+                    AnswerReply::AllowOnce | AnswerReply::Approve => Reply::Allow,
+                    AnswerReply::AllowFiles => Reply::AllowFiles,
+                    _ => Reply::Deny,
+                };
+                if waiting.agent_stopped_waiting {
+                    let model = self
+                        .ledger
+                        .thread(&waiting.thread)
+                        .ok()
+                        .flatten()
+                        .and_then(|t| t.model)
+                        .or_else(|| self.default_model());
+                    let worked = match model {
+                        Some(m) if !self.running.contains_key(waiting.thread.as_str()) => {
+                            let answer_word = match reply {
+                                AnswerReply::AllowOnce => "allow once",
+                                AnswerReply::AllowFiles => "allow files",
+                                _ => "deny",
+                            };
+                            let prompt = format!("Late answer ({answer_word}): {}", waiting.sentence);
+                            self.begin_on(&waiting.thread, &prompt, &m, Mode::Quick, cx)
+                        }
+                        _ => false,
+                    };
+                    ks_code_core::journal::record_late_answer_restart(worked);
+                    return;
+                }
+                if let Some(ask_id) = waiting.ask_id.as_deref()
+                    && let Some(running) = self.running.get_mut(waiting.thread.as_str())
+                    && running.turn.decide(ask_id, provider_reply)
+                    && let Some(waker) = running.decided.take()
+                {
+                    waker.wake();
+                }
+            }
+            Reason::Review => {
+                if let Some(task_id) = waiting.task.as_deref() {
+                    match reply {
+                        AnswerReply::TakeAndSettle => self.settle_helper_record(&waiting.thread, task_id, true, cx),
+                        AnswerReply::SettleWithout => self.settle_helper_record(&waiting.thread, task_id, false, cx),
+                        AnswerReply::SendBack(msg) => {
+                            if let Some(store) = self.helper_store(&waiting.thread) {
+                                let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let _ = guard.update(task_id, |r| {
+                                    r.review_state = None;
+                                    r.needs_review = Some(false);
+                                });
+                            }
+                            if let Some(running) = self.running.get_mut(waiting.thread.as_str()) {
+                                let _ = running.turn.redirect_helper(task_id, msg);
+                            }
+                            if self.is_open(&waiting.thread) {
+                                self.reload_thread();
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(ask_id) = waiting.ask_id.as_deref() {
+                    let provider_reply = match reply {
+                        AnswerReply::TakeAndSettle | AnswerReply::AllowOnce | AnswerReply::Approve => Reply::Allow,
+                        _ => Reply::Deny,
+                    };
+                    if let Some(running) = self.running.get_mut(waiting.thread.as_str())
+                        && running.turn.decide(ask_id, provider_reply)
+                        && let Some(waker) = running.decided.take()
+                    {
+                        waker.wake();
+                    }
+                }
+            }
+            Reason::Release | Reason::Question => {
+                if let Some(ask_id) = waiting.ask_id.as_deref()
+                    && let Some(running) = self.running.get_mut(waiting.thread.as_str())
+                {
+                    let provider_reply = match reply {
+                        AnswerReply::Approve | AnswerReply::AllowOnce => Reply::Allow,
+                        AnswerReply::NotNow | AnswerReply::Deny => Reply::Deny,
+                        _ => Reply::Allow,
+                    };
+                    if running.turn.decide(ask_id, provider_reply)
+                        && let Some(waker) = running.decided.take()
+                    {
+                        waker.wake();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mirrors finished helpers in the open thread into `AttentionHub` (Review) or auto-settles
+    /// read-only helpers that only read something for the lead (`Spec 24 §3`).
+    pub(in crate::shell) fn sync_open_thread_helpers_to_attention(&mut self) {
+        let Some(thread) = self.open.clone() else { return };
+        let Some(store) = self.helper_store(&thread.id) else { return };
+        let now = ks_code_core::attention::now_ms();
+        let mut to_review: Vec<(String, String, String)> = Vec::new();
+        let mut changed_store = false;
+        {
+            let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for r in &mut guard.file.records {
+                let finished = matches!(r.state, HelperRecordState::Done | HelperRecordState::Stopped | HelperRecordState::Failed);
+                if !finished || r.review_state.as_deref() == Some("settled") {
+                    continue;
+                }
+                let read_only = r.branch.is_none() && !r.may_change && r.needs_review != Some(true);
+                if read_only {
+                    r.review_state = Some("settled".into());
+                    r.settled_at_ms = Some(now);
+                    r.settled_took_changes = Some(false);
+                    r.needs_review = Some(false);
+                    changed_store = true;
+                } else if r.branch.is_some() && !r.applied || r.may_change || r.needs_review == Some(true) {
+                    if r.review_state.as_deref() != Some("review") {
+                        r.review_state = Some("review".into());
+                        r.needs_review = Some(true);
+                        changed_store = true;
+                    }
+                    let sentence = format!("Review task {}: {}", r.id, r.title);
+                    let detail = r.second_look.clone().unwrap_or_else(|| r.last_report.clone());
+                    to_review.push((r.id.clone(), sentence, detail));
+                }
+            }
+            if changed_store {
+                let _ = guard.persist();
+            }
+            self.thread_helper_records = guard.file.records.clone();
+        }
+        for (task_id, sentence, detail) in to_review {
+            let _ = self.attention.push_review(
+                thread.project.clone(),
+                thread.id.clone(),
+                task_id,
+                sentence,
+                detail,
+                now,
+            );
+        }
+    }
+
+    /// Settles a helper task: updates optional `HelperRecord` fields and stops any live helper copy.
+    fn settle_helper_record(&mut self, thread: &ThreadId, task_id: &str, took_changes: bool, _cx: &mut Context<Self>) {
+        if let Some(running) = self.running.get(thread.as_str()) {
+            let _ = running.turn.stop_helper(task_id);
+        }
+        if let Some(sw) = self.standalone_workers.get(thread.as_str()) {
+            let _ = sw.stop_one(task_id);
+        }
+        let now = ks_code_core::attention::now_ms();
+        if let Some(store) = self.helper_store(thread) {
+            let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard.update(task_id, |r| {
+                r.review_state = Some("settled".into());
+                r.settled_at_ms = Some(now);
+                r.settled_took_changes = Some(took_changes);
+                r.needs_review = Some(false);
+                if took_changes {
+                    r.applied = true;
+                }
+            });
+            if self.is_open(thread) {
+                self.thread_helper_records = guard.file.records.clone();
+                self.thread_helpers = self.thread_helper_records.iter().map(Helper::from_record).collect();
+            }
+        }
+    }
+
+    /// Returns a settled task back to `Review` inside `AttentionHub` (`Spec 24 §2`).
+    pub(in crate::shell) fn bring_back_task(&mut self, thread: &ThreadId, task_id: &str, cx: &mut Context<Self>) {
+        let project = self
+            .ledger
+            .thread(thread)
+            .ok()
+            .flatten()
+            .map(|t| t.project);
+        let Some(project) = project else { return };
+        let mut review_info = None;
+        if let Some(store) = self.helper_store(thread) {
+            let mut guard = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard.update(task_id, |r| {
+                r.review_state = Some("review".into());
+                r.needs_review = Some(true);
+                r.settled_at_ms = None;
+                r.settled_took_changes = None;
+                review_info = Some((
+                    format!("Review task {}: {}", r.id, r.title),
+                    r.second_look.clone().unwrap_or_else(|| r.last_report.clone()),
+                ));
+            });
+            if self.is_open(thread) {
+                self.thread_helper_records = guard.file.records.clone();
+                self.thread_helpers = self.thread_helper_records.iter().map(Helper::from_record).collect();
+            }
+        }
+        if let Some((sentence, detail)) = review_info {
+            let _ = self.attention.push_review(
+                project,
+                thread.clone(),
+                task_id.to_owned(),
+                sentence,
+                detail,
+                ks_code_core::attention::now_ms(),
+            );
+        }
+        self.invalidate_agents_pane();
+        self.refresh_needs_you_badge();
+        cx.notify();
     }
 
     fn quit_prompt_panel(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
@@ -2283,14 +2596,32 @@ impl Shell {
             for (n, (project, threads)) in self.projects.iter().enumerate() {
                 let id = project.id.clone();
                 let name = SharedString::from(project.name.clone());
+                let waiting_for_project = self.attention.count_for_project(&project.id);
+                let project_badge = (waiting_for_project > 0).then(|| {
+                    let badge_text = l.with("attention.project_badge", "count", &waiting_for_project.to_string());
+                    div()
+                        .id(ElementId::Name(format!("project-waiting-{n}").into()))
+                        .role(Role::Status)
+                        .aria_label(badge_text.clone())
+                        .flex_none()
+                        .px_1()
+                        .rounded(px(10.))
+                        .bg(c.warning)
+                        .text_color(gpui::hsla(0.11, 1., 0.06, 1.))
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(badge_text)
+                });
                 rows.push(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_1()
                         .pt_2()
                         .pl_3()
                         .child(div().id(("project", n)).role(Role::Heading).aria_label(name.clone()).flex_1().min_w_0().truncate().text_size(px(13.)).text_color(c.subtle).child(name))
+                        .children(project_badge)
                         .child(
                             button(("new-in", n), "+".into(), c)
                                 .aria_label(l.with("sidebar.new_thread_in", "project", &project.name))
@@ -2390,7 +2721,13 @@ impl Shell {
                 if out.iter().any(|e| e.id == p.id) {
                     continue;
                 }
-                let relevant = matches!(p.state, HelperState::Waiting | HelperState::Running)
+                let tracked = self
+                    .thread_helper_records
+                    .iter()
+                    .find(|r| r.id == p.id)
+                    .is_some_and(|r| matches!(r.review_state.as_deref(), Some("settled" | "review")));
+                let relevant = tracked
+                    || matches!(p.state, HelperState::Waiting | HelperState::Running)
                     || (p.branch.is_some() && !p.applied && !matches!(p.state, HelperState::HandedOver));
                 if relevant {
                     out.push(p.clone());
@@ -3014,10 +3351,26 @@ impl Shell {
         let row = || div().flex().flex_wrap().gap_2();
         if let Some(ask) = self.open_turn().and_then(Turn::asked) {
             let question = l.question(ask.kind);
+            let waiting_id = self
+                .attention
+                .pending()
+                .into_iter()
+                .find(|w| w.ask_id.as_deref() == Some(ask.id.as_str()))
+                .map(|w| w.id);
             let act = |id: &'static str, text: SharedString, reply: Reply| {
                 let ask = ask.id.clone();
+                let wid = waiting_id.clone();
+                let att_reply = match reply {
+                    Reply::Allow => AnswerReply::AllowOnce,
+                    Reply::AllowFiles => AnswerReply::AllowFiles,
+                    Reply::Deny => AnswerReply::Deny,
+                };
                 button(id, text, c).border_color(c.border).on_click(cx.listener(move |this, _, window, cx| {
-                    this.reply(&ask, reply, cx);
+                    if let Some(wid) = wid.as_deref() {
+                        this.answer_attention(wid, att_reply.clone(), cx);
+                    } else {
+                        this.reply(&ask, reply, cx);
+                    }
                     this.focus_main(window, cx);
                 }))
             };
@@ -3394,7 +3747,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .child(self.sidebar(l, c, cx))
             .child(div().flex().flex_col().flex_1().min_w_0().h_full().children(error).child(div().flex_1().min_h_0().child(main)))
-            .children(self.agents_pane(viewport_w, l, c, cx))
+            .children(self.agents_pane(viewport_w, c, window, cx))
             .children(self.quit_prompt_panel(l, c, cx))
             .children(self.summary_modal_element(l, c, cx).map(|m| deferred(div().absolute().inset_0().flex().items_center().justify_center().occlude().child(m)).with_priority(3)))
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
@@ -3465,6 +3818,10 @@ pub(in crate::shell) struct CompactJob {
 /// Returns the entry index after which the `/clear` `"New start"` or `/compact` divider belongs (`entry.seq <= up_to_seq`).
 pub(in crate::shell) fn clear_divider_after_index(entries: &[Entry], up_to_seq: Seq) -> Option<usize> {
     entries.iter().rposition(|e| e.seq <= up_to_seq)
+}
+
+fn ask_snapshot_present_in_attention(hub: &AttentionHub, thread: &ThreadId) -> bool {
+    hub.pending().iter().any(|w| &w.thread == thread)
 }
 
 #[path = "compact_glue.rs"]
