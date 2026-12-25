@@ -300,6 +300,7 @@ fn screenshot_main(screen: String, dark: bool) -> i32 {
                             project_goal: "Ship 1.6.0 with clean UI, live terminal, and tasks in order".into(),
                             queued_count: 1,
                             thread_count: 4,
+                            has_other_projects: true,
                             filter_to_open_project: false,
                             tasks,
                         };

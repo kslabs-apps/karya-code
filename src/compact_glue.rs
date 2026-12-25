@@ -461,12 +461,30 @@ impl Shell {
             .filter(|p| !p.is_clear() && !p.summary.trim().is_empty())
             .map(|p| p.summary.clone());
         let split = compact::split_for_compaction(&visible_entries, compact::KEPT_TAIL_TOKENS);
-        let Some(up_to_seq) = split.up_to_seq else {
-            return false;
+        let (up_to_seq, to_summarize): (Seq, Vec<Entry>) = match split.up_to_seq {
+            Some(seq) => (seq, split.to_summarize.into_iter().cloned().collect()),
+            None if user_requested => {
+                let zero_split = compact::split_for_compaction(&visible_entries, 0);
+                if let Some(seq) = zero_split.up_to_seq {
+                    (seq, zero_split.to_summarize.into_iter().cloned().collect())
+                } else if let Some(last) = visible_entries.last() {
+                    (last.seq, visible_entries.clone())
+                } else {
+                    if self.is_open(thread) {
+                        self.error = Some(self.language().t("compact.error.nothing_to_compact"));
+                    }
+                    cx.notify();
+                    return false;
+                }
+            }
+            None => return false,
         };
-        let to_summarize: Vec<Entry> = split.to_summarize.into_iter().cloned().collect();
         let to_summarize_refs: Vec<&Entry> = to_summarize.iter().collect();
         if compact::build_summary_chunks(&to_summarize_refs, "", 128_000).is_empty() {
+            if user_requested && self.is_open(thread) {
+                self.error = Some(self.language().t("compact.error.nothing_to_compact"));
+                cx.notify();
+            }
             return false;
         }
         let mut before_tokens = compact::token_stats(&to_summarize_refs, "").0;

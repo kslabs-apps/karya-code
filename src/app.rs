@@ -111,9 +111,28 @@ impl Showing {
     }
 }
 
+/// Handles app-level `Quit` (`Cmd+Q` / menu Quit) by asking every open `Shell` window first.
+/// Only quits when every `Shell` approves (or none is open).
+pub(crate) fn handle_quit_action(cx: &mut App) {
+    let mut blocked = None;
+    for handle in cx.windows() {
+        if let Some(win) = handle.downcast::<crate::shell::Shell>() {
+            let can_quit = win.update(cx, |this, _, cx| this.request_quit(cx)).unwrap_or(true);
+            if !can_quit {
+                blocked = Some(win);
+            }
+        }
+    }
+    if let Some(win) = blocked {
+        let _ = win.update(cx, |_, window, _| window.activate_window());
+        return;
+    }
+    cx.quit();
+}
+
 /// Everything from the keys to the window.
 pub(crate) fn start(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| handle_quit_action(cx));
     bind_keys(cx);
     open(folder, keys, showing, cx);
 }

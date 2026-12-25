@@ -2127,37 +2127,59 @@ impl Shell {
                     self.focus_main(window, cx);
                     return cx.notify();
                 };
+                let finish_undo = |this: &mut Self,
+                                   open: ks_code_core::ledger::Thread,
+                                   turn_seq: Seq,
+                                   saved_question: Option<(ThreadId, String)>,
+                                   window: &mut Window,
+                                   cx: &mut Context<Self>| {
+                    let prev_seq = this.entries.iter().rev().find(|e| e.seq < turn_seq).map(|e| e.seq);
+                    let new_id = match prev_seq {
+                        Some(seq) => {
+                            let made = this.ledger.branch(&open.id, seq);
+                            this.ok(made)
+                        }
+                        None => {
+                            let model = open.model.clone().or_else(|| this.default_model());
+                            let started = this.ledger.start_thread(&open.project, model);
+                            this.ok(started)
+                        }
+                    };
+                    if let Some(id) = new_id {
+                        this.reload_sidebar();
+                        this.show(&id, window, cx);
+                        if let Some((orig_tid, question)) = saved_question
+                            && orig_tid == open.id
+                        {
+                            this.composer.update(cx, |f, cx| f.set(&question, cx));
+                        }
+                    }
+                    this.focus_main(window, cx);
+                    cx.notify();
+                };
                 if let Some(plan) = plan
                     && !plan.no_git
-                    && let Err(err) = ks_code_core::undo_store::apply_undo(&plan, &resolutions)
                 {
-                    self.error = Some(SharedString::from(err.to_string()));
-                    self.focus_main(window, cx);
-                    return cx.notify();
+                    let bg = cx.background_executor().spawn(async move {
+                        ks_code_core::undo_store::apply_undo(&plan, &resolutions)
+                    });
+                    cx.spawn_in(window, async move |this, cx| {
+                        let outcome = bg.await;
+                        let _ = this.update_in(cx, |this, window, cx| match outcome {
+                            Ok(_out) => {
+                                finish_undo(this, open, turn_seq, saved_question, window, cx);
+                            }
+                            Err(err) => {
+                                this.error = Some(SharedString::from(err.to_string()));
+                                this.focus_main(window, cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                } else {
+                    finish_undo(self, open, turn_seq, saved_question, window, cx);
                 }
-                let prev_seq = self.entries.iter().rev().find(|e| e.seq < turn_seq).map(|e| e.seq);
-                let new_id = match prev_seq {
-                    Some(seq) => {
-                        let made = self.ledger.branch(&open.id, seq);
-                        self.ok(made)
-                    }
-                    None => {
-                        let model = open.model.clone().or_else(|| self.default_model());
-                        let started = self.ledger.start_thread(&open.project, model);
-                        self.ok(started)
-                    }
-                };
-                if let Some(id) = new_id {
-                    self.reload_sidebar();
-                    self.show(&id, window, cx);
-                    if let Some((orig_tid, question)) = saved_question
-                        && orig_tid == open.id
-                    {
-                        self.composer.update(cx, |f, cx| f.set(&question, cx));
-                    }
-                }
-                self.focus_main(window, cx);
-                cx.notify();
             }
         }
     }
@@ -2199,6 +2221,12 @@ impl Shell {
     /// Never approves any waiting permission and never stops/restarts the running answer.
     fn send_queued(&mut self, kind: crate::queue_view::QueueKind, cx: &mut Context<Self>) {
         let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
+        if !self.pending_pictures.is_empty() {
+            // Point 6(a): never drop or silently queue pictures without their attachment.
+            self.error = Some(self.language().t("pictures.error.wait_for_answer"));
+            cx.notify();
+            return;
+        }
         let text = self.composer.read(cx).text().to_owned();
         if text.trim().is_empty() {
             return;
@@ -2326,10 +2354,23 @@ impl Shell {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let question = self.composer.read(cx).text().to_owned();
+        if self.open.is_none() && self.may_write() && !self.projects.is_empty() {
+            let strictly_typed = self.composer.read(cx).is_strictly_typed();
+            if let Some(cmd) = crate::own_command::parse_typed_command(&question, strictly_typed) {
+                self.run_own_command(cmd, window, cx);
+                self.composer.update(cx, |f, cx| f.set("", cx));
+                return;
+            }
+            if !strictly_typed && crate::own_command::parse_typed_command(&question, true).is_some() {
+                self.error = Some(self.language().t("own_command.error.type_by_hand"));
+                cx.notify();
+                return;
+            }
+        }
         if !self.can_send(cx) {
             return;
         }
-        let question = self.composer.read(cx).text().to_owned();
         if self.compact_ui.slash_popup.open {
             if let Some(action) = self.compact_ui.slash_popup.accept_selected() {
                 self.composer.update(cx, |f, cx| {
@@ -2377,8 +2418,14 @@ impl Shell {
         }
         let strictly_typed = self.composer.read(cx).is_strictly_typed();
         if let Some(cmd) = crate::own_command::parse_typed_command(&question, strictly_typed) {
-            self.run_own_command(cmd, cx);
+            self.run_own_command(cmd, window, cx);
             self.composer.update(cx, |f, cx| f.set("", cx));
+            return;
+        }
+        if !strictly_typed && crate::own_command::parse_typed_command(&question, true).is_some() {
+            // B27 refinement: never silently forward a pasted !command to the model.
+            self.error = Some(self.language().t("own_command.error.type_by_hand"));
+            cx.notify();
             return;
         }
         if let Some(tid) = self.open.as_ref().map(|t| t.id.0.clone()) {
@@ -2470,7 +2517,13 @@ impl Shell {
         }
     }
 
-    fn run_own_command(&mut self, cmd: crate::own_command::OwnCommand, cx: &mut Context<Self>) {
+    fn run_own_command(&mut self, cmd: crate::own_command::OwnCommand, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.is_none()
+            && self.may_write()
+            && let Some(project) = self.projects.first().map(|(p, _)| p.id.clone())
+        {
+            self.new_thread_in(&project, window, cx);
+        }
         let Some(thread) = self.open.as_ref().map(|t| (t.id.clone(), t.project.clone())) else {
             return;
         };
@@ -3951,7 +4004,7 @@ impl Shell {
         // without recording a miss. Human sends already ran `on_user_sent_for_suggestion` first.
         self.cancel_suggestion_for(thread.as_str(), cx);
         self.learn_words(question, cx);
-        let undo_ctx = if mode.may_change()
+        let undo_target = if mode.may_change()
             && let Some(data) = self.data_folder()
             && let Some(pid) = self.ledger.thread(thread).ok().flatten().map(|t| t.project)
             && let Some(folder) = self.project_folder_of(&pid)
@@ -3961,18 +4014,53 @@ impl Shell {
                     _ => None,
                 })
             })
-            && let Ok(meta) = ks_code_core::undo_store::snapshot_before_turn(&data, thread.as_str(), turn_seq, &folder)
-            && !meta.no_git
         {
-            Some((turn_seq, folder))
+            Some((data, turn_seq, folder))
         } else {
             None
         };
         if let Next::Ask(..) = next {
-            let task = self.ask(thread.clone(), next, cx);
-            self.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx, _task: task });
-        } else {
-            self.take_undo_snapshot_after(thread, undo_ctx, cx);
+            if let Some((data, turn_seq, folder)) = undo_target {
+                // Point 1: run `snapshot_before_turn` off the UI thread; start the agent only after it finishes.
+                let tid = thread.0.clone();
+                let folder_bg = folder.clone();
+                let thread_for_ask = thread.clone();
+                let undo_ctx = Some((turn_seq, folder));
+                let bg = cx.background_executor().spawn(async move {
+                    ks_code_core::undo_store::snapshot_before_turn(&data, &tid, turn_seq, &folder_bg)
+                });
+                let launch = cx.spawn(async move |this, cx| {
+                    let meta = bg.await;
+                    let _ = this.update(cx, |this, cx| {
+                        let Some(running) = this.running.get_mut(thread_for_ask.as_str()) else {
+                            return;
+                        };
+                        let ok_git = matches!(meta, Ok(m) if !m.no_git);
+                        if !ok_git {
+                            running.undo_ctx = None;
+                        }
+                        let ask_task = this.ask(thread_for_ask.clone(), next, cx);
+                        if let Some(running) = this.running.get_mut(thread_for_ask.as_str()) {
+                            running._task = ask_task;
+                        }
+                    });
+                });
+                self.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx, _task: launch });
+            } else {
+                let task = self.ask(thread.clone(), next, cx);
+                self.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: task });
+            }
+        } else if let Some((data, turn_seq, folder)) = undo_target {
+            let tid = thread.0.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if let Ok(m) = ks_code_core::undo_store::snapshot_before_turn(&data, &tid, turn_seq, &folder)
+                        && !m.no_git
+                    {
+                        let _ = ks_code_core::undo_store::snapshot_after_turn(&data, &tid, turn_seq, &folder);
+                    }
+                })
+                .detach();
         }
         let trust_label = self.trusts.get(thread.as_str()).copied().unwrap_or_default().word().to_string();
         self.door_broadcast(
@@ -5048,7 +5136,7 @@ impl Shell {
     }
 
     /// Returns `true` when it is safe to quit immediately; otherwise opens the confirmation prompt.
-    pub(in crate::shell) fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
         let busy = self.busy_for_quit();
         if busy == (0, 0) {
             self.quit_prompt = None;
@@ -5366,6 +5454,13 @@ impl Shell {
     /// read-only helpers that only read something for the lead (`Spec 24 §3`).
     pub(in crate::shell) fn sync_open_thread_helpers_to_attention(&mut self) {
         let Some(thread) = self.open.clone() else { return };
+        let chain_helper_ids: HashSet<String> = self
+            .chain_store_for(&thread.project)
+            .file
+            .chains
+            .iter()
+            .flat_map(|c| c.steps.iter().filter_map(|s| s.helper_id.clone()))
+            .collect();
         let Some(store) = self.helper_store(&thread.id) else { return };
         let now = ks_code_core::attention::now_ms();
         let mut to_review: Vec<(String, String, String)> = Vec::new();
@@ -5375,6 +5470,15 @@ impl Shell {
             for r in &mut guard.file.records {
                 let finished = matches!(r.state, HelperRecordState::Done | HelperRecordState::Stopped | HelperRecordState::Failed);
                 if !finished || r.review_state.as_deref() == Some("settled") {
+                    continue;
+                }
+                if chain_helper_ids.contains(&r.id) {
+                    // B30: chain steps share ONE combined Review row emitted by `push_chain_review_row`.
+                    r.review_state = Some("settled".into());
+                    r.settled_at_ms = Some(now);
+                    r.settled_took_changes = Some(false);
+                    r.needs_review = Some(false);
+                    changed_store = true;
                     continue;
                 }
                 let read_only = r.branch.is_none() && !r.may_change && r.needs_review != Some(true);
@@ -6813,6 +6917,7 @@ impl Shell {
             project_goal: open_goal,
             queued_count: 0,
             thread_count: self.projects.iter().map(|(_, ts)| ts.len()).sum(),
+            has_other_projects: self.projects.len() > 1,
             filter_to_open_project: false,
             tasks: rows,
         }
@@ -6824,7 +6929,11 @@ impl Shell {
         match self.wide_board.clone() {
             Some(existing) => {
                 existing.update(cx, |v, cx| {
-                    v.data = data;
+                    let keep_filter = v.data.filter_to_open_project;
+                    v.data = crate::wide_view::WideViewData {
+                        filter_to_open_project: keep_filter,
+                        ..data
+                    };
                     v.dark = dark;
                     v.language = lang;
                     cx.notify();

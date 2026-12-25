@@ -308,6 +308,9 @@ impl Field {
             let kept: String = self.edit.text().chars().filter(char::is_ascii_graphic).collect();
             self.edit.set(&kept);
         }
+        if self.edit.text().is_empty() {
+            self.has_untyped_insert = false;
+        }
         window.notify_text_input_changed(&self.focus);
         cx.emit(FieldEvent::Changed);
         cx.notify();

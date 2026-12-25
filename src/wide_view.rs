@@ -182,6 +182,8 @@ pub struct WideViewData {
     pub project_goal: String,
     pub queued_count: usize,
     pub thread_count: usize,
+    /// True when the user has more than one project in the sidebar, even if 0-1 projects have active tasks.
+    pub has_other_projects: bool,
     /// When `true` and `open_project_id` is `Some`, only rows belonging to that project are shown.
     /// When `false`, all rows are shown with each row's true `project_name` badge.
     pub filter_to_open_project: bool,
@@ -363,7 +365,9 @@ impl Render for WideView {
         let settled_total = settled_shown.len() + put_away;
         let show_project_badges = !self.data.filter_to_open_project && self.data.has_multiple_projects();
 
-        let filter_controls = if self.data.has_multiple_projects() && self.data.open_project_id.is_some() {
+        let filter_controls = if self.data.open_project_id.is_some()
+            && (self.data.has_multiple_projects() || self.data.has_other_projects)
+        {
             let only_open = self.data.filter_to_open_project;
             let pill = |id: &'static str, active: bool, label: SharedString, target: bool| {
                 div()
@@ -1295,6 +1299,7 @@ mod tests {
             project_goal: "Ship version 2.0 with clean Hindi".into(),
             queued_count: 1,
             thread_count: 3,
+            has_other_projects: false,
             filter_to_open_project: false,
             tasks: vec![
                 WideTaskRow {
@@ -1419,5 +1424,33 @@ mod tests {
                 .with_reduced_motion(true)
         });
         visual_dark.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn b18_filter_switch_shows_with_other_projects_and_wide_labels_differ(cx: &mut gpui::TestAppContext) {
+        // B18 Fix A: Agents-pane widen label must differ from the 3-column Wide view board label.
+        assert_ne!(
+            Language::English.t("swarm.pane.wide"),
+            Language::English.t("attention.wide_view")
+        );
+
+        // B18 Fix B: Filter pills render when `has_other_projects` is true even if only one project has tasks.
+        let mut data = sample_data();
+        data.tasks.retain(|t| t.project_id == "p-griha");
+        assert!(!data.has_multiple_projects());
+        data.has_other_projects = true;
+
+        let (view, visual) = cx.add_window_view(move |_, _| {
+            WideView::new(data.clone(), false, Language::English)
+        });
+        visual.run_until_parked();
+        view.update(visual, |v, cx| {
+            assert!(!v.data.filter_to_open_project);
+            v.set_filter_to_open_project(true, cx);
+            assert!(v.data.filter_to_open_project);
+            v.set_filter_to_open_project(false, cx);
+            assert!(!v.data.filter_to_open_project);
+        });
+        visual.run_until_parked();
     }
 }

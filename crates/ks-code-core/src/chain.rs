@@ -732,12 +732,10 @@ impl ChainStore {
                     step_index: idx,
                     command,
                 }
-            } else if chain.go_on_without_check {
-                Self::advance_after_step(chain, idx)
             } else {
-                chain.steps[idx].state = ChainStepState::Paused;
-                chain.state = ChainState::Paused(PauseReason::NoCheckPause);
-                StepFinishedAction::Paused(PauseReason::NoCheckPause)
+                // B30: when no check command is configured and no question is open,
+                // advance automatically to the next task (or combined ReviewReady).
+                Self::advance_after_step(chain, idx)
             }
         };
         self.persist()?;
@@ -1056,22 +1054,32 @@ mod tests {
             ChainStepState::Paused
         );
 
-        // 2. No check command pauses with NoCheckPause until "Go on", unless toggle is enabled.
+        // 2. Open question still pauses (resuming same step on Go on); with no check command
+        // and no open question, the chain advances automatically to the next step and then ReviewReady (B30).
         reopened.start_chain(&c_run.id).unwrap();
-        let paused = reopened
-            .on_step_finished(&c_run.id, None, Some("karya/b1".into()), None, false)
+        let paused_q = reopened
+            .on_step_finished(&c_run.id, None, Some("karya/b1".into()), None, true)
             .unwrap();
-        assert_eq!(paused, StepFinishedAction::Paused(PauseReason::NoCheckPause));
+        assert_eq!(paused_q, StepFinishedAction::Paused(PauseReason::OpenQuestion));
+
         match reopened.go_on(&c_run.id).unwrap() {
+            StepFinishedAction::StartNext(plan) => {
+                assert_eq!(plan.step_index, 0);
+            }
+            other => panic!("expected StartNext resume of step 0, got {other:?}"),
+        }
+
+        // Finishing step 0 without a check command advances automatically to step 1.
+        match reopened
+            .on_step_finished(&c_run.id, None, Some("karya/b1".into()), None, false)
+            .unwrap()
+        {
             StepFinishedAction::StartNext(plan) => {
                 assert_eq!(plan.step_index, 1);
                 assert_eq!(plan.copy, StepCopyPlan::FromBranch("karya/b1".into()));
             }
-            other => panic!("expected StartNext, got {other:?}"),
+            other => panic!("expected automatic StartNext without check command, got {other:?}"),
         }
-
-        // Toggle "go on without a check" advances straight to ReviewReady.
-        reopened.set_go_on_without_check(&c_run.id, true).unwrap();
         let finished = reopened
             .on_step_finished(&c_run.id, None, Some("karya/b2".into()), None, false)
             .unwrap();
