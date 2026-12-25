@@ -469,6 +469,8 @@ struct Decl {
     node_id: usize,
     kind: DeclKind,
     exported: bool,
+    /// True when the owning declaration statement is a direct child of `program`.
+    is_top_level: bool,
     /// For unused functions/classes, ignore recursive reads inside this byte range.
     self_body_range: Option<(usize, usize)>,
     /// For imports: owning `import_statement` byte range and source module path.
@@ -516,6 +518,11 @@ struct ImportStmtInfo {
 fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
     let is_ts = matches!(lang, Lang::Ts | Lang::Tsx);
+    let is_module = {
+        let mut c = root.walk();
+        root.children(&mut c)
+            .any(|ch| matches!(ch.kind(), "import_statement" | "export_statement"))
+    };
 
     // Checks that always run, even when eval/with is present.
     check_js_unreachable(file, text, root, fp, &mut findings);
@@ -573,6 +580,7 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
                     node_id: name_node.id(),
                     kind: DeclKind::Function,
                     exported,
+                    is_top_level: node.parent().is_some_and(|p| p.kind() == "program"),
                     self_body_range,
                     import_stmt_id: None,
                     import_spec_range: None,
@@ -610,6 +618,7 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
                     node_id: name_node.id(),
                     kind: DeclKind::Class,
                     exported,
+                    is_top_level: node.parent().is_some_and(|p| p.kind() == "program"),
                     self_body_range,
                     import_stmt_id: None,
                     import_spec_range: None,
@@ -643,6 +652,7 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
                     node_id: name_node.id(),
                     kind,
                     exported,
+                    is_top_level: node.parent().is_some_and(|p| p.kind() == "program"),
                     self_body_range: None,
                     import_stmt_id: None,
                     import_spec_range: None,
@@ -693,6 +703,7 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
                     .filter(|ch| ch.kind() == "variable_declarator")
                     .collect()
             };
+            let is_top_level = node.parent().is_some_and(|p| p.kind() == "program");
             let single_declarator = declarators.len() == 1;
             let stmt_del_span = if !exported && single_declarator {
                 Some(line_or_node_delete_span(text, node.start_byte(), node.end_byte()))
@@ -723,6 +734,7 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
                         text,
                         kind,
                         exported,
+                        is_top_level,
                         is_call_like,
                         edit_span,
                         let_edit_span.clone(),
@@ -736,6 +748,7 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
         }
         "variable_declaration" => {
             let exported = is_directly_exported(node);
+            let is_top_level = node.parent().is_some_and(|p| p.kind() == "program");
             let declarators: Vec<Node<'_>> = {
                 let mut c = node.walk();
                 node.children(&mut c)
@@ -772,6 +785,7 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
                         text,
                         DeclKind::VarVar,
                         exported,
+                        is_top_level,
                         is_call_like,
                         edit_span,
                         None,
@@ -859,19 +873,23 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
         if decl_ids.contains(&node.id()) {
             return;
         }
-        if is_js_non_read_identifier(node, text) {
+        let is_write_target = is_js_write_target_ident(node);
+        if is_js_non_read_identifier(node, text) && !is_write_target {
             return;
         }
         let name = slice(text, node);
-        if is_self_update_read(node, name, text) {
-            return;
+        if !is_write_target {
+            if is_self_update_read(node, name, text) {
+                return;
+            }
+            reads
+                .entry(name.to_owned())
+                .or_default()
+                .push((node.start_byte(), node.end_byte()));
         }
-        reads
-            .entry(name.to_owned())
-            .or_default()
-            .push((node.start_byte(), node.end_byte()));
 
-        // JS/JSX-only undeclared name check (never TS/TSX).
+        // JS/JSX-only undeclared name check (never TS/TSX), including write targets so
+        // removing a variable that is written later is caught by the safety guard.
         if !is_ts
             && node.kind() == "identifier"
             && !all_declared_names.contains(name)
@@ -880,6 +898,11 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
             && !is_safe_undeclared_position(node, text)
             && reported_undeclared.insert(name.to_owned())
         {
+            let msg = if is_write_target {
+                format!("`{name}` is assigned, but never declared.")
+            } else {
+                format!("`{name}` is used, but never declared.")
+            };
             findings.push(make_finding(
                 file,
                 text,
@@ -888,7 +911,7 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
                 node.end_byte(),
                 "undeclared",
                 Some(name.to_owned()),
-                format!("`{name}` is used, but never declared."),
+                msg,
                 FindingAction::Agent,
                 None,
             ));
@@ -997,6 +1020,23 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
             }
             DeclKind::Function => {
                 if !is_read {
+                    let (action, msg) = if !is_module && decl.is_top_level {
+                        (
+                            FindingAction::Show,
+                            format!(
+                                "The function `{}` is not used in this file. If another script uses it, leave it.",
+                                decl.name
+                            ),
+                        )
+                    } else {
+                        (
+                            FindingAction::Agent,
+                            format!(
+                                "The function `{}` is never used. Remove it, or call it.",
+                                decl.name
+                            ),
+                        )
+                    };
                     findings.push(make_finding(
                         file,
                         text,
@@ -1005,17 +1045,28 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
                         decl.byte_end,
                         "unused_function",
                         Some(decl.name.clone()),
-                        format!(
-                            "The function `{}` is never used. Remove it, or call it.",
-                            decl.name
-                        ),
-                        FindingAction::Agent,
+                        msg,
+                        action,
                         None,
                     ));
                 }
             }
             DeclKind::Class => {
                 if !is_read {
+                    let (action, msg) = if !is_module && decl.is_top_level {
+                        (
+                            FindingAction::Show,
+                            format!(
+                                "The class `{}` is not used in this file. If another script uses it, leave it.",
+                                decl.name
+                            ),
+                        )
+                    } else {
+                        (
+                            FindingAction::Agent,
+                            format!("The class `{}` is never used. Remove it, or use it.", decl.name),
+                        )
+                    };
                     findings.push(make_finding(
                         file,
                         text,
@@ -1024,8 +1075,8 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
                         decl.byte_end,
                         "unused_class",
                         Some(decl.name.clone()),
-                        format!("The class `{}` is never used. Remove it, or use it.", decl.name),
-                        FindingAction::Agent,
+                        msg,
+                        action,
                         None,
                     ));
                 }
@@ -1083,7 +1134,25 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
             }
             DeclKind::ConstVar | DeclKind::VarVar => {
                 if !is_read {
-                    let (action, msg, es) = if decl.var_is_call_like {
+                    let (action, msg, es) = if !is_module && decl.is_top_level {
+                        (
+                            FindingAction::Show,
+                            format!(
+                                "`{}` is declared at the top level, but nothing in this file reads it. If another script uses it, leave it.",
+                                decl.name
+                            ),
+                            None,
+                        )
+                    } else if writes.contains(&decl.name) {
+                        (
+                            FindingAction::Agent,
+                            format!(
+                                "`{}` is changed here, but nothing reads it. Check whether it should be removed or used.",
+                                decl.name
+                            ),
+                            None,
+                        )
+                    } else if decl.var_is_call_like {
                         (
                             FindingAction::Agent,
                             format!(
@@ -1115,7 +1184,25 @@ fn check_js(file: &str, lang: Lang, text: &str, root: Node<'_>, fp: &str) -> Vec
             }
             DeclKind::LetVar => {
                 if !is_read {
-                    let (action, msg, es) = if decl.var_is_call_like {
+                    let (action, msg, es) = if !is_module && decl.is_top_level {
+                        (
+                            FindingAction::Show,
+                            format!(
+                                "`{}` is declared at the top level, but nothing in this file reads it. If another script uses it, leave it.",
+                                decl.name
+                            ),
+                            None,
+                        )
+                    } else if writes.contains(&decl.name) {
+                        (
+                            FindingAction::Agent,
+                            format!(
+                                "`{}` is changed here, but nothing reads it. Check whether it should be removed or used.",
+                                decl.name
+                            ),
+                            None,
+                        )
+                    } else if decl.var_is_call_like {
                         (
                             FindingAction::Agent,
                             format!(
@@ -1541,6 +1628,7 @@ fn collect_js_imports(
                         node_id: part.id(),
                         kind: DeclKind::Import,
                         exported: false,
+                        is_top_level: true,
                         self_body_range: None,
                         import_stmt_id: Some(stmt_id),
                         import_spec_range: Some((part.start_byte(), part.end_byte())),
@@ -1567,6 +1655,7 @@ fn collect_js_imports(
                                 node_id: sub.id(),
                                 kind: DeclKind::Import,
                                 exported: false,
+                                is_top_level: true,
                                 self_body_range: None,
                                 import_stmt_id: Some(stmt_id),
                                 import_spec_range: Some((part.start_byte(), part.end_byte())),
@@ -1603,6 +1692,7 @@ fn collect_js_imports(
                                     node_id: local_node.id(),
                                     kind: DeclKind::Import,
                                     exported: false,
+                                    is_top_level: true,
                                     self_body_range: None,
                                     import_stmt_id: Some(stmt_id),
                                     import_spec_range: Some((spec.start_byte(), spec.end_byte())),
@@ -1641,6 +1731,7 @@ fn collect_js_pattern_decls(
     text: &str,
     kind: DeclKind,
     exported: bool,
+    is_top_level: bool,
     var_is_call_like: bool,
     var_edit_span: Option<EditSpan>,
     let_edit_span: Option<EditSpan>,
@@ -1663,6 +1754,7 @@ fn collect_js_pattern_decls(
                 node_id: pattern.id(),
                 kind,
                 exported,
+                is_top_level,
                 self_body_range: None,
                 import_stmt_id: None,
                 import_spec_range: None,
@@ -1698,6 +1790,7 @@ fn collect_js_pattern_decls(
                             node_id: child.id(),
                             kind,
                             exported,
+                            is_top_level,
                             self_body_range: None,
                             import_stmt_id: None,
                             import_spec_range: None,
@@ -1716,6 +1809,7 @@ fn collect_js_pattern_decls(
                                 text,
                                 kind,
                                 exported,
+                                is_top_level,
                                 var_is_call_like,
                                 None,
                                 let_edit_span.clone(),
@@ -1733,6 +1827,7 @@ fn collect_js_pattern_decls(
                                 text,
                                 kind,
                                 exported,
+                                is_top_level,
                                 var_is_call_like,
                                 None,
                                 let_edit_span.clone(),
@@ -1759,6 +1854,7 @@ fn collect_js_pattern_decls(
                         text,
                         kind,
                         exported,
+                        is_top_level,
                         var_is_call_like,
                         None,
                         let_edit_span.clone(),
@@ -1777,6 +1873,7 @@ fn collect_js_pattern_decls(
                     text,
                     kind,
                     exported,
+                    is_top_level,
                     var_is_call_like,
                     var_edit_span,
                     let_edit_span,
@@ -1892,6 +1989,21 @@ fn expr_may_have_side_effect(node: Node<'_>) -> bool {
 
 fn is_directly_exported(node: Node<'_>) -> bool {
     node.parent().is_some_and(|p| p.kind() == "export_statement")
+}
+
+fn is_js_write_target_ident(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "assignment_expression" | "augmented_assignment_expression" => {
+            parent.child_by_field_name("left").map(|n| n.id()) == Some(node.id())
+        }
+        "update_expression" => {
+            parent.child_by_field_name("argument").map(|n| n.id()) == Some(node.id())
+        }
+        _ => false,
+    }
 }
 
 fn is_js_non_read_identifier(node: Node<'_>, text: &str) -> bool {

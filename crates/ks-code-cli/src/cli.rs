@@ -778,6 +778,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         writeln!(self.out, "{header}")?;
         view::print_status_line(&mut self.out, self.palette, &project, &model, &trust, "joined", self.width)?;
 
+        let mut answer_running = false;
         if let Ok(Some(DoorServerMsg::Snapshot { snapshot })) = client.next_event(Duration::from_secs(2)) {
             for line in &snapshot.recent_lines {
                 for w in view::wrap_lines(&plainly(line), self.width) {
@@ -785,6 +786,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                 }
             }
             if !snapshot.active_text.is_empty() {
+                answer_running = true;
                 for w in view::wrap_lines(&plainly(&snapshot.active_text), self.width) {
                     writeln!(self.out, "{w}")?;
                 }
@@ -803,27 +805,51 @@ impl<I: BufRead, O: Write> Talk<I, O> {
         let mut input_line = String::new();
         let mut utf8_pending: Vec<u8> = Vec::new();
         let mut paste_skip_lf = false;
-        let mut redraw_needed = is_raw;
+        let mut prompt_shown = false;
+        let mut redraw_needed = is_raw && !answer_running;
 
         let prompt_str = "> ";
-        if is_raw {
+        if is_raw && !answer_running {
             write!(self.out, "{prompt_str}")?;
             let _ = self.out.flush();
+            prompt_shown = true;
             redraw_needed = false;
         }
 
         loop {
-            let mut got_output = false;
             loop {
                 match client.next_event(Duration::from_millis(25)) {
                     Ok(Some(msg)) => {
-                        if is_raw && !got_output {
-                            // Clear live prompt/input line before writing streamed output.
+                        let (starts_or_streams, ends_or_waits) = match &msg {
+                            DoorServerMsg::Delta { delta } => (
+                                matches!(
+                                    delta.kind,
+                                    DoorDeltaKind::TurnStarted { .. } | DoorDeltaKind::Text { .. }
+                                ),
+                                matches!(
+                                    delta.kind,
+                                    DoorDeltaKind::TurnEnded { .. } | DoorDeltaKind::WaitingAdded { .. }
+                                ),
+                            ),
+                            _ => (false, false),
+                        };
+                        if starts_or_streams {
+                            if is_raw && prompt_shown {
+                                write!(self.out, "\r\x1b[2K")?;
+                                prompt_shown = false;
+                            }
+                            answer_running = true;
+                        } else if ends_or_waits {
+                            answer_running = false;
+                        } else if is_raw && !answer_running && prompt_shown {
                             write!(self.out, "\r\x1b[2K")?;
-                            got_output = true;
+                            prompt_shown = false;
                         }
                         self.render_door_msg(msg, &project, &mut model, &mut trust, &mut active_waiting)?;
                         let _ = self.out.flush();
+                        if is_raw && !answer_running {
+                            redraw_needed = true;
+                        }
                     }
                     Ok(None) => break,
                     Err(_) => {
@@ -836,9 +862,10 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                     }
                 }
             }
-            if is_raw && (got_output || redraw_needed) {
+            if is_raw && !answer_running && redraw_needed {
                 write!(self.out, "\r\x1b[2K{prompt_str}{input_line}")?;
                 let _ = self.out.flush();
+                prompt_shown = true;
                 redraw_needed = false;
             }
 
@@ -892,9 +919,10 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                         } else {
                             input_line.clear();
                         }
-                        if is_raw {
+                        if is_raw && !answer_running {
                             write!(self.out, "\r\x1b[2K{prompt_str}{input_line}")?;
                             let _ = self.out.flush();
+                            prompt_shown = true;
                         }
                     }
                     0x1b => {
@@ -912,8 +940,9 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                                 // Non-CSI byte arrived right after Esc; keep typing intact.
                                 if other == b'\n' || other == b'\r' {
                                     let text = std::mem::take(&mut input_line);
-                                    if is_raw {
+                                    if is_raw && !answer_running {
                                         writeln!(self.out)?;
+                                        prompt_shown = false;
                                         redraw_needed = true;
                                     }
                                     pending_commands.push(text.trim_end().to_owned());
@@ -932,8 +961,9 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                         }
                         utf8_pending.clear();
                         let text = std::mem::take(&mut input_line);
-                        if is_raw {
+                        if is_raw && !answer_running {
                             writeln!(self.out)?;
+                            prompt_shown = false;
                             redraw_needed = true;
                         }
                         pending_commands.push(text.trim_end().to_owned());
@@ -943,7 +973,7 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                         utf8_pending.push(other);
                         if let Ok(s) = std::str::from_utf8(&utf8_pending) {
                             input_line.push_str(s);
-                            if is_raw {
+                            if is_raw && !answer_running {
                                 write!(self.out, "{s}")?;
                                 let _ = self.out.flush();
                             }
@@ -2243,6 +2273,133 @@ mod tests {
         // 3. `karya` with running conversation in project folder shows picker, Enter joins, /leave detaches without Stop.
         let (code, said) = run_cmd("", "\n/leave\n");
         assert!(code == 0 && said.contains("Live task") && said.contains("joined") && said.contains("Left the conversation"), "{said}");
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_door_stream_keeps_all_text_chunks_and_buffers_input_until_turn_end() {
+        use ks_code_core::attention::AnswerFrom;
+
+        let summary = DoorConversationSummary {
+            thread_id: ThreadId("t-stream".into()),
+            project_id: ProjectId("p1".into()),
+            project_name: "KS".into(),
+            project_folder: Some("/work/ks".into()),
+            title: "Stream".into(),
+            model: Some("fake/wide".into()),
+            trust_label: "Ask".into(),
+            running: false,
+            waiting_count: 0,
+            updated_ms: now_ms(),
+        };
+        struct EmptyApp {
+            summary: DoorConversationSummary,
+        }
+        impl DoorHandler for EmptyApp {
+            fn snapshot(&self, _thread_id: Option<&ThreadId>) -> DoorSnapshot {
+                DoorSnapshot {
+                    owner: DoorOwnerKind::App,
+                    seq: 0,
+                    conversations: vec![self.summary.clone()],
+                    waiting: Vec::new(),
+                    active_thread: Some(self.summary.thread_id.clone()),
+                    active_text: String::new(),
+                    active_running: false,
+                    recent_lines: Vec::new(),
+                }
+            }
+            fn send(&self, _thread_id: &ThreadId, _text: &str) -> CommandStatus { CommandStatus::Ok }
+            fn answer(&self, _thread_id: &ThreadId, _ask_id: &str, _reply: AnswerReply, _from: AnswerFrom) -> CommandStatus { CommandStatus::NotFound }
+            fn stop(&self, _thread_id: &ThreadId) -> CommandStatus { CommandStatus::Ok }
+            fn bypass_off(&self, _thread_id: &ThreadId) -> CommandStatus { CommandStatus::Ok }
+            fn open_folder(&self, _path: &Path) -> CommandStatus { CommandStatus::Ok }
+        }
+
+        let dir = PathBuf::from("/tmp").join(format!("kc-cli-door-pty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ks_code_core::link::make_private(&dir).unwrap();
+        let app = Arc::new(EmptyApp { summary: summary.clone() });
+        let mut server = DoorServer::start(&dir, DoorOwnerKind::App, crate::updates::VERSION, Arc::clone(&app) as Arc<dyn DoorHandler>).unwrap();
+        let client = DoorClient::connect(&dir, crate::updates::VERSION).unwrap();
+
+        let (byte_tx, byte_rx) = std::sync::mpsc::channel::<Option<u8>>();
+        let server_tid = ThreadId("t-stream".into());
+        let mut t = Talk {
+            ledger: Ledger::in_memory().unwrap(),
+            providers: Providers::new(vec![Arc::new(Fake::instant())]),
+            l: Language::English,
+            data: dir.clone(),
+            here: "/work/ks".into(),
+            model: None,
+            person: true,
+            palette: view::Palette::Plain,
+            width: 80,
+            local_notice_shown: false,
+            input: Cursor::new(String::new()),
+            out: Vec::new(),
+        };
+        let code = std::thread::scope(|s| {
+            let server_ref = &server;
+            let tx_clone = byte_tx.clone();
+            let tid_clone = server_tid.clone();
+            let feeder = s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                server_ref.broadcast_delta(
+                    DoorDeltaKind::TurnStarted { thread_id: tid_clone.clone(), model: Some("fake/wide".into()), trust_label: "Ask".into() },
+                    Some(tid_clone.clone()),
+                );
+                for chunk in ["The answer ", "is ", "forty-two.\n", "Second line."] {
+                    std::thread::sleep(Duration::from_millis(60));
+                    server_ref.broadcast_delta(
+                        DoorDeltaKind::Text { text: chunk.into() },
+                        Some(tid_clone.clone()),
+                    );
+                }
+                for &b in b"hi" {
+                    let _ = tx_clone.send(Some(b));
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                server_ref.broadcast_delta(
+                    DoorDeltaKind::TurnEnded { thread_id: tid_clone.clone(), outcome: "done".into() },
+                    Some(tid_clone),
+                );
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = tx_clone.send(Some(0x03));
+            });
+            let res = t.join_door_session_with_bytes(client, summary, &byte_rx, true).unwrap();
+            feeder.join().unwrap();
+            res
+        });
+        assert_eq!(code, 0);
+
+        let raw = String::from_utf8(t.out).unwrap();
+        // Emulate `\r\x1b[2K` line-clear on a terminal screen.
+        let mut screen = String::new();
+        let mut rest = raw.as_str();
+        while let Some(pos) = rest.find("\r\x1b[2K") {
+            screen.push_str(&rest[..pos]);
+            let line_start = screen.rfind('\n').map_or(0, |i| i + 1);
+            screen.truncate(line_start);
+            rest = &rest[pos + "\r\x1b[2K".len()..];
+        }
+        screen.push_str(rest);
+
+        assert!(
+            screen.contains("The answer is forty-two.\nSecond line."),
+            "streamed text must stay intact in rendered terminal!\nSCREEN:\n{screen}\nRAW:\n{raw:?}"
+        );
+        assert!(
+            screen.contains("> hi"),
+            "typed bytes must be buffered and shown after TurnEnded!\nSCREEN:\n{screen}"
+        );
+        let start_idx = raw.find("The answer ").unwrap();
+        let end_idx = raw.find("Second line.").unwrap();
+        assert!(
+            !raw[start_idx..end_idx].contains("\r\x1b[2K"),
+            "no line-clear escape may appear between streamed Text chunks!\nRAW:\n{raw:?}"
+        );
 
         server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

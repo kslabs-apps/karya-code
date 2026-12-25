@@ -93,6 +93,17 @@ pub fn check_python(file: &str, text: &str) -> Vec<Finding> {
 
 /// Runs all Spec 30 §3 Python checks on an already-parsed syntax tree.
 pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding> {
+    check_python_tree_with_project_refs(file, text, root, None)
+}
+
+/// Runs all Spec 30 §3 Python checks, suppressing top-level unused function/class/class-field
+/// findings when the name appears in another `.py` file of the project (`other_file_refs`).
+pub fn check_python_tree_with_project_refs(
+    file: &str,
+    text: &str,
+    root: Node<'_>,
+    other_file_refs: Option<&BTreeSet<String>>,
+) -> Vec<Finding> {
     if let Some(err_line) = first_syntax_error_line(root) {
         return vec![Finding::new(file, err_line, "syntax_error", None, format!("This file has a mistake near line {err_line}."), FindingAction::Agent)];
     }
@@ -146,6 +157,11 @@ pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding>
         "import_statement" => {
             collect_import_stmt(node, text, &mut decls, &mut decl_ids, &mut bound_names);
         }
+        "future_import_statement" => {
+            walk_nodes(node, &mut |n| {
+                decl_ids.insert(n.id());
+            });
+        }
         "import_from_statement" => {
             collect_import_from_stmt(
                 node,
@@ -159,18 +175,32 @@ pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding>
         "function_definition" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = slice(text, name_node).to_owned();
+                let owner = if node.parent().is_some_and(|p| p.kind() == "decorated_definition") {
+                    node.parent().and_then(|p| p.parent())
+                } else {
+                    node.parent()
+                };
+                let is_top_level = owner.is_some_and(|p| p.kind() == "module");
+                let is_class_method = owner.is_some_and(|p| {
+                    p.kind() == "block"
+                        && p.parent().is_some_and(|gp| gp.kind() == "class_definition")
+                });
                 let decorated = node
                     .parent()
                     .is_some_and(|p| p.kind() == "decorated_definition");
                 let dunder = name.starts_with("__") && name.ends_with("__");
                 bound_names.insert(name.clone());
                 decl_ids.insert(name_node.id());
-                decls.push(PyDecl {
-                    name,
-                    line: name_node.start_position().row + 1,
-                    kind: PyDeclKind::Function,
-                    exported: decorated || dunder,
-                });
+                if !is_class_method {
+                    decls.push(PyDecl {
+                        name,
+                        line: name_node.start_position().row + 1,
+                        kind: PyDeclKind::Function,
+                        exported: decorated || dunder,
+                        is_top_level,
+                        is_class_field: false,
+                    });
+                }
             }
             if let Some(params) = node.child_by_field_name("parameters") {
                 collect_pattern_bindings(params, text, &mut bound_names, &mut decl_ids);
@@ -184,6 +214,12 @@ pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding>
         "class_definition" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = slice(text, name_node).to_owned();
+                let owner = if node.parent().is_some_and(|p| p.kind() == "decorated_definition") {
+                    node.parent().and_then(|p| p.parent())
+                } else {
+                    node.parent()
+                };
+                let is_top_level = owner.is_some_and(|p| p.kind() == "module");
                 let decorated = node
                     .parent()
                     .is_some_and(|p| p.kind() == "decorated_definition");
@@ -194,12 +230,21 @@ pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding>
                     line: name_node.start_position().row + 1,
                     kind: PyDeclKind::Class,
                     exported: decorated,
+                    is_top_level,
+                    is_class_field: false,
                 });
             }
         }
         "assignment" => {
             if let Some(left) = node.child_by_field_name("left") {
                 let right = node.child_by_field_name("right");
+                let is_class_field = node
+                    .parent()
+                    .filter(|p| p.kind() == "expression_statement")
+                    .and_then(|p| p.parent())
+                    .filter(|p| p.kind() == "block")
+                    .and_then(|p| p.parent())
+                    .is_some_and(|p| p.kind() == "class_definition");
                 if left.kind() == "identifier" {
                     let name = slice(text, left).to_owned();
                     bound_names.insert(name.clone());
@@ -208,6 +253,22 @@ pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding>
                         if let Some(r) = right {
                             collect_all_strings(r, text, &mut all_exports);
                         }
+                        return;
+                    }
+                    if is_class_field {
+                        let is_plain = right.is_none_or(is_plain_value);
+                        decls.push(PyDecl {
+                            name,
+                            line: left.start_position().row + 1,
+                            kind: if is_plain {
+                                PyDeclKind::PlainVar
+                            } else {
+                                PyDeclKind::CallVar
+                            },
+                            exported: false,
+                            is_top_level: false,
+                            is_class_field: true,
+                        });
                         return;
                     }
                     if !seen_vars.contains_key(&name) {
@@ -222,6 +283,12 @@ pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding>
                                 PyDeclKind::CallVar
                             },
                             exported: false,
+                            is_top_level: node
+                                .parent()
+                                .filter(|p| p.kind() == "expression_statement")
+                                .and_then(|p| p.parent())
+                                .is_some_and(|p| p.kind() == "module"),
+                            is_class_field: false,
                         });
                     }
                 } else {
@@ -288,9 +355,15 @@ pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding>
         _ => {}
     });
 
-    // Collect reads and undeclared names.
+    // Collect reads (including identifier tokens inside quoted type annotations) and undeclared names.
     let mut reported_undeclared: BTreeSet<(String, usize)> = BTreeSet::new();
     walk_nodes(root, &mut |node| {
+        if node.kind() == "string_content" && is_inside_type_annotation_only(node) {
+            for tok in iter_ident_tokens(slice(text, node)) {
+                reads.insert(tok.to_owned());
+            }
+            return;
+        }
         if node.kind() != "identifier" || decl_ids.contains(&node.id()) {
             return;
         }
@@ -327,17 +400,34 @@ pub fn check_python_tree(file: &str, text: &str, root: Node<'_>) -> Vec<Finding>
             if reads.contains(&decl.name) {
                 continue;
             }
+            let cross_file_item = decl.is_class_field
+                || (decl.is_top_level && matches!(decl.kind, PyDeclKind::Function | PyDeclKind::Class));
+            if cross_file_item
+                && other_file_refs.is_some_and(|refs| refs.contains(&decl.name))
+            {
+                continue;
+            }
             match decl.kind {
                 PyDeclKind::Import { stdlib } => findings.push(Finding::new(file, decl.line, "unused_import", Some(decl.name.clone()), format!("`{}` is imported, but not used.", decl.name), if stdlib { FindingAction::Remove } else { FindingAction::Agent })),
+                PyDeclKind::PlainVar if decl.is_class_field => findings.push(Finding::new(file, decl.line, "unused_variable", Some(decl.name.clone()), format!("`{}` is not read in this file. If other code uses it, leave it.", decl.name), FindingAction::Show)),
+                PyDeclKind::CallVar if decl.is_class_field => findings.push(Finding::new(file, decl.line, "unused_variable", Some(decl.name.clone()), format!("`{}` is not read in this file. If other code uses it, leave it.", decl.name), FindingAction::Show)),
                 PyDeclKind::PlainVar => findings.push(Finding::new(file, decl.line, "unused_variable", Some(decl.name.clone()), format!("`{}` gets a value, but nothing reads it.", decl.name), FindingAction::Remove)),
                 PyDeclKind::CallVar => findings.push(Finding::new(file, decl.line, "unused_variable", Some(decl.name.clone()), format!(
                         "`{}` gets a value from a call, but nothing reads it. Check whether the call is still needed.",
                         decl.name
                     ), FindingAction::Agent)),
+                PyDeclKind::Function if decl.is_top_level => findings.push(Finding::new(file, decl.line, "unused_function", Some(decl.name.clone()), format!(
+                        "The function `{}` is not used in this file. If other code uses it, leave it.",
+                        decl.name
+                    ), FindingAction::Show)),
                 PyDeclKind::Function => findings.push(Finding::new(file, decl.line, "unused_function", Some(decl.name.clone()), format!(
                         "The function `{}` is never used. Remove it, or call it.",
                         decl.name
                     ), FindingAction::Agent)),
+                PyDeclKind::Class if decl.is_top_level => findings.push(Finding::new(file, decl.line, "unused_class", Some(decl.name.clone()), format!(
+                        "The class `{}` is not used in this file. If other code uses it, leave it.",
+                        decl.name
+                    ), FindingAction::Show)),
                 PyDeclKind::Class => findings.push(Finding::new(file, decl.line, "unused_class", Some(decl.name.clone()), format!(
                         "The class `{}` is never used. Remove it, or use it.",
                         decl.name
@@ -356,6 +446,8 @@ struct PyDecl {
     line: usize,
     kind: PyDeclKind,
     exported: bool,
+    is_top_level: bool,
+    is_class_field: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -392,6 +484,8 @@ fn collect_import_stmt(
                             stdlib: is_stdlib(mod_name),
                         },
                         exported: false,
+                        is_top_level: false,
+                        is_class_field: false,
                     });
                 }
             }
@@ -414,6 +508,8 @@ fn collect_import_stmt(
                             stdlib: is_stdlib(mod_name),
                         },
                         exported: false,
+                        is_top_level: false,
+                        is_class_field: false,
                     });
                 }
             }
@@ -433,6 +529,9 @@ fn collect_import_from_stmt(
     let module_node = node.child_by_field_name("module_name");
     let module_text = module_node.map(|m| slice(text, m)).unwrap_or("");
     if module_text == "__future__" {
+        walk_nodes(node, &mut |n| {
+            decl_ids.insert(n.id());
+        });
         return;
     }
     if let Some(m) = module_node {
@@ -463,6 +562,8 @@ fn collect_import_from_stmt(
                     line: child.start_position().row + 1,
                     kind: PyDeclKind::Import { stdlib },
                     exported: false,
+                    is_top_level: false,
+                    is_class_field: false,
                 });
             }
             "aliased_import" => {
@@ -480,6 +581,8 @@ fn collect_import_from_stmt(
                         line: alias.start_position().row + 1,
                         kind: PyDeclKind::Import { stdlib },
                         exported: false,
+                        is_top_level: false,
+                        is_class_field: false,
                     });
                 }
             }
@@ -587,10 +690,10 @@ fn is_non_read_identifier(node: Node<'_>, _text: &str) -> bool {
         }
         "augmented_assignment" => parent.child_by_field_name("left").map(|n| n.id()) == Some(node.id()),
         "global_statement" | "nonlocal_statement" => true,
-        "import_statement" | "import_from_statement" | "aliased_import" | "dotted_name" => {
+        "import_statement" | "import_from_statement" | "future_import_statement" | "aliased_import" | "dotted_name" => {
             let mut cur = Some(parent);
             while let Some(p) = cur {
-                if matches!(p.kind(), "import_statement" | "import_from_statement") {
+                if matches!(p.kind(), "import_statement" | "import_from_statement" | "future_import_statement") {
                     return true;
                 }
                 if !matches!(p.kind(), "aliased_import" | "dotted_name") {
@@ -782,6 +885,25 @@ fn check_is_literal_comparison(file: &str, text: &str, root: Node<'_>, findings:
     });
 }
 
+/// Yields ASCII identifier tokens from text (used for quoted type annotations and cross-file refs).
+pub fn iter_ident_tokens(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    std::iter::from_fn(move || {
+        while i < bytes.len() && !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        Some(&text[start..i])
+    })
+}
+
 fn slice<'a>(text: &'a str, node: Node<'_>) -> &'a str {
     &text[node.byte_range()]
 }
@@ -867,8 +989,8 @@ def use_checks(x):
         assert!(find("unused_function", Some("exported_fn")).is_none(), "__all__ counts as used");
         assert!(find("unused_function", Some("decorated_fn")).is_none(), "decorated counts as used");
         assert!(find("unused_variable", Some("shared_val")).is_none(), "global counts as used");
-        assert_eq!(find("unused_function", Some("unused_fn")).unwrap().action, FindingAction::Agent);
-        assert_eq!(find("unused_class", Some("UnusedClass")).unwrap().action, FindingAction::Agent);
+        assert_eq!(find("unused_function", Some("unused_fn")).unwrap().action, FindingAction::Show);
+        assert_eq!(find("unused_class", Some("UnusedClass")).unwrap().action, FindingAction::Show);
 
         // Unreachable, undeclared, dup key, empty except, breakpoint, is literal
         assert_eq!(find("unreachable", None).unwrap().action, FindingAction::Remove);
@@ -896,5 +1018,38 @@ def use_checks(x):
                 "expected no unused findings for:\n{dyn_src}\ngot: {f:?}"
             );
         }
+    }
+
+    #[test]
+    fn python_future_annotations_and_quoted_types_and_methods() {
+        let code = r#"from __future__ import annotations
+
+class Bar:
+    def method_only(self) -> "Baz":
+        return Baz()
+
+class Baz:
+    count = 1
+
+def take(x: "Bar", items: "list[Baz]") -> int:
+    return len(items) if x else 0
+
+_ = take
+"#;
+        let findings = check_python("types.py", code);
+        assert!(
+            !findings.iter().any(|f| f.rule == "undeclared_name" && f.name.as_deref() == Some("annotations")),
+            "from __future__ import annotations must not flag annotations: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.rule == "unused_class" && matches!(f.name.as_deref(), Some("Bar" | "Baz"))),
+            "quoted type annotations must count as reads: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.rule == "unused_function" && f.name.as_deref() == Some("method_only")),
+            "class methods must not be flagged as bare unused functions: {findings:?}"
+        );
+        let count_f = findings.iter().find(|f| f.rule == "unused_variable" && f.name.as_deref() == Some("count"));
+        assert_eq!(count_f.map(|f| f.action), Some(FindingAction::Show));
     }
 }

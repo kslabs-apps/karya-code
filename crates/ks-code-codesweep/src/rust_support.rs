@@ -717,19 +717,6 @@ fn check_discarded_results(file: &str, masked: &str, findings: &mut Vec<Finding>
         if prev_allows {
             continue;
         }
-        // `let _ = foo(...)`
-        if let Some(rest) = trimmed.strip_prefix("let ") {
-            let rest = rest.trim_start();
-            if let Some(after_under) = rest.strip_prefix('_') {
-                let after_under = after_under.trim_start();
-                if let Some(rhs) = after_under.strip_prefix('=')
-                    && rhs.contains('(')
-                {
-                    findings.push(Finding::new(file, idx + 1, "rust_discarded_result", None, "A result is thrown away here (`let _ = ...`). Check whether errors should be handled.", FindingAction::Show));
-                    continue;
-                }
-            }
-        }
         // `Ok(_name)` pattern binding that discards the value.
         if let Some(binding) = find_discarded_ok_binding(trimmed) {
             findings.push(Finding::new(file, idx + 1, "rust_discarded_result", Some(binding.to_owned()), format!("The value inside `Ok({binding})` is ignored. Check whether it should be used."), FindingAction::Show));
@@ -1017,8 +1004,8 @@ mod tests {
         assert!(only_test.message.contains("only used in tests"));
         assert!(!has(&mac_findings, "rust_unused_pub", Some("used_in_prod")));
 
-        // discarded results
-        assert!(mac_findings.iter().any(|f| f.rule == "rust_discarded_result" && f.line == 5 && f.action == FindingAction::Show));
+        // discarded results (`let _ = ...` is dropped in 1.6.0; `Ok(_plan)` stays)
+        assert!(!mac_findings.iter().any(|f| f.rule == "rust_discarded_result" && f.line == 5));
         assert!(has(&mac_findings, "rust_discarded_result", Some("_plan")));
 
         // look-alikes respected

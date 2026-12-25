@@ -15,6 +15,7 @@ The display name constant lives in one place: `KARYA_CODESWEEP_NAME` in `crates/
 
 - Installed from Settings -> Extensions as `Kind::CodeSweep` on both macOS and Windows (`ON_THE_MAC`, `ON_WINDOWS` in `src/extensions.rs`).
 - Verified on install with `karya-codesweep --check`, which prints `karya-codesweep <version>` and exits immediately.
+- In `1.6.0`, Karya CodeSweep checks main-conversation answers only (checking helpers' worktree copies comes later).
 - Unlike the other extensions, Karya CodeSweep turns **on at once** after a fresh install, with both **Check code** and **Format code** enabled (`[codesweep]` in `settings.toml`).
 - When not installed, nothing runs and nothing is shown outside its card.
 - Packed as `karya-codesweep[-dev]-v<version>-macos-arm64.tar` and `karya-codesweep[-dev]-v<version>-windows-x64.tar` by `scripts/pack-archives.mjs`.

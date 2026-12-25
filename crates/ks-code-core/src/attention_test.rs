@@ -189,7 +189,7 @@ fn ask_person_parser_validates_all_kinds() {
 }
 
 /// Released 1.5.0 does not know about `review_state`, `second_look`, `settled_at_ms`,
-/// `settled_took_changes`, `needs_review`, or `work_folder`. Prove a strict 1.5.0 struct
+/// `settled_took_changes`, `needs_review`, `work_folder`, or `check_folder`. Prove a strict 1.5.0 struct
 /// still deserializes a 1.6.0 `HelperFile` cleanly with zero unknown `HelperRecordState` variants.
 #[test]
 fn helper_file_with_160_optional_fields_is_readable_by_150_schema() {
@@ -248,6 +248,7 @@ fn helper_file_with_160_optional_fields_is_readable_by_150_schema() {
             settled_took_changes: Some(true),
             needs_review: Some(true),
             work_folder: Some("/work/demo".into()),
+            check_folder: None,
         }],
         ..Default::default()
     };

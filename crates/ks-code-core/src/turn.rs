@@ -2191,6 +2191,7 @@ mod tests {
                     settled_took_changes: None,
                     needs_review: None,
                     work_folder: None,
+                    check_folder: None,
                 }],
                 ..Default::default()
             },

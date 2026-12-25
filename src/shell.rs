@@ -351,9 +351,12 @@ pub struct Shell {
     chain_view: Option<Entity<crate::chain_view::ChainView>>,
     chain_stores: HashMap<String, ks_code_core::chain::ChainStore>,
     active_chains: HashMap<String, ActiveChainRun>,
+    /// Stopped chain worktrees waiting until their helper thread exits before deletion.
+    pending_chain_cleanups: Vec<(ProjectId, ThreadId, String, PathBuf)>,
     /// Block 5 (Spec 29 §3 conversation groups & two side by side).
     group_files: HashMap<String, ks_code_core::projects_store::ProjectFile>,
     group_new_for: Option<ProjectId>,
+    project_menu_for: Option<ProjectId>,
     group_rename: Option<(ProjectId, String)>,
     group_move_for: Option<(ProjectId, ThreadId)>,
     group_input: Entity<Field>,
@@ -401,6 +404,8 @@ pub struct Shell {
     codesweep_results: HashMap<String, codesweep_glue::CodeSweepSummary>,
     codesweep_sent_threads: HashSet<String>,
     codesweep_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Uncommitted file snapshots captured right before each answer starts (keyed by `thread_id`).
+    pre_answer_snapshots: HashMap<String, HashMap<String, String>>,
     /// Last time `look_around` ran, used to detect UI stalls >= `FREEZE_SECS` (`journal::record_freeze`).
     last_tick: Instant,
     #[cfg(test)]
@@ -651,8 +656,10 @@ impl Shell {
             chain_view: None,
             chain_stores: HashMap::new(),
             active_chains: HashMap::new(),
+            pending_chain_cleanups: Vec::new(),
             group_files: HashMap::new(),
             group_new_for: None,
+            project_menu_for: None,
             group_rename: None,
             group_move_for: None,
             group_input,
@@ -686,6 +693,7 @@ impl Shell {
             codesweep_results: HashMap::new(),
             codesweep_sent_threads: HashSet::new(),
             codesweep_cancel: None,
+            pre_answer_snapshots: HashMap::new(),
             last_tick: Instant::now(),
             #[cfg(test)]
             render_count: std::cell::Cell::new(0),
@@ -1941,7 +1949,7 @@ impl Shell {
                             let folder = this
                                 .active_chains
                                 .get(chain_id)
-                                .map(|r| r.work_folder.clone())
+                                .map(|r| r.check_folder.clone())
                                 .or_else(|| this.project_folder_of(&pid_clone))
                                 .unwrap_or_else(|| PathBuf::from("."));
                             this.run_chain_check(&pid_clone, chain_id, command, folder, cx);
@@ -1963,13 +1971,21 @@ impl Shell {
                         if let Some(cancel) = run.check_cancel {
                             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
-                        if let Some(hid) = run.helper_id
+                        let mut still_running = false;
+                        if let Some(hid) = run.helper_id.clone()
                             && let Some(w) = this.standalone_workers.get(run.thread_id.as_str())
                         {
-                            let _ = w.stop_one(&hid);
+                            still_running = w.all().iter().any(|h| h.id == hid && h.state == HelperState::Running);
+                            if still_running {
+                                let _ = w.stop_one(&hid);
+                            }
                         }
                         if run.kept_worktree {
-                            this.cleanup_chain_worktree(&run.project_id, &run.work_folder);
+                            if still_running && let Some(hid) = run.helper_id {
+                                this.pending_chain_cleanups.push((run.project_id, run.thread_id, hid, run.work_folder));
+                            } else {
+                                this.cleanup_chain_worktree(&run.project_id, &run.work_folder);
+                            }
                         }
                     }
                     let _ = this.chain_store_for(&pid_clone).on_stop(chain_id);
@@ -2099,14 +2115,15 @@ impl Shell {
         };
         match started {
             Ok(helper_id) => {
-                let record_wf = self
+                let (record_wf, record_cf) = self
                     .standalone_workers
                     .get(&key)
                     .and_then(|w| w.helper_record(&helper_id))
-                    .and_then(|r| r.work_folder)
-                    .map(PathBuf::from);
+                    .map(|r| (r.work_folder.map(PathBuf::from), r.check_folder.map(PathBuf::from)))
+                    .unwrap_or((None, None));
                 let kept_worktree = record_wf.is_some() || reuse_clone.is_some();
                 let work_folder = record_wf.or(reuse_clone).unwrap_or(folder);
+                let check_folder = record_cf.unwrap_or_else(|| work_folder.clone());
                 self.active_chains.insert(
                     plan.chain_id.clone(),
                     ActiveChainRun {
@@ -2114,6 +2131,7 @@ impl Shell {
                         thread_id: thread,
                         helper_id: Some(helper_id),
                         work_folder,
+                        check_folder,
                         kept_worktree,
                         check_cancel: None,
                         checking: false,
@@ -2131,7 +2149,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn run_chain_check(&mut self, project_id: &ProjectId, chain_id: &str, command: String, work_folder: PathBuf, cx: &mut Context<Self>) {
+    fn run_chain_check(&mut self, project_id: &ProjectId, chain_id: &str, command: String, check_folder: PathBuf, cx: &mut Context<Self>) {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(run) = self.active_chains.get_mut(chain_id) {
             run.check_cancel = Some(Arc::clone(&cancel));
@@ -2139,9 +2157,9 @@ impl Shell {
         }
         let pid = project_id.clone();
         let cid = chain_id.to_owned();
-        let wf_for_check = work_folder.clone();
+        let cf_for_check = check_folder.clone();
         let bg = cx.background_executor().spawn(async move {
-            ks_code_core::provider::run_user_command(&wf_for_check, &command, Duration::from_secs(1200), cancel)
+            ks_code_core::provider::run_user_command(&cf_for_check, &command, Duration::from_secs(1200), cancel)
         });
         cx.spawn(async move |this, cx| {
             let result = bg.await;
@@ -2212,7 +2230,6 @@ impl Shell {
                     Ok(ks_code_core::chain::CheckResultAction::ReviewReady { branch, head_sha, summary, .. }) => {
                         let thread = this.active_chains.remove(&cid).map(|r| r.thread_id).or_else(|| this.chain_thread_for(&pid));
                         if let Some(wf) = kept_wf {
-                            this.tidy_helper_copy_if_ready(&wf, &pid);
                             this.cleanup_chain_worktree(&pid, &wf);
                         }
                         if let Some(t) = thread {
@@ -2273,6 +2290,19 @@ impl Shell {
 
     /// Polls running `"Tasks in order"` helper steps and drives checks, retries, next steps, and Review row.
     pub(in crate::shell) fn poll_active_chains(&mut self, cx: &mut Context<Self>) {
+        // Delete stopped chain worktrees only once their helper thread has exited.
+        let pending = std::mem::take(&mut self.pending_chain_cleanups);
+        for (pid, tid, hid, wf) in pending {
+            let still_running = self
+                .standalone_workers
+                .get(tid.as_str())
+                .is_some_and(|w| w.all().iter().any(|h| h.id == hid && h.state == HelperState::Running));
+            if still_running {
+                self.pending_chain_cleanups.push((pid, tid, hid, wf));
+            } else {
+                self.cleanup_chain_worktree(&pid, &wf);
+            }
+        }
         let ids: Vec<String> = self.active_chains.keys().cloned().collect();
         for cid in ids {
             let Some(run) = self.active_chains.get(&cid).cloned() else { continue };
@@ -2284,13 +2314,14 @@ impl Shell {
                 .standalone_workers
                 .get(run.thread_id.as_str())
                 .and_then(|w| w.all().into_iter().find(|h| h.id == hid));
-            let (h_state, h_branch, h_head, h_work_folder) = if let Some(h) = live_helper {
-                let wf = self
+            let (h_state, h_branch, h_head, h_work_folder, h_check_folder) = if let Some(h) = live_helper {
+                let (wf, cf) = self
                     .standalone_workers
                     .get(run.thread_id.as_str())
                     .and_then(|w| w.helper_record(&hid))
-                    .and_then(|r| r.work_folder);
-                (h.state, h.branch, h.head_sha, wf)
+                    .map(|r| (r.work_folder, r.check_folder))
+                    .unwrap_or((None, None));
+                (h.state, h.branch, h.head_sha, wf, cf)
             } else if let Some(rec) = self.helper_store(&run.thread_id).and_then(|s| s.lock().ok().and_then(|g| g.record(&hid).cloned())) {
                 let st = match rec.state {
                     ks_code_core::helpers_store::HelperRecordState::Running => HelperState::Running,
@@ -2300,7 +2331,7 @@ impl Shell {
                     ks_code_core::helpers_store::HelperRecordState::Waiting { .. } => HelperState::Waiting,
                     ks_code_core::helpers_store::HelperRecordState::HandedOver { .. } => HelperState::HandedOver,
                 };
-                (st, rec.branch, rec.head_sha, rec.work_folder)
+                (st, rec.branch, rec.head_sha, rec.work_folder, rec.check_folder)
             } else {
                 continue;
             };
@@ -2327,11 +2358,15 @@ impl Shell {
                     let work_folder = h_work_folder
                         .map(PathBuf::from)
                         .unwrap_or_else(|| run.work_folder.clone());
+                    let check_folder = h_check_folder
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| run.check_folder.clone());
                     let is_kept = self.project_folder_of(&run.project_id).is_some_and(|p| p != work_folder);
                     if is_kept
                         && let Some(active) = self.active_chains.get_mut(&cid)
                     {
                         active.work_folder = work_folder.clone();
+                        active.check_folder = check_folder.clone();
                         active.kept_worktree = true;
                     }
                     let action = self.chain_store_for(&run.project_id).on_step_finished(
@@ -2343,7 +2378,7 @@ impl Shell {
                     );
                     match action {
                         Ok(ks_code_core::chain::StepFinishedAction::RunCheck { command, .. }) => {
-                            self.run_chain_check(&run.project_id, &cid, command, work_folder, cx);
+                            self.run_chain_check(&run.project_id, &cid, command, check_folder, cx);
                         }
                         Ok(ks_code_core::chain::StepFinishedAction::StartNext(plan)) => {
                             if run.kept_worktree {
@@ -2358,7 +2393,6 @@ impl Shell {
                             }
                         }
                         Ok(ks_code_core::chain::StepFinishedAction::ReviewReady { branch, head_sha, summary, .. }) => {
-                            self.tidy_helper_copy_if_ready(&work_folder, &run.project_id);
                             self.active_chains.remove(&cid);
                             if self.project_folder_of(&run.project_id).is_some_and(|p| p != work_folder) {
                                 self.cleanup_chain_worktree(&run.project_id, &work_folder);
@@ -3048,8 +3082,22 @@ impl Shell {
             Err(_) => Vec::new(),
         };
         let _ = self.try_auto_compact(thread, None, cx);
+        let took_snapshot = if self.codesweep_ready()
+            && let Some(pid) = self.ledger.thread(thread).ok().flatten().map(|t| t.project)
+            && let Some(folder) = self.project_folder_of(&pid)
+            && let Some(snap) = codesweep_glue::snapshot_uncommitted_files(&folder)
+        {
+            self.pre_answer_snapshots.insert(thread.0.clone(), snap);
+            true
+        } else {
+            self.pre_answer_snapshots.remove(thread.as_str());
+            false
+        };
         let started = Turn::start_full(&mut self.ledger, &providers, thread, question, model, mode, shared_store, swarm_cfg, approved_rules);
         let Some(Some((mut turn, next))) = self.ok(started) else {
+            if took_snapshot {
+                self.pre_answer_snapshots.remove(thread.as_str());
+            }
             cx.notify();
             return false;
         };
@@ -3841,7 +3889,7 @@ impl Shell {
                     }
                 }
             }
-            if !started_queued {
+            if !started_queued && cap_hit.is_none() {
                 self.run_codesweep_after_answer(thread, cx);
             }
         }
@@ -5034,18 +5082,17 @@ impl Shell {
                                 .aria_label(l.t("group.new"))
                                 .on_click(cx.listener(move |this, _, window, cx| this.begin_new_group(&id_grp, window, cx))),
                         )
-                        .when(self.codesweep_ready() && project.folder.is_some(), |d| {
-                            let id_cs = project.id.clone();
-                            d.child(
-                                button(("cs-proj", n), "✓".into(), c)
-                                    .aria_label(l.t("codesweep.check_project"))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.check_whole_project_codesweep(&id_cs, cx))),
-                            )
-                        })
                         .child(
                             button(("ctx-in", n), "⋯".into(), c)
                                 .aria_label(l.t("project_form.edit_title"))
-                                .on_click(cx.listener(move |this, _, window, cx| this.open_project_context_form(&id_ctx, window, cx))),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.project_menu_for.as_ref() == Some(&id_ctx) {
+                                        this.project_menu_for = None;
+                                    } else {
+                                        this.project_menu_for = Some(id_ctx.clone());
+                                    }
+                                    cx.notify();
+                                })),
                         )
                         .child(
                             button(("new-in", n), "+".into(), c)
@@ -5054,6 +5101,40 @@ impl Shell {
                         )
                         .into_any_element(),
                 );
+                if self.project_menu_for.as_ref() == Some(&project.id) {
+                    let id_edit = project.id.clone();
+                    let id_cs = project.id.clone();
+                    rows.push(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .px_3()
+                            .py_1()
+                            .child(
+                                button(("proj-edit", n), l.t("project_form.edit_title"), c)
+                                    .text_size(px(12.))
+                                    .border_color(c.border)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.project_menu_for = None;
+                                        this.open_project_context_form(&id_edit, window, cx);
+                                    })),
+                            )
+                            .when(self.codesweep_ready() && project.folder.is_some(), |d| {
+                                d.child(
+                                    button(("proj-cs", n), l.t("codesweep.check_project"), c)
+                                        .text_size(px(12.))
+                                        .border_color(c.border)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.project_menu_for = None;
+                                            this.check_whole_project_codesweep(&id_cs, cx);
+                                        })),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                }
                 if self.group_new_for.as_ref() == Some(&project.id) {
                     rows.push(
                         div()
@@ -7212,7 +7293,10 @@ struct ActiveChainRun {
     project_id: ProjectId,
     thread_id: ThreadId,
     helper_id: Option<String>,
+    /// Root of the kept git worktree copy (used for `remove_kept_worktree`).
     work_folder: PathBuf,
+    /// Project subfolder inside the kept worktree copy (used for `run_chain_check`).
+    check_folder: PathBuf,
     kept_worktree: bool,
     check_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     checking: bool,

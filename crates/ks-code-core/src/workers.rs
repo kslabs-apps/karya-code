@@ -191,6 +191,7 @@ struct Worker {
     stopped_by_person: bool,
     rate_limit_attempts: u32,
     work_folder: Option<String>,
+    check_folder: Option<String>,
 }
 
 impl Worker {
@@ -222,6 +223,7 @@ impl Worker {
             settled_took_changes: None,
             needs_review: None,
             work_folder: self.work_folder.clone(),
+            check_folder: self.check_folder.clone(),
         }
     }
 }
@@ -1001,6 +1003,7 @@ impl Workers {
             stopped_by_person: false,
             rate_limit_attempts: 0,
             work_folder: None,
+            check_folder: None,
         };
         let record = worker.to_record();
         let mut state = look(&self.shared);
@@ -1584,9 +1587,15 @@ impl Job {
                     self.record_branch(&copy.base, &copy.branch);
                     if copy.keep_folder {
                         let wf = copy.whole.to_string_lossy().into_owned();
-                        look(&self.shared).workers[self.at].work_folder = Some(wf.clone());
+                        let cf = copy.folder.to_string_lossy().into_owned();
+                        {
+                            let mut st = look(&self.shared);
+                            st.workers[self.at].work_folder = Some(wf.clone());
+                            st.workers[self.at].check_folder = Some(cf.clone());
+                        }
                         let _ = lock_store(&self.store).update(&self.id, |r| {
                             r.work_folder = Some(wf);
+                            r.check_folder = Some(cf);
                         });
                     }
                     Some(copy)

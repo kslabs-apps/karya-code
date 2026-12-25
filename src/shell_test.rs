@@ -1997,6 +1997,7 @@ fn single_helper_store_and_fresh_consent_across_turn_and_handover(cx: &mut TestA
                 settled_took_changes: None,
                 needs_review: None,
                 work_folder: None,
+                check_folder: None,
             }],
             fallback_override: None,
             fallback_usage: std::collections::BTreeMap::new(),
@@ -2202,6 +2203,7 @@ fn handover_popup_renders_for_all_three_triggers_and_handles_mouse_keyboard_and_
                     settled_took_changes: None,
                     needs_review: None,
                     work_folder: None,
+                    check_folder: None,
                 },
                 HelperRecord {
                     id: "w2".into(),
@@ -2222,6 +2224,7 @@ fn handover_popup_renders_for_all_three_triggers_and_handles_mouse_keyboard_and_
                     settled_took_changes: None,
                     needs_review: None,
                     work_folder: None,
+                    check_folder: None,
                 },
             ],
         },
@@ -2315,6 +2318,7 @@ fn handover_popup_renders_for_all_three_triggers_and_handles_mouse_keyboard_and_
                     settled_took_changes: None,
                     needs_review: None,
                     work_folder: None,
+                    check_folder: None,
                 }],
             },
         )
@@ -2912,6 +2916,7 @@ fn handed_over_helper_report_works_with_agents_pane(cx: &mut gpui::TestAppContex
                     settled_took_changes: None,
                     needs_review: None,
                     work_folder: None,
+                    check_folder: None,
                 },
                 HelperRecord {
                     id: "w2".into(),
@@ -2932,6 +2937,7 @@ fn handed_over_helper_report_works_with_agents_pane(cx: &mut gpui::TestAppContex
                     settled_took_changes: None,
                     needs_review: None,
                     work_folder: None,
+                    check_folder: None,
                 },
             ],
         },
@@ -4557,6 +4563,7 @@ fn fifteen_tasks_settle_and_bring_back_returns_one_to_review(cx: &mut TestAppCon
             settled_took_changes: None,
             needs_review: Some(true),
             work_folder: None,
+            check_folder: None,
         })
         .collect();
     helpers_store::save(
@@ -4855,6 +4862,7 @@ fn point4_take_and_settle_applies_real_branch_and_keeps_row_on_conflict(cx: &mut
             settled_took_changes: None,
             needs_review: Some(true),
             work_folder: None,
+            check_folder: None,
         })
         .unwrap();
     drop(store);
@@ -4900,6 +4908,7 @@ fn point4_take_and_settle_applies_real_branch_and_keeps_row_on_conflict(cx: &mut
                 settled_took_changes: None,
                 needs_review: Some(true),
                 work_folder: None,
+                check_folder: None,
             })
             .unwrap();
         s.error = None;

@@ -422,6 +422,15 @@ pub fn run(request: Request) -> Response {
         response.auto_edits = edits;
     }
 
+    // Pre-collect identifier tokens across all project `.py` files when checking any Python file
+    // (for both Changed and WholeProject modes).
+    let has_python = loaded.iter().any(|(_, _, lang, _)| *lang == Lang::Python);
+    let mut py_ident_file_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut py_file_idents: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    if request.check && has_python {
+        collect_python_project_idents(folder, &mut py_file_idents, &mut py_ident_file_counts);
+    }
+
     // For whole-project unused export analysis across JS/TS/JSX files.
     struct ProjectExport {
         file: String,
@@ -547,7 +556,22 @@ pub fn run(request: Request) -> Response {
 
         if request.check && !has_syntax_error && let Some(ref t) = tree {
             let file_findings = if lang == Lang::Python {
-                python_support::check_python_tree(&file_req.path, current, t.root_node())
+                let canon = std::fs::canonicalize(full_path).unwrap_or_else(|_| full_path.clone());
+                let self_idents = py_file_idents.get(&canon);
+                let other_refs: BTreeSet<String> = py_ident_file_counts
+                    .iter()
+                    .filter(|(tok, count)| {
+                        let own = self_idents.is_some_and(|s| s.contains(*tok));
+                        **count > usize::from(own)
+                    })
+                    .map(|(tok, _)| tok.clone())
+                    .collect();
+                python_support::check_python_tree_with_project_refs(
+                    &file_req.path,
+                    current,
+                    t.root_node(),
+                    Some(&other_refs),
+                )
                     .into_iter()
                     .map(|mut f| {
                         f.file_fingerprint = Some(fp.clone());
@@ -706,6 +730,55 @@ fn collect_json_strings(val: &serde_json::Value, out: &mut BTreeSet<String>) {
             }
         }
         _ => {}
+    }
+}
+
+fn collect_python_project_idents(
+    folder: &Path,
+    per_file: &mut BTreeMap<PathBuf, BTreeSet<String>>,
+    file_counts: &mut BTreeMap<String, usize>,
+) {
+    const PY_SKIP_DIRS: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        "__pycache__",
+        ".venv",
+        "venv",
+    ];
+    let mut stack = vec![folder.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !PY_SKIP_DIRS.contains(&name) {
+                    stack.push(path);
+                }
+            } else if meta.is_file()
+                && Lang::from_path(&path) == Lang::Python
+                && meta.len() <= MAX_FILE_BYTES
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                let canon = std::fs::canonicalize(&path).unwrap_or(path);
+                let toks: BTreeSet<String> = python_support::iter_ident_tokens(&text)
+                    .map(str::to_owned)
+                    .collect();
+                for tok in &toks {
+                    *file_counts.entry(tok.clone()).or_default() += 1;
+                }
+                per_file.insert(canon, toks);
+            }
+        }
     }
 }
 

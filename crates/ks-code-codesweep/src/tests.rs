@@ -482,3 +482,132 @@ fn safe_removal_cascades_and_rejects_broken_or_undeclared_edits() {
         &before_undeclared
     ));
 }
+
+#[test]
+fn point1_written_vars_never_auto_removed_and_plain_scripts_show_only() {
+    // (1a) + (1b): write-only vars in a module emit Agent with no edit_span AND safety guard
+    // catches undeclared writes if the declaration were dropped.
+    let samples = [
+        (
+            "count",
+            "export function f() {\n  let count = 0;\n  count = count + 1;\n}\n",
+            "export function f() {\n  count = count + 1;\n}\n",
+        ),
+        (
+            "n",
+            "export function f() {\n  let n = 0;\n  n++;\n}\n",
+            "export function f() {\n  n++;\n}\n",
+        ),
+        (
+            "total",
+            "export function f(v) {\n  let total = 0;\n  total += v;\n}\n",
+            "export function f(v) {\n  total += v;\n}\n",
+        ),
+        (
+            "last",
+            "export function f(url) {\n  let last;\n  last = fetch(url);\n}\n",
+            "export function f(url) {\n  last = fetch(url);\n}\n",
+        ),
+    ];
+
+    for (name, before, after_deleted) in samples {
+        let tree = Lang::Js.parse(before).unwrap();
+        let findings = crate::checks::check_file("m.js", Lang::Js, before, tree.root_node());
+        let var_f = findings
+            .iter()
+            .find(|f| f.rule == "unused_variable" && f.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing unused_variable for {name}: {findings:?}"));
+        assert_eq!(var_f.action, FindingAction::Agent, "{name} must NOT be Remove");
+        assert!(var_f.edit_span.is_none(), "{name} must NOT carry edit_span");
+
+        let buf = remove::FileBuffer {
+            path: "m.js".into(),
+            lang: Lang::Js,
+            original_text: before.into(),
+            changed_lines: None,
+        };
+        let auto = remove::apply_safe_removals(std::slice::from_ref(&buf), Mode::Changed, true, &[]);
+        assert!(auto.is_empty(), "{name} must never be auto-removed: {auto:?}");
+        assert!(
+            !remove::passes_safety_guard(&buf, after_deleted, &BTreeSet::new()),
+            "safety guard must reject removing {name} because of undeclared write"
+        );
+    }
+
+    // (1c): plain script (no import/export) -> top-level unused var/fn/class emit Show only.
+    let page_js = "const API_BASE = \"https://example.com\";\nfunction helper() {}\nclass Widget {}\n";
+    let tree = Lang::Js.parse(page_js).unwrap();
+    let findings = crate::checks::check_file("page.js", Lang::Js, page_js, tree.root_node());
+    for (rule, name) in [
+        ("unused_variable", "API_BASE"),
+        ("unused_function", "helper"),
+        ("unused_class", "Widget"),
+    ] {
+        let f = findings
+            .iter()
+            .find(|x| x.rule == rule && x.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing {rule} for {name}: {findings:?}"));
+        assert_eq!(f.action, FindingAction::Show, "plain script {name} must be Show");
+        assert!(f.edit_span.is_none(), "plain script {name} must have no edit_span");
+    }
+    let buf = remove::FileBuffer {
+        path: "page.js".into(),
+        lang: Lang::Js,
+        original_text: page_js.into(),
+        changed_lines: None,
+    };
+    assert!(remove::apply_safe_removals(&[buf], Mode::Changed, true, &[]).is_empty());
+}
+
+#[test]
+fn point3_python_cross_file_refs_suppress_warnings_in_changed_and_whole_project() {
+    let dir = temp_dir("py-cross");
+    let lib1 = "def helper():\n    return 1\n\nclass Box:\n    count = 1\n";
+    let main1 = "from lib1 import helper, Box\nprint(helper(), Box.count)\n";
+    let solo = "def standalone_fn():\n    return 2\n\nclass Solo:\n    field = 3\n";
+    fs::write(dir.join("lib1.py"), lib1).unwrap();
+    fs::write(dir.join("main1.py"), main1).unwrap();
+    fs::write(dir.join("solo.py"), solo).unwrap();
+
+    for mode in [Mode::Changed, Mode::WholeProject] {
+        let files = if mode == Mode::Changed {
+            vec![
+                FileRequest { path: "lib1.py".into(), changed_lines: None },
+                FileRequest { path: "solo.py".into(), changed_lines: None },
+            ]
+        } else {
+            vec![]
+        };
+        let resp = run(Request {
+            folder: dir.to_string_lossy().into_owned(),
+            files,
+            mode,
+            check: true,
+            format: false,
+            whole_file: false,
+            remove_ids: vec![],
+            auto_remove_changed: false,
+            rust_target_dir: None,
+        });
+        assert!(
+            !resp.findings.iter().any(|f| f.file == "lib1.py"
+                && matches!(f.name.as_deref(), Some("helper" | "Box" | "count"))),
+            "mode {mode:?} must not warn on cross-file Python symbols: {:?}",
+            resp.findings
+        );
+        for (rule, name) in [
+            ("unused_function", "standalone_fn"),
+            ("unused_class", "Solo"),
+            ("unused_variable", "field"),
+        ] {
+            let f = resp
+                .findings
+                .iter()
+                .find(|x| x.file == "solo.py" && x.rule == rule && x.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("missing {rule} for {name} in {mode:?}: {:?}", resp.findings));
+            assert_eq!(f.action, FindingAction::Show, "solo Python {name} must be Show, never Agent");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

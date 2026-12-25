@@ -76,6 +76,9 @@ pub struct HelperRecord {
     pub needs_review: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_folder: Option<String>,
+    /// Project subfolder inside the kept worktree copy (used for running check commands).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_folder: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +328,7 @@ mod tests {
                 settled_took_changes: None,
                 needs_review: None,
                 work_folder: None,
+                check_folder: None,
             })
             .unwrap();
 
@@ -369,6 +373,7 @@ mod tests {
                 settled_took_changes: None,
                 needs_review: None,
                 work_folder: None,
+                check_folder: None,
             })
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), garbage);

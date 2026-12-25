@@ -55,9 +55,9 @@ pub(super) struct CsFinding {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct CsLineRange {
-    start: usize,
-    end: usize,
+pub(super) struct CsLineRange {
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -113,7 +113,8 @@ pub(super) struct CodeSweepSummary {
     pub project_folder: PathBuf,
     pub formatted_count: usize,
     pub findings: Vec<CsFinding>,
-    pub undo_snapshots: HashMap<String, String>,
+    /// Maps relative path -> `(before_text, after_fingerprint)` for safe 1-click Undo.
+    pub undo_snapshots: HashMap<String, (String, String)>,
     pub list_open: bool,
     pub notice: Option<SharedString>,
 }
@@ -144,31 +145,272 @@ fn is_readonly_path(path: &Path, readonly_roots: &[PathBuf]) -> bool {
     })
 }
 
-fn changed_files_in_repo(folder: &Path) -> Vec<CsFileReq> {
+struct DirtyRepoFile {
+    proj_rel: String,
+    repo_rel: String,
+    full_path: PathBuf,
+}
+
+fn git_top_level(folder: &Path) -> Option<PathBuf> {
     let out = Command::new("git")
-        .args(["--no-optional-locks", "status", "--porcelain", "-uall"])
+        .args(["--no-optional-locks", "rev-parse", "--show-toplevel"])
         .current_dir(folder)
-        .output();
-    let Ok(out) = out else { return Vec::new() };
+        .output()
+        .ok()?;
     if !out.status.success() {
-        return Vec::new();
+        return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8(out.stdout).ok()?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+fn dirty_files_in_repo(project_folder: &Path) -> Option<(PathBuf, Vec<DirtyRepoFile>)> {
+    let repo_top = git_top_level(project_folder)?;
+    let out = Command::new("git")
+        .args(["--no-optional-locks", "status", "--porcelain", "-z", "-uall"])
+        .current_dir(&repo_top)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let canon_proj =
+        std::fs::canonicalize(project_folder).unwrap_or_else(|_| project_folder.to_path_buf());
     let mut files = Vec::new();
-    for line in text.lines() {
-        if line.len() < 4 {
+    let mut entries = out.stdout.split(|&b| b == 0);
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
             continue;
         }
-        let raw = line[3..].trim();
-        let path = raw.split(" -> ").last().unwrap_or(raw).trim_matches('"');
-        if !path.is_empty() && folder.join(path).is_file() {
-            files.push(CsFileReq {
-                path: path.replace('\\', "/"),
-                changed_lines: None,
+        let x = entry[0];
+        let y = entry[1];
+        let Ok(raw_path) = std::str::from_utf8(&entry[3..]) else {
+            continue;
+        };
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            // Skip original path token in NUL-delimited rename/copy entry.
+            let _ = entries.next();
+        }
+        if raw_path.is_empty() {
+            continue;
+        }
+        let full = repo_top.join(raw_path);
+        if !full.is_file() {
+            continue;
+        }
+        let canon_full = std::fs::canonicalize(&full).unwrap_or(full);
+        if let Ok(rel) = canon_full.strip_prefix(&canon_proj) {
+            files.push(DirtyRepoFile {
+                proj_rel: rel.to_string_lossy().replace('\\', "/"),
+                repo_rel: raw_path.replace('\\', "/"),
+                full_path: canon_full,
             });
         }
     }
-    files
+    Some((repo_top, files))
+}
+
+fn git_show_head(repo_top: &Path, repo_rel: &str) -> Option<String> {
+    let spec = format!("HEAD:{repo_rel}");
+    let out = Command::new("git")
+        .args(["--no-optional-locks", "show", &spec])
+        .current_dir(repo_top)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+/// Captures uncommitted file contents inside `project_folder` before an answer starts.
+pub(super) fn snapshot_uncommitted_files(project_folder: &Path) -> Option<HashMap<String, String>> {
+    let (_, dirty) = dirty_files_in_repo(project_folder)?;
+    let mut snap = HashMap::new();
+    for f in dirty {
+        if let Ok(text) = std::fs::read_to_string(&f.full_path) {
+            snap.insert(f.proj_rel, text);
+        }
+    }
+    Some(snap)
+}
+
+/// Computes exact 1-based line ranges in `after` that were added or modified compared to `before`.
+/// Trims common prefix/suffix and runs Myers diff so untouched owner lines are never included.
+fn compute_changed_lines(before: &str, after: &str) -> Vec<CsLineRange> {
+    let b_lines: Vec<&str> = before.lines().collect();
+    let a_lines: Vec<&str> = after.lines().collect();
+    if a_lines.is_empty() {
+        return Vec::new();
+    }
+    let mut prefix = 0usize;
+    let min_len = b_lines.len().min(a_lines.len());
+    while prefix < min_len && b_lines[prefix] == a_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    let max_suffix = min_len - prefix;
+    while suffix < max_suffix
+        && b_lines[b_lines.len() - 1 - suffix] == a_lines[a_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let b_mid = &b_lines[prefix..b_lines.len() - suffix];
+    let a_mid = &a_lines[prefix..a_lines.len() - suffix];
+    if a_mid.is_empty() {
+        return Vec::new();
+    }
+    if b_mid.is_empty() {
+        return vec![CsLineRange {
+            start: prefix + 1,
+            end: a_lines.len() - suffix,
+        }];
+    }
+    let changed_indices = myers_inserted_after_indices(b_mid, a_mid).unwrap_or_else(|| {
+        (0..a_mid.len()).collect()
+    });
+    coalesce_line_ranges(prefix, &changed_indices)
+}
+
+/// Runs Myers shortest-edit-script diff and returns 0-based indices into `a` that are not matched
+/// by an equality diagonal. Returns `None` if edit distance exceeds `MAX_D`.
+fn myers_inserted_after_indices(b: &[&str], a: &[&str]) -> Option<Vec<usize>> {
+    const MAX_D: usize = 1500;
+    let n = b.len() as isize;
+    let m = a.len() as isize;
+    let max = (n + m) as usize;
+    let limit = max.min(MAX_D);
+    let offset = limit as isize;
+    let mut v = vec![0isize; 2 * limit + 1];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+
+    for d in 0..=limit {
+        let di = d as isize;
+        for k in (-di..=di).step_by(2) {
+            let idx = (k + offset) as usize;
+            let mut x = if k == -di || (k != di && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1]
+            } else {
+                v[idx - 1] + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m && b[x as usize] == a[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if x >= n && y >= m {
+                trace.push(v);
+                // Backtrack to collect inserted `y` positions in `a`.
+                let mut inserted = Vec::new();
+                let mut cx = n;
+                let mut cy = m;
+                for step in (0..=d).rev() {
+                    let prev_v = if step == 0 {
+                        None
+                    } else {
+                        Some(&trace[step - 1])
+                    };
+                    let ck = cx - cy;
+                    let step_i = step as isize;
+                    if let Some(pv) = prev_v {
+                        let k_idx = (ck + offset) as usize;
+                        let prev_k = if ck == -step_i || (ck != step_i && pv[k_idx - 1] < pv[k_idx + 1]) {
+                            ck + 1
+                        } else {
+                            ck - 1
+                        };
+                        let prev_x = pv[(prev_k + offset) as usize];
+                        let prev_y = prev_x - prev_k;
+                        while cx > prev_x && cy > prev_y {
+                            cx -= 1;
+                            cy -= 1;
+                        }
+                        if cy > prev_y {
+                            inserted.push(prev_y as usize);
+                        }
+                        cx = prev_x;
+                        cy = prev_y;
+                    } else {
+                        while cx > 0 && cy > 0 {
+                            cx -= 1;
+                            cy -= 1;
+                        }
+                    }
+                }
+                inserted.sort_unstable();
+                return Some(inserted);
+            }
+        }
+        trace.push(v.clone());
+    }
+    None
+}
+
+fn coalesce_line_ranges(prefix: usize, zero_based_indices: &[usize]) -> Vec<CsLineRange> {
+    let mut ranges: Vec<CsLineRange> = Vec::new();
+    for &i in zero_based_indices {
+        let line_no = prefix + i + 1;
+        if let Some(last) = ranges.last_mut()
+            && line_no == last.end + 1
+        {
+            last.end = line_no;
+            continue;
+        }
+        ranges.push(CsLineRange {
+            start: line_no,
+            end: line_no,
+        });
+    }
+    ranges
+}
+
+fn build_post_answer_requests(
+    project_folder: &Path,
+    snapshot: &HashMap<String, String>,
+    readonly_roots: &[PathBuf],
+) -> Vec<CsFileReq> {
+    let Some((repo_top, dirty)) = dirty_files_in_repo(project_folder) else {
+        return Vec::new();
+    };
+    let mut reqs = Vec::new();
+    for f in dirty {
+        if is_readonly_path(&f.full_path, readonly_roots) {
+            continue;
+        }
+        let Ok(after_text) = std::fs::read_to_string(&f.full_path) else {
+            continue;
+        };
+        let ranges = if let Some(before_text) = snapshot.get(&f.proj_rel) {
+            if &after_text == before_text {
+                continue;
+            }
+            compute_changed_lines(before_text, &after_text)
+        } else if let Some(head_text) = git_show_head(&repo_top, &f.repo_rel) {
+            if head_text == after_text {
+                continue;
+            }
+            compute_changed_lines(&head_text, &after_text)
+        } else {
+            let line_count = after_text.lines().count();
+            if line_count == 0 {
+                continue;
+            }
+            vec![CsLineRange {
+                start: 1,
+                end: line_count,
+            }]
+        };
+        if ranges.is_empty() {
+            continue;
+        }
+        reqs.push(CsFileReq {
+            path: f.proj_rel,
+            changed_lines: Some(ranges),
+        });
+    }
+    reqs
 }
 
 fn run_codesweep_process(
@@ -231,7 +473,7 @@ fn apply_safe_response(
     readonly_roots: &[PathBuf],
     before_hashes: &HashMap<String, String>,
     allow_writes: bool,
-) -> (usize, HashMap<String, String>) {
+) -> (usize, HashMap<String, (String, String)>) {
     if !allow_writes {
         return (0, HashMap::new());
     }
@@ -247,8 +489,11 @@ fn apply_safe_response(
         if cs_fingerprint(&disk_bytes) != edit.file_fingerprint {
             continue;
         }
-        if std::fs::write(&full, edit.after_text.as_bytes()).is_ok() {
-            undo.entry(edit.path.clone()).or_insert_with(|| edit.before_text.clone());
+        let after_bytes = edit.after_text.as_bytes();
+        if std::fs::write(&full, after_bytes).is_ok() {
+            let after_fp = cs_fingerprint(after_bytes);
+            undo.entry(edit.path.clone())
+                .or_insert_with(|| (edit.before_text.clone(), after_fp));
             formatted_count += 1;
         }
     }
@@ -268,8 +513,10 @@ fn apply_safe_response(
         if current == fmt.text || !only_whitespace_changed(&current, &fmt.text) {
             continue;
         }
-        if std::fs::write(&full, fmt.text.as_bytes()).is_ok() {
-            undo.entry(fmt.path.clone()).or_insert(current);
+        let after_bytes = fmt.text.as_bytes();
+        if std::fs::write(&full, after_bytes).is_ok() {
+            let after_fp = cs_fingerprint(after_bytes);
+            undo.entry(fmt.path.clone()).or_insert((current, after_fp));
             formatted_count += 1;
         }
     }
@@ -332,12 +579,27 @@ impl Shell {
         let tid = thread.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.codesweep_cancel = Some(Arc::clone(&cancel));
+        let snapshot = self.pre_answer_snapshots.remove(thread.as_str());
         let folder_bg = folder.clone();
         let bg = cx.background_executor().spawn(async move {
-            let files: Vec<CsFileReq> = changed_files_in_repo(&folder_bg)
-                .into_iter()
-                .filter(|f| !is_readonly_path(&folder_bg.join(&f.path), &readonly_roots))
-                .collect();
+            let (files, allow_writes) = if let Some(ref snap) = snapshot {
+                (build_post_answer_requests(&folder_bg, snap, &readonly_roots), true)
+            } else {
+                // Without a pre-answer snapshot, run check-only and never auto-edit or format.
+                let check_only = dirty_files_in_repo(&folder_bg)
+                    .map(|(_, dirty)| {
+                        dirty
+                            .into_iter()
+                            .filter(|f| !is_readonly_path(&f.full_path, &readonly_roots))
+                            .map(|f| CsFileReq {
+                                path: f.proj_rel,
+                                changed_lines: None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (check_only, false)
+            };
             if files.is_empty() {
                 return None;
             }
@@ -352,10 +614,10 @@ impl Shell {
                 files,
                 mode: "changed",
                 check: req_check,
-                format: req_format,
+                format: allow_writes && req_format,
                 whole_file: false,
                 remove_ids: Vec::new(),
-                auto_remove_changed: req_check,
+                auto_remove_changed: allow_writes && req_check,
                 rust_target_dir: rust_exists.then(|| rust_target.to_string_lossy().into_owned()),
             };
             let timeout = if rust_exists {
@@ -364,14 +626,14 @@ impl Shell {
                 Duration::from_secs(10)
             };
             let res = run_codesweep_process(&exe, &req, timeout, &cancel);
-            Some((res, readonly_roots, before_hashes))
+            Some((res, readonly_roots, before_hashes, allow_writes))
         });
 
         cx.spawn(async move |this, cx| {
             let done = bg.await;
             let _ = this.update(cx, |this, cx| {
                 this.codesweep_cancel = None;
-                let Some((res, readonly_roots, before_hashes)) = done else { return };
+                let Some((res, readonly_roots, before_hashes, allow_writes)) = done else { return };
                 match res {
                     Ok(resp) => {
                         let (formatted_count, undo_snapshots) = apply_safe_response(
@@ -379,7 +641,7 @@ impl Shell {
                             &resp,
                             &readonly_roots,
                             &before_hashes,
-                            true,
+                            allow_writes,
                         );
                         let mut all_findings = resp.findings;
                         for se in resp.syntax_errors {
@@ -595,7 +857,11 @@ impl Shell {
                     if let Some(entry) = this.codesweep_results.get_mut(&thread_key) {
                         entry.formatted_count += count;
                         for (k, v) in undo {
-                            entry.undo_snapshots.entry(k).or_insert(v);
+                            entry
+                                .undo_snapshots
+                                .entry(k)
+                                .and_modify(|existing| existing.1 = v.1.clone())
+                                .or_insert(v);
                         }
                         entry.findings = resp.findings;
                     }
@@ -606,13 +872,34 @@ impl Shell {
         .detach();
     }
 
-    /// One-click Undo of all formatting/auto-removals from the latest CodeSweep run on `thread_key`.
+    /// One-click Undo of formatting/auto-removals from the latest CodeSweep run on `thread_key`.
+    /// Restores only files whose current disk bytes still match the fingerprint written by CodeSweep;
+    /// leaves user-modified files untouched and displays a localized notice.
     pub(super) fn undo_codesweep(&mut self, thread_key: &str, cx: &mut Context<Self>) {
+        let skipped_msg = self.language().t("codesweep.undo_skipped");
         let Some(summary) = self.codesweep_results.get_mut(thread_key) else { return };
-        for (rel, before) in std::mem::take(&mut summary.undo_snapshots) {
-            let _ = std::fs::write(summary.project_folder.join(&rel), before.as_bytes());
+        let mut restored = 0usize;
+        let mut skipped = 0usize;
+        for (rel, (before, after_fp)) in std::mem::take(&mut summary.undo_snapshots) {
+            let full = summary.project_folder.join(&rel);
+            let Ok(disk_bytes) = std::fs::read(&full) else {
+                skipped += 1;
+                continue;
+            };
+            if cs_fingerprint(&disk_bytes) != after_fp {
+                skipped += 1;
+                continue;
+            }
+            if std::fs::write(&full, before.as_bytes()).is_ok() {
+                restored += 1;
+            } else {
+                skipped += 1;
+            }
         }
-        summary.formatted_count = 0;
+        summary.formatted_count = summary.formatted_count.saturating_sub(restored);
+        if skipped > 0 {
+            summary.notice = Some(skipped_msg);
+        }
         cx.notify();
     }
 
@@ -687,43 +974,6 @@ impl Shell {
             });
         })
         .detach();
-    }
-
-    /// Runs `karya-codesweep` inside a helper's worktree copy right before posting its Review row.
-    pub(super) fn tidy_helper_copy_if_ready(&self, work_folder: &Path, project_id: &ProjectId) {
-        let Some(exe) = self.codesweep_exe() else { return };
-        if !work_folder.is_dir() {
-            return;
-        }
-        let readonly_roots = self.project_readonly_roots(project_id);
-        let files: Vec<CsFileReq> = changed_files_in_repo(work_folder)
-            .into_iter()
-            .filter(|f| !is_readonly_path(&work_folder.join(&f.path), &readonly_roots))
-            .collect();
-        if files.is_empty() {
-            return;
-        }
-        let mut hashes = HashMap::new();
-        for f in &files {
-            if let Ok(bytes) = std::fs::read(work_folder.join(&f.path)) {
-                hashes.insert(f.path.clone(), cs_fingerprint(&bytes));
-            }
-        }
-        let req = CsRequest {
-            folder: work_folder.to_string_lossy().into_owned(),
-            files,
-            mode: "changed",
-            check: self.settings.codesweep.check,
-            format: self.settings.codesweep.format,
-            whole_file: false,
-            remove_ids: Vec::new(),
-            auto_remove_changed: self.settings.codesweep.check,
-            rust_target_dir: None,
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-        if let Ok(resp) = run_codesweep_process(&exe, &req, Duration::from_secs(10), &cancel) {
-            let _ = apply_safe_response(work_folder, &resp, &readonly_roots, &hashes, true);
-        }
     }
 
     /// Renders the 1-line CodeSweep summary bar + expandable clickable findings list (`Spec 30 §2`).
@@ -958,5 +1208,70 @@ impl Shell {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git command");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn post_answer_diff_keeps_owner_lines_and_handles_subfolder_with_hindi_name() {
+        let root = std::env::temp_dir().join(format!("ks-codesweep-glue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("subproj");
+        std::fs::create_dir_all(&sub).unwrap();
+        git(&root, &["init"]);
+
+        let file_name = "फ़ाइल.js";
+        let file_path = sub.join(file_name);
+        let initial = "const kept = 1;\nconsole.log(kept);\n";
+        std::fs::write(&file_path, initial).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "init"]);
+
+        // Owner has an uncommitted unused line before the answer starts.
+        let owner_dirty = "const ownerUnused = 10;\nconst kept = 1;\nconsole.log(kept);\n";
+        std::fs::write(&file_path, owner_dirty).unwrap();
+
+        let snap = snapshot_uncommitted_files(&sub).expect("snapshot should succeed in subfolder");
+        assert!(snap.contains_key(file_name), "Hindi filename must be preserved without quoting: {snap:?}");
+
+        // Answer adds its own unused line below line 3.
+        let after_answer =
+            "const ownerUnused = 10;\nconst kept = 1;\nconsole.log(kept);\nconst answerUnused = 20;\n";
+        std::fs::write(&file_path, after_answer).unwrap();
+
+        let reqs = build_post_answer_requests(&sub, &snap, &[]);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, file_name);
+        let ranges = reqs[0].changed_lines.as_ref().expect("changed_lines must always be Some");
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start, ranges[0].end), (4, 4), "owner line 1 must NOT be included");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compute_changed_lines_reports_separate_hunks_only() {
+        let before = "a\nb\nc\nd\ne\nf\n";
+        let after = "a\nB_MOD\nc\nd\ne\nF_MOD\nG_NEW\n";
+        let ranges = compute_changed_lines(before, after);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!((ranges[0].start, ranges[0].end), (2, 2));
+        assert_eq!((ranges[1].start, ranges[1].end), (6, 7));
     }
 }

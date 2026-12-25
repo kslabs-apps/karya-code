@@ -1064,6 +1064,7 @@ fn crashed_running_helper_becomes_stopped_and_recovered_head_sha_applies() {
                 settled_took_changes: None,
                 needs_review: None,
                 work_folder: None,
+                check_folder: None,
             })
             .unwrap();
     }
@@ -1129,6 +1130,7 @@ fn crash_before_first_checkpoint_recovers_base_branch_and_head_sha() {
                 settled_took_changes: None,
                 needs_review: None,
                 work_folder: None,
+                check_folder: None,
             })
             .unwrap();
     }
@@ -1268,6 +1270,7 @@ fn cross_conversation_recovery_allows_apply_and_handover() {
             settled_took_changes: None,
             needs_review: None,
             work_folder: None,
+            check_folder: None,
         })
         .unwrap();
     }
@@ -1648,6 +1651,7 @@ fn make_record(id: &str, title: &str, model: ModelRef, state: HelperRecordState,
         settled_took_changes: None,
         needs_review: None,
         work_folder: None,
+        check_folder: None,
     }
 }
 
