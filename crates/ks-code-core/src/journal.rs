@@ -102,6 +102,8 @@ pub enum Place {
     Crash,
     Freeze,
     UserReport,
+    Attention,
+    Startup,
 }
 
 impl Place {
@@ -113,6 +115,8 @@ impl Place {
             Place::Crash => "crash",
             Place::Freeze => "freeze",
             Place::UserReport => "user_report",
+            Place::Attention => "attention",
+            Place::Startup => "startup",
         }
     }
 }
@@ -139,6 +143,12 @@ pub enum Kind {
     Handover,
     Report,
     Usage,
+    WaitingStarted,
+    WaitingAnswered,
+    AgentStoppedWaiting,
+    LateAnswerRestarted,
+    LateAnswerFailed,
+    AppStarted,
     Unknown,
 }
 
@@ -164,6 +174,12 @@ impl Kind {
             Kind::Handover => "handover",
             Kind::Report => "report",
             Kind::Usage => "usage",
+            Kind::WaitingStarted => "waiting-started",
+            Kind::WaitingAnswered => "waiting-answered",
+            Kind::AgentStoppedWaiting => "agent-stopped-waiting",
+            Kind::LateAnswerRestarted => "late-answer-restarted",
+            Kind::LateAnswerFailed => "late-answer-failed",
+            Kind::AppStarted => "app-started",
             Kind::Unknown => "unknown",
         }
     }
@@ -207,6 +223,12 @@ impl Kind {
             "handover" => Kind::Handover,
             "report" => Kind::Report,
             "usage" => Kind::Usage,
+            "waiting-started" => Kind::WaitingStarted,
+            "waiting-answered" => Kind::WaitingAnswered,
+            "agent-stopped-waiting" => Kind::AgentStoppedWaiting,
+            "late-answer-restarted" => Kind::LateAnswerRestarted,
+            "late-answer-failed" => Kind::LateAnswerFailed,
+            "app-started" => Kind::AppStarted,
             _ => Kind::Unknown,
         }
     }
@@ -241,6 +263,9 @@ pub struct Entry {
     pub from_you: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub severity: Option<String>,
+    /// Allowlisted attention reason word (`release`, `permission`, `question`, `review`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Hex-encoded XChaCha20-Poly1305 ciphertext sealed with the ledger's key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note_sealed: Option<String>,
@@ -264,6 +289,7 @@ impl Entry {
             is_helper: None,
             from_you: None,
             severity: None,
+            reason: None,
             note_sealed: None,
         }
     }
@@ -413,6 +439,59 @@ pub fn record_freeze_in(data_dir: &Path, seconds: f64, now: u64) -> bool {
     }
     record_in(data_dir, Place::Freeze, Kind::Freeze2s, None, None, Some(seconds), now);
     true
+}
+
+fn allowlisted_reason(reason: &str) -> &'static str {
+    match reason {
+        "release" | "Release" => "release",
+        "permission" | "Permission" => "permission",
+        "question" | "Question" => "question",
+        "review" | "Review" => "review",
+        _ => "unknown",
+    }
+}
+
+fn record_attention_in(data_dir: &Path, kind: Kind, reason: Option<&str>, seconds: Option<f64>, now: u64) {
+    let mut entry = Entry::base(Place::Attention.word(), kind, now);
+    entry.reason = reason.map(|r| allowlisted_reason(r).into());
+    entry.seconds = clean_seconds(seconds);
+    let _ = write_entry(data_dir, &entry, now);
+}
+
+/// Records that a question started waiting (fixed reason word only, zero free text).
+pub fn record_waiting_started(reason: &str) {
+    if let Some(dir) = configured_data_dir() {
+        record_attention_in(&dir, Kind::WaitingStarted, Some(reason), None, now_secs());
+    }
+}
+
+/// Records that a waiting question was answered and how many seconds it waited.
+pub fn record_waiting_answered(reason: &str, waited_secs: f64) {
+    if let Some(dir) = configured_data_dir() {
+        record_attention_in(&dir, Kind::WaitingAnswered, Some(reason), Some(waited_secs), now_secs());
+    }
+}
+
+/// Records that an agent stopped waiting while a question remained open.
+pub fn record_agent_stopped_waiting(reason: &str) {
+    if let Some(dir) = configured_data_dir() {
+        record_attention_in(&dir, Kind::AgentStoppedWaiting, Some(reason), None, now_secs());
+    }
+}
+
+/// Records whether restarting an ended agent after a late answer worked or failed.
+pub fn record_late_answer_restart(worked: bool) {
+    if let Some(dir) = configured_data_dir() {
+        let kind = if worked { Kind::LateAnswerRestarted } else { Kind::LateAnswerFailed };
+        record_attention_in(&dir, kind, None, None, now_secs());
+    }
+}
+
+/// Records the app's startup duration (numbers only).
+pub fn record_app_start(seconds: f64) {
+    if let Some(dir) = configured_data_dir() {
+        record_in(&dir, Place::Startup, Kind::AppStarted, None, None, Some(seconds), now_secs());
+    }
 }
 
 /// Records numbers-only token usage for a completed answer or helper (`Spec 09 §8`).

@@ -260,6 +260,19 @@ impl Seal {
         self.open(record, &self.rules_bound())
     }
 
+    /// Unified "Waiting for you" list (`<data>/attention.sealed`), bound to this ledger.
+    fn attention_bound(&self) -> Vec<u8> {
+        [b"ks-code attention 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_attention(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.attention_bound())
+    }
+
+    pub fn open_attention(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.attention_bound())
+    }
+
     pub fn close_head(&self, end: &End) -> Result<Vec<u8>> {
         self.close(&[&end.seq.to_le_bytes()[..], &end.tag].concat(), &self.head_bound())
     }
