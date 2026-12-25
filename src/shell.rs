@@ -85,6 +85,14 @@ pub fn system_is_dark(window: &Window) -> bool {
     matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
 
+/// Returns `Some(stall_secs)` when the interval since the previous UI tick exceeded
+/// `expected + journal::FREEZE_SECS` (indicating the window thread stalled).
+fn detect_ui_freeze(elapsed: Duration, expected: Duration) -> Option<f64> {
+    let stall = elapsed.checked_sub(expected)?;
+    let secs = stall.as_secs_f64();
+    (secs >= ks_code_core::journal::FREEZE_SECS).then_some(secs)
+}
+
 /// How often the window looks whether the `karya` command wrote something or asks for it.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// A window that is not in front, with no answer arriving, looks at the ledger only every this many times.
@@ -307,6 +315,8 @@ pub struct Shell {
     ended: bool,
     /// The looks left out since the last one.
     skipped: u32,
+    /// Last time `look_around` ran, used to detect UI stalls >= `FREEZE_SECS` (`journal::record_freeze`).
+    last_tick: Instant,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -468,6 +478,7 @@ impl Shell {
             error: None,
             ended: false,
             skipped: 0,
+            last_tick: Instant::now(),
             _subscriptions: subscriptions,
         };
         let activation = cx.observe_window_activation(window, |this, window, cx| {
@@ -598,6 +609,12 @@ impl Shell {
     /// What the window does every second. A link or a second start waits for it, so that is looked at each
     /// time; the ledger only every fifth time while the window is behind and no answer arrives.
     fn look_around(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+        if let Some(stall_secs) = detect_ui_freeze(elapsed, LOOK_EVERY) {
+            ks_code_core::journal::record_freeze(stall_secs);
+        }
         if window.is_window_active() || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
             self.skipped = 0;
             self.look_at_ledger(cx);

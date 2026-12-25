@@ -4270,3 +4270,33 @@ fn arriving_text_draws_when_agents_pane_is_open_40ms_apart(cx: &mut TestAppConte
         s.dismiss(window, cx);
     });
 }
+
+#[gpui::test]
+fn look_around_records_ui_freeze_into_journal_without_free_text(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-code-freeze-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    ks_code_core::journal::configure(dir.clone(), true);
+
+    assert_eq!(detect_ui_freeze(Duration::from_millis(1_000), LOOK_EVERY), None);
+    assert_eq!(detect_ui_freeze(Duration::from_millis(2_999), LOOK_EVERY), None);
+    assert!(detect_ui_freeze(Duration::from_millis(3_100), LOOK_EVERY).is_some_and(|s| s >= 2.0));
+
+    let (shell, cx) = demo(cx);
+    // Normal 1 s tick records nothing.
+    shell.update_in(cx, |s, window, cx| {
+        s.last_tick = Instant::now() - Duration::from_secs(1);
+        s.look_around(window, cx);
+    });
+    assert!(!ks_code_core::journal::file_of(&dir).exists(), "normal tick must not write a freeze entry");
+
+    // Simulated 3.5 s gap (2.5 s stall beyond 1 s tick) writes `freeze-2s`.
+    shell.update_in(cx, |s, window, cx| {
+        s.last_tick = Instant::now() - Duration::from_millis(3_500);
+        s.look_around(window, cx);
+    });
+    let raw = std::fs::read_to_string(ks_code_core::journal::file_of(&dir)).expect("freeze entry must be written");
+    assert!(raw.contains("\"freeze-2s\""), "{raw}");
+    assert!(raw.contains("\"place\":\"freeze\""), "{raw}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
