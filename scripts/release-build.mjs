@@ -3,7 +3,12 @@
 // (Spec 23 §4 pts 1-3, 6 & §4a). Pure Node standard library + ks-core's parseSums.
 //
 //   node scripts/release-build.mjs preflight [--repo <dir>] [--commit <sha>] [--win-host win-test]
-//   node scripts/release-build.mjs build --version <X.Y.Z> --commit <sha> --platform macos|windows|all --variant prod|dev [--work <dir>] [--win-host win-test] [--keychain ks-release] [--ref-app "/Applications/Karya Code.app"] [--repo owner/repo] [--cargo-home <dir>] [--win-cargo-home <dir>]
+//   node scripts/release-build.mjs build --version <X.Y.Z> --commit <sha> --platform macos|windows|all --variant prod|dev [--work <dir>] [--win-host win-test] [--keychain ks-release] [--ref-app "/Applications/Karya Code.app"] [--repo owner/repo] [--cargo-home <dir>] [--win-cargo-home <dir>] [--win-target-cache <dir>] [--no-target-cache] [--combined-cargo-build]
+//   node scripts/release-build.mjs warm-cache --platform windows --variant prod|dev [--commit <sha>] [--win-host win-test] [--win-cargo-home <dir>] [--win-target-cache <dir>] [--repo-dir <dir>] [--combined-cargo-build]
+//   node scripts/release-build.mjs target-cache-key --variant prod|dev --features <list> --lock <Cargo.lock> --cargo-toml <Cargo.toml> [--config <.cargo/config.toml>]
+//   node scripts/release-build.mjs prune-target-cache --cache-root <dir> --variant prod|dev [--keep 2] [--active <name>]
+//   node scripts/release-build.mjs record-device-round --repo <owner/repo> --commit <sha> --results <mac=pass,windows=pass> [--tree <40hex>] [--url <url>] [--repo-dir <dir>] [--dry-run]
+//   node scripts/release-build.mjs check-pre-tag --repo <owner/repo> --commit <sha> --platforms <mac,windows> [--repo-dir <dir>]
 //   node scripts/release-build.mjs checksums --files <dir> --meta <dir>
 //   node scripts/release-build.mjs record-status --repo <owner/repo> --commit <sha> --files <dir> --meta <dir> [--repo-dir <dir>]
 //   node scripts/release-build.mjs verify-draft --tag <tag> --platform mac|windows|all --files <dir> [--variant prod|dev] [--repo <owner/repo>] [--sha <sha>] [--repo-dir <dir>] [--expected-files-sha256 <hex>]
@@ -27,6 +32,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   statfsSync,
   symlinkSync,
   unlinkSync,
@@ -35,6 +41,11 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  ALLOWED_PLATFORMS as PROOF_ALLOWED_PLATFORMS,
+  extractTreeSha,
+  hasExactPlatformPass,
+} from "../node_modules/ks-utility/typescript/tools/check-release-proofs.mjs";
 import { parseSums } from "../node_modules/ks-utility/typescript/tools/release-verify.mjs";
 
 export const MIN_FREE_DISK_BYTES = 20 * 1024 * 1024 * 1024; // 20 GB
@@ -42,7 +53,323 @@ export const MIN_BATTERY_PERCENT = 50;
 export const REMOTE_BUILD_ROOT = "C:/ks-release-build";
 export const DEFAULT_MAC_CARGO_HOME = join(homedir(), "Library/Caches/ks-release-cargo-home");
 export const DEFAULT_WIN_CARGO_HOME = "C:/ks-release-cargo-home";
+export const DEFAULT_WIN_TARGET_CACHE_ROOT = "C:/ks-release-target-cache";
+export const TARGET_CACHE_MARKER = ".ks-release-cache-v1";
+/** In the Windows release Cargo home: SHA-256 of the `Cargo.lock` whose crates were last uploaded and verified there. */
+export const CARGO_CACHE_LOCK_MARKER = ".ks-cargo-cache-lock-v1";
+/** Built by the second `cargo build`, in a target folder of its own beside the app's. */
+export const WINDOWS_EXTENSION_PROGRAMS = Object.freeze([
+  "karya-browser.exe",
+  "karya-computer.exe",
+  "karya-connected.exe",
+  "karya-codesweep.exe",
+  "karya-voice.exe",
+]);
+export const TARGET_CACHE_KEEP = 2;
 export const RELEASE_FILES_CONTEXT = "release-files";
+export const DEVICE_ROUND_CONTEXT = "device-round";
+export const WORKSPACE_CRATES = Object.freeze([
+  "ks-code",
+  "ks-code-core",
+  "ks-code-cli",
+  "ks-code-logs",
+  "ks-code-browser",
+  "ks-code-computer",
+  "ks-code-connected",
+  "ks-code-connected-wire",
+  "ks-code-voice",
+  "ks-code-voice-wire",
+  "ks-code-codesweep",
+]);
+export const RELEASE_BUILD_PACKAGES = Object.freeze([
+  "ks-code",
+  "ks-code-cli",
+  "ks-code-logs",
+  "ks-code-browser",
+  "ks-code-computer",
+  "ks-code-connected",
+  "ks-code-codesweep",
+  "ks-code-voice",
+]);
+
+/** Feature list string for the combined release build (prod and dev never share features or cache). */
+export function cargoBuildFeatures(variant = "prod") {
+  if (!["prod", "dev"].includes(variant)) throw new Error(`variant must be prod or dev, got ${variant}`);
+  return variant === "dev"
+    ? "ks-code/ks-selftest,ks-code-browser/dev,ks-code-computer/dev,ks-code-voice/engine"
+    : "ks-code-voice/engine";
+}
+
+/** Combined `cargo build` arguments for app, CLI, logs, and all 5 extensions. */
+export function cargoBuildAllArgs(variant = "prod") {
+  return [
+    "build",
+    "--locked",
+    "--release",
+    ...RELEASE_BUILD_PACKAGES.flatMap((pkg) => ["-p", pkg]),
+    "--features",
+    cargoBuildFeatures(variant),
+  ];
+}
+
+/** Extracts `[profile.release]` and `[profile.release.*]` sections deterministically from Cargo.toml. */
+export function extractReleaseProfiles(cargoTomlText) {
+  const lines = String(cargoTomlText || "").replace(/\r\n/g, "\n").split("\n");
+  const sections = [];
+  let inRelease = false;
+  let current = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^\[/.test(trimmed)) {
+      if (inRelease && current.length > 0) sections.push(current.join("\n").trim());
+      inRelease = /^\[profile\.release(?:\.[^\]]+)?\]$/.test(trimmed);
+      current = inRelease ? [trimmed] : [];
+      continue;
+    }
+    if (inRelease && trimmed && !trimmed.startsWith("#")) current.push(trimmed);
+  }
+  if (inRelease && current.length > 0) sections.push(current.join("\n").trim());
+  return sections.join("\n\n");
+}
+
+/**
+ * Spec 43 §2 step 2: deterministic cache directory key for reusable third-party `cargo-target`.
+ * `prod` and `dev` NEVER share a folder (variant is in both the name and hash input).
+ */
+export function computeTargetCacheKey({
+  cargoLock = "",
+  rustcVersion = "",
+  cargoConfig = "",
+  cargoToml = "",
+  features = "",
+  variant = "prod",
+}) {
+  if (!["prod", "dev"].includes(variant)) throw new Error(`variant must be prod or dev, got ${variant}`);
+  const profileText = extractReleaseProfiles(cargoToml);
+  const payload = [
+    "schema=v1",
+    `variant=${variant}`,
+    `features=${String(features).trim()}`,
+    `rustc=${String(rustcVersion).replace(/\r\n/g, "\n").trim()}`,
+    `config=${String(cargoConfig).replace(/\r\n/g, "\n").trim()}`,
+    `profile=${profileText}`,
+    `lock=${String(cargoLock).replace(/\r\n/g, "\n")}`,
+  ].join("\n---\n");
+  const hash16 = sha256Bytes(Buffer.from(payload, "utf8")).slice(0, 16);
+  return `v1-${variant}-${hash16}`;
+}
+
+/** Writes or refreshes the script-ownership marker inside a target cache directory. */
+export function writeTargetCacheMarker(cacheDir, { key, variant, now = new Date().toISOString() }) {
+  mkdirSync(cacheDir, { recursive: true });
+  const markerPath = join(cacheDir, TARGET_CACHE_MARKER);
+  let createdAt = now;
+  if (existsSync(markerPath)) {
+    try {
+      const existing = JSON.parse(readFileSync(markerPath, "utf8"));
+      if (typeof existing?.createdAt === "string") createdAt = existing.createdAt;
+    } catch {
+      // Rewrite corrupt marker cleanly.
+    }
+  }
+  writeFileSync(
+    markerPath,
+    `${JSON.stringify({ version: 1, key, variant, createdAt, lastUsedAt: now }, null, 2)}\n`,
+    "utf8",
+  );
+}
+
+/**
+ * Keeps the `keep` newest script-managed target cache directories for `variant`, removing only
+ * older directories that carry `.ks-release-cache-v1` and match `^v1-<variant>-[0-9a-f]{16}$`.
+ * Never touches `activeName`, foreign directories, or the other variant.
+ */
+export function pruneTargetCacheDirs(cacheRoot, variant, { keep = TARGET_CACHE_KEEP, activeName = "" } = {}) {
+  if (!["prod", "dev"].includes(variant)) throw new Error(`variant must be prod or dev, got ${variant}`);
+  if (!existsSync(cacheRoot)) return { kept: [], pruned: [] };
+  const pattern = new RegExp(`^v1-${variant}-[0-9a-f]{16}$`);
+  const managed = [];
+  for (const entry of readdirSync(cacheRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    if (!pattern.test(entry.name)) continue;
+    const fullDir = join(cacheRoot, entry.name);
+    const markerPath = join(fullDir, TARGET_CACHE_MARKER);
+    if (!existsSync(markerPath)) continue;
+    let stamp = 0;
+    try {
+      const data = JSON.parse(readFileSync(markerPath, "utf8"));
+      const parsed = Date.parse(data?.lastUsedAt || data?.createdAt || "");
+      stamp = Number.isFinite(parsed) ? parsed : 0;
+    } catch {
+      stamp = 0;
+    }
+    if (stamp === 0) {
+      try { stamp = statSync(markerPath).mtimeMs; } catch { stamp = 0; }
+    }
+    managed.push({ name: entry.name, fullDir, stamp });
+  }
+  managed.sort((a, b) => (b.stamp - a.stamp) || (a.name < b.name ? 1 : -1));
+  const kept = [];
+  const pruned = [];
+  for (const item of managed) {
+    if (item.name === activeName || kept.length < keep) {
+      kept.push(item.name);
+      continue;
+    }
+    rmSync(item.fullDir, { recursive: true, force: true });
+    pruned.push(item.name);
+  }
+  return { kept, pruned };
+}
+
+/**
+ * Formats a `device-round` status description (`tree=<40hex> mac=pass windows=pass`) verified
+ * against `check-release-proofs.mjs`'s exact `extractTreeSha` / `hasExactPlatformPass` parsers.
+ */
+export function formatDeviceRoundDescription(treeSha, results) {
+  const tree = normalizeHex(treeSha);
+  if (!HEX_40.test(tree)) throw new Error(`invalid 40-char tree SHA: ${treeSha}`);
+  const allowed = new Set(PROOF_ALLOWED_PLATFORMS);
+  const allowedStatuses = new Set(["pass", "fail", "skip"]);
+  const entries = new Map();
+  for (const raw of results || []) {
+    const item = typeof raw === "string"
+      ? (() => {
+        const parts = raw.trim().split("=");
+        if (parts.length !== 2) throw new Error(`invalid result token "${raw}" (expected platform=pass|fail|skip)`);
+        return { platform: parts[0], status: parts[1] };
+      })()
+      : raw;
+    if (!item || !allowed.has(item.platform)) {
+      throw new Error(`unknown platform "${item?.platform}" (allowed: ${PROOF_ALLOWED_PLATFORMS.join(", ")})`);
+    }
+    if (!allowedStatuses.has(item.status)) {
+      throw new Error(`invalid status "${item.status}" for ${item.platform} (allowed: pass, fail, skip)`);
+    }
+    entries.set(item.platform, item.status);
+  }
+  if (entries.size === 0) throw new Error("at least one platform result is required");
+  const tokens = [...entries.entries()].map(([p, s]) => `${p}=${s}`);
+  const description = `tree=${tree} ${tokens.join(" ")}`;
+  if (description.length > 140) throw new Error(`device-round description exceeds 140 characters (${description.length})`);
+  if (extractTreeSha(description) !== tree) throw new Error(`device-round description failed tree verification: ${description}`);
+  for (const [p, s] of entries.entries()) {
+    if (s === "pass" && !hasExactPlatformPass(description, p)) {
+      throw new Error(`device-round description failed exact ${p}=pass verification: ${description}`);
+    }
+  }
+  return { description, anyFail: [...entries.values()].includes("fail") };
+}
+
+/** Posts a `device-round` commit status in the exact format `check-release-proofs.mjs` expects. */
+export function recordDeviceRoundStatus({
+  repo,
+  commit,
+  treeSha = "",
+  results,
+  targetUrl = "",
+  dryRun = false,
+  repoDir = process.cwd(),
+  exec = execFileSync,
+}) {
+  if (!/^[^/\s]+\/[^/\s]+$/.test(repo || "")) throw new Error(`invalid repo: ${repo}`);
+  const dirty = exec("git", ["-C", repoDir, "status", "--porcelain"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  if (dirty.length > 0) throw new Error("refusing to record device-round: working tree is dirty");
+  const fullCommit = exec("git", ["-C", repoDir, "rev-parse", commit], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim().toLowerCase();
+  const fullTree = treeSha
+    ? normalizeHex(treeSha)
+    : exec("git", ["-C", repoDir, "rev-parse", `${fullCommit}^{tree}`], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim().toLowerCase();
+  const { description, anyFail } = formatDeviceRoundDescription(fullTree, results);
+  const state = anyFail ? "failure" : "success";
+  if (!dryRun) {
+    const args = [
+      "api",
+      "--method", "POST",
+      `repos/${repo}/statuses/${fullCommit}`,
+      "-f", `state=${state}`,
+      "-f", `context=${DEVICE_ROUND_CONTEXT}`,
+      "-f", `description=${description}`,
+    ];
+    if (targetUrl) args.push("-f", `target_url=${targetUrl}`);
+    exec("gh", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  }
+  return { repo, commit: fullCommit, tree: fullTree, state, context: DEVICE_ROUND_CONTEXT, description, dryRun };
+}
+
+/**
+ * Pre-tag check helper: verifies `device-round` commit status on `commit` (or same-tree parents)
+ * carries the exact 40-char `tree=<40hex>` and `<platform>=pass` token for every required platform.
+ */
+export function checkPreTagDeviceRound({
+  repo,
+  commit,
+  platforms,
+  repoDir = process.cwd(),
+  exec = execFileSync,
+}) {
+  if (!Array.isArray(platforms) || platforms.length === 0) {
+    return { ok: false, reason: "platforms list is required" };
+  }
+  const { targetSha, targetTree, candidateShas } = findSameTreeCommits(commit, repoDir, exec);
+  for (const sha of candidateShas) {
+    const raw = exec("gh", ["api", `repos/${repo}/commits/${sha}/statuses?per_page=50`], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const list = JSON.parse(raw);
+    const latest = Array.isArray(list) ? list.find((s) => s && s.context === DEVICE_ROUND_CONTEXT) : null;
+    if (!latest) continue;
+    if (latest.state !== "success") {
+      return { ok: false, reason: `${DEVICE_ROUND_CONTEXT} state is "${latest.state}" on ${sha}` };
+    }
+    const foundTree = extractTreeSha(latest.description);
+    if (foundTree !== targetTree) {
+      return { ok: false, reason: `${DEVICE_ROUND_CONTEXT} tree (${foundTree ?? "missing"}) != ${targetTree}` };
+    }
+    const missing = platforms.filter((p) => !hasExactPlatformPass(latest.description, p));
+    if (missing.length > 0) {
+      return { ok: false, reason: `missing exact token(s) ${missing.map((p) => `${p}=pass`).join(", ")} on ${sha}` };
+    }
+    return { ok: true, sha, tree: foundTree, description: latest.description };
+  }
+  return { ok: false, reason: `no ${DEVICE_ROUND_CONTEXT} commit status found for ${targetSha} (tree ${targetTree})` };
+}
+
+/** Spec 43 §3: emits one privacy-safe JSON metrics line per build/warm run (no host/user paths). */
+export function formatReleaseMetrics({
+  version,
+  variant,
+  platform,
+  commit,
+  targetCache = null,
+  steps = {},
+  sizes = {},
+  stops = [],
+  totalSeconds = 0,
+}) {
+  return JSON.stringify({
+    schema: 1,
+    app: "karya-code",
+    version: version || "0.0.0",
+    variant,
+    platform,
+    commit: normalizeHex(commit).slice(0, 12),
+    targetCache: targetCache ?? { enabled: false, mode: "from-zero" },
+    steps,
+    sizes,
+    stops,
+    totalSeconds: Number(totalSeconds),
+  });
+}
 const RELEASE_BUILD_VERIFY_TOOL = "node_modules/ks-utility/typescript/tools/release-verify.mjs";
 
 /**
@@ -918,6 +1245,7 @@ export function buildPlan({
   variant = "prod",
   workRoot,
   cargoHome = null,
+  splitCargoBuild = true,
   keychainName = "ks-release",
   refApp = "/Applications/Karya Code.app",
 }) {
@@ -929,20 +1257,27 @@ export function buildPlan({
   const extFeatures = variant === "dev"
     ? ["--features", "ks-code-browser/dev,ks-code-computer/dev,ks-code-voice/engine"]
     : ["--features", "ks-code-voice/engine"];
+  const cargoSteps = splitCargoBuild
+    ? [
+      { name: "cargo-build-app", cmd: ["cargo", "build", "--locked", "--release", ...appFeatures], cwd: iso.sourceDir },
+      {
+        name: "cargo-build-extensions",
+        cmd: [
+          "cargo", "build", "--locked", "--release",
+          "-p", "ks-code-browser", "-p", "ks-code-computer", "-p", "ks-code-connected", "-p", "ks-code-codesweep", "-p", "ks-code-voice",
+          ...extFeatures,
+        ],
+        cwd: iso.sourceDir,
+      },
+    ]
+    : [
+      { name: "cargo-build-all", cmd: ["cargo", ...cargoBuildAllArgs(variant)], cwd: iso.sourceDir },
+    ];
   const steps = [
     { name: "git-archive", cmd: ["git", "archive", "--format=tar", commit], cwd: workRoot },
     { name: "npm-ci", cmd: ["npm", "ci"], cwd: iso.sourceDir },
     { name: "set-version", cmd: ["node", "scripts/set-version.mjs", `v${version}`], cwd: iso.sourceDir },
-    { name: "cargo-build-app", cmd: ["cargo", "build", "--locked", "--release", ...appFeatures], cwd: iso.sourceDir },
-    {
-      name: "cargo-build-extensions",
-      cmd: [
-        "cargo", "build", "--locked", "--release",
-        "-p", "ks-code-browser", "-p", "ks-code-computer", "-p", "ks-code-connected", "-p", "ks-code-codesweep", "-p", "ks-code-voice",
-        ...extFeatures,
-      ],
-      cwd: iso.sourceDir,
-    },
+    ...cargoSteps,
   ];
   const prefix = variant === "dev" ? `ks-code-dev-${version}` : `ks-code-v${version}`;
   if (os === "macos") {
@@ -980,16 +1315,22 @@ export function buildPlan({
 }
 
 /**
- * Generates the LF-terminated bash script uploaded to `Sumit-PC` via `scp` (Points 6, 7, 8).
+ * Generates the LF-terminated bash script uploaded to `Sumit-PC` via `scp` (Points 6, 7, 8 & Spec 43).
  */
 export function buildWindowsRemoteScript({
   remoteBase,
   winCargoHome = DEFAULT_WIN_CARGO_HOME,
+  winTargetCacheRoot = DEFAULT_WIN_TARGET_CACHE_ROOT,
+  useTargetCache = true,
+  splitCargoBuild = true,
+  warmOnly = false,
   version,
   variant = "prod",
   hasPreviousMsi = false,
+  cargoLockSha = "",
   repo = "kslabs-apps/karya-code",
 }) {
+  if (cargoLockSha && !/^[0-9a-f]{64}$/.test(cargoLockSha)) throw new Error(`invalid Cargo.lock SHA-256: ${cargoLockSha}`);
   if (!isSafeRemoteBuildDir(remoteBase)) {
     throw new Error(`unsafe remote build directory: ${remoteBase}`);
   }
@@ -999,10 +1340,91 @@ export function buildWindowsRemoteScript({
   const extFeat = variant === "dev"
     ? "--features ks-code-browser/dev,ks-code-computer/dev,ks-code-voice/engine"
     : "--features ks-code-voice/engine";
+  const allFeat = cargoBuildFeatures(variant);
+  const cargoBuildAllCmd = `cargo ${cargoBuildAllArgs(variant).join(" ")}`;
+  const cleanWorkspaceCmd = `cargo clean --release ${WORKSPACE_CRATES.flatMap((c) => ["-p", c]).join(" ")}`;
   const prefix = variant === "dev" ? `ks-code-dev-${version}` : `ks-code-v${version}`;
   const msiName = `${prefix}-windows-x64.msi`;
   const verifyMode = variant === "dev" ? "--report" : "";
   const prevArg = hasPreviousMsi ? `--previous "$RB_POSIX/previous"` : "";
+  const cacheFeaturesKey = splitCargoBuild ? `parallel:${allFeat}` : `all:${allFeat}`;
+  const cacheSetupLines = useTargetCache
+    ? [
+      `CACHE_ROOT_WIN='${winTargetCacheRoot}'`,
+      'CACHE_ROOT_POSIX="$(cygpath -u "$CACHE_ROOT_WIN")"',
+      'mkdir -p "$CACHE_ROOT_POSIX"',
+      `CACHE_NAME="$(node scripts/release-build.mjs target-cache-key --variant "${variant}" --features "${cacheFeaturesKey}" --lock Cargo.lock --cargo-toml Cargo.toml --config .cargo/config.toml)"`,
+      'CACHE_WIN="$CACHE_ROOT_WIN/$CACHE_NAME"',
+      'CACHE_POSIX="$CACHE_ROOT_POSIX/$CACHE_NAME"',
+      `if [ -f "$CACHE_POSIX/${TARGET_CACHE_MARKER}" ]; then`,
+      '  CACHE_HIT=true',
+      '  echo "[win] target-cache HIT: $CACHE_NAME"',
+      'else',
+      '  CACHE_HIT=false',
+      '  echo "[win] target-cache MISS: $CACHE_NAME"',
+      '  mkdir -p "$CACHE_POSIX"',
+      'fi',
+      'export CARGO_TARGET_DIR="$CACHE_WIN"',
+      'CARGO_TARGET_POSIX="$CACHE_POSIX"',
+      `step write_cache_marker node scripts/release-build.mjs write-cache-marker --dir "$CACHE_WIN" --key "$CACHE_NAME" --variant "${variant}"`,
+      `if [ "$CACHE_HIT" = "true" ]; then step clean_workspace ${cleanWorkspaceCmd}; fi`,
+      ...(splitCargoBuild
+        ? [`if [ "$CACHE_HIT" = "true" ] && [ -d "$CARGO_TARGET_POSIX/ext" ]; then step clean_workspace_ext env CARGO_TARGET_DIR="$CARGO_TARGET_DIR/ext" ${cleanWorkspaceCmd}; fi`]
+        : []),
+    ]
+    : [
+      'CACHE_NAME=""',
+      "CACHE_HIT=false",
+      'export CARGO_TARGET_DIR="$RB_WIN/cargo-target"',
+      'CARGO_TARGET_POSIX="$RB_POSIX/cargo-target"',
+      'mkdir -p "$CARGO_TARGET_POSIX"',
+    ];
+  const pruneLines = useTargetCache
+    ? [`step prune_target_cache node scripts/release-build.mjs prune-target-cache --cache-root "$CACHE_ROOT_WIN" --variant "${variant}" --keep ${TARGET_CACHE_KEEP} --active "$CACHE_NAME"`]
+    : [];
+  const cargoLines = splitCargoBuild
+    ? [
+      // Side by side: neither needs the other, and each has its own target folder, so Cargo's lock never holds one up.
+      // The app is the longer one, so the extensions only get the processor time that it leaves (Windows priority "Idle").
+      // Both in the background, where `set -e` still ends a failed step; the first failure is reported after both ended.
+      `( ${`step cargo_build_app cargo build --locked --release ${appFeat}`.trimEnd()} ) & APP_PID=$!`,
+      `( step cargo_build_ext nice -n 19 env CARGO_TARGET_DIR="$CARGO_TARGET_DIR/ext" cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-codesweep -p ks-code-voice ${extFeat} ) & EXT_PID=$!`,
+      "BUILD_RC=0",
+      'wait "$APP_PID" || BUILD_RC=1',
+      'wait "$EXT_PID" || BUILD_RC=1',
+      'if [ "$BUILD_RC" != 0 ]; then echo "[win] cargo build FAILED" >&2; exit 1; fi',
+      `for f in ${WINDOWS_EXTENSION_PROGRAMS.join(" ")}; do cp "$CARGO_TARGET_POSIX/ext/release/$f" "$CARGO_TARGET_POSIX/release/$f"; done`,
+    ]
+    : [
+      `step cargo_build_all ${cargoBuildAllCmd}`,
+    ];
+  const prodCheckLines = variant === "prod" && !warmOnly
+    ? [
+      'step check_prod_app node scripts/check-production.mjs "$CARGO_TARGET_DIR/release/ks-code.exe"',
+      'step check_prod_cli node scripts/check-production.mjs "$CARGO_TARGET_DIR/release/karya.exe"',
+      'node -e \'const fs=require("fs");const app=fs.readFileSync(process.argv[1]);const voice=fs.readFileSync(process.argv[2]);for(const sym of ["ggml_backend","whisper_init_from_file","whisper_full"]){if(app.includes(sym)){console.error("ks-code.exe unexpectedly contains "+sym);process.exit(1);}if(!voice.includes(sym)){console.error("karya-voice.exe missing "+sym);process.exit(1);}}console.log("[win] feature isolation OK (no whisper/ggml engine in ks-code.exe, present in karya-voice.exe)");\' "$CARGO_TARGET_DIR/release/ks-code.exe" "$CARGO_TARGET_DIR/release/karya-voice.exe"',
+    ]
+    : [];
+  const packageLines = warmOnly
+    ? []
+    : [
+      'mkdir -p target',
+      'cleanup_junction() { if [ -e "$RB_POSIX/src/target/release" ]; then cmd //c "rmdir \\"$(cygpath -w "$RB_WIN/src/target/release")\\"" >/dev/null 2>&1 || true; fi; }',
+      "trap cleanup_junction EXIT",
+      'if [ ! -e target/release ]; then cmd //c "mklink /J target\\\\release $(cygpath -w "$CARGO_TARGET_DIR/release")"; fi',
+      `step make_msi sh desktop/windows/make-msi.sh "${variant}" "$RB_WIN/out/${msiName}"`,
+      `step pack_extensions node scripts/pack-archives.mjs "${variant}" windows "$RB_WIN/out"`,
+      'mkdir -p "$RB_POSIX/verify/files"',
+      `cp "$RB_POSIX/out/${msiName}" "$RB_POSIX/verify/files/${msiName}"`,
+      `step verify_identity node ${RELEASE_BUILD_VERIFY_TOOL} identity --dir "$RB_POSIX/verify" ${prevArg} --repo "${repo}" --tag "v${version}" --version "${version}" --only windows-x64 ${verifyMode}`.replace(/\s+/g, " ").trim(),
+      "cleanup_junction",
+      'cd "$RB_POSIX/out"',
+      'rm -f "$RB_POSIX/win-sums.txt"',
+      'for f in $(ls | LC_ALL=C sort); do',
+      '  case "$f" in SHA256SUMS|SHA256SUMS.sig|files-sha256) continue ;; esac',
+      '  [ -f "$f" ] && sha256sum "$f" >> "$RB_POSIX/win-sums.txt"',
+      "done",
+    ];
 
   return [
     "#!/usr/bin/env bash",
@@ -1013,39 +1435,35 @@ export function buildWindowsRemoteScript({
     'CARGO_POSIX="$(cygpath -u "$WIN_CARGO_HOME")"',
     'export PATH="$HOME/.cargo/bin:$PATH"',
     'if [ -z "${WIX:-}" ]; then export WIX=\'C:\\Program Files (x86)\\WiX Toolset v3.14\\\'; fi',
-    'export CARGO_TARGET_DIR="$RB_WIN/cargo-target"',
     'export CARGO_HOME="$WIN_CARGO_HOME"',
     'export RUSTC_WRAPPER=""',
     'export SCCACHE_DIR=""',
     'export STREAMFLIX_FFMPEG_CACHE=""',
     "t_start=$(date +%s)",
-    'step() { local name="$1"; shift; local s=$(date +%s); echo "[win] START $name"; "$@"; echo "[win] DONE $name ($(( $(date +%s) - s ))s)"; }',
-    'mkdir -p "$RB_POSIX/src" "$RB_POSIX/out" "$RB_POSIX/cargo-target" "$CARGO_POSIX"',
+    'METRICS_STEPS="$RB_POSIX/win-steps.tsv"',
+    ': > "$METRICS_STEPS"',
+    'step() { local name="$1"; shift; local s=$(date +%s); echo "[win] START $name"; "$@"; local d=$(( $(date +%s) - s )); echo "$name\t$d" >> "$METRICS_STEPS"; echo "[win] DONE $name (${d}s)"; }',
+    'mkdir -p "$RB_POSIX/src" "$RB_POSIX/out" "$CARGO_POSIX"',
     'step extract tar -xf "$RB_POSIX/src.tar" -C "$RB_POSIX/src"',
+    // Until they are verified below, nothing may say that the crates are there.
+    `rm -f "$CARGO_POSIX/${CARGO_CACHE_LOCK_MARKER}"`,
     'if [ -f "$RB_POSIX/cargo-cache.tar" ]; then',
     '  step unpack_cargo_cache bash -c \'rm -rf "$1/registry/src" "$1/git/checkouts" && tar -xf "$2/cargo-cache.tar" -C "$1"\' _ "$CARGO_POSIX" "$RB_POSIX"',
     "else",
     '  rm -rf "$CARGO_POSIX/registry/src" "$CARGO_POSIX/git/checkouts"',
     "fi",
     'cd "$RB_POSIX/src"',
-    "step npm_ci npm ci",
-    `step set_version node scripts/set-version.mjs "v${version}"`,
+    'step npm_ci npm ci',
     'step verify_cargo_cache node scripts/release-build.mjs verify-cargo-cache --cargo-home "$WIN_CARGO_HOME" --lock Cargo.lock --prune-stale',
-    `step cargo_build_app cargo build --locked --release ${appFeat}`.trimEnd(),
-    `step cargo_build_ext cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-codesweep -p ks-code-voice ${extFeat}`,
-    'mkdir -p target',
-    'if [ ! -e target/release ]; then cmd //c "mklink /J target\\\\release $(cygpath -w "$RB_WIN/cargo-target/release")"; fi',
-    `step make_msi sh desktop/windows/make-msi.sh "${variant}" "$RB_WIN/out/${msiName}"`,
-    `step pack_extensions node scripts/pack-archives.mjs "${variant}" windows "$RB_WIN/out"`,
-    'mkdir -p "$RB_POSIX/verify/files"',
-    `cp "$RB_POSIX/out/${msiName}" "$RB_POSIX/verify/files/${msiName}"`,
-    `step verify_identity node ${RELEASE_BUILD_VERIFY_TOOL} identity --dir "$RB_POSIX/verify" ${prevArg} --repo "${repo}" --tag "v${version}" --version "${version}" --only windows-x64 ${verifyMode}`.replace(/\s+/g, " ").trim(),
-    'cd "$RB_POSIX/out"',
-    'rm -f "$RB_POSIX/win-sums.txt"',
-    'for f in $(ls | LC_ALL=C sort); do',
-    '  case "$f" in SHA256SUMS|SHA256SUMS.sig|files-sha256) continue ;; esac',
-    '  [ -f "$f" ] && sha256sum "$f" >> "$RB_POSIX/win-sums.txt"',
-    "done",
+    // Only after every .crate matched Cargo.lock: the next build with the same lock need not upload them again.
+    ...(cargoLockSha ? [`printf '%s' '${cargoLockSha}' > "$CARGO_POSIX/${CARGO_CACHE_LOCK_MARKER}"`] : []),
+    ...cacheSetupLines,
+    ...(warmOnly ? [] : [`step set_version node scripts/set-version.mjs "v${version}"`]),
+    ...cargoLines,
+    ...pruneLines,
+    ...prodCheckLines,
+    ...packageLines,
+    `node -e 'const fs=require("fs");const path=require("path");const steps={};for(const line of fs.readFileSync(process.argv[1],"utf8").split(/\\r?\\n/)){if(!line)continue;const[k,v]=line.split("\\t");if(k)steps[k]=Number(v);}const sizes={};const rel=process.argv[2];for(const f of ["ks-code.exe","karya.exe","karya-logs.exe","karya-browser.exe","karya-computer.exe","karya-connected.exe","karya-codesweep.exe","karya-voice.exe"]){const p=path.join(rel,f);if(fs.existsSync(p))sizes[f]=fs.statSync(p).size;}const out=process.argv[3];if(fs.existsSync(out)){for(const f of fs.readdirSync(out)){if(["SHA256SUMS","SHA256SUMS.sig","files-sha256"].includes(f))continue;const p=path.join(out,f);if(fs.statSync(p).isFile())sizes[f]=fs.statSync(p).size;}}const meta={targetCache:{enabled:process.argv[4]==="true",hit:process.argv[5]==="true",key:process.argv[6]||null},steps,sizes,totalSeconds:Number(process.argv[7])};fs.writeFileSync(process.argv[8],JSON.stringify(meta,null,2)+"\\n");' "$RB_WIN/win-steps.tsv" "$CARGO_TARGET_DIR/release" "$RB_WIN/out" "${useTargetCache}" "$CACHE_HIT" "$CACHE_NAME" "$(( $(date +%s) - t_start ))" "$RB_WIN/win-metrics.json"`,
     'echo "[win] TOTAL ($(( $(date +%s) - t_start ))s)"',
     "",
   ].join("\n");
@@ -1088,8 +1506,8 @@ function prepareMacCargoCache({ repoDir, commit, platform, macCargoHome, tempRoo
     ).secs;
   }
 
-  rmSync(join(macCargoHome, "registry", "src"), { recursive: true, force: true });
-  rmSync(join(macCargoHome, "git", "checkouts"), { recursive: true, force: true });
+  rmSync(join(macCargoHome, "registry", "src"), { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+  rmSync(join(macCargoHome, "git", "checkouts"), { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
   const lockText = readFileSync(join(srcDir, "Cargo.lock"), "utf8");
   const check = verifyCargoCrateCache(macCargoHome, lockText, { pruneStale: true });
   if (!check.ok) {
@@ -1119,20 +1537,36 @@ function prepareMacCargoCache({ repoDir, commit, platform, macCargoHome, tempRoo
  * and removes `ks-release` afterwards, verifies app version & signature, builds DMG, and runs
  * `release-verify.mjs identity` without installing.
  */
-function runLocalMacBuild({ repoDir, version, commit, variant, workRoot, cargoHome, keychainName, refApp, repo, outDir, timings }) {
-  const plan = buildPlan({ version, commit, os: "macos", variant, workRoot, cargoHome, keychainName, refApp });
+function runLocalMacBuild({
+  repoDir,
+  version,
+  commit,
+  variant,
+  workRoot,
+  cargoHome,
+  splitCargoBuild = true,
+  keychainName,
+  refApp,
+  repo,
+  outDir,
+  timings,
+}) {
+  const plan = buildPlan({ version, commit, os: "macos", variant, workRoot, cargoHome, splitCargoBuild, keychainName, refApp });
   const iso = plan.isolated;
   rmSync(workRoot, { recursive: true, force: true });
-  rmSync(join(iso.cargoHome, "registry", "src"), { recursive: true, force: true });
-  rmSync(join(iso.cargoHome, "git", "checkouts"), { recursive: true, force: true });
+  rmSync(join(iso.cargoHome, "registry", "src"), { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+  rmSync(join(iso.cargoHome, "git", "checkouts"), { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
   mkdirSync(iso.outDir, { recursive: true });
   timings.mac_extract = timedStep("extract", () => extractCleanArchive(repoDir, commit, iso.sourceDir)).secs;
 
   const env = { ...process.env, ...iso.env };
   const run = (cmd, args) => execFileSync(cmd, args, { cwd: iso.sourceDir, env, stdio: "inherit" });
   const byName = new Map(plan.steps.map((s) => [s.name, s]));
+  const buildStepNames = splitCargoBuild
+    ? ["npm-ci", "set-version", "cargo-build-app", "cargo-build-extensions"]
+    : ["npm-ci", "set-version", "cargo-build-all"];
 
-  for (const name of ["npm-ci", "set-version", "cargo-build-app", "cargo-build-extensions"]) {
+  for (const name of buildStepNames) {
     const [exe, ...args] = byName.get(name).cmd;
     timings[`mac_${name}`] = timedStep(name, () => run(exe, args)).secs;
   }
@@ -1219,11 +1653,44 @@ function runLocalMacBuild({ repoDir, version, commit, variant, workRoot, cargoHo
 }
 
 /**
+ * Whether the Windows release Cargo home already holds the verified crates of this `Cargo.lock`. Any doubt means no:
+ * they are uploaded then. The remote script checks every .crate against `Cargo.lock` in both cases.
+ */
+export function remoteHasCargoCache({ winHost, winCargoHome, cargoLockSha, exec = execFileSync }) {
+  if (!/^[0-9a-f]{64}$/.test(cargoLockSha || "")) return false;
+  try {
+    const kept = exec(
+      "ssh",
+      [winHost, `powershell -NoProfile -Command "Get-Content -Raw -LiteralPath '${winCargoHome}/${CARGO_CACHE_LOCK_MARKER}' -ErrorAction SilentlyContinue"`],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    return String(kept).trim() === cargoLockSha;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Executes a real Windows build on `winHost` over SSH using an uploaded bash script file (`scp`),
  * transfers the Mac-fetched verified Cargo cache, verifies every fetched artifact SHA-256 against
  * `win-sums.txt`, and always removes ONLY `remoteBase` afterwards (Points 6, 7, 8).
  */
-function runRemoteWindowsBuild({ repoDir, version, commit, variant, winHost, winCargoHome, cacheTar, repo, outDir, timings }) {
+function runRemoteWindowsBuild({
+  repoDir,
+  version,
+  commit,
+  variant,
+  winHost,
+  winCargoHome,
+  winTargetCacheRoot = DEFAULT_WIN_TARGET_CACHE_ROOT,
+  useTargetCache = true,
+  splitCargoBuild = true,
+  warmOnly = false,
+  cacheTar,
+  repo,
+  outDir,
+  timings,
+}) {
   assertDedicatedReleaseCargoHome(winCargoHome);
   const tag = `karya-${variant}-${version}-${commit.slice(0, 12)}-${Date.now()}`;
   const remoteBase = `${REMOTE_BUILD_ROOT}/${tag}`;
@@ -1233,11 +1700,12 @@ function runRemoteWindowsBuild({ repoDir, version, commit, variant, winHost, win
   const tarPath = join(localTmp, "src.tar");
   const scriptPath = join(localTmp, "build-win.sh");
   const stageDir = join(localTmp, "fetched");
+  let winMetrics = null;
   try {
     execFileSync("git", ["-C", repoDir, "archive", "--format=tar", "-o", tarPath, commit], { stdio: "inherit" });
 
     let prevLocalFile = null;
-    if (variant === "prod") {
+    if (variant === "prod" && !warmOnly) {
       const msiName = expectedPrimaryFiles(`v${version}`, "windows", "prod")[0];
       const prevStage = join(localTmp, "prev-stage");
       const prevOut = join(localTmp, "prev-out");
@@ -1257,25 +1725,37 @@ function runRemoteWindowsBuild({ repoDir, version, commit, variant, winHost, win
       }
     }
 
+    const cargoLockSha = sha256Bytes(execFileSync("git", ["-C", repoDir, "show", `${commit}:Cargo.lock`], { maxBuffer: 64 * 1024 * 1024 }));
+    const cratesThere = remoteHasCargoCache({ winHost, winCargoHome, cargoLockSha });
+    console.log(`[win] crates of this Cargo.lock already on ${winHost}: ${cratesThere ? "yes, not uploaded again" : "no, uploading"}`);
+
     const scriptContent = buildWindowsRemoteScript({
       remoteBase,
       winCargoHome,
+      winTargetCacheRoot,
+      useTargetCache,
+      splitCargoBuild,
+      warmOnly,
       version,
       variant,
       hasPreviousMsi: Boolean(prevLocalFile),
+      cargoLockSha,
       repo,
     });
     writeFileSync(scriptPath, scriptContent, "utf8");
 
+    const remoteDirs = [`'${remoteBase}/src'`, `'${remoteBase}/out'`, `'${winCargoHome}'`];
+    if (!useTargetCache) remoteDirs.push(`'${remoteBase}/cargo-target'`);
+    else remoteDirs.push(`'${winTargetCacheRoot}'`);
     execFileSync(
       "ssh",
-      [winHost, `powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path '${remoteBase}/src','${remoteBase}/out','${remoteBase}/cargo-target','${winCargoHome}' | Out-Null"`],
+      [winHost, `powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path ${remoteDirs.join(",")} | Out-Null"`],
       { stdio: "inherit" },
     );
 
     timings.win_upload = timedStep("win_upload", () => {
       execFileSync("scp", [tarPath, `${winHost}:${remoteBase}/src.tar`], { stdio: "inherit" });
-      if (cacheTar && existsSync(cacheTar)) {
+      if (!cratesThere && cacheTar && existsSync(cacheTar)) {
         execFileSync("scp", [cacheTar, `${winHost}:${remoteBase}/cargo-cache.tar`], { stdio: "inherit" });
       }
       if (prevLocalFile) {
@@ -1289,40 +1769,52 @@ function runRemoteWindowsBuild({ repoDir, version, commit, variant, winHost, win
       execFileSync("scp", [scriptPath, `${winHost}:${remoteBase}/build-win.sh`], { stdio: "inherit" });
     }).secs;
 
-    timings.win_build = timedStep("win_remote_build", () =>
+    timings.win_build = timedStep(warmOnly ? "win_remote_warm_cache" : "win_remote_build", () =>
       execFileSync("ssh", [winHost, `"${GIT_BASH_WIN}" -l "${remoteBase}/build-win.sh"`], { stdio: "inherit" }),
     ).secs;
 
-    mkdirSync(stageDir, { recursive: true });
-    timings.win_fetch_verify = timedStep("win_fetch_and_verify", () => {
-      const sumsLocal = join(localTmp, "win-sums.txt");
-      execFileSync("scp", [`${winHost}:${remoteBase}/win-sums.txt`, sumsLocal], { stdio: "inherit" });
-      execFileSync("scp", [`${winHost}:${remoteBase}/out/*`, `${stageDir}/`], { stdio: "inherit" });
+    const metricsLocal = join(localTmp, "win-metrics.json");
+    try {
+      execFileSync("scp", [`${winHost}:${remoteBase}/win-metrics.json`, metricsLocal], { stdio: "inherit" });
+      winMetrics = JSON.parse(readFileSync(metricsLocal, "utf8"));
+    } catch {
+      // Metrics fetch is best-effort if remote script failed early.
+    }
 
-      const sumsText = readFileSync(sumsLocal, "utf8");
-      const sums = parseSums(sumsText);
-      if (sums.size === 0) throw new Error("win-sums.txt from Sumit-PC is empty or invalid");
-      const fetched = readdirSync(stageDir).filter((f) => !IGNORED_META_FILES.has(f));
-      for (const name of fetched) {
-        if (!sums.has(name)) throw new Error(`unexpected Windows file not in win-sums.txt: ${name}`);
-        const got = sha256File(join(stageDir, name));
-        if (got !== sums.get(name)) throw new Error(`SHA-256 mismatch after fetching ${name}: got ${got}, expected ${sums.get(name)}`);
-      }
-      for (const name of sums.keys()) {
-        if (!fetched.includes(name)) throw new Error(`missing Windows file listed in win-sums.txt: ${name}`);
-      }
-      mkdirSync(outDir, { recursive: true });
-      for (const name of fetched) copyFileSync(join(stageDir, name), join(outDir, name));
-      console.log(`[win] verified ${fetched.length} fetched file(s) against win-sums.txt`);
-    }).secs;
+    if (!warmOnly) {
+      mkdirSync(stageDir, { recursive: true });
+      timings.win_fetch_verify = timedStep("win_fetch_and_verify", () => {
+        const sumsLocal = join(localTmp, "win-sums.txt");
+        execFileSync("scp", [`${winHost}:${remoteBase}/win-sums.txt`, sumsLocal], { stdio: "inherit" });
+        execFileSync("scp", [`${winHost}:${remoteBase}/out/*`, `${stageDir}/`], { stdio: "inherit" });
+
+        const sumsText = readFileSync(sumsLocal, "utf8");
+        const sums = parseSums(sumsText);
+        if (sums.size === 0) throw new Error("win-sums.txt from Sumit-PC is empty or invalid");
+        const fetched = readdirSync(stageDir).filter((f) => !IGNORED_META_FILES.has(f));
+        for (const name of fetched) {
+          if (!sums.has(name)) throw new Error(`unexpected Windows file not in win-sums.txt: ${name}`);
+          const got = sha256File(join(stageDir, name));
+          if (got !== sums.get(name)) throw new Error(`SHA-256 mismatch after fetching ${name}: got ${got}, expected ${sums.get(name)}`);
+        }
+        for (const name of sums.keys()) {
+          if (!fetched.includes(name)) throw new Error(`missing Windows file listed in win-sums.txt: ${name}`);
+        }
+        mkdirSync(outDir, { recursive: true });
+        for (const name of fetched) copyFileSync(join(stageDir, name), join(outDir, name));
+        console.log(`[win] verified ${fetched.length} fetched file(s) against win-sums.txt`);
+      }).secs;
+    }
+    return { winMetrics };
   } finally {
     if (isSafeRemoteBuildDir(remoteBase)) {
       try {
+        // Safely unlink any junction before Remove-Item so cached target contents are never touched.
         execFileSync(
           "ssh",
           [
             winHost,
-            `powershell -NoProfile -Command "if (Test-Path -LiteralPath '${remoteBase}') { Remove-Item -LiteralPath '${remoteBase}' -Recurse -Force }; if (Test-Path -LiteralPath '${remoteBase}') { exit 1 } else { Write-Output 'CLEANED:${remoteBase}' }"`,
+            `powershell -NoProfile -Command "$j='${remoteBase}/src/target/release'; if (Test-Path -LiteralPath $j) { cmd /c rmdir ($j -replace '/','\\\\') 2>$null }; if (Test-Path -LiteralPath '${remoteBase}') { Remove-Item -LiteralPath '${remoteBase}' -Recurse -Force }; if (Test-Path -LiteralPath '${remoteBase}') { exit 1 } else { Write-Output 'CLEANED:${remoteBase}' }"`,
           ],
           { stdio: "inherit" },
         );
@@ -1529,6 +2021,153 @@ async function main(argv) {
     console.log(`release-build preflight: OK (commit=${res.commit})`);
     return 0;
   }
+  if (cmd === "target-cache-key") {
+    if (!o.variant || !o.features || !o.lock || !o["cargo-toml"]) {
+      console.error("usage: release-build.mjs target-cache-key --variant prod|dev --features <list> --lock <Cargo.lock> --cargo-toml <Cargo.toml> [--config <.cargo/config.toml>]");
+      return 2;
+    }
+    const rustcVersion = execFileSync("rustc", ["-vV"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const configPath = o.config || "";
+    const cargoConfig = configPath && existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+    const key = computeTargetCacheKey({
+      cargoLock: readFileSync(o.lock, "utf8"),
+      rustcVersion,
+      cargoConfig,
+      cargoToml: readFileSync(o["cargo-toml"], "utf8"),
+      features: o.features,
+      variant: o.variant,
+    });
+    console.log(key);
+    return 0;
+  }
+  if (cmd === "write-cache-marker") {
+    if (!o.dir || !o.key || !o.variant) {
+      console.error("usage: release-build.mjs write-cache-marker --dir <dir> --key <name> --variant prod|dev");
+      return 2;
+    }
+    writeTargetCacheMarker(o.dir, { key: o.key, variant: o.variant });
+    return 0;
+  }
+  if (cmd === "prune-target-cache") {
+    if (!o["cache-root"] || !o.variant) {
+      console.error("usage: release-build.mjs prune-target-cache --cache-root <dir> --variant prod|dev [--keep 2] [--active <name>]");
+      return 2;
+    }
+    const keep = o.keep !== undefined ? Number(o.keep) : TARGET_CACHE_KEEP;
+    const res = pruneTargetCacheDirs(o["cache-root"], o.variant, { keep, activeName: o.active || "" });
+    console.log(`target-cache prune: kept=${res.kept.length} pruned=${res.pruned.length}`);
+    return 0;
+  }
+  if (cmd === "record-device-round") {
+    for (const req of ["repo", "commit", "results"]) {
+      if (!o[req]) {
+        console.error(`missing --${req}`);
+        return 2;
+      }
+    }
+    const res = recordDeviceRoundStatus({
+      repo: o.repo,
+      commit: o.commit,
+      treeSha: o.tree || "",
+      results: String(o.results).split(",").map((s) => s.trim()).filter(Boolean),
+      targetUrl: o.url || "",
+      dryRun: Boolean(o["dry-run"]),
+      repoDir: o["repo-dir"] || process.cwd(),
+    });
+    console.log(`release-build record-device-round: OK (${res.context} ${res.state} on ${res.commit}: ${res.description})`);
+    return 0;
+  }
+  if (cmd === "check-pre-tag") {
+    for (const req of ["repo", "commit", "platforms"]) {
+      if (!o[req]) {
+        console.error(`missing --${req}`);
+        return 2;
+      }
+    }
+    const res = checkPreTagDeviceRound({
+      repo: o.repo,
+      commit: o.commit,
+      platforms: String(o.platforms).split(/[\s,]+/).filter(Boolean),
+      repoDir: o["repo-dir"] || process.cwd(),
+    });
+    if (!res.ok) {
+      console.error(`ERROR: ${res.reason}`);
+      return 1;
+    }
+    console.log(`release-build check-pre-tag: OK (${res.sha}: ${res.description})`);
+    return 0;
+  }
+  if (cmd === "warm-cache") {
+    const repoDir = o.repo_dir || o["repo-dir"] || process.cwd();
+    const platform = o.platform || "windows";
+    const variant = o.variant || "prod";
+    const commit = o.commit || "HEAD";
+    const winHost = o["win-host"] || "win-test";
+    const macCargoHome = o["cargo-home"] || DEFAULT_MAC_CARGO_HOME;
+    const winCargoHome = o["win-cargo-home"] || DEFAULT_WIN_CARGO_HOME;
+    const winTargetCacheRoot = o["win-target-cache"] || DEFAULT_WIN_TARGET_CACHE_ROOT;
+    const splitCargoBuild = !o["combined-cargo-build"];
+    if (platform !== "windows" || !["prod", "dev"].includes(variant)) {
+      console.error("usage: release-build.mjs warm-cache --platform windows --variant prod|dev [--commit <sha>] [--win-host win-test]");
+      return 2;
+    }
+    const pf = runPreflight({ repoDir, commit });
+    if (!pf.ok) {
+      for (const p of pf.problems) console.error(`ERROR: ${p}`);
+      return 1;
+    }
+    runRemoteWindowsPreflight(repoDir, winHost);
+    const totalStart = Date.now();
+    const timings = {};
+    const stops = [];
+    let winMetrics = null;
+    const fetchTmp = mkdtempSync(join(tmpdir(), "ks-cargo-warm-"));
+    try {
+      const { cacheTar } = prepareMacCargoCache({
+        repoDir,
+        commit: pf.commit,
+        platform: "windows",
+        macCargoHome,
+        tempRoot: fetchTmp,
+        timings,
+      });
+      ({ winMetrics } = runRemoteWindowsBuild({
+        repoDir,
+        version: "0.0.0",
+        commit: pf.commit,
+        variant,
+        winHost,
+        winCargoHome,
+        winTargetCacheRoot,
+        useTargetCache: true,
+        splitCargoBuild,
+        warmOnly: true,
+        cacheTar,
+        repo: o.repo || "kslabs-apps/karya-code",
+        outDir: fetchTmp,
+        timings,
+      }));
+    } catch (e) {
+      stops.push({ step: "warm-cache", reason: String(e?.message || e).slice(0, 200) });
+      throw e;
+    } finally {
+      rmSync(fetchTmp, { recursive: true, force: true });
+      const totalSecs = ((Date.now() - totalStart) / 1000).toFixed(1);
+      console.log(`release-build metrics: ${formatReleaseMetrics({
+        version: "0.0.0",
+        variant,
+        platform,
+        commit: pf.commit,
+        targetCache: winMetrics?.targetCache ?? { enabled: true, hit: null, key: null },
+        steps: { ...timings, ...(winMetrics?.steps ? { win: winMetrics.steps } : {}) },
+        sizes: winMetrics?.sizes ?? {},
+        stops,
+        totalSeconds: Number(totalSecs),
+      })}`);
+    }
+    console.log(`release-build warm-cache: OK (commit=${pf.commit}, variant=${variant})`);
+    return 0;
+  }
   if (cmd === "build") {
     const repoDir = o.repo_dir || o["repo-dir"] || process.cwd();
     const repo = o.repo || "kslabs-apps/karya-code";
@@ -1539,9 +2178,12 @@ async function main(argv) {
     const winHost = o["win-host"] || "win-test";
     const macCargoHome = o["cargo-home"] || DEFAULT_MAC_CARGO_HOME;
     const winCargoHome = o["win-cargo-home"] || DEFAULT_WIN_CARGO_HOME;
+    const winTargetCacheRoot = o["win-target-cache"] || DEFAULT_WIN_TARGET_CACHE_ROOT;
+    const useTargetCache = !o["no-target-cache"];
+    const splitCargoBuild = !o["combined-cargo-build"];
 
     if (!/^\d+\.\d+\.\d+$/.test(version ?? "") || !["macos", "windows", "all"].includes(platform) || !["prod", "dev"].includes(variant)) {
-      console.error("usage: release-build.mjs build --version <X.Y.Z> --commit <sha> --platform macos|windows|all --variant prod|dev");
+      console.error("usage: release-build.mjs build --version <X.Y.Z> --commit <sha> --platform macos|windows|all --variant prod|dev [--no-target-cache] [--combined-cargo-build]");
       return 2;
     }
     const pf = runPreflight({ repoDir, commit });
@@ -1566,6 +2208,8 @@ async function main(argv) {
 
     const totalStart = Date.now();
     const timings = {};
+    const stops = [];
+    let winMetrics = null;
     const fetchTmp = mkdtempSync(join(tmpdir(), "ks-cargo-fetch-"));
     try {
       const { cacheTar } = prepareMacCargoCache({
@@ -1585,6 +2229,7 @@ async function main(argv) {
           variant,
           workRoot: join(paths.workRoot, "mac"),
           cargoHome: macCargoHome,
+          splitCargoBuild,
           keychainName: o.keychain || "ks-release",
           refApp: o["ref-app"] || "/Applications/Karya Code.app",
           repo,
@@ -1593,19 +2238,37 @@ async function main(argv) {
         });
       }
       if (platform === "windows" || platform === "all") {
-        runRemoteWindowsBuild({
+        ({ winMetrics } = runRemoteWindowsBuild({
           repoDir,
           version,
           commit: pf.commit,
           variant,
           winHost,
           winCargoHome,
+          winTargetCacheRoot,
+          useTargetCache,
+          splitCargoBuild,
           cacheTar,
           repo,
           outDir: paths.outDir,
           timings,
-        });
+        }));
       }
+    } catch (e) {
+      stops.push({ step: "build", reason: String(e?.message || e).slice(0, 200) });
+      const failSecs = ((Date.now() - totalStart) / 1000).toFixed(1);
+      console.log(`release-build metrics: ${formatReleaseMetrics({
+        version,
+        variant,
+        platform,
+        commit: pf.commit,
+        targetCache: winMetrics?.targetCache ?? { enabled: useTargetCache, hit: null, key: null },
+        steps: { ...timings, ...(winMetrics?.steps ? { win: winMetrics.steps } : {}) },
+        sizes: winMetrics?.sizes ?? {},
+        stops,
+        totalSeconds: Number(failSecs),
+      })}`);
+      throw e;
     } finally {
       rmSync(fetchTmp, { recursive: true, force: true });
     }
@@ -1615,6 +2278,11 @@ async function main(argv) {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     }).trim().toLowerCase();
+    const outFiles = readdirSync(paths.outDir).filter((f) => !IGNORED_META_FILES.has(f)).sort();
+    const sizes = { ...(winMetrics?.sizes ?? {}) };
+    for (const f of outFiles) {
+      sizes[f] = statSync(join(paths.outDir, f)).size;
+    }
     const buildMeta = {
       app: "karya-code",
       version,
@@ -1622,11 +2290,22 @@ async function main(argv) {
       commit: pf.commit,
       tree,
       filesSha256: sums.filesSha256,
-      files: readdirSync(paths.outDir).filter((f) => !IGNORED_META_FILES.has(f)).sort(),
+      files: outFiles,
     };
     writeFileSync(join(paths.metaDir, "build-meta.json"), `${JSON.stringify(buildMeta, null, 2)}\n`, "utf8");
     const totalSecs = ((Date.now() - totalStart) / 1000).toFixed(1);
     console.log(`release-build timings: ${JSON.stringify({ ...timings, total: Number(totalSecs) })}`);
+    console.log(`release-build metrics: ${formatReleaseMetrics({
+      version,
+      variant,
+      platform,
+      commit: pf.commit,
+      targetCache: winMetrics?.targetCache ?? { enabled: useTargetCache && platform !== "macos", hit: null, key: null },
+      steps: { ...timings, ...(winMetrics?.steps ? { win: winMetrics.steps } : {}) },
+      sizes,
+      stops,
+      totalSeconds: Number(totalSecs),
+    })}`);
     console.log(`release-build complete: out=${paths.outDir} meta=${paths.metaDir} files-sha256=${sums.filesSha256} total=${totalSecs}s`);
     return 0;
   }
