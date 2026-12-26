@@ -52,7 +52,7 @@ ks-code-connected-wire = { path = "crates/ks-code-connected-wire" }
 # are in a program of its own (ks-code-voice), which the app does not depend on.
 ks-code-voice-wire = { path = "crates/ks-code-voice-wire" }
 # First-party shared helpers (KS-Suite), pinned to a tag: atomic file writing and the theme choice.
-ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", rev = "298087c0e4b09cda15f32dad5189bc8d5975a770", features = ["signed-update"] }
+ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.37.0", features = ["signed-update"] }
 serde = { version = "1", features = ["derive"] }
 # Wipes the ledger's key from memory.
 zeroize = "1.9"
