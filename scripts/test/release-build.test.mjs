@@ -760,6 +760,7 @@ test("Spec 43 step 5: app and extensions compile side by side, and a failure of 
     variant: "prod",
   });
   assert.ok(script.includes('CARGO_TARGET_DIR="$CARGO_TARGET_DIR/ext" cargo build'));
+  assert.ok(script.includes("step cargo_build_ext nice -n 19 env"), "extensions must not take processor time from the app");
   assert.ok(script.includes("step clean_workspace_ext"));
   assert.ok(script.indexOf('ext/release/$f') < script.indexOf("whisper_init_from_file"), "extensions must be in place before the checks");
   const lines = script.split("\n");
@@ -772,7 +773,7 @@ test("Spec 43 step 5: app and extensions compile side by side, and a failure of 
     input: [
       "set -euo pipefail", "METRICS_STEPS=/dev/null", "export CARGO_TARGET_DIR=/t", stepLine,
       `cargo() { if [ "${fail}" = app ]; then return 3; fi; }`,
-      `env() { if [ "${fail}" = ext ]; then return 3; fi; }`,
+      `nice() { if [ "${fail}" = ext ]; then return 3; fi; }`,
       ...lines.slice(from, to + 1), "echo REACHED",
     ].join("\n"),
   });

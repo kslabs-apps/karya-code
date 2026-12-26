@@ -1385,9 +1385,10 @@ export function buildWindowsRemoteScript({
   const cargoLines = splitCargoBuild
     ? [
       // Side by side: neither needs the other, and each has its own target folder, so Cargo's lock never holds one up.
+      // The app is the longer one, so the extensions only get the processor time that it leaves (Windows priority "Idle").
       // Both in the background, where `set -e` still ends a failed step; the first failure is reported after both ended.
       `( ${`step cargo_build_app cargo build --locked --release ${appFeat}`.trimEnd()} ) & APP_PID=$!`,
-      `( step cargo_build_ext env CARGO_TARGET_DIR="$CARGO_TARGET_DIR/ext" cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-codesweep -p ks-code-voice ${extFeat} ) & EXT_PID=$!`,
+      `( step cargo_build_ext nice -n 19 env CARGO_TARGET_DIR="$CARGO_TARGET_DIR/ext" cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-codesweep -p ks-code-voice ${extFeat} ) & EXT_PID=$!`,
       "BUILD_RC=0",
       'wait "$APP_PID" || BUILD_RC=1',
       'wait "$EXT_PID" || BUILD_RC=1',
