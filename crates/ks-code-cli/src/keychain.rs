@@ -5,12 +5,12 @@ use std::process::{Command, Stdio};
 use std::ptr::{self, NonNull};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use objc2_core_foundation::{CFArray, CFData, CFDictionary, CFRetained, CFString, CFType, kCFBooleanTrue};
+use objc2_core_foundation::{CFArray, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, kCFBooleanTrue};
 use objc2_security::{
-    SecCSFlags, SecCode, SecItemAdd, SecItemCopyMatching, SecItemDelete, SecStaticCode, errSecAuthFailed, errSecDuplicateItem,
+    SecCSFlags, SecCode, SecItemAdd, SecItemCopyMatching, SecItemDelete, SecRequirement, SecStaticCode, errSecAuthFailed, errSecDuplicateItem,
     errSecInteractionNotAllowed, errSecInteractionRequired, errSecItemNotFound, errSecSuccess, errSecUserCanceled, kSecAttrAccount, kSecAttrComment,
     kSecAttrServer, kSecClass, kSecClassInternetPassword, kSecCodeInfoUnique, kSecMatchLimit, kSecMatchLimitAll, kSecReturnAttributes, kSecReturnData,
-    kSecValueData,
+    kSecGuestAttributePid, kSecValueData,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -165,18 +165,53 @@ pub fn this_build() -> &'static str {
 }
 
 fn own_hash() -> Option<String> {
-    let (mut code, mut file, mut about) = (ptr::null_mut::<SecCode>(), ptr::null::<SecStaticCode>(), ptr::null::<CFDictionary>());
+    let mut about = ptr::null::<CFDictionary>();
     let none = SecCSFlags::empty();
-    // SAFETY: each call puts an object of ours (Create rule) where it is told to, or fails and leaves the null.
+    let file = own_code()?;
+    // SAFETY: as in `own_code`.
     let about = unsafe {
-        SecCode::copy_self(none, NonNull::from(&mut code));
-        let code = CFRetained::from_raw(NonNull::new(code)?);
-        code.copy_static_code(none, NonNull::from(&mut file));
-        let file = CFRetained::from_raw(NonNull::new(file.cast_mut())?);
         SecCode::copy_signing_information(&file, none, NonNull::from(&mut about));
         CFRetained::from_raw(NonNull::new(about.cast_mut())?)
     };
     // SAFETY: a dictionary of CF objects with texts as keys; the value is checked.
     let hash = unsafe { about.cast_unchecked::<CFString, CFType>().get(kSecCodeInfoUnique) }?.downcast::<CFData>().ok()?;
     Some(hash.to_vec().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn own_code() -> Option<CFRetained<SecStaticCode>> {
+    let (mut code, mut file) = (ptr::null_mut::<SecCode>(), ptr::null::<SecStaticCode>());
+    let none = SecCSFlags::empty();
+    // SAFETY: each call puts an object of ours (Create rule) where it is told to, or fails and leaves the null.
+    unsafe {
+        SecCode::copy_self(none, NonNull::from(&mut code));
+        let code = CFRetained::from_raw(NonNull::new(code)?);
+        code.copy_static_code(none, NonNull::from(&mut file));
+        Some(CFRetained::from_raw(NonNull::new(file.cast_mut())?))
+    }
+}
+
+/// What a program has to be signed with to count as another version of this one.
+pub fn own_requirement() -> Option<CFRetained<SecRequirement>> {
+    let mut ours = ptr::null_mut::<SecRequirement>();
+    // SAFETY: as in `own_code`.
+    unsafe {
+        let code = own_code()?;
+        SecCode::copy_designated_requirement(&code, SecCSFlags::empty(), NonNull::from(&mut ours));
+        Some(CFRetained::from_raw(NonNull::new(ours)?))
+    }
+}
+
+/// Whether the program that runs as this process, not the file it came from, is whole and fits the requirement. Only
+/// for a child of ours that was not waited for: its number belongs to nobody else.
+pub fn runs_as(process: u32, requirement: &SecRequirement) -> bool {
+    let Ok(process) = i32::try_from(process) else { return false };
+    let process = CFNumber::new_i32(process);
+    let mut code = ptr::null_mut::<SecCode>();
+    // SAFETY: a constant of the framework, a dictionary as it wants it, and as in `own_code`.
+    unsafe {
+        let who = dictionary(&[(kSecGuestAttributePid, &process)]);
+        SecCode::copy_guest_with_attributes(None, Some(who.as_opaque()), SecCSFlags::empty(), NonNull::from(&mut code));
+        let Some(code) = NonNull::new(code) else { return false };
+        CFRetained::from_raw(code).check_validity(SecCSFlags::empty(), Some(requirement)) == errSecSuccess
+    }
 }

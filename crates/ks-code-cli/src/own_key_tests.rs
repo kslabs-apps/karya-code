@@ -11,6 +11,7 @@ use super::*;
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
 #[derive(Clone)]
 struct Entry {
@@ -134,6 +135,10 @@ impl World {
 
     /// One start of a build as the app does it: the key, the ledger, and then the entries. How often it asked.
     fn start(&self, build: &'static str, waits: bool) -> (usize, Result<(), Failure>) {
+        self.start_with(build, &|| waits)
+    }
+
+    fn start_with(&self, build: &'static str, waits: &dyn Fn() -> bool) -> (usize, Result<(), Failure>) {
         let before = self.store.asked.get();
         let left = self.store.left.get();
         self.store.as_build(build).left.set(left);
@@ -349,6 +354,39 @@ fn what_stopped_updates_left_goes_and_nothing_of_another_ledger() {
     let list = world.store.list();
     assert!(!left.iter().any(|n| list.contains(n)) && others.iter().all(|n| list.contains(n)), "{list:?}");
     assert_eq!(list.len(), 3);
+}
+
+/// The work on the entries goes on beside the window, so an update can begin at any point of it. First the updater
+/// says so, then its version makes an entry.
+#[test]
+fn an_update_that_begins_meanwhile_keeps_its_entry_and_the_way_back() {
+    // Before which look at the update it begins; with this version's own entry in place, and after an update to it.
+    for (first, begins) in [(A, 0), (A, 1), (B, 0), (B, 1), (B, 2)] {
+        let world = World::new(&format!("meanwhile-{first}-{begins}"));
+        for left in ["111111111111", "222222222222"] {
+            world.store.put(&world.next(left), "gone", "gone", world.key.secret());
+        }
+        let looks = Cell::new(0);
+        let new = world.next(C);
+        let waits = || {
+            let look = looks.replace(looks.get() + 1);
+            if look == begins {
+                world.store.put(&new, C, C, world.key.secret());
+            }
+            look >= begins
+        };
+        let before = world.store.maker(&world.usual);
+        assert_eq!(world.start_with(first, &waits).1, Ok(()));
+        assert!(looks.get() > begins, "it began");
+        assert_eq!(world.store.maker(&new), Some(C), "{first} {begins}");
+        if first == B && begins == 0 {
+            assert_eq!(world.store.maker(&world.usual), before, "the way back");
+        }
+        // This version, if the update comes back, and the new one: neither has to ask.
+        assert_eq!(world.start(first, true).0, 0);
+        assert_eq!(world.start(C, false), (0, Ok(())));
+        world.settled(C);
+    }
 }
 
 /// The new version got the key, did not start, and the updater put this one back.

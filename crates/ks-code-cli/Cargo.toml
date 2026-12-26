@@ -34,7 +34,8 @@ zeroize = "1.9"
 # The Keychain, as gpui uses it: the same crates in the same versions.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFString"] }
-objc2-security = { version = "0.3.2", default-features = false, features = ["std", "CSCommon", "SecBase", "SecCode", "SecItem", "SecKeychain", "SecStaticCode"] }
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "CSCommon", "SecBase", "SecCode", "SecItem", "SecKeychain", "SecRequirement", "SecStaticCode"] }
+libc = "0.2.191"
 
 [dev-dependencies]
 ks-code-core = { path = "../ks-code-core", features = ["fake-provider"] }

@@ -167,9 +167,11 @@ pub fn new_key(store: &dyn Entries, build: &str) -> Result<Held, NoKey> {
 }
 
 /// Makes the entry of a key that **has opened this ledger** this build's own, so that the next start asks nothing.
-/// Any error ends it at once: what is there stays, and the next start goes on. `waits`: an update is not confirmed
-/// yet or the previous app is still there; `owner`: this app has the lock of that ledger. While it waits, the usual entry stays as it is, for the way back.
-pub fn make_own(store: &dyn Entries, owner: bool, held: &Held, build: &str, waits: bool) -> Result<(), Failure> {
+/// Any error ends it at once: what is there stays, and the next start goes on. `owner`: this app
+/// has the lock of that ledger. `waits`: an update has begun or is not confirmed yet, or the previous app is still
+/// there; then the usual entry stays as it is, for the way back, and so does the entry of the version that waits. An
+/// update can begin while this runs, so it is asked again directly before anything goes.
+pub fn make_own(store: &dyn Entries, owner: bool, held: &Held, build: &str, waits: &dyn Fn() -> bool) -> Result<(), Failure> {
     // Of several running copies only the one that has the ledger's lock changes entries.
     if build.is_empty() || !owner {
         return Ok(());
@@ -189,7 +191,7 @@ pub fn make_own(store: &dyn Entries, owner: bool, held: &Held, build: &str, wait
         }
     }
     if ours && holds(store, &usual, held)? {
-        return if waits { Ok(()) } else { remove_next(store, held.id()) };
+        return remove_next(store, held.id(), waits);
     }
     // 1. The second entry, read back.
     if !there {
@@ -198,22 +200,31 @@ pub fn make_own(store: &dyn Entries, owner: bool, held: &Held, build: &str, wait
     if !holds(store, &next, held)? {
         return Err(Failure::Other("the second entry was not kept".into()));
     }
-    if waits {
+    // 2. Only now the usual one goes, and comes again as this build's own.
+    let there = store.note(&usual)?.is_some();
+    if waits() {
         return Ok(());
     }
-    // 2. Only now the usual one goes, and comes again as this build's own.
-    if store.note(&usual)?.is_some() {
+    if there {
         store.remove(&usual)?;
     }
     if !store.add(&usual, build, held.secret())? || !holds(store, &usual, held)? {
         return Err(Failure::Other("the usual entry was not kept".into()));
     }
     // 3. The second one is not needed any more, nor what updates that were stopped or taken back left.
-    remove_next(store, held.id())
+    remove_next(store, held.id(), waits)
 }
 
-fn remove_next(store: &dyn Entries, id: &str) -> Result<(), Failure> {
-    store.names(&next_names(id))?.iter().try_for_each(|entry| store.remove(entry))
+/// An update says that it has begun before its version makes an entry. So if such an entry is in the list, `waits` is
+/// true afterwards.
+fn remove_next(store: &dyn Entries, id: &str, waits: &dyn Fn() -> bool) -> Result<(), Failure> {
+    for entry in store.names(&next_names(id))? {
+        if waits() {
+            return Ok(());
+        }
+        store.remove(&entry)?;
+    }
+    Ok(())
 }
 
 /// What the old version writes to the new one: the id of the key, a line end, and the key.

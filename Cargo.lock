@@ -2818,6 +2818,7 @@ dependencies = [
  "ks-code-logs",
  "ks-code-voice-wire",
  "ks-utility",
+ "libc",
  "objc2-core-foundation",
  "objc2-security",
  "serde",
