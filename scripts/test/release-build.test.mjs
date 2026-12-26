@@ -11,6 +11,7 @@ import {
   assertEmptyOrNewDir,
   buildPlan,
   buildWindowsRemoteScript,
+  remoteHasCargoCache,
   cargoBuildAllArgs,
   cargoBuildFeatures,
   checkPowerStatus,
@@ -750,6 +751,59 @@ test("Spec 43: buildWindowsRemoteScript uses persistent target cache, cleans all
   assert.ok(warm.includes("npm ci"));
   assert.ok(warm.includes("cargo_build_app"));
   assert.equal(spawnSync("bash", ["-n"], { input: warm, encoding: "utf8" }).status, 0);
+});
+
+test("Spec 43 step 5: app and extensions compile side by side, and a failure of either one stops the build", () => {
+  const script = buildWindowsRemoteScript({
+    remoteBase: "C:/ks-release-build/karya-prod-1.6.2-abcdef123456-1700000000000",
+    version: "1.6.2",
+    variant: "prod",
+  });
+  assert.ok(script.includes('CARGO_TARGET_DIR="$CARGO_TARGET_DIR/ext" cargo build'));
+  assert.ok(script.includes("step clean_workspace_ext"));
+  assert.ok(script.indexOf('ext/release/$f') < script.indexOf("whisper_init_from_file"), "extensions must be in place before the checks");
+  const lines = script.split("\n");
+  const from = lines.findIndex((l) => l.startsWith("( step cargo_build_app"));
+  const to = lines.findIndex((l) => l.includes("cargo build FAILED"));
+  assert.ok(from > 0 && to > from);
+  const stepLine = lines.find((l) => l.startsWith("step() {"));
+  const run = (fail) => spawnSync("bash", [], {
+    encoding: "utf8",
+    input: [
+      "set -euo pipefail", "METRICS_STEPS=/dev/null", "export CARGO_TARGET_DIR=/t", stepLine,
+      `cargo() { if [ "${fail}" = app ]; then return 3; fi; }`,
+      `env() { if [ "${fail}" = ext ]; then return 3; fi; }`,
+      ...lines.slice(from, to + 1), "echo REACHED",
+    ].join("\n"),
+  });
+  const good = run("none");
+  assert.equal(good.status, 0, good.stderr);
+  assert.ok(good.stdout.includes("REACHED"));
+  for (const which of ["app", "ext"]) {
+    const bad = run(which);
+    assert.equal(bad.status, 1, which);
+    assert.ok(!bad.stdout.includes("REACHED"), which);
+  }
+});
+
+test("Spec 43 step 5: crates are uploaded again unless the Windows Cargo home was verified for this Cargo.lock", () => {
+  const sha = "a".repeat(64);
+  const ask = (exec, cargoLockSha = sha) => remoteHasCargoCache({ winHost: "win-test", winCargoHome: "C:/ks-release-cargo-home", cargoLockSha, exec });
+  assert.equal(ask(() => `${sha}\r\n`), true);
+  assert.equal(ask(() => "b".repeat(64)), false);
+  assert.equal(ask(() => ""), false);
+  assert.equal(ask(() => { throw new Error("ssh failed"); }), false);
+  assert.equal(ask(() => "", ""), false);
+  const script = buildWindowsRemoteScript({
+    remoteBase: "C:/ks-release-build/karya-prod-1.6.2-abcdef123456-1700000000000",
+    version: "1.6.2",
+    variant: "prod",
+    cargoLockSha: sha,
+  });
+  const marker = script.indexOf(`'${sha}' >`);
+  assert.ok(script.indexOf('rm -f "$CARGO_POSIX/') < script.indexOf("tar -xf \"$2/cargo-cache.tar"), "marker goes before new crates arrive");
+  assert.ok(script.indexOf("step verify_cargo_cache") < marker, "marker is written only after the checksums matched");
+  assert.throws(() => buildWindowsRemoteScript({ remoteBase: "C:/ks-release-build/karya-prod-1.6.2-abcdef123456-1700000000000", version: "1.6.2", cargoLockSha: "x'; rm -rf /" }), /invalid Cargo.lock/);
 });
 
 test("Spec 43 / 21:18: recordDeviceRoundStatus and checkPreTagDeviceRound match check-release-proofs.mjs format", () => {

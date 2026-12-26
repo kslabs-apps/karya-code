@@ -55,6 +55,16 @@ export const DEFAULT_MAC_CARGO_HOME = join(homedir(), "Library/Caches/ks-release
 export const DEFAULT_WIN_CARGO_HOME = "C:/ks-release-cargo-home";
 export const DEFAULT_WIN_TARGET_CACHE_ROOT = "C:/ks-release-target-cache";
 export const TARGET_CACHE_MARKER = ".ks-release-cache-v1";
+/** In the Windows release Cargo home: SHA-256 of the `Cargo.lock` whose crates were last uploaded and verified there. */
+export const CARGO_CACHE_LOCK_MARKER = ".ks-cargo-cache-lock-v1";
+/** Built by the second `cargo build`, in a target folder of its own beside the app's. */
+export const WINDOWS_EXTENSION_PROGRAMS = Object.freeze([
+  "karya-browser.exe",
+  "karya-computer.exe",
+  "karya-connected.exe",
+  "karya-codesweep.exe",
+  "karya-voice.exe",
+]);
 export const TARGET_CACHE_KEEP = 2;
 export const RELEASE_FILES_CONTEXT = "release-files";
 export const DEVICE_ROUND_CONTEXT = "device-round";
@@ -1317,8 +1327,10 @@ export function buildWindowsRemoteScript({
   version,
   variant = "prod",
   hasPreviousMsi = false,
+  cargoLockSha = "",
   repo = "kslabs-apps/karya-code",
 }) {
+  if (cargoLockSha && !/^[0-9a-f]{64}$/.test(cargoLockSha)) throw new Error(`invalid Cargo.lock SHA-256: ${cargoLockSha}`);
   if (!isSafeRemoteBuildDir(remoteBase)) {
     throw new Error(`unsafe remote build directory: ${remoteBase}`);
   }
@@ -1335,7 +1347,7 @@ export function buildWindowsRemoteScript({
   const msiName = `${prefix}-windows-x64.msi`;
   const verifyMode = variant === "dev" ? "--report" : "";
   const prevArg = hasPreviousMsi ? `--previous "$RB_POSIX/previous"` : "";
-  const cacheFeaturesKey = splitCargoBuild ? `split:${allFeat}` : `all:${allFeat}`;
+  const cacheFeaturesKey = splitCargoBuild ? `parallel:${allFeat}` : `all:${allFeat}`;
   const cacheSetupLines = useTargetCache
     ? [
       `CACHE_ROOT_WIN='${winTargetCacheRoot}'`,
@@ -1356,6 +1368,9 @@ export function buildWindowsRemoteScript({
       'CARGO_TARGET_POSIX="$CACHE_POSIX"',
       `step write_cache_marker node scripts/release-build.mjs write-cache-marker --dir "$CACHE_WIN" --key "$CACHE_NAME" --variant "${variant}"`,
       `if [ "$CACHE_HIT" = "true" ]; then step clean_workspace ${cleanWorkspaceCmd}; fi`,
+      ...(splitCargoBuild
+        ? [`if [ "$CACHE_HIT" = "true" ] && [ -d "$CARGO_TARGET_POSIX/ext" ]; then step clean_workspace_ext env CARGO_TARGET_DIR="$CARGO_TARGET_DIR/ext" ${cleanWorkspaceCmd}; fi`]
+        : []),
     ]
     : [
       'CACHE_NAME=""',
@@ -1369,8 +1384,15 @@ export function buildWindowsRemoteScript({
     : [];
   const cargoLines = splitCargoBuild
     ? [
-      `step cargo_build_app cargo build --locked --release ${appFeat}`.trimEnd(),
-      `step cargo_build_ext cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-codesweep -p ks-code-voice ${extFeat}`,
+      // Side by side: neither needs the other, and each has its own target folder, so Cargo's lock never holds one up.
+      // Both in the background, where `set -e` still ends a failed step; the first failure is reported after both ended.
+      `( ${`step cargo_build_app cargo build --locked --release ${appFeat}`.trimEnd()} ) & APP_PID=$!`,
+      `( step cargo_build_ext env CARGO_TARGET_DIR="$CARGO_TARGET_DIR/ext" cargo build --locked --release -p ks-code-browser -p ks-code-computer -p ks-code-connected -p ks-code-codesweep -p ks-code-voice ${extFeat} ) & EXT_PID=$!`,
+      "BUILD_RC=0",
+      'wait "$APP_PID" || BUILD_RC=1',
+      'wait "$EXT_PID" || BUILD_RC=1',
+      'if [ "$BUILD_RC" != 0 ]; then echo "[win] cargo build FAILED" >&2; exit 1; fi',
+      `for f in ${WINDOWS_EXTENSION_PROGRAMS.join(" ")}; do cp "$CARGO_TARGET_POSIX/ext/release/$f" "$CARGO_TARGET_POSIX/release/$f"; done`,
     ]
     : [
       `step cargo_build_all ${cargoBuildAllCmd}`,
@@ -1422,6 +1444,8 @@ export function buildWindowsRemoteScript({
     'step() { local name="$1"; shift; local s=$(date +%s); echo "[win] START $name"; "$@"; local d=$(( $(date +%s) - s )); echo "$name\t$d" >> "$METRICS_STEPS"; echo "[win] DONE $name (${d}s)"; }',
     'mkdir -p "$RB_POSIX/src" "$RB_POSIX/out" "$CARGO_POSIX"',
     'step extract tar -xf "$RB_POSIX/src.tar" -C "$RB_POSIX/src"',
+    // Until they are verified below, nothing may say that the crates are there.
+    `rm -f "$CARGO_POSIX/${CARGO_CACHE_LOCK_MARKER}"`,
     'if [ -f "$RB_POSIX/cargo-cache.tar" ]; then',
     '  step unpack_cargo_cache bash -c \'rm -rf "$1/registry/src" "$1/git/checkouts" && tar -xf "$2/cargo-cache.tar" -C "$1"\' _ "$CARGO_POSIX" "$RB_POSIX"',
     "else",
@@ -1430,6 +1454,8 @@ export function buildWindowsRemoteScript({
     'cd "$RB_POSIX/src"',
     'step npm_ci npm ci',
     'step verify_cargo_cache node scripts/release-build.mjs verify-cargo-cache --cargo-home "$WIN_CARGO_HOME" --lock Cargo.lock --prune-stale',
+    // Only after every .crate matched Cargo.lock: the next build with the same lock need not upload them again.
+    ...(cargoLockSha ? [`printf '%s' '${cargoLockSha}' > "$CARGO_POSIX/${CARGO_CACHE_LOCK_MARKER}"`] : []),
     ...cacheSetupLines,
     ...(warmOnly ? [] : [`step set_version node scripts/set-version.mjs "v${version}"`]),
     ...cargoLines,
@@ -1626,6 +1652,24 @@ function runLocalMacBuild({
 }
 
 /**
+ * Whether the Windows release Cargo home already holds the verified crates of this `Cargo.lock`. Any doubt means no:
+ * they are uploaded then. The remote script checks every .crate against `Cargo.lock` in both cases.
+ */
+export function remoteHasCargoCache({ winHost, winCargoHome, cargoLockSha, exec = execFileSync }) {
+  if (!/^[0-9a-f]{64}$/.test(cargoLockSha || "")) return false;
+  try {
+    const kept = exec(
+      "ssh",
+      [winHost, `powershell -NoProfile -Command "Get-Content -Raw -LiteralPath '${winCargoHome}/${CARGO_CACHE_LOCK_MARKER}' -ErrorAction SilentlyContinue"`],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    return String(kept).trim() === cargoLockSha;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Executes a real Windows build on `winHost` over SSH using an uploaded bash script file (`scp`),
  * transfers the Mac-fetched verified Cargo cache, verifies every fetched artifact SHA-256 against
  * `win-sums.txt`, and always removes ONLY `remoteBase` afterwards (Points 6, 7, 8).
@@ -1680,6 +1724,10 @@ function runRemoteWindowsBuild({
       }
     }
 
+    const cargoLockSha = sha256Bytes(execFileSync("git", ["-C", repoDir, "show", `${commit}:Cargo.lock`], { maxBuffer: 64 * 1024 * 1024 }));
+    const cratesThere = remoteHasCargoCache({ winHost, winCargoHome, cargoLockSha });
+    console.log(`[win] crates of this Cargo.lock already on ${winHost}: ${cratesThere ? "yes, not uploaded again" : "no, uploading"}`);
+
     const scriptContent = buildWindowsRemoteScript({
       remoteBase,
       winCargoHome,
@@ -1690,6 +1738,7 @@ function runRemoteWindowsBuild({
       version,
       variant,
       hasPreviousMsi: Boolean(prevLocalFile),
+      cargoLockSha,
       repo,
     });
     writeFileSync(scriptPath, scriptContent, "utf8");
@@ -1705,7 +1754,7 @@ function runRemoteWindowsBuild({
 
     timings.win_upload = timedStep("win_upload", () => {
       execFileSync("scp", [tarPath, `${winHost}:${remoteBase}/src.tar`], { stdio: "inherit" });
-      if (cacheTar && existsSync(cacheTar)) {
+      if (!cratesThere && cacheTar && existsSync(cacheTar)) {
         execFileSync("scp", [cacheTar, `${winHost}:${remoteBase}/cargo-cache.tar`], { stdio: "inherit" });
       }
       if (prevLocalFile) {
