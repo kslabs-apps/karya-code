@@ -7,7 +7,7 @@ tags: [encryption, ledger, keychain, security, privacy]
 
 # Encryption of saved conversations
 
-Decision of the owner, 2026-12-17 (CD-001): saved conversations are encrypted before the first release, in pure Rust, with the key in the system's own store. Code: `crates/ks-code-core/src/ledger/seal.rs`, `plain.rs`, and `src/keys.rs`.
+Decision of the owner, 2026-12-17 (CD-001): saved conversations are encrypted before the first release, in pure Rust, with the key in the system's own store. Code: `crates/ks-code-core/src/ledger/seal.rs`, `plain.rs`, and `src/keys.rs`; on the Mac also `own_key.rs`, `keychain.rs` and `hand_over.rs` in `crates/ks-code-cli/src/`.
 
 ## What it protects
 
@@ -44,16 +44,38 @@ The associated data of a record are a format mark, the ledger's id, the event's 
 
 ## The key
 
-256 random bits, made at the first start, one per ledger. It is stored before anything is encrypted with it, and read back once. gpui's safe credential functions do the storing, so this needs no further crate and no `unsafe` of our own. Only the small `karya` command on Windows reads the key itself (`CredReadW`, `CredFree`, `CredWriteW`, declared by hand in `crates/ks-code-cli/src/credentials.rs`, with the same name, user and bytes, and wiping what the system lent), so that it carries no window code; [the command](cli.md#how-it-gets-on-the-path):
+256 random bits, made at the first start, one per ledger. It is stored before anything is encrypted with it, and read back once. On Windows gpui's safe credential functions do the storing. On the Mac the app calls the Security framework itself, with the crates that gpui uses (`objc2-security`, `objc2-core-foundation`): see [without a question](#without-a-question). The small `karya` command on Windows reads the key itself (`CredReadW`, `CredFree`, `CredWriteW`, declared by hand in `crates/ks-code-cli/src/credentials.rs`, with the same name, user and bytes, and wiping what the system lent), so that it carries no window code; [the command](cli.md#how-it-gets-on-the-path):
 
 | System | Where | Protected by |
 |---|---|---|
 | macOS | Keychain, login keychain, not synced | the login password; another program is asked about |
 | Windows | Credential Manager, for this computer | DPAPI with the user's login; gpui has no direct DPAPI call |
 
-- **Name:** `com.ks.code/ledger-key/<key id>`, for DEV builds `com.ks.code.dev/…`. The id is random and stands in the ledger. A new key always gets a new name, so no key is ever overwritten. The app never deletes one.
+- **Name:** `com.ks.code/ledger-key/<key id>`, for DEV builds `com.ks.code.dev/…`. The id is random and stands in the ledger. A new key always gets a new name, so no key is ever overwritten. Only on the Mac an entry is removed and written again, with the same key, in the order below.
 - **Version and rotation:** the key's id is its version. A ledger has one key. Changing it means writing the ledger anew under a new key, by the same steps as the move below. There is no button for it yet. A stolen key also opens every old copy of the file, whatever is rotated later.
 - **In memory:** wiped when the ledger is closed. The conversations themselves are in memory as plain text while the app runs.
+
+### Without a question
+
+macOS keeps a list of the exact builds that may read an entry without asking. Our certificate has no Apple team, so each version is a stranger to the entry of the one before; "Allow" lets it read once, and only "Always Allow" puts it on the list. **The build that makes an entry is on its list from the start.** So every version makes the entry its own (Spec 44, 2026-12-26). Windows does not ask and is not changed.
+
+Each entry has a note with the `cdhash` of the build that made it, never anything of the key. A note can be read without a question. The second entry is called `<name>/next-<first 12 digits of the cdhash>`.
+
+| When | What |
+|---|---|
+| At a start | Read without any question: the entry whose note names this build, else the usual one, else a second one of another build. A key that does not open the ledger is passed over. Only if none can be read, the window says why, and then the system may ask |
+| After the key **has opened the ledger** | 1. Write the second entry, read it back, compare. 2. Remove the usual one, write it again as this build's own, read it back, compare. 3. Remove the second one, and those that stopped updates left |
+| An update inside the app | The old version starts the program of the new app as its child, `--take-over-key`, and gives it the id and the key through standard input. The child writes its second entry, reads it back, says `ok` and ends: no window, no ledger, no lock |
+
+- **The order never changes:** the usual entry goes only after the second one was read back and holds the key that has opened the ledger. Stopped at any point, one readable entry is left and the next start goes on (`own_key_tests.rs`).
+- **Steps 2 and 3 wait** until an update is confirmed and the previous app is gone. They are looked at again at every start, beside the opening of the window, which does not wait for them. So the way back finds the old version's own entry.
+- **Before the key is handed over:** the updater has checked the release's signature, the checksum, the id and the version. Then the app refuses a link in the new app, asks `codesign --verify --strict`, and compares the designated requirement with that of the running app. A child that does not say `ok` within 5 seconds is ended. Whatever fails, the update goes on and the new version asks once.
+- **Only the app that has the ledger's lock** changes entries. A second one with a wrong key is removed, and the usual one stays as it is.
+- **Removing goes by the place of the app that made the entry**, and the second one was made where the update waited. Then `/usr/bin/security delete-internet-password -s <name>` does it: started directly, with a checked name of this app variant, and no secret.
+- **The key** is in no argument, environment variable, file, log or journal; our copies of it are wiped. An error is one line in the journal, `key-not-own` or `key-not-handed-over`.
+- **One question is left** at an installation by hand from the disk image, and at the update from 1.6.1 or older. "Allow" is enough. After "Deny" the window has **Try again**; nothing is deleted or made new.
+
+Going back to 1.6.1 or older: it knows only the usual name, finds it and asks once. Only if the app was stopped just between removing and writing the usual entry, it says that the key is missing; it makes no new one, and the newer version opens the conversations again.
 
 ### Keys of models
 
@@ -80,7 +102,7 @@ DEV builds of 2026-12-19 had an entry for each model. A DEV build takes them ove
 | What happened | The app |
 |---|---|
 | The ledger names a key the system does not have | says so in English or Hindi, changes nothing |
-| The system or the person refuses the key | says so; opening the app again asks again |
+| The system or the person refuses the key | says so; on the Mac **Try again** asks again, on Windows opening the app again |
 | The key does not open the ledger | says so |
 
 The keys of models are lost with it, and are typed in again. It never makes a new key for a ledger that has one, and never deletes, renames or overwrites that ledger. **There is no second way in:** without the key the conversations are gone. A backup of the app's folder alone is not enough; the Keychain or the Windows user profile belongs to it, and a Windows credential cannot be moved to another computer.
@@ -103,7 +125,7 @@ Opening runs beside the window's thread. Ten times as many messages would take a
 
 Wrong key, changed, cut, swapped, moved, removed and foreign records, a cut file; a search of every file for known text in UTF-8 and UTF-16 while the app runs (with the WAL) and after it; every stage of the move, and a move killed at twelve different moments, some of them after it had finished. The [self-test](self-test.md) repeats the search on the real app after a kill, and starts it without the key.
 
-Tests and the self-test use a key store in memory and **never touch the Keychain or the Credential Manager**. So these are not proven by them: that the real store keeps the key over a restart, what the system asks and what a refusal looks like, whether macOS asks again after an update (the app is not signed by a paid certificate), and all of this on Windows. They need one start by hand of a DEV build on each system.
+Tests and the self-test use a key store in memory and **never touch the Keychain or the Credential Manager**. So these are not proven by them: that the real store keeps the key over a restart, what the system asks and what a refusal looks like, and all of this on Windows. What macOS asks after an update was tried by hand with DEV builds of three versions (2026-12-26). They need one start by hand of a DEV build on each system.
 
 ## Moving a plain ledger
 

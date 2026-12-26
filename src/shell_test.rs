@@ -545,6 +545,8 @@ fn the_window_that_cannot_open_the_ledger_says_why(cx: &mut TestAppContext) {
         (Language::English, "error.key_missing", "Nothing was changed or deleted"),
         (Language::Hindi, "error.key_missing", "कुछ भी बदला या हटाया नहीं गया है"),
         (Language::Hindi, "error.key_refused", "the reason"),
+        (Language::English, "error.key_denied", "Nothing was deleted or changed"),
+        (Language::Hindi, "error.key_denied", "कुछ भी हटाया या बदला नहीं गया है"),
         (Language::English, "error.wrong_key", "do not belong together"),
     ] {
         let (_, cx) = cx.add_window_view(|window, cx| crate::app::Trouble::new(language, key, "the reason", window, cx));
@@ -637,7 +639,7 @@ fn the_app_quits_by_itself_when_the_update_is_ready(cx: &mut TestAppContext) {
     let wait = Duration::from_millis(1_500);
     cx.run_until_parked();
     shell.update_in(cx, |s, window, cx| {
-        s.updating.updater.install = |_, _| Ok(crate::updates::Handed { said: "common.appUpdate.installing", quit_after: Duration::from_millis(1_500) });
+        s.updating.updater.install = |_, _, _| Ok(crate::updates::Handed { said: "common.appUpdate.installing", quit_after: Duration::from_millis(1_500) });
         s.updating.updater.quit = |cx| cx.set_global(HasQuit);
         s.install_update(window, cx);
     });
@@ -751,7 +753,7 @@ fn a_stopped_download_does_not_stop_later_checks(cx: &mut TestAppContext) {
     let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), automatic(true), None);
     cx.run_until_parked();
     shell.update_in(cx, |s, window, cx| {
-        s.updating.updater.install = |_, _| Err(Trouble::Stopped);
+        s.updating.updater.install = |_, _, _| Err(Trouble::Stopped);
         s.install_update(window, cx);
         s.not_now(window, cx);
     });
@@ -1517,6 +1519,56 @@ fn files_are_listed_previewed_and_named_in_the_question(cx: &mut TestAppContext)
     cx.simulate_keystrokes("secondary-shift-e");
     shell.read_with(cx, |s, _| assert!(!s.files_shown()));
     std::fs::remove_dir_all(&place).unwrap();
+}
+
+/// Spec 44, section 6: one line before the Mac asks, what happened after a no, and "Try again".
+#[gpui::test]
+async fn before_the_mac_asks_the_window_says_why_and_a_no_can_be_tried_again(cx: &mut TestAppContext) {
+    use crate::app::{Showing, Trouble, start};
+    use crate::keys::{Keys, Memory};
+    use ks_code_core::ledger::Key;
+    let dir = std::env::temp_dir().join("aiDevTest").join(format!("ks-code-asks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Key::generate().unwrap();
+    drop(Ledger::open(&dir, &key).unwrap());
+    // First no, then yes; the last one is taken first.
+    let keys = Keys::Memory(Memory { kept: vec![key].into(), asked: vec![true, false].into(), ..Default::default() });
+    // Every window that was opened, in turn: what it was about.
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let told = seen.clone();
+    let _watch = cx.update(|cx| cx.observe_new::<Trouble>(move |t, _, _| told.borrow_mut().push(t.key)));
+    cx.update(|cx| start(Ok(dir.clone()), keys, Showing::InFront, cx));
+    let wait_for = |cx: &mut TestAppContext, there: &dyn Fn(&mut TestAppContext) -> Option<gpui::AnyWindowHandle>| {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if let Some(window) = there(cx) {
+                return window;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no such window; opened were {:?}", seen.borrow());
+    };
+    let denied = wait_for(cx, &|cx| cx.windows().into_iter().find(|w| w.downcast::<Trouble>().is_some_and(|w| w.read_with(cx, |t, _| t.key == "error.key_denied").unwrap_or(false))));
+    assert_eq!(*seen.borrow(), ["key.asking", "error.key_denied"]);
+    assert_eq!(cx.windows().len(), 1, "the line before it is gone");
+    let mut window = VisualTestContext::from_window(denied, cx);
+    let said = spoken(&mut window);
+    assert!(said.contains("Nothing was deleted or changed") && said.contains("Try again"), "{said}");
+    press_enter(&mut window);
+    // The chats are open.
+    wait_for(cx, &|cx| cx.windows().into_iter().find(|w| w.downcast::<Shell>().is_some()));
+    assert_eq!(*seen.borrow(), ["key.asking", "error.key_denied", "key.asking"]);
+    assert_eq!(cx.windows().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn the_line_before_the_mac_asks_is_one_line_in_both_languages(cx: &mut TestAppContext) {
+    for (language, line) in [(Language::English, "Your Mac asks once for your password, so that Karya can open your chats."), (Language::Hindi, "आपका Mac एक बार आपका पासवर्ड पूछेगा, ताकि Karya आपकी चैट खोल सके।")] {
+        let (_, cx) = cx.add_window_view(|window, cx| crate::app::Trouble::new(language, "key.asking", "", window, cx));
+        assert!(spoken(cx).contains(line));
+    }
 }
 
 // issue: CD-019

@@ -2,11 +2,12 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use gpui::{App, AppContext, AsyncApp, Context, GraphicalEnvironment, KeyBinding, Menu, MenuItem, OsAction, QuitMode, Render, TitlebarOptions, Window, WindowOptions, WindowingRequest, actions, div, prelude::*, px, relative, size};
+use gpui::{App, AppContext, AsyncApp, Context, FocusHandle, GraphicalEnvironment, KeyBinding, Menu, MenuItem, OsAction, QuitMode, Render, SharedString, Task, TitlebarOptions, Window, WindowOptions, WindowingRequest, actions, div, prelude::*, px, relative, size};
 use ks_code_core::ledger::{self, Ledger, Locked};
 use ks_code_core::provider::Providers;
 use ks_utility::app_update::confirm;
@@ -140,7 +141,7 @@ pub(crate) fn handle_quit_action(cx: &mut App) {
 pub(crate) fn start(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App) {
     cx.on_action(|_: &Quit, cx| handle_quit_action(cx));
     bind_keys(cx);
-    open(folder, keys, showing, cx);
+    open(folder, Rc::new(keys), showing, cx);
 }
 
 pub fn bind_keys(cx: &mut App) {
@@ -149,11 +150,11 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(main_key!("q"), Quit, None)]);
 }
 
-fn open(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App) {
+fn open(folder: io::Result<PathBuf>, keys: Rc<Keys>, showing: Showing, cx: &mut App) {
     let system = Language::of_system();
     let folder = match folder {
         Ok(folder) => folder,
-        Err(e) => return open_window(None, None, showing, cx, move |window, cx| Trouble::new(system, "error.open", &e.to_string(), window, cx)),
+        Err(e) => return open_window(None, None, showing, cx, move |window, cx| Trouble::new(system, "error.open", &e.to_string(), window, cx)).detach(),
     };
     let settings = Settings::load(&folder.join("settings.toml"));
     ks_code_core::journal::configure(folder.clone(), !settings.journal_off);
@@ -161,7 +162,11 @@ fn open(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App)
     let language = settings.language.language(system);
     let at = settings.window.clone();
     cx.spawn(async move |cx| {
-        let ledger = open_ledger(&folder, &keys, cx).await;
+        let asking = async || {
+            let told = cx.update(|cx| open_window(at.as_ref(), Some(folder.clone()), showing, cx, move |window, cx| Trouble::new(language, ASKING, "", window, cx)));
+            told.await;
+        };
+        let ledger = open_ledger(&folder, &keys, asking, cx).await;
         #[cfg(feature = "dev")]
         if let Ok(ledger) = &ledger {
             crate::keys::bring_over_model_keys(ledger, &folder, &settings.own, cx).await;
@@ -174,8 +179,12 @@ fn open(folder: io::Result<PathBuf>, keys: Keys, showing: Showing, cx: &mut App)
                     Shell::new(ledger, Providers::of_this_build(&folder).with_own(own), updater, settings, Some(folder.join("settings.toml")), system, window, cx)
                 }
             }),
-            Err((key, reason)) => open_window(at.as_ref(), Some(folder), showing, cx, move |window, cx| Trouble::new(language, key, &reason, window, cx)),
-        });
+            Err((key, reason)) => open_window(at.as_ref(), Some(folder.clone()), showing, cx, move |window, cx| {
+                let trouble = Trouble::new(language, key, &reason, window, cx);
+                if key == DENIED { trouble.with_again(move |cx| open(Ok(folder.clone()), keys.clone(), showing, cx), window, cx) } else { trouble }
+            }),
+        })
+        .detach();
     })
     .detach();
 }
@@ -184,10 +193,16 @@ pub(crate) use ks_code_cli::cli::said;
 
 /// The ledger, or the text that says what is wrong, and the reason. The system may ask the person before
 /// it gives the key, and a large ledger takes a moment to read: neither holds up this thread.
-async fn open_ledger(folder: &Path, keys: &Keys, cx: &AsyncApp) -> Result<Ledger, (&'static str, String)> {
+async fn open_ledger(folder: &Path, keys: &Keys, asking: impl AsyncFnOnce(), cx: &AsyncApp) -> Result<Ledger, (&'static str, String)> {
     let locked = Locked::open(folder).map_err(said)?;
-    let key = while_asked(keys.key_for(&locked, cx), || _ = confirm::confirm_startup(), cx).await.map_err(NoKey::said)?;
-    cx.background_executor().spawn(async move { locked.unlock(&key) }).await.map_err(said)
+    let key = while_asked(keys.key_for(&locked, asking, cx), || _ = confirm::confirm_startup(), cx).await.map_err(NoKey::said)?;
+    let (ledger, key) = cx.background_executor().spawn(async move { locked.unlock(&key).map(|ledger| (ledger, key)) }).await.map_err(said)?;
+    // The window does not wait for it.
+    cx.background_executor().spawn({
+        let opened = keys.opened(&ledger, key);
+        async move { opened() }
+    }).detach();
+    Ok(ledger)
 }
 
 /// After this long without the key the system is asking the person for it, as macOS does once after each update.
@@ -219,7 +234,9 @@ pub fn window_options(at: Option<&place::Place>, cx: &App) -> WindowOptions {
     }
 }
 
-fn open_window<V: Render>(at: Option<&place::Place>, folder: Option<PathBuf>, showing: Showing, cx: &mut App, build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static) {
+/// Opens the one window. What was shown until now, such as why the system asks, is closed when it is there.
+fn open_window<V: Render>(at: Option<&place::Place>, folder: Option<PathBuf>, showing: Showing, cx: &mut App, build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static) -> Task<()> {
+    let earlier = cx.windows();
     let options = WindowOptions { show: showing.shown(), focus: showing == Showing::InFront, ..window_options(at, cx) };
     let opening = (!showing.refused()).then(|| cx.open_window(options, |window, cx| cx.new(|cx| build(window, cx))));
     cx.spawn(async move |cx| {
@@ -230,6 +247,9 @@ fn open_window<V: Render>(at: Option<&place::Place>, folder: Option<PathBuf>, sh
         let Err(mut reason) = opened else { 
             // Its first picture is drawn: an update that was just installed is a good one.
             confirm::confirm_startup();
+            for window in earlier {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
             return OPENED.store(true, Ordering::Relaxed);
         };
         if cfg!(windows) && cx.update(|cx| cx.graphical_environment().is_none()) {
@@ -242,7 +262,6 @@ fn open_window<V: Render>(at: Option<&place::Place>, folder: Option<PathBuf>, sh
         }
         end_without_window(folder.as_deref(), showing, &reason)
     })
-    .detach();
 }
 
 static OPENED: AtomicBool = AtomicBool::new(false);
@@ -317,11 +336,21 @@ pub fn set_menus(language: Language, cx: &App) {
     ]);
 }
 
-/// The window when the ledger cannot be opened: it says why, and changes nothing.
+/// The one line before macOS asks for the password.
+const ASKING: &str = "key.asking";
+/// What is wrong after the person said no to that.
+const DENIED: &str = "error.key_denied";
+
+/// What "Try again" does.
+type Again = Rc<dyn Fn(&mut App)>;
+
+/// The window when the ledger cannot be opened: it says why, and changes nothing. Also while macOS asks for the key.
 pub struct Trouble {
     language: Language,
     pub(crate) key: &'static str,
     reason: String,
+    /// "Try again", with its focus. Gone once it was pressed.
+    again: Option<(FocusHandle, Again)>,
 }
 
 impl Trouble {
@@ -333,19 +362,39 @@ impl Trouble {
             cx.notify();
         })
         .detach();
-        Trouble { language, key, reason: reason.into() }
+        Trouble { language, key, reason: reason.into(), again: None }
+    }
+
+    pub(crate) fn with_again(mut self, again: impl Fn(&mut App) + 'static, window: &mut Window, cx: &mut Context<Self>) -> Trouble {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        self.again = Some((focus, Rc::new(again)));
+        self
     }
 }
 
 impl Render for Trouble {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.global::<Look>().colors;
-        let title = self.language.t(&format!("{}.title", self.key));
-        let text = self.language.with(&format!("{}.text", self.key), "reason", &self.reason);
+        let l = self.language;
+        let (title, text): (SharedString, Option<SharedString>) = if self.key == ASKING {
+            (l.t(ASKING), None)
+        } else {
+            (l.t(&format!("{}.title", self.key)), Some(l.with(&format!("{}.text", self.key), "reason", &self.reason)))
+        };
+        let spoken = text.as_ref().map_or_else(|| title.to_string(), |text| format!("{title}. {text}"));
+        let again = self.again.as_ref().map(|(focus, _)| {
+            shell::primary("trouble-again", l.t("key.try_again"), c).track_focus(focus).on_click(cx.listener(|this, _, _, cx| {
+                if let Some((_, again)) = this.again.take() {
+                    again(cx);
+                }
+                cx.notify();
+            }))
+        });
         div()
             .id("trouble")
             .role(gpui::Role::Alert)
-            .aria_label(format!("{title}. {text}"))
+            .aria_label(spoken)
             .size_full()
             .flex()
             .flex_col()
@@ -357,7 +406,8 @@ impl Render for Trouble {
             .text_color(c.text)
             .font(ui_font())
             .line_height(relative(BODY_LINE))
-            .child(div().text_size(px(20.)).child(title))
-            .child(div().max_w(px(520.)).text_color(c.subtle).child(text))
+            .child(div().max_w(px(520.)).text_center().text_size(px(20.)).child(title))
+            .children(text.map(|text| div().max_w(px(520.)).text_color(c.subtle).child(text)))
+            .children(again.map(|again| div().pt_4().child(again)))
     }
 }

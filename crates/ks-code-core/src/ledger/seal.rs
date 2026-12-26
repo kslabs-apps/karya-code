@@ -50,6 +50,25 @@ impl fmt::Debug for Key {
     }
 }
 
+/// A record of the ledger that only its own key opens: so a key is tried without opening the ledger.
+#[derive(Debug, Clone)]
+pub struct Proof {
+    pub(super) key: String,
+    pub(super) ledger: [u8; 16],
+    pub(super) head: Vec<u8>,
+}
+
+impl Proof {
+    /// The id of the key that the ledger names.
+    pub fn key_id(&self) -> &str {
+        &self.key
+    }
+
+    pub fn fits(&self, key: &Key) -> bool {
+        self.key == key.id() && Seal::new(key, self.ledger).open_head(&self.head).is_some()
+    }
+}
+
 /// Random bytes from the system's own generator.
 pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
     <[u8; N]>::try_generate().map_err(|e| LedgerError::NoRandom(e.to_string()))

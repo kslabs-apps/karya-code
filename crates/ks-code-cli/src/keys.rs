@@ -1,6 +1,6 @@
 //! The key of the ledger as the command asks for it, and the keys of a person's own models, which lie in a
-//! file beside the ledger (`specs/encryption.md`). Where the system keeps the ledger's key is not here: the
-//! window asks gpui for it, and the command on Windows asks the Credential Manager (`credentials.rs`).
+//! file beside the ledger (`specs/encryption.md`). Where the system keeps the ledger's key is not here: on Windows the
+//! window asks gpui and the command the Credential Manager (`credentials.rs`), on macOS both use `own_key.rs`.
 
 use std::io;
 use std::path::Path;
@@ -16,6 +16,8 @@ use crate::settings::APP_ID;
 pub enum NoKey {
     /// The system does not have the key this ledger names.
     Missing,
+    /// The Mac asked, and the person said no.
+    Denied,
     Refused(String),
 }
 
@@ -24,6 +26,7 @@ impl NoKey {
     pub fn said(self) -> (&'static str, String) {
         match self {
             NoKey::Missing => ("error.key_missing", String::new()),
+            NoKey::Denied => ("error.key_denied", String::new()),
             NoKey::Refused(reason) => ("error.key_refused", reason),
         }
     }

@@ -15,7 +15,7 @@ ks-utility's rules for every app ([app update](https://github.com/kslabs-apps/ks
 - **The network is the system's `curl`**, started by its full path without its settings file: HTTPS only, also after a redirect, with a limit for every size. "Not now" ends it at once.
 - **Before an installer is opened:** the list of checksums has to be signed by the suite's key, and the file has to match it. Otherwise it is deleted and the app says so. ks-utility then checks the app inside the disk image and replaces the running one; on Windows the installer opens and the app quits.
 - **The pop-up** takes the focus to "Not now", so Enter meant for something else installs nothing. It does not come while an answer is being written, but at the next start.
-- **On the Mac the new version confirms its start** with its window, and then the old one is deleted. macOS may first ask the person for the ledger's key; after 15 seconds of waiting the app confirms without the window, because it runs. Until 1.0.4 an answer after more than a minute brought the old version back (CD-019).
+- **On the Mac the new version confirms its start** with its window, and then the old one is deleted. The old version [hands the ledger's key over](encryption.md#without-a-question) before the swap, so macOS has nothing to ask. If it asks all the same, the window that says why confirms the start; without that window the app confirms after 15 seconds of waiting, because it runs. Until 1.0.4 an answer after more than a minute brought the old version back (CD-019).
 - **A DEV build** and one from source look for nothing and say so.
 - Choices and the last answer are in `settings.toml`; a changed file cannot lead to another address.
 

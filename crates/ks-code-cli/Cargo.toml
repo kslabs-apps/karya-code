@@ -25,11 +25,16 @@ ks-code-core = { path = "../ks-code-core", features = ["gemini"] }
 ks-code-logs = { path = "../ks-code-logs" }
 # Only what is said to the dictation program, its choices and the dictionary. No engine.
 ks-code-voice-wire = { path = "../ks-code-voice-wire" }
-ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.36.0" }
+ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", rev = "298087c0e4b09cda15f32dad5189bc8d5975a770" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.2"
 zeroize = "1.9"
+
+# The Keychain, as gpui uses it: the same crates in the same versions.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "CSCommon", "SecBase", "SecCode", "SecItem", "SecKeychain", "SecStaticCode"] }
 
 [dev-dependencies]
 ks-code-core = { path = "../ks-code-core", features = ["fake-provider"] }

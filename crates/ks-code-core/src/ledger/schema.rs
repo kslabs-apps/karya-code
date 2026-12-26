@@ -4,7 +4,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::seal::{End, Key, Seal, random};
+use super::seal::{End, Key, Proof, Seal, random};
 use super::{LedgerError, Result};
 
 /// "KScL": marks the file as a Karya Code ledger (`PRAGMA application_id`).
@@ -97,6 +97,13 @@ pub(super) fn set_leases(conn: &Connection, row: &[u8]) -> Result<()> {
 pub(super) fn head(conn: &Connection, seal: &Seal) -> Result<End> {
     let head = meta(conn, "head")?.ok_or(LedgerError::NotALedger)?;
     seal.open_head(&head).ok_or(LedgerError::WrongKey)
+}
+
+/// What tells whether a key is the one of this ledger; none in a new, empty file.
+pub(super) fn proof(conn: &Connection) -> Result<Option<Proof>> {
+    let Some(key) = key_id(conn)? else { return Ok(None) };
+    let ledger = meta(conn, "ledger")?.and_then(|id| id.try_into().ok()).ok_or(LedgerError::NotALedger)?;
+    Ok(Some(Proof { key, ledger, head: meta(conn, "head")?.ok_or(LedgerError::NotALedger)? }))
 }
 
 pub(super) fn set_head(conn: &Connection, seal: &Seal, end: &End) -> Result<()> {

@@ -149,6 +149,8 @@ pub enum Kind {
     LateAnswerRestarted,
     LateAnswerFailed,
     AppStarted,
+    KeyNotOwn,
+    KeyNotHandedOver,
     Unknown,
 }
 
@@ -180,6 +182,8 @@ impl Kind {
             Kind::LateAnswerRestarted => "late-answer-restarted",
             Kind::LateAnswerFailed => "late-answer-failed",
             Kind::AppStarted => "app-started",
+            Kind::KeyNotOwn => "key-not-own",
+            Kind::KeyNotHandedOver => "key-not-handed-over",
             Kind::Unknown => "unknown",
         }
     }
@@ -229,6 +233,8 @@ impl Kind {
             "late-answer-restarted" => Kind::LateAnswerRestarted,
             "late-answer-failed" => Kind::LateAnswerFailed,
             "app-started" => Kind::AppStarted,
+            "key-not-own" => Kind::KeyNotOwn,
+            "key-not-handed-over" => Kind::KeyNotHandedOver,
             _ => Kind::Unknown,
         }
     }
@@ -503,6 +509,21 @@ pub fn record_permission_event(word: &str) {
 pub fn record_app_start(seconds: f64) {
     if let Some(dir) = configured_data_dir() {
         record_in(&dir, Place::Startup, Kind::AppStarted, None, None, Some(seconds), now_secs());
+    }
+}
+
+/// Records that this version could not make the Keychain entry of the ledger's key its own: the next start may ask.
+/// Nothing of the key or its name.
+pub fn record_key_not_own() {
+    if let Some(dir) = configured_data_dir() {
+        record_in(&dir, Place::Startup, Kind::KeyNotOwn, None, None, None, now_secs());
+    }
+}
+
+/// Records that the key was not handed over to the new version at an update, which will ask once.
+pub fn record_key_not_handed_over() {
+    if let Some(dir) = configured_data_dir() {
+        record_in(&dir, Place::Handover, Kind::KeyNotHandedOver, None, None, None, now_secs());
     }
 }
 

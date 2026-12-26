@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::updates::{self, Answer, Net, Progress, Trouble};
+use ks_code_core::ledger::Proof;
 use ks_utility::app_update::install::Trust;
 use ks_utility::app_update::{Platform, remove_installed_downloads};
 
@@ -17,7 +18,7 @@ pub struct Updater {
     /// The folder of the downloaded installer, emptied before each.
     pub folder: PathBuf,
     /// Installs a verified update, and ends the app so that it can be replaced.
-    pub install: fn(&updates::Verified, &Trust) -> Result<updates::Handed, Trouble>,
+    pub install: fn(&updates::Verified, &Trust, Option<&Proof>) -> Result<updates::Handed, Trouble>,
     pub quit: fn(&mut App),
 }
 
@@ -202,9 +203,10 @@ impl Shell {
         // A check that still runs is dropped with its task below.
         (self.updating.checking, self.updating.asked) = (false, false);
         let now = progress.clone();
+        let proof = self.ledger.proof().ok().flatten();
         let work = cx.background_executor().spawn(async move {
             let update = updates::download(&*u.net, &found, &u.folder, &u.trust.public_keys, &progress)?;
-            (u.install)(&update, &u.trust)
+            (u.install)(&update, &u.trust, proof.as_ref())
         });
         // The number moves while it runs.
         self.updating.ticks = Some(cx.spawn(async move |this, cx| {

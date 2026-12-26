@@ -30,7 +30,7 @@ pub use rewrite::{RewriteReport, cleanup_deleted_thread_files, recover_rewrite_f
 pub(crate) use leases::{Entry as LeaseEntry, FIRST as FIRST_LEASE, Stored};
 pub use schema::APPLICATION_ID;
 pub(crate) use seal::End;
-pub use seal::Key;
+pub use seal::{Key, Proof};
 pub use search::Hit;
 
 use plain::Plain;
@@ -339,6 +339,11 @@ impl Locked {
         self.key.as_deref()
     }
 
+    /// What tells whether a key is the right one; none for a new ledger.
+    pub fn proof(&self) -> Result<Option<Proof>> {
+        schema::proof(&self.conn)
+    }
+
     /// Opens the ledger: checks and reads every event. When no other app is the owner, this one becomes it:
     /// it moves a plain ledger into it and marks turns that a crash cut off as interrupted. With a wrong key
     /// nothing is changed.
@@ -570,6 +575,11 @@ impl Ledger {
     /// None when it was changed, or belongs to another ledger.
     pub fn open_rules(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         self.seal.open_rules(record)
+    }
+
+    /// What tells whether a key is the one of this ledger.
+    pub fn proof(&self) -> Result<Option<Proof>> {
+        schema::proof(&self.conn)
     }
 
     /// Whether a plain ledger is still beside this one, because it has something in it that this one has

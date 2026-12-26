@@ -2818,6 +2818,8 @@ dependencies = [
  "ks-code-logs",
  "ks-code-voice-wire",
  "ks-utility",
+ "objc2-core-foundation",
+ "objc2-security",
  "serde",
  "serde_json",
  "toml 1.2.3+spec-1.1.0",
@@ -2924,7 +2926,7 @@ dependencies = [
 [[package]]
 name = "ks-utility"
 version = "0.0.0"
-source = "git+https://github.com/kslabs-apps/ks-utility?tag=v0.36.0#3d4e77810a41ab733c270949a743f9de96ab9c3c"
+source = "git+https://github.com/kslabs-apps/ks-utility?rev=298087c0e4b09cda15f32dad5189bc8d5975a770#298087c0e4b09cda15f32dad5189bc8d5975a770"
 dependencies = [
  "ed25519-dalek",
 ]
@@ -3680,6 +3682,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "709fe137109bd1e8b5a99390f77a7d8b2961dafc1a1c5db8f2e60329ad6d895a"
 dependencies = [
+ "bitflags",
  "objc2-core-foundation",
 ]
 

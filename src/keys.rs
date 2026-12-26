@@ -1,19 +1,24 @@
 //! The key of the ledger in the system's own key store: the Keychain on macOS, the Credential Manager
-//! (protected by DPAPI) on Windows, both through gpui. See `specs/encryption.md`.
+//! (protected by DPAPI) on Windows. On Windows through gpui; on macOS with `ks_code_cli::own_key`, which sees to it
+//! that the system asks as rarely as possible. See `specs/encryption.md`.
 
 use gpui::AsyncApp;
-use ks_code_core::ledger::{Key, Locked};
+use ks_code_cli::own_key::Held;
+#[cfg(any(not(target_os = "macos"), test, feature = "ks-selftest"))]
+use ks_code_core::ledger::Key;
+use ks_code_core::ledger::{Ledger, Locked};
 
 #[cfg(feature = "dev")]
 use std::path::Path;
 #[cfg(feature = "dev")]
-use ks_code_core::ledger::Ledger;
-#[cfg(feature = "dev")]
 use ks_code_core::provider::{Secret, Source};
-pub(crate) use ks_code_cli::keys::{NoKey, forget_model_key, keep_model_key, model_key, name, new_model_id, own_models, refused};
+pub(crate) use ks_code_cli::keys::{NoKey, forget_model_key, keep_model_key, model_key, new_model_id, own_models, refused};
+#[cfg(any(not(target_os = "macos"), test, feature = "ks-selftest"))]
+pub(crate) use ks_code_cli::keys::name;
 
 #[cfg(feature = "dev")]
 use crate::settings::APP_ID;
+#[cfg(not(target_os = "macos"))]
 use crate::settings::APP_NAME;
 
 pub(crate) enum Keys {
@@ -30,26 +35,83 @@ pub(crate) struct Memory {
     /// Told about every new key.
     pub told: Option<fn(&Key)>,
     pub refuses: bool,
+    /// The answers of a person who is asked each time: whether they allow it.
+    pub asked: std::cell::RefCell<Vec<bool>>,
 }
 
 impl Keys {
     /// The key of this ledger, or a new one for a new ledger. A new one is in the store, and was read
     /// back, before anything is encrypted with it.
-    pub async fn key_for(&self, ledger: &Locked, cx: &AsyncApp) -> Result<Key, NoKey> {
+    ///
+    /// `asking` is awaited before the system is allowed to ask the person for it.
+    pub async fn key_for(&self, ledger: &Locked, asking: impl AsyncFnOnce(), cx: &AsyncApp) -> Result<Held, NoKey> {
+        #[cfg(target_os = "macos")]
+        if self.is_system() {
+            return mac::key_for(ledger, asking, cx).await;
+        }
+        #[cfg(any(not(target_os = "macos"), test, feature = "ks-selftest"))]
+        {
+            self.plain_key_for(ledger, asking, cx).await
+        }
+        #[cfg(not(any(not(target_os = "macos"), test, feature = "ks-selftest")))]
+        unreachable!("a release for macOS has no other store")
+    }
+
+    /// Every store but the Keychain.
+    #[cfg(any(not(target_os = "macos"), test, feature = "ks-selftest"))]
+    async fn plain_key_for(&self, ledger: &Locked, asking: impl AsyncFnOnce(), cx: &AsyncApp) -> Result<Held, NoKey> {
+        #[cfg(any(test, feature = "ks-selftest"))]
+        let answer = if let Keys::Memory(m) = self { m.asked.borrow_mut().pop() } else { None };
+        #[cfg(any(test, feature = "ks-selftest"))]
+        if let Some(allows) = answer {
+            asking().await;
+            if !allows {
+                return Err(NoKey::Denied);
+            }
+        }
+        #[cfg(not(any(test, feature = "ks-selftest")))]
+        let _ = asking;
         if let Some(id) = ledger.key_id() {
             // Never a new key for a ledger that has one.
-            return self.read(id, cx).await?.ok_or(NoKey::Missing);
+            return self.read(id, cx).await?.map(Held::from).ok_or(NoKey::Missing);
         }
         let key = Key::generate().map_err(refused)?;
         self.write(&key, cx).await?;
         match self.read(key.id(), cx).await? {
-            Some(kept) if kept.secret() == key.secret() => Ok(key),
+            Some(kept) if kept.secret() == key.secret() => Ok(key.into()),
             _ => Err(refused("the key store did not keep the new key")),
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn is_system(&self) -> bool {
+        matches!(self, Keys::System)
+    }
+
+    /// The key has opened this ledger: on macOS its entry becomes this version's own, so that the next start asks
+    /// nothing. It takes a moment, most of all after an update, and may be stopped at any point.
+    pub fn opened(&self, ledger: &Ledger, key: Held) -> impl FnOnce() + Send + use<> {
+        #[cfg(target_os = "macos")]
+        let (system, owner) = (self.is_system(), ledger.is_owner());
+        #[cfg(not(target_os = "macos"))]
+        let _ = ledger;
+        move || {
+            #[cfg(target_os = "macos")]
+            if system {
+                ks_code_cli::hand_over::make_own(owner, &key);
+            }
+            drop(key);
+        }
+    }
+
+    #[cfg(any(not(target_os = "macos"), test, feature = "ks-selftest"))]
     async fn read(&self, id: &str, cx: &AsyncApp) -> Result<Option<Key>, NoKey> {
+        #[cfg(target_os = "macos")]
+        let _ = cx;
         match self {
+            #[cfg(target_os = "macos")]
+            Keys::System => unreachable!("key_for does it"),
+            #[cfg(not(target_os = "macos"))]
             Keys::System => match cx.update(|cx| cx.read_credentials(&name(id))).await.map_err(refused)? {
                 Some((_, secret)) => Key::new(id, &zeroize::Zeroizing::new(secret)).map(Some).ok_or_else(|| refused("the kept key has the wrong length")),
                 None => Ok(None),
@@ -64,11 +126,22 @@ impl Keys {
     /// Takes a key out of the system's store: only for the check that put it there.
     #[cfg(feature = "ks-selftest")]
     pub async fn forget(&self, id: &str, cx: &AsyncApp) -> Result<(), NoKey> {
+        #[cfg(target_os = "macos")]
+        let _ = cx;
+        #[cfg(target_os = "macos")]
+        return ks_code_cli::own_key::Entries::remove(&ks_code_cli::keychain::Keychain, &name(id)).map_err(|e| refused(format!("{e:?}")));
+        #[cfg(not(target_os = "macos"))]
         cx.update(|cx| cx.delete_credentials(&name(id))).await.map_err(refused)
     }
 
+    #[cfg(any(not(target_os = "macos"), test, feature = "ks-selftest"))]
     async fn write(&self, key: &Key, cx: &AsyncApp) -> Result<(), NoKey> {
+        #[cfg(target_os = "macos")]
+        let _ = cx;
         match self {
+            #[cfg(target_os = "macos")]
+            Keys::System => unreachable!("key_for does it"),
+            #[cfg(not(target_os = "macos"))]
             Keys::System => cx.update(|cx| cx.write_credentials(&name(key.id()), APP_NAME, key.secret())).await.map_err(refused),
             #[cfg(any(test, feature = "ks-selftest"))]
             Keys::Memory(m) => {
@@ -77,6 +150,30 @@ impl Keys {
                 }
                 m.kept.borrow_mut().push(key.clone());
                 Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use ks_code_cli::keychain::{Keychain, this_build};
+    use ks_code_cli::own_key::{Found, ask, find, new_key};
+
+    use super::*;
+
+    /// The Keychain is asked away from the window's thread: it may take as long as a person needs.
+    pub async fn key_for(ledger: &Locked, asking: impl AsyncFnOnce(), cx: &AsyncApp) -> Result<Held, NoKey> {
+        let background = cx.background_executor();
+        let Some(proof) = ledger.proof().map_err(refused)? else {
+            return background.spawn(async { new_key(&Keychain, this_build()) }).await;
+        };
+        let looked = proof.clone();
+        match background.spawn(async move { find(&Keychain, &looked, this_build()) }).await? {
+            Found::Key(key) => Ok(key),
+            Found::Asks(entries) => {
+                asking().await;
+                background.spawn(async move { ask(&Keychain, &proof, &entries) }).await
             }
         }
     }
@@ -130,31 +227,33 @@ mod tests {
         let refusing = Keys::Memory(Memory { refuses: true, ..Default::default() });
 
         let locked = Locked::open(&dir).unwrap();
-        assert!(matches!(refusing.key_for(&locked, &cx).await, Err(NoKey::Refused(_))));
-        let key = keys.key_for(&locked, &cx).await.unwrap();
+        assert!(matches!(refusing.key_for(&locked, async || {}, &cx).await, Err(NoKey::Refused(_))));
+        let key = keys.key_for(&locked, async || {}, &cx).await.unwrap();
         locked.unlock(&key).unwrap().add_project("p", None).unwrap();
 
         let before = std::fs::read(dir.join(FILE)).unwrap();
         let locked = Locked::open(&dir).unwrap();
         assert_eq!(locked.key_id(), Some(key.id()));
-        assert_eq!(keys.key_for(&locked, &cx).await.unwrap().secret(), key.secret());
+        assert_eq!(keys.key_for(&locked, async || {}, &cx).await.unwrap().secret(), key.secret());
         let empty = Keys::Memory(Memory::default());
-        assert_eq!(empty.key_for(&locked, &cx).await.err(), Some(NoKey::Missing));
+        assert_eq!(empty.key_for(&locked, async || {}, &cx).await.err(), Some(NoKey::Missing));
         let Keys::Memory(empty) = empty else { unreachable!() };
         assert!(empty.kept.borrow().is_empty(), "no new key was made");
-        assert!(matches!(refusing.key_for(&locked, &cx).await, Err(NoKey::Refused(_))));
+        assert!(matches!(refusing.key_for(&locked, async || {}, &cx).await, Err(NoKey::Refused(_))));
         drop(locked);
         assert!(std::fs::read(dir.join(FILE)).unwrap() == before);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// gpui's test platform takes every credential and keeps none: such a store must not get a ledger.
+    /// gpui's test platform takes every credential and keeps none: such a store must not get a ledger. Not on macOS,
+    /// where this would be the person's real Keychain (`own_key_tests.rs` has the same test).
+    #[cfg(not(target_os = "macos"))]
     #[gpui::test]
     async fn a_store_that_forgets_is_not_trusted(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join(format!("ks-code-forgets-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let locked = Locked::open(&dir).unwrap();
-        assert!(matches!(Keys::System.key_for(&locked, &cx.to_async()).await, Err(NoKey::Refused(why)) if why.contains("did not keep")));
+        assert!(matches!(Keys::System.key_for(&locked, async || {}, &cx.to_async()).await, Err(NoKey::Refused(why)) if why.contains("did not keep")));
         drop(locked);
         std::fs::remove_dir_all(&dir).unwrap();
     }

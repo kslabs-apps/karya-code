@@ -30,6 +30,9 @@ pub fn run() -> ! {
 
 async fn open(cx: &AsyncApp) -> Result<Opened, (&'static str, String)> {
     let begun = begin()?;
-    let key = Keys::System.key_for(&begun.locked, cx).await.map_err(NoKey::said)?;
-    begun.open(&key)
+    let asking = async || eprintln!("{}", language().text("key.asking"));
+    let key = Keys::System.key_for(&begun.locked, asking, cx).await.map_err(NoKey::said)?;
+    let opened = begun.open(&key)?;
+    Keys::System.opened(&opened.ledger, key)();
+    Ok(opened)
 }

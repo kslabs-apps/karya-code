@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, SystemTime};
 
+use ks_code_core::ledger::Proof;
 use ks_utility::app_update::confirm;
 use ks_utility::app_update::install::{self, INSTALL_QUIT_AFTER, Installation, InstallError, MAC_QUIT_AFTER, Opened, Trust};
 use ks_utility::app_update::manifest::{MANIFEST_URL, ManifestOutcome, Offer, read_manifest, safe_segment};
@@ -188,9 +189,18 @@ pub struct Handed {
 
 /// Installs a verified update as ks-utility does for every app: in place on macOS, through the
 /// installer on Windows. ks-utility checks the signature, the file and the app in it once more.
-pub fn install(update: &Verified, trust: &Trust) -> Result<Handed, Trouble> {
+/// `proof` is that of the open ledger: on macOS its key is handed over to the new version before the apps are swapped.
+pub fn install(update: &Verified, trust: &Trust, proof: Option<&Proof>) -> Result<Handed, Trouble> {
+    let before_swap = |new: &Path| {
+        #[cfg(target_os = "macos")]
+        if let Some(proof) = proof {
+            ks_code_cli::hand_over::before_swap(new, proof);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (new, proof);
+    };
     // The person has asked for this version, also when it was undone before.
-    match install::install_retrying(&update.file, APP_NAME, &update.sums, Some(&update.signature), trust, true) {
+    match install::install_before_swap(&update.file, APP_NAME, &update.sums, Some(&update.signature), trust, true, &before_swap) {
         Ok(Installation::Installing) => Ok(Handed { said: "common.appUpdate.installing", quit_after: INSTALL_QUIT_AFTER }),
         Ok(Installation::Handed { how: Opened::Windows, .. }) => Ok(Handed { said: "common.appUpdate.openedWindows", quit_after: Duration::ZERO }),
         Ok(Installation::Handed { how: Opened::Mac, .. }) => Ok(Handed { said: "common.appUpdate.openedMacCloses", quit_after: MAC_QUIT_AFTER }),

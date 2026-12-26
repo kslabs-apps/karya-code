@@ -4,6 +4,9 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+### Changed
+- **The Mac no longer asks for the Keychain password at each start or after each update:** every version keeps the key to your chats in a Keychain entry of its own, and hands it to the next version during an update. The update to this version asks one last time; "Allow" is enough. Your chats stay encrypted. If the Mac has to ask, Karya says why first, and after "Deny" there is **Try again**.
+
 ## [1.6.1] - 2026-12-25
 
 ### Added

@@ -490,7 +490,7 @@ async fn key_store_steps(new: bool, folder: &Path, cx: &AsyncApp) -> Step {
     let start = Instant::now();
     let locked = open()?;
     check(locked.key_id().is_none() == new, "a key id only the second time")?;
-    let key = Keys::System.key_for(&locked, cx).await.map_err(said)?;
+    let key = Keys::System.key_for(&locked, async || {}, cx).await.map_err(said)?;
     println!("the key took {} ms", start.elapsed().as_millis());
     let mut ledger = locked.unlock(&key).map_err(|e| e.to_string())?;
     if new {
@@ -502,7 +502,7 @@ async fn key_store_steps(new: bool, folder: &Path, cx: &AsyncApp) -> Step {
     // Whatever was found, the key does not stay behind.
     Keys::System.forget(key.id(), cx).await.map_err(said)?;
     check(projects?.len() == 1, "the project of the first process")?;
-    let gone = Keys::System.key_for(&open()?, cx).await.err();
+    let gone = Keys::System.key_for(&open()?, async || {}, cx).await.err();
     check(gone == Some(crate::keys::NoKey::Missing), gone)
 }
 
@@ -685,7 +685,7 @@ fn part_main(part: &str, folder: PathBuf) -> i32 {
         _ => Showing::Hidden,
     };
     let given: Vec<Key> = std::env::var(GIVEN_KEY).ok().and_then(|k| read_key(&k)).into_iter().collect();
-    let keys = Keys::Memory(Memory { kept: given.into(), told: Some(|key| println!("{KEY}{}", write_key(key))), refuses: false });
+    let keys = Keys::Memory(Memory { kept: given.into(), told: Some(|key| println!("{KEY}{}", write_key(key))), ..Default::default() });
     app::end_when_graphics_fail(Some(folder.clone()), showing);
     let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
     // On macOS headless means "no Dock icon, no menu bar, never in front", with real windows all the

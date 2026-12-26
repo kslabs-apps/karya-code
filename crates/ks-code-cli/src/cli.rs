@@ -337,7 +337,7 @@ pub fn said(e: LedgerError) -> (&'static str, String) {
 }
 
 pub struct Opened {
-    ledger: Ledger,
+    pub ledger: Ledger,
     folder: PathBuf,
     settings: Settings,
     own: Vec<Web>,

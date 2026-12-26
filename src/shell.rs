@@ -9162,7 +9162,7 @@ fn theme_name(l: Language, theme: ThemeMode) -> SharedString {
 
 /// The one button a person most likely wants now. Its focus ring is in the colour of the text, as
 /// the accent could not be seen on itself.
-fn primary(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
+pub(crate) fn primary(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
     plain_button(id, label).bg(c.accent).text_color(c.on_accent).hover(|s| s.bg(c.accent.opacity(0.85))).focus_visible(|s| s.border_color(c.text))
 }
 

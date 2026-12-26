@@ -739,6 +739,9 @@ fn a_wrong_key_opens_nothing_and_changes_nothing() {
     }
     let locked = Locked::open(&dir.0).unwrap();
     assert_eq!(locked.key_id(), Some("test"), "the ledger says which key it needs");
+    let proof = locked.proof().unwrap().unwrap();
+    assert!(proof.key_id() == "test" && proof.fits(&Key::new("test", &[7; 32]).unwrap()));
+    assert!(!proof.fits(&Key::new("test", &[8; 32]).unwrap()) && !proof.fits(&Key::new("other", &[7; 32]).unwrap()));
     drop(locked); // the key did not come
     assert!(dir.files() == before);
     assert_eq!(dir.open().unwrap().search("secret", 5).unwrap().len(), 1);

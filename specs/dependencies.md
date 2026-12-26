@@ -21,7 +21,7 @@ A dependency needs the owner's approval. Standard library and our own code come 
 | `tree-sitter`, `tree-sitter-language`, and the grammars for JavaScript, TypeScript, Python and PHP (MIT) | where a log goes; only in the [log helper](logs.md)'s own program |
 | `ks-utility` (first-party, pinned to a tag) | atomic file writing, theme choice, self-test, shared texts and [updates](updates.md). Its feature `signed-update` brings `ed25519-dalek` 2.2.0 (BSD-3-Clause), verification only; in `package.json` the same tag gives the suite's check tools, which are never shipped |
 
-**The key store needs no crate.** gpui's own safe credential functions write to the macOS Keychain and to the Windows Credential Manager, which Windows protects with DPAPI. Looked at and not taken: `windows-dpapi` 0.2.0 (a direct DPAPI call, but one author and the old `winapi` 0.3) and `keyring` (the same Credential Manager, with more crates).
+**The key store needs no new crate.** On Windows gpui's own safe credential functions write to the Credential Manager, which Windows protects with DPAPI. On the Mac `ks-code-cli` uses `objc2-security` and `objc2-core-foundation` 0.3.2 (Zlib, Apache-2.0 or MIT) directly, which gpui brings already: gpui cannot read an entry's note or make an entry anew ([why](encryption.md#without-a-question)). Looked at and not taken: `windows-dpapi` 0.2.0 (a direct DPAPI call, but one author and the old `winapi` 0.3) and `keyring` (the same Credential Manager, with more crates).
 
 **No HTTP crate.** Update checks use the `curl` that is part of macOS and of Windows 10 1803 and later: the system's certificates and proxy settings, nothing more to ship or to keep up to date.
 
