@@ -1527,6 +1527,8 @@ async fn before_the_mac_asks_the_window_says_why_and_a_no_can_be_tried_again(cx:
     use crate::app::{Showing, Trouble, start};
     use crate::keys::{Keys, Memory};
     use ks_code_core::ledger::Key;
+    // The app that is started here writes its journal beside this ledger.
+    let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = std::env::temp_dir().join("aiDevTest").join(format!("ks-code-asks-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1560,6 +1562,7 @@ async fn before_the_mac_asks_the_window_says_why_and_a_no_can_be_tried_again(cx:
     wait_for(cx, &|cx| cx.windows().into_iter().find(|w| w.downcast::<Shell>().is_some()));
     assert_eq!(*seen.borrow(), ["key.asking", "error.key_denied", "key.asking"]);
     assert_eq!(cx.windows().len(), 1);
+    ks_code_core::journal::set_enabled(false);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
