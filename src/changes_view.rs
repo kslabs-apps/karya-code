@@ -9,10 +9,11 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, div, px, relative,
+    AnyElement, AppContext, Context, Entity, EventEmitter, Focusable, InteractiveElement,
+    IntoElement, ListAlignment, ListState, ParentElement, Render, Role, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, list, px, relative,
 };
 
 use crate::field::{Field, FieldEvent};
@@ -380,9 +381,33 @@ struct EditingLine {
     line_text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffRow {
+    FileHeader(usize),
+    Line { file_idx: usize, line_idx: usize },
+    Editor,
+}
+
+fn build_diff_rows(files: &[DiffFile], editing: Option<&EditingLine>) -> Vec<DiffRow> {
+    let mut rows = Vec::new();
+    for (file_idx, file) in files.iter().enumerate() {
+        rows.push(DiffRow::FileHeader(file_idx));
+        for line_idx in 0..file.lines.len() {
+            rows.push(DiffRow::Line { file_idx, line_idx });
+            if editing.is_some_and(|e| e.file_idx == file_idx && e.line_idx == line_idx) {
+                rows.push(DiffRow::Editor);
+            }
+        }
+    }
+    rows
+}
+
 /// Standalone GPUI view showing parsed diff files and lines with inline commenting.
+/// Uses a virtualized `ListState` so 500 changed files / 50,000 changed lines stay smooth (`Page 41` fault 3).
 pub struct ChangesView {
     files: Vec<DiffFile>,
+    rows: Vec<DiffRow>,
+    list: ListState,
     comments: Vec<LineComment>,
     target: CommentTarget,
     project_root: Option<PathBuf>,
@@ -422,8 +447,12 @@ impl ChangesView {
             }
             FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
         });
+        let rows = build_diff_rows(&files, None);
+        let list = ListState::new(rows.len(), ListAlignment::Top, px(600.));
         Self {
             files,
+            rows,
+            list,
             comments: Vec::new(),
             target,
             project_root: None,
@@ -432,6 +461,11 @@ impl ChangesView {
             editor,
             _editor_sub,
         }
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.rows = build_diff_rows(&self.files, self.editing.as_ref());
+        self.list.reset(self.rows.len());
     }
 
     pub fn from_diff(
@@ -456,6 +490,7 @@ impl ChangesView {
     pub fn set_files(&mut self, files: Vec<DiffFile>, cx: &mut Context<Self>) {
         self.files = files;
         self.editing = None;
+        self.rebuild_rows();
         self.editor.update(cx, |f, cx| f.set("", cx));
         cx.notify();
     }
@@ -511,6 +546,7 @@ impl ChangesView {
             line: line.comment_line(),
             line_text: line.text.clone(),
         });
+        self.rebuild_rows();
         self.editor.update(cx, |f, cx| f.set("", cx));
         if let Some(win) = window {
             let focus = self.editor.read(cx).focus_handle(cx);
@@ -529,6 +565,7 @@ impl ChangesView {
         let Some(editing) = self.editing.take() else {
             return false;
         };
+        self.rebuild_rows();
         self.comments.push(LineComment {
             file: editing.file,
             line: editing.line,
@@ -542,6 +579,7 @@ impl ChangesView {
 
     pub fn cancel_comment_editor(&mut self, cx: &mut Context<Self>) {
         self.editing = None;
+        self.rebuild_rows();
         self.editor.update(cx, |f, cx| f.set("", cx));
         cx.notify();
     }
@@ -567,6 +605,7 @@ impl ChangesView {
         let target = self.target.clone();
         self.comments.clear();
         self.editing = None;
+        self.rebuild_rows();
         self.editor.update(cx, |f, cx| f.set("", cx));
         cx.emit(ChangesViewEvent::SendComments {
             target,
@@ -646,6 +685,154 @@ impl ChangesView {
             )
     }
 
+    fn render_virtual_row(&self, idx: usize, c: Colors, cx: &Context<Self>) -> AnyElement {
+        let Some(&row) = self.rows.get(idx) else {
+            return div().into_any_element();
+        };
+        match row {
+            DiffRow::FileHeader(file_idx) => {
+                let Some(file) = self.files.get(file_idx) else {
+                    return div().into_any_element();
+                };
+                let added = file.lines.iter().filter(|l| l.kind == DiffLineKind::Add).count();
+                let removed = file.lines.iter().filter(|l| l.kind == DiffLineKind::Del).count();
+                let path_label: SharedString = file.path.clone().into();
+                div()
+                    .id(("diff-file-heading", file_idx))
+                    .role(Role::Heading)
+                    .aria_label(path_label.clone())
+                    .w_full()
+                    .when(file_idx > 0, |d| d.mt_3())
+                    .px_3()
+                    .py_2()
+                    .bg(c.raised)
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(c.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font(code_font())
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c.text)
+                            .child(path_label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .when(added > 0, |d| d.child(div().text_color(c.added).child(format!("+{added}"))))
+                            .when(removed > 0, |d| d.child(div().text_color(c.removed).child(format!("\u{2212}{removed}")))),
+                    )
+                    .into_any_element()
+            }
+            DiffRow::Line { file_idx, line_idx } => {
+                let Some(file) = self.files.get(file_idx) else {
+                    return div().into_any_element();
+                };
+                let Some(line) = file.lines.get(line_idx) else {
+                    return div().into_any_element();
+                };
+                let (marker, row_bg, marker_color, gutter_color, kind_word) = match line.kind {
+                    DiffLineKind::Add => ("+", c.added_bg, c.added, c.added, "Added"),
+                    DiffLineKind::Del => ("\u{2212}", c.removed_bg, c.removed, c.removed, "Removed"),
+                    DiffLineKind::Context => (" ", c.surface, c.muted, gpui::transparent_black(), "Context"),
+                };
+                let old_text: SharedString = line
+                    .old_line
+                    .map_or_else(|| " ".to_owned(), |n| n.to_string())
+                    .into();
+                let new_text: SharedString = line
+                    .new_line
+                    .map_or_else(|| " ".to_owned(), |n| n.to_string())
+                    .into();
+                let code_text: SharedString = line.text.clone().into();
+                let line_no = line.comment_line();
+                let line_aria: SharedString = format!(
+                    "{kind_word} line {line_no} in {}: {}. Click to comment",
+                    file.path, line.text
+                )
+                .into();
+                let is_editing = self
+                    .editing
+                    .as_ref()
+                    .is_some_and(|e| e.file_idx == file_idx && e.line_idx == line_idx);
+
+                div()
+                    .id(SharedString::from(format!("diff-line-{file_idx}-{line_idx}")))
+                    .role(Role::Button)
+                    .aria_label(line_aria)
+                    .w_full()
+                    .px_2()
+                    .py_0p5()
+                    .border_l_2()
+                    .border_color(gutter_color)
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .bg(if is_editing { c.raised } else { row_bg })
+                    .hover(|s| s.bg(c.raised))
+                    .cursor_pointer()
+                    .font(code_font())
+                    .text_size(px(12.5))
+                    .line_height(relative(COMPACT_LINE))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_comment_editor(file_idx, line_idx, Some(window), cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(36.0))
+                            .flex_none()
+                            .text_color(c.muted)
+                            .flex()
+                            .justify_end()
+                            .child(old_text),
+                    )
+                    .child(
+                        div()
+                            .w(px(36.0))
+                            .flex_none()
+                            .text_color(c.muted)
+                            .flex()
+                            .justify_end()
+                            .child(new_text),
+                    )
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .flex_none()
+                            .text_color(marker_color)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(c.text)
+                            .child(code_text),
+                    )
+                    .into_any_element()
+            }
+            DiffRow::Editor => match &self.editing {
+                Some(editing) => self.render_inline_editor(editing, c, cx).into_any_element(),
+                None => div().into_any_element(),
+            },
+        }
+    }
+
+    #[allow(dead_code)]
     fn render_file(
         &self,
         file_idx: usize,
@@ -981,11 +1168,26 @@ impl Render for ChangesView {
                     .child("No changes to show."),
             );
         } else {
-            let mut files_col = div().flex().flex_col().gap_3();
-            for (file_idx, file) in self.files.iter().enumerate() {
-                files_col = files_col.child(self.render_file(file_idx, file, c, cx));
-            }
-            content = content.child(files_col);
+            content = content.child(
+                div()
+                    .id("changes-list-wrap")
+                    .flex_1()
+                    .min_h_0()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.surface)
+                    .overflow_hidden()
+                    .child(
+                        list(
+                            self.list.clone(),
+                            cx.processor(move |this, idx: usize, _, cx| {
+                                this.render_virtual_row(idx, c, cx)
+                            }),
+                        )
+                        .size_full(),
+                    ),
+            );
         }
 
         content

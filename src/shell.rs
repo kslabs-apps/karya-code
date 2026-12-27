@@ -1385,6 +1385,7 @@ impl Shell {
         if self.btw_view.is_none() {
             self.btw_restore_agents = self.swarm_ui.open;
             self.swarm_ui.open = false;
+            self.files.shown = false;
             self.invalidate_agents_pane();
             let model_ref = self.model();
             let model_label = model_ref
@@ -1410,6 +1411,7 @@ impl Shell {
 
     pub(in crate::shell) fn open_agents_pane(&mut self, cx: &mut Context<Self>) {
         self.btw_restore_agents = false;
+        self.files.shown = false;
         if let Some((_, view, _)) = self.btw_view.take() {
             view.update(cx, |v, cx| v.stop_stream(cx));
         }
@@ -1489,6 +1491,12 @@ impl Shell {
             self.invalidate_agents_pane();
             self.focus_main(window, cx);
             cx.notify();
+        }
+    }
+
+    pub(in crate::shell) fn close_btw_for_other_pane(&mut self) {
+        if let Some((_, _, _)) = self.btw_view.take() {
+            self.btw_restore_agents = false;
         }
     }
 
@@ -2062,6 +2070,7 @@ impl Shell {
         self.parent = parent.map(|p| self.title_of(&p.title));
         self.settings.thread = Some(id.0.clone());
         self.open = Some(thread);
+        self.sync_files_pane_pref(cx);
         self.sync_btw_owner(cx);
         self.entries.clear();
         self.list.reset(0);
@@ -2930,19 +2939,58 @@ impl Shell {
         cx.notify();
     }
 
-    fn open_project_changes(&mut self, window: &Window, cx: &mut Context<Self>) {
+    #[allow(dead_code)] // wired into composer `+` menu in Step 4
+    pub(in crate::shell) fn open_project_changes(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(folder) = self.open.as_ref().and_then(|t| self.project_folder_of(&t.project)) else {
             return;
         };
-        let out = std::process::Command::new("git")
-            .args(["--no-optional-locks", "diff", "--no-color"])
-            .current_dir(&folder)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        self.open_changes_view(&out, crate::changes_view::CommentTarget::Conversation, window, cx);
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        // Fault 1 & 2 (`Page 41`): run Git off the window's thread and include HEAD + staged + untracked files.
+        let folder_bg = folder.clone();
+        let work = cx.background_executor().spawn(async move {
+            ks_code_core::files::git_project_diff(&folder_bg, None)
+        });
+        cx.spawn(async move |this, cx| {
+            let diff = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let root = this.open.as_ref().and_then(|t| this.project_folder_of(&t.project));
+                let view = cx.new(|cx| {
+                    crate::changes_view::ChangesView::from_diff(
+                        &diff,
+                        crate::changes_view::CommentTarget::Conversation,
+                        dark,
+                        cx,
+                    )
+                    .with_project_root(root)
+                });
+                let sub = cx.subscribe(&view, |this, _, event: &crate::changes_view::ChangesViewEvent, cx| {
+                    let crate::changes_view::ChangesViewEvent::SendComments { target, message, .. } = event;
+                    match target {
+                        crate::changes_view::CommentTarget::Helper(helper_id) => {
+                            if let Some(tid) = this.open.as_ref().map(|t| t.id.clone())
+                                && let Some(running) = this.running.get_mut(tid.as_str())
+                            {
+                                let _ = running.turn.redirect_helper(helper_id, message);
+                            }
+                        }
+                        crate::changes_view::CommentTarget::Conversation => {
+                            this.composer.update(cx, |f, cx| {
+                                f.set("", cx);
+                                f.insert_untyped(message, cx);
+                            });
+                        }
+                    }
+                    this.changes_view = None;
+                    cx.notify();
+                });
+                this._subscriptions.push(sub);
+                this.changes_view = Some(view);
+                this.project_form = None;
+                this.wide_board_shown = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn chain_store_for(&mut self, project_id: &ProjectId) -> &mut ks_code_core::chain::ChainStore {
@@ -6769,8 +6817,6 @@ impl Shell {
                         .into_any_element(),
                 );
             }
-        } else if self.files_shown() {
-            rows = self.files_rows(l, c, cx);
         } else {
             for (n, (project, threads)) in self.projects.iter().enumerate() {
                 let id = project.id.clone();
@@ -7367,12 +7413,11 @@ impl Shell {
                             .into_any_element()
                     }),
             )
-            .children(self.files_switch(l, c, cx))
             .child(
                 div()
                     .id("threads")
                     .role(Role::Navigation)
-                    .aria_label(l.t(if self.files_shown() { "sidebar.files" } else { "sidebar.projects" }))
+                    .aria_label(l.t("sidebar.projects"))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -8997,20 +9042,7 @@ impl Shell {
                                     }
                                 })),
                             )
-                            .when(self.open.as_ref().and_then(|t| self.project_folder_of(&t.project)).is_some(), |d| {
-                                d.child(
-                                    crate::icons::icon_button_sized(
-                                        "changes-btn",
-                                        crate::icons::Icon::Diff,
-                                        16.0,
-                                        28.0,
-                                        l.t("changes.title"),
-                                        c.subtle,
-                                        c,
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| this.open_project_changes(window, cx))),
-                                )
-                            }),
+                            .children(self.files_toggle_button(viewport_w, l, c, cx)),
                     ),
             )
             .children(self.parent.as_ref().map(|p| div().truncate().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("thread.branch", "title", p)))))
@@ -10012,6 +10044,7 @@ impl Render for Shell {
             )
             .children(self.agents_pane(viewport_w, c, window, cx))
             .children(self.btw_side_pane(viewport_w, window, cx))
+            .children(self.files_pane(viewport_w, l, c, cx))
             .children(self.quit_prompt_panel(l, c, cx))
             .children(self.bypass_confirm_panel(l, c, cx))
             .children(self.delete_confirm_panel(l, c, cx))

@@ -1510,14 +1510,14 @@ fn files_are_listed_previewed_and_named_in_the_question(cx: &mut TestAppContext)
     std::fs::write(place.join("new.txt"), "").unwrap();
     say(cx, "Hello");
     until(&shell, cx, "the new file", |s| s.files.levels[""].as_ref().unwrap().items.iter().any(|i| i.name == "new.txt"));
-    // A search is for threads; the same key goes back.
+    // Right-hand Files pane stays open while searching threads; Cmd+Shift+E toggles it.
     shell.update(cx, |s, cx| s.search.update(cx, |f, cx| f.set("Hello", cx)));
     click(&shell, cx, |s, _, cx| s.find(cx));
-    shell.read_with(cx, |s, _| assert!(!s.files_shown()));
-    cx.simulate_keystrokes("secondary-shift-e");
-    shell.read_with(cx, |s, _| assert!(s.files_shown() && s.hits.is_none()));
+    shell.read_with(cx, |s, _| assert!(s.files_shown()));
     cx.simulate_keystrokes("secondary-shift-e");
     shell.read_with(cx, |s, _| assert!(!s.files_shown()));
+    cx.simulate_keystrokes("secondary-shift-e");
+    shell.read_with(cx, |s, _| assert!(s.files_shown()));
     std::fs::remove_dir_all(&place).unwrap();
 }
 

@@ -482,8 +482,8 @@ fn paint_icon(bounds: Bounds<Pixels>, icon: Icon, color: Hsla, window: &mut Wind
             pen.rounded_rect(2.5, 2.5, 11.0, 11.0, 2.0);
         }
         Icon::Refresh => {
-            pen.arc(8.0, 8.0, 5.0, -0.35, TAU * 0.80, 22);
-            pen.polyline(&[(13.0, 3.2), (13.0, 6.4), (9.8, 6.4)], false);
+            pen.arc(8.0, 8.0, 4.8, -0.5, TAU * 0.80, 22);
+            pen.polyline(&[(12.6, 2.8), (12.6, 5.7), (9.7, 5.7)], false);
         }
         Icon::File => {
             pen.polyline(
@@ -502,11 +502,10 @@ fn paint_icon(bounds: Bounds<Pixels>, icon: Icon, color: Hsla, window: &mut Wind
             pen.polyline(&[(9.2, 2.3), (9.2, 5.6), (12.5, 5.6)], false);
         }
         Icon::At => {
-            pen.circle(8.0, 8.0, 2.5);
-            pen.arc(8.0, 8.0, 5.5, 0.0, TAU * 0.82, 24);
-            pen.line(10.5, 8.0, 10.5, 9.5);
-            pen.arc(12.0, 9.5, 1.5, TAU * 0.5, -TAU * 0.5, 10);
-            pen.line(13.5, 9.5, 13.5, 8.0);
+            pen.circle(8.0, 8.0, 2.4);
+            pen.arc(8.0, 8.0, 5.4, 0.3, TAU * 0.88, 26);
+            pen.line(10.4, 5.6, 10.4, 9.2);
+            pen.arc(11.9, 9.2, 1.5, TAU * 0.5, -TAU * 0.5, 10);
         }
         Icon::Format => {
             pen.line(2.5, 4.0, 13.5, 4.0);
