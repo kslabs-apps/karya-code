@@ -15,6 +15,9 @@ pub mod handoff;
 pub mod keychain;
 pub mod keys;
 pub mod logs;
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub mod mac_notify;
 pub mod own_key;
 pub mod place;
 pub mod server;

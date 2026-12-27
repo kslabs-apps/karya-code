@@ -9,6 +9,19 @@ impl Shell {
         };
         let language = self.drop_down(Popup::Language, l.t(&format!("settings.language.{}", self.settings.language.word())), cx);
         let theme = self.drop_down(Popup::Theme, theme_name(l, self.settings.theme), cx);
+        let notice_status = if !self.settings.notices_off {
+            crate::notice::mac_status_lang_key().map(|key| {
+                let is_denied = key == "notice.status.denied";
+                div()
+                    .id("notice-permission-status")
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(if is_denied { c.warning } else { c.muted })
+                    .child(text!(l.t(key)))
+            })
+        } else {
+            None
+        };
         let notices = div()
             .flex()
             .items_center()
@@ -25,13 +38,17 @@ impl Shell {
                     .min_w_0()
                     .gap_1()
                     .child(div().min_w_0().child(l.t("notice.title")))
-                    .child(div().min_w_0().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("notice.text")))),
+                    .child(div().min_w_0().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("notice.text"))))
+                    .children(notice_status),
             )
             .child(
                 switch("notices", l.t("notice.toggle"), !self.settings.notices_off, c)
                     .flex_shrink_0()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings.notices_off = !this.settings.notices_off;
+                        if !this.settings.notices_off {
+                            crate::notice::request_permission_if_needed();
+                        }
                         this.save_settings();
                         cx.notify();
                     })),

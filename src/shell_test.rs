@@ -257,8 +257,8 @@ fn search_finds_and_opens_with_the_keyboard(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_model_is_chosen_with_the_keyboard(cx: &mut TestAppContext) {
     let (shell, cx) = demo(cx);
-    // From the composer, the model button is the next stop.
-    cx.simulate_keystrokes("tab");
+    // From the composer, Tab walks through Send, Mode, Trust, then Model.
+    cx.simulate_keystrokes("tab tab tab tab");
     press_enter(cx);
     shell.read_with(cx, |s, _| assert_eq!(s.popup, Some((Popup::Model, 0))));
     cx.simulate_keystrokes("down");
@@ -530,8 +530,8 @@ fn tab_reaches_every_control(cx: &mut TestAppContext) {
         }
         assert!(stops < 50, "Tab never comes back");
     }
-    // Search, clear all, chats, files, new group, project context, new thread, one thread, archive, delete, open beside, new project, open folder, logs, report problem, private, agents, tasks in order, settings, copy/send-to/branch/undo, composer, add picture, model, peer reviewer, mode, trust, review, send.
-    assert_eq!(stops, 32);
+    // 1.7.0 layout: Search, clear all, project context, new thread, one thread, new project, open folder, logs, report problem, settings, private, agents, files, copy/send-to/branch/undo, composer-plus, composer, send, mode, trust, model, review/context (23 stops; hover row actions and `+` menu items excluded while collapsed).
+    assert_eq!(stops, 23);
     cx.simulate_keystrokes("shift-tab shift-tab tab tab");
     assert!(cx.update(|window, cx| window.focused(cx)).unwrap() == start);
 }
@@ -788,8 +788,8 @@ fn a_command_waits_for_the_person_and_typing_does_not_allow_it(cx: &mut TestAppC
     say(cx, "go on");
     cx.run_until_parked();
     assert!(asks(cx).is_some(), "Enter in the composer decides nothing");
-    // Back from the composer: the last button of the panel.
-    cx.simulate_keystrokes("shift-tab");
+    // Back from the composer: skip the inline `+` button to reach the last button of the panel.
+    cx.simulate_keystrokes("shift-tab shift-tab");
     press_enter(cx);
     cx.run_until_parked();
     let said = lines(&shell, cx);
@@ -1271,12 +1271,12 @@ fn shortcuts_work_after_a_question_was_answered(cx: &mut TestAppContext) {
     let (shell, cx) = open_with(cx, ledger, providers, settings, None);
     let in_composer = |cx: &mut VisualTestContext| shell.update_in(cx, |s, window, cx| s.composer.focus_handle(cx).is_focused(window));
     say(cx, "hello");
-    // Back from the composer: "Don't send", then "Send".
-    cx.simulate_keystrokes("shift-tab");
+    // Back from the composer: skip `+` to reach "Don't send", then one more for "Send".
+    cx.simulate_keystrokes("shift-tab shift-tab");
     press_enter(cx);
     assert!(in_composer(cx));
     say(cx, "");
-    cx.simulate_keystrokes("shift-tab shift-tab");
+    cx.simulate_keystrokes("shift-tab shift-tab shift-tab");
     press_enter(cx);
     cx.run_until_parked();
     assert!(lines(&shell, cx).len() > 1, "it was sent");
@@ -6531,4 +6531,192 @@ fn delete_chat_removes_review_row_while_stop_keeps_it(cx: &mut gpui::TestAppCont
         assert_eq!(s.unread_done, 0, "Clear all must reset unread_done to 0");
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Page 54 & Spec 42 click test 7: sweeps 560..=1400 px in steps of 20 across EN & HI and all
+/// 5 right-pane modes (none, files, agents, `/btw`, beside), asserting zero button/title overlap,
+/// nothing leaving window bounds, and overlaid right panes starting below the 44 px top bar.
+#[gpui::test]
+fn nothing_overlaps_across_widths_languages_and_panes(cx: &mut TestAppContext) {
+    let rects_overlap = |a: gpui::Bounds<Pixels>, b: gpui::Bounds<Pixels>| -> bool {
+        let (ax0, ay0) = (f32::from(a.origin.x), f32::from(a.origin.y));
+        let (ax1, ay1) = (ax0 + f32::from(a.size.width), ay0 + f32::from(a.size.height));
+        let (bx0, by0) = (f32::from(b.origin.x), f32::from(b.origin.y));
+        let (bx1, by1) = (bx0 + f32::from(b.size.width), by0 + f32::from(b.size.height));
+        ax0 + 1.0 < bx1 && bx0 + 1.0 < ax1 && ay0 + 1.0 < by1 && by0 + 1.0 < ay1
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Pane {
+        None,
+        Files,
+        Agents,
+        Btw,
+        Beside,
+    }
+
+    let mut total_states = 0usize;
+    for lang in [Language::English, Language::Hindi] {
+        for pane in [Pane::None, Pane::Files, Pane::Agents, Pane::Btw, Pane::Beside] {
+            let dir = std::env::temp_dir().join(format!(
+                "ks-code-overlap-{}-{:?}-{:?}-{}",
+                std::process::id(),
+                lang,
+                pane,
+                total_states
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+            let _ = std::process::Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(&dir)
+                .status();
+
+            let mut ledger = Ledger::in_memory().unwrap();
+            let model = ModelRef::new("fake", "wide");
+            let proj = ledger.add_project("karya-demo-project", Some(dir.to_str().unwrap())).unwrap();
+            let t1 = ledger.start_thread(&proj, None).unwrap();
+            let turn = ledger
+                .begin_turn(&t1, "A very long chat title that must truncate smoothly without pushing buttons", &model, Mode::Quick)
+                .unwrap();
+            ledger.end_turn(&t1, &turn, &model, "Done.", TurnOutcome::Done, "").unwrap();
+            let t2 = ledger.start_thread(&proj, None).unwrap();
+            let turn2 = ledger.begin_turn(&t2, "Second conversation for beside", &model, Mode::Quick).unwrap();
+            ledger.end_turn(&t2, &turn2, &model, "Ready.", TurnOutcome::Done, "").unwrap();
+
+            let settings = Settings {
+                language: LanguageChoice::Fixed(lang),
+                theme: ThemeMode::Dark,
+                thread: Some(t1.0.clone()),
+                ..Default::default()
+            };
+            let (shell, visual) = open_with(cx, ledger, fake(), settings, None);
+            visual.run_until_parked();
+            shell.update_in(visual, |s, window, cx| match pane {
+                Pane::None => {}
+                Pane::Files => s.show_files(true, cx),
+                Pane::Agents => {
+                    s.open_agents_pane(cx);
+                    cx.notify();
+                }
+                Pane::Btw => s.open_btw("quick check", window, cx),
+                Pane::Beside => s.open_beside(&t2, window, cx),
+            });
+            visual.run_until_parked();
+
+            let header_ids = ["thread-title", "private", "agents-toggle", "chain-btn", "files-toggle"];
+            for w in (560..=1400).step_by(20) {
+                visual.simulate_resize(gpui::size(px(w as f32), px(760.)));
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+                let mut found: Vec<(&str, gpui::Bounds<Pixels>)> = Vec::new();
+                for id in header_ids {
+                    if let Some(b) = visual.debug_bounds(id) {
+                        let left = f32::from(b.origin.x);
+                        let right = left + f32::from(b.size.width);
+                        assert!(
+                            left >= -1.0 && right <= w as f32 + 1.0,
+                            "lang={lang:?} pane={pane:?} w={w}: {id} outside window ({left}..{right})"
+                        );
+                        found.push((id, b));
+                    }
+                }
+                for i in 0..found.len() {
+                    for j in (i + 1)..found.len() {
+                        assert!(
+                            !rects_overlap(found[i].1, found[j].1),
+                            "lang={lang:?} pane={pane:?} w={w}: overlap {} ({:?}) vs {} ({:?})",
+                            found[i].0,
+                            found[i].1,
+                            found[j].0,
+                            found[j].1
+                        );
+                    }
+                }
+                if w < 1050 {
+                    for pid in ["files-pane", "agents-pane"] {
+                        if let Some(pb) = visual.debug_bounds(pid) {
+                            let top = f32::from(pb.origin.y);
+                            assert!(
+                                top >= 43.0,
+                                "lang={lang:?} pane={pane:?} w={w}: {pid} covers top bar (top={top})"
+                            );
+                        }
+                    }
+                }
+                total_states += 1;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    assert_eq!(total_states, 430, "2 langs * 5 pane modes * 43 widths");
+}
+
+/// Page 54 B35 isolated proof: verifies `is_eligible` and `should_opt_in_suggestion` rules
+/// across 3 typed turns in one chat with non-local vs local provider (never touches real keys).
+#[gpui::test]
+fn b35_suggest_next_message_only_from_second_answer_and_non_local(cx: &mut TestAppContext) {
+    use ks_code_core::next_message::{EligibilityInput, is_eligible};
+
+    let base = EligibilityInput {
+        enabled: true,
+        answer_count: 1,
+        ended_normally_with_text: true,
+        human_typed: true,
+        composer_empty: true,
+        open_question_or_permission: false,
+        queue_non_empty: false,
+        limit_reached: false,
+        is_open_or_beside: true,
+        is_local_model: false,
+    };
+    assert!(!is_eligible(&base), "1st answer must stay silent");
+    assert!(
+        is_eligible(&EligibilityInput { answer_count: 2, ..base }),
+        "2nd answer must be eligible"
+    );
+    assert!(
+        is_eligible(&EligibilityInput { answer_count: 3, ..base }),
+        "3rd answer must be eligible"
+    );
+    assert!(
+        !is_eligible(&EligibilityInput { answer_count: 3, is_local_model: true, ..base }),
+        "local model must never ask"
+    );
+
+    // Non-local provider opts in; local provider does not.
+    let mut ledger = Ledger::in_memory().unwrap();
+    let proj = ledger.add_project("b35-demo", Some("/work/b35")).unwrap();
+    let t = ledger.start_thread(&proj, None).unwrap();
+    let settings = Settings {
+        suggest_next_message: true,
+        thread: Some(t.0.clone()),
+        ..Default::default()
+    };
+    let remote = Providers::new(vec![Arc::new(Fake::elsewhere())]);
+    let (shell_r, cx_r) = open_with(cx, ledger, remote, settings.clone(), None);
+    shell_r.update(cx_r, |s, _| {
+        let model = ModelRef::new("fake", "wide");
+        s.note_turn_origin(&t, true, "first");
+        assert!(s.should_opt_in_suggestion(&t, &model), "remote provider must opt in");
+    });
+
+    let mut ledger2 = Ledger::in_memory().unwrap();
+    let proj2 = ledger2.add_project("b35-local", Some("/work/b35l")).unwrap();
+    let t2 = ledger2.start_thread(&proj2, None).unwrap();
+    let local_settings = Settings {
+        suggest_next_message: true,
+        thread: Some(t2.0.clone()),
+        ..Default::default()
+    };
+    let (shell_l, cx_l) = open_with(cx, ledger2, fake(), local_settings, None);
+    shell_l.update(cx_l, |s, _| {
+        let model = ModelRef::new("fake", "wide");
+        s.note_turn_origin(&t2, true, "first");
+        assert!(!s.should_opt_in_suggestion(&t2, &model), "local provider must never opt in");
+    });
 }

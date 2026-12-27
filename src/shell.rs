@@ -1061,6 +1061,16 @@ impl Shell {
             window.activate_window();
             cx.activate(true);
         }
+        if let Some(clicked_thread) = crate::notice::take_clicked_thread() {
+            self.skipped = 0;
+            self.look_at_ledger(cx);
+            if let Some(id) = clicked_thread.map(ThreadId).filter(|id| self.ledger.thread(id).is_ok_and(|t| t.is_some())) {
+                self.settings_shown = false;
+                self.show(&id, window, cx);
+            }
+            window.activate_window();
+            cx.activate(true);
+        }
     }
 
     /// Cheap when nothing happened.
@@ -5489,7 +5499,13 @@ impl Shell {
                 self.unread_done = self.unread_done.saturating_add(1);
             }
             self.refresh_needs_you_badge();
-            crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
+            crate::notice::notify_message_for_thread(
+                !self.settings.notices_off,
+                self.window_focused,
+                crate::notice::DEFAULT_TITLE,
+                crate::notice::NEEDS_YOU_BODY,
+                Some(thread.as_str()),
+            );
             self.door_broadcast(
                 ks_code_core::door::DoorDeltaKind::TurnEnded {
                     thread_id: thread.clone(),
@@ -5839,8 +5855,18 @@ impl Shell {
         let now_ms = ks_code_core::attention::now_ms();
         let sound_ids: Vec<&str> = items.iter().map(|i| i.id).collect();
         crate::sound::play_wait_sound_for_items(&sound_ids, self.settings.wait_sound_on);
-        if let Some(msg) = self.notice_tracker.plan(&items, now_ms, !self.settings.notices_off, self.window_focused) {
-            crate::notice::notify_message(!self.settings.notices_off, self.window_focused, &msg.title, &msg.body);
+        if let Some((msg, due_ids)) = self.notice_tracker.plan_due(&items, now_ms, !self.settings.notices_off, self.window_focused) {
+            let target_thread = due_ids
+                .first()
+                .and_then(|id| pending.iter().find(|w| &w.id == id))
+                .map(|w| w.thread.as_str());
+            crate::notice::notify_message_for_thread(
+                !self.settings.notices_off,
+                self.window_focused,
+                &msg.title,
+                &msg.body,
+                target_thread,
+            );
         }
     }
 
@@ -6419,6 +6445,7 @@ impl Shell {
 
     fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_shown = true;
+        crate::notice::refresh_mac_status();
         self.look_at_extensions(cx);
         self.look_at_connected();
         self.logs_page.shown = false;
@@ -8699,10 +8726,10 @@ impl Shell {
                         matches!(&self.entries[idx].body, Body::Tool { result: None, .. })
                     });
                     let group_has_failed = (group_start..group_end).any(|idx| {
-                        matches!(&self.entries[idx].body, Body::Tool { result: Some((ks_code_core::ledger::ToolStatus::Failed, _)), .. })
+                        matches!(&self.entries[idx].body, Body::Tool { result: Some((status, _)), .. } if *status != ks_code_core::ledger::ToolStatus::Done)
                     });
                     let group_open = self.open_tool_groups.contains(&group_start) || group_has_running;
-                    let is_failed = matches!(result, Some((ks_code_core::ledger::ToolStatus::Failed, _)));
+                    let is_failed = matches!(result, Some((status, _)) if *status != ks_code_core::ledger::ToolStatus::Done);
                     if n != group_start && !group_open && !is_failed {
                         return div().into_any_element();
                     }
@@ -9550,7 +9577,34 @@ impl Shell {
                 }))
         });
         let can_terminal = !running && !self.entries.is_empty() && self.settings_path.is_some();
-        let can_review = !running && self.standing.plan.is_none() && self.standing.draft.is_none() && self.reviewer().is_some();
+        let reviewer_model = (!running && self.standing.plan.is_none() && self.standing.draft.is_none())
+            .then(|| self.reviewer())
+            .flatten();
+        let review_button = reviewer_model.map(|model| {
+            let review_by = l.with("review.by", "model", &self.model_name(&model));
+            div()
+                .id("review")
+                .role(Role::Button)
+                .aria_label(review_by.clone())
+                .tooltip(crate::icons::tooltip(review_by, c))
+                .focusable()
+                .tab_stop(true)
+                .flex_none()
+                .px_1p5()
+                .h(px(22.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(12.))
+                .text_color(c.subtle)
+                .cursor_pointer()
+                .hover(|s| s.bg(c.hairline).text_color(c.text))
+                .focus_visible(|s| s.shadow(crate::icons::focus_ring(c.accent)))
+                .child(crate::icons::icon(crate::icons::Icon::Check, 13.0, c.subtle))
+                .when(!narrow, |d| d.child(l.t("review.button")))
+                .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
+        });
         let has_folder = self.open.as_ref().and_then(|t| self.project_folder_of(&t.project)).is_some();
         let plus_menu = self.plus_menu_open.then(|| {
             let shell_add = cx.entity().downgrade();
@@ -9631,14 +9685,6 @@ impl Shell {
                         cx.listener(|this, _, window, cx| {
                             this.plus_menu_open = false;
                             this.open_project_changes(window, cx);
-                        }),
-                    ))
-                })
-                .when(can_review, |d| {
-                    d.child(menu_item("review", crate::icons::Icon::Check, l.t("review.button")).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.plus_menu_open = false;
-                            this.review(window, cx);
                         }),
                     ))
                 })
@@ -9831,6 +9877,7 @@ impl Shell {
                                     .gap_2()
                                     .child(self.drop_down_meta(Popup::Model, name, None, false, cx))
                                     .children(reviewer_label)
+                                    .children(review_button)
                                     .child(ctx_pill),
                             ),
                     ),
