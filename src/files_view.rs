@@ -208,7 +208,7 @@ impl Shell {
             .pl_2()
             .pb_1()
             .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(c.subtle).children(state.map(|s| div().id("git-state").role(Role::Status).aria_label(s.clone()).truncate().child(s))))
-            .child(button("refresh-files", "\u{21BB}".into(), c).aria_label(l.t("files.refresh")).px_2().on_click(cx.listener(|this, _, _, cx| this.refresh_files(cx))));
+            .child(crate::icons::icon_button("refresh-files", crate::icons::Icon::Refresh, l.t("files.refresh"), c).on_click(cx.listener(|this, _, _, cx| this.refresh_files(cx))));
         let mut rows = vec![top.into_any_element()];
         self.level_rows("", 0, l, c, cx, &mut rows);
         rows
@@ -231,15 +231,22 @@ impl Shell {
             let path = if within.is_empty() { item.name.clone() } else { format!("{within}/{}", item.name) };
             let (open, name) = (self.files.open.contains(&path), SharedString::from(item.name.clone()));
             let chosen = self.files.preview.as_ref().is_some_and(|p| p.path == path);
-            let mark = if !item.folder { "" } else if open { "\u{25BE}" } else { "\u{25B8}" };
+            let icon_kind = if !item.folder {
+                crate::icons::Icon::File
+            } else if open {
+                crate::icons::Icon::ChevD
+            } else {
+                crate::icons::Icon::ChevR
+            };
             let (folder, asked) = (item.folder, path.clone());
             rows.push(
                 row(ElementId::Name(format!("file-{path}").into()), name.clone(), chosen, c)
                     .when(folder, |d| d.aria_expanded(open))
                     .pl(indent)
                     .flex()
+                    .items_center()
                     .gap_1()
-                    .child(div().flex_none().w(px(12.)).text_color(c.subtle).child(mark))
+                    .child(crate::icons::icon(icon_kind, 14.0, c.subtle))
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .on_click(cx.listener(move |this, _, _, cx| if folder { this.turn_folder(&asked, cx) } else { this.open_preview(&asked, cx) }))
                     .into_any_element(),

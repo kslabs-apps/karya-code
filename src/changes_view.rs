@@ -662,10 +662,10 @@ impl ChangesView {
             .flex_col();
 
         for (line_idx, line) in file.lines.iter().enumerate() {
-            let (marker, row_bg, marker_color, kind_word) = match line.kind {
-                DiffLineKind::Add => ("+", c.accent.opacity(0.14), c.accent, "Added"),
-                DiffLineKind::Del => ("-", c.warning.opacity(0.14), c.warning, "Removed"),
-                DiffLineKind::Context => (" ", c.surface, c.muted, "Context"),
+            let (marker, row_bg, marker_color, gutter_color, kind_word) = match line.kind {
+                DiffLineKind::Add => ("+", c.added_bg, c.added, c.added, "Added"),
+                DiffLineKind::Del => ("\u{2212}", c.removed_bg, c.removed, c.removed, "Removed"),
+                DiffLineKind::Context => (" ", c.surface, c.muted, gpui::transparent_black(), "Context"),
             };
             let old_text: SharedString = line
                 .old_line
@@ -694,6 +694,8 @@ impl ChangesView {
                 .w_full()
                 .px_2()
                 .py_0p5()
+                .border_l_2()
+                .border_color(gutter_color)
                 .flex()
                 .items_start()
                 .gap_2()

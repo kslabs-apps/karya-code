@@ -6699,7 +6699,7 @@ impl Shell {
             .border_color(c.border)
             .flex()
             .gap_2()
-            .child(div().text_color(c.subtle).child("\u{25BE}"))
+            .child(crate::icons::icon(crate::icons::Icon::ChevD, 12.0, c.subtle))
             .on_click(cx.listener(move |this, _, window, cx| this.open_handover_picker(target.clone(), window, cx)));
         let el = div().relative().flex().child(trigger);
         match open {
@@ -6740,7 +6740,7 @@ impl Shell {
             .border_color(if popup == Popup::Trust && self.trust() == Trust::All { c.warning } else { c.border })
             .flex()
             .gap_2()
-            .child(div().text_color(c.subtle).child("\u{25BE}"))
+            .child(crate::icons::icon(crate::icons::Icon::ChevD, 12.0, c.subtle))
             .on_click(cx.listener(move |this, _, window, cx| this.open_popup(popup, window, cx)));
         let el = div().relative().flex().child(trigger);
         let Some(at) = open else { return el };
@@ -6799,13 +6799,11 @@ impl Shell {
                         .child(div().id(("project", n)).role(Role::Heading).aria_label(name.clone()).flex_1().min_w_0().truncate().text_size(px(13.)).text_color(c.subtle).child(name))
                         .children(project_badge)
                         .child(
-                            button(("new-grp-in", n), "⊞".into(), c)
-                                .aria_label(l.t("group.new"))
+                            crate::icons::icon_button(("new-grp-in", n), crate::icons::Icon::FolderPlus, l.t("group.new"), c)
                                 .on_click(cx.listener(move |this, _, window, cx| this.begin_new_group(&id_grp, window, cx))),
                         )
                         .child(
-                            button(("ctx-in", n), "⋯".into(), c)
-                                .aria_label(l.t("project_form.edit_title"))
+                            crate::icons::icon_button(("ctx-in", n), crate::icons::Icon::More, l.t("project_form.edit_title"), c)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if this.project_menu_for.as_ref() == Some(&id_ctx) {
                                         this.project_menu_for = None;
@@ -6816,8 +6814,7 @@ impl Shell {
                                 })),
                         )
                         .child(
-                            button(("new-in", n), "+".into(), c)
-                                .aria_label(l.with("sidebar.new_thread_in", "project", &project.name))
+                            crate::icons::icon_button(("new-in", n), crate::icons::Icon::NewChat, l.with("sidebar.new_thread_in", "project", &project.name), c)
                                 .on_click(cx.listener(move |this, _, window, cx| this.new_thread_in(&id, window, cx))),
                         )
                         .into_any_element(),
@@ -6924,57 +6921,61 @@ impl Shell {
                                     .children(elsewhere)
                                     .when(show_row_actions, |d| {
                                         d.child(
-                                            button(ElementId::Name(format!("archive-row-{tid_str}").into()), "⊟".into(), c)
-                                                .aria_label(l.t("chats.archive"))
-                                                .px_1()
-                                                .py_0p5()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.archive_thread_with_undo(&id_archive, cx);
-                                                })),
+                                            crate::icons::icon_button(
+                                                ElementId::Name(format!("archive-row-{tid_str}").into()),
+                                                crate::icons::Icon::Archive,
+                                                l.t("chats.archive"),
+                                                c,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.archive_thread_with_undo(&id_archive, cx);
+                                            })),
                                         )
                                         .child(
-                                            button(ElementId::Name(format!("delete-row-{tid_str}").into()), "🗑".into(), c)
-                                                .aria_label(l.t("chats.row.delete"))
-                                                .px_1()
-                                                .py_0p5()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.prompt_delete_thread(&id_delete, window, cx);
-                                                })),
+                                            crate::icons::icon_button_danger(
+                                                ElementId::Name(format!("delete-row-{tid_str}").into()),
+                                                crate::icons::Icon::Trash,
+                                                l.t("chats.row.delete"),
+                                                c,
+                                            )
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.prompt_delete_thread(&id_delete, window, cx);
+                                            })),
                                         )
                                     })
                                     .when(!groups.is_empty(), |d| {
                                         d.child(
-                                            button(ElementId::Name(format!("grp-mv-{tid_str}").into()), "⇄".into(), c)
-                                                .aria_label(l.t("group.move"))
-                                                .px_1()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if this.group_move_for.as_ref().is_some_and(|(p, t)| p == &pid_move && t == &id_move) {
-                                                        this.group_move_for = None;
-                                                    } else {
-                                                        this.group_move_for = Some((pid_move.clone(), id_move.clone()));
-                                                    }
-                                                    cx.notify();
-                                                })),
+                                            crate::icons::icon_button(
+                                                ElementId::Name(format!("grp-mv-{tid_str}").into()),
+                                                crate::icons::Icon::FolderMove,
+                                                l.t("group.move"),
+                                                c,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if this.group_move_for.as_ref().is_some_and(|(p, t)| p == &pid_move && t == &id_move) {
+                                                    this.group_move_for = None;
+                                                } else {
+                                                    this.group_move_for = Some((pid_move.clone(), id_move.clone()));
+                                                }
+                                                cx.notify();
+                                            })),
                                         )
                                     })
                                     .when(open != Some(&thread.id), |d| {
                                         d.child(
-                                            button(ElementId::Name(format!("beside-open-{tid_str}").into()), "◫".into(), c)
-                                                .aria_label(l.t("beside.open"))
-                                                .min_w(px(28.))
-                                                .min_h(px(24.))
-                                                .px_2()
-                                                .py_0p5()
-                                                .flex()
-                                                .justify_center()
-                                                .items_center()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_beside(&id_beside, window, cx);
-                                                })),
+                                            crate::icons::icon_button(
+                                                ElementId::Name(format!("beside-open-{tid_str}").into()),
+                                                crate::icons::Icon::Split,
+                                                l.t("beside.open"),
+                                                c,
+                                            )
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_beside(&id_beside, window, cx);
+                                            })),
                                         )
                                     }),
                             )
@@ -7028,7 +7029,7 @@ impl Shell {
                         let name_ren = group.name.clone();
                         let pid_rm = project.id.clone();
                         let gid_rm = group.id.clone();
-                        let arrow = if group.collapsed { "▸" } else { "▾" };
+                        let chev = if group.collapsed { crate::icons::Icon::ChevR } else { crate::icons::Icon::ChevD };
                         rows.push(
                             div()
                                 .flex()
@@ -7037,24 +7038,35 @@ impl Shell {
                                 .pl_2()
                                 .pt_1()
                                 .child(
-                                    button(ElementId::Name(format!("grp-tog-{n}-{gi}").into()), SharedString::from(format!("{arrow} {} ({})", group.name, members.len())), c)
+                                    button(ElementId::Name(format!("grp-tog-{n}-{gi}").into()), SharedString::from(format!("{} ({})", group.name, members.len())), c)
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
                                         .flex_1()
                                         .min_w_0()
+                                        .px_1()
                                         .text_size(px(12.))
                                         .text_color(c.subtle)
+                                        .child(crate::icons::icon(chev, 12.0, c.subtle))
                                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_group_collapsed(&pid_tog, &gid_tog, cx))),
                                 )
                                 .child(
-                                    button(ElementId::Name(format!("grp-ren-{n}-{gi}").into()), "✎".into(), c)
-                                        .aria_label(l.t("group.rename"))
-                                        .px_1()
-                                        .on_click(cx.listener(move |this, _, window, cx| this.begin_rename_group(&pid_ren, gid_ren.clone(), name_ren.clone(), window, cx))),
+                                    crate::icons::icon_button(
+                                        ElementId::Name(format!("grp-ren-{n}-{gi}").into()),
+                                        crate::icons::Icon::Pencil,
+                                        l.t("group.rename"),
+                                        c,
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| this.begin_rename_group(&pid_ren, gid_ren.clone(), name_ren.clone(), window, cx))),
                                 )
                                 .child(
-                                    button(ElementId::Name(format!("grp-rm-{n}-{gi}").into()), "×".into(), c)
-                                        .aria_label(l.t("group.remove"))
-                                        .px_1()
-                                        .on_click(cx.listener(move |this, _, _, cx| this.remove_group(&pid_rm, &gid_rm, cx))),
+                                    crate::icons::icon_button(
+                                        ElementId::Name(format!("grp-rm-{n}-{gi}").into()),
+                                        crate::icons::Icon::X,
+                                        l.t("group.remove"),
+                                        c,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_group(&pid_rm, &gid_rm, cx))),
                                 )
                                 .into_any_element(),
                         );
@@ -7102,16 +7114,35 @@ impl Shell {
             rows.extend(self.there_groups(l, c, cx));
             if !self.archived_threads.is_empty() {
                 let count = self.archived_threads.len();
-                let arrow = if self.archived_open { "▾" } else { "▸" };
-                let heading = format!("{arrow} {}", l.with("chats.archived.heading", "count", &count.to_string()));
+                let chev = if self.archived_open { crate::icons::Icon::ChevD } else { crate::icons::Icon::ChevR };
+                let heading = l.with("chats.archived.heading", "count", &count.to_string());
                 rows.push(
                     div()
                         .pt_3()
                         .child(
-                            button("archived-toggle", SharedString::from(heading), c)
+                            div()
+                                .id("archived-toggle")
+                                .role(Role::Button)
+                                .aria_label(heading.clone())
+                                .aria_expanded(self.archived_open)
+                                .focusable()
+                                .tab_stop(true)
                                 .w_full()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(gpui::transparent_black())
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .text_size(px(12.))
                                 .text_color(c.subtle)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c.hairline).text_color(c.text))
+                                .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                                .child(crate::icons::icon(chev, 12.0, c.subtle))
+                                .child(heading)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.archived_open = !this.archived_open;
                                     cx.notify();
@@ -7180,13 +7211,30 @@ impl Shell {
                     .gap_1()
                     .child(div().flex_1().min_w_0().child(self.search.clone()))
                     .child(if total_chats > 0 {
-                        button("clear-all-chats", SharedString::from(format!("🗑 {}", l.t("chats.clear_all"))), c)
+                        div()
+                            .id("clear-all-chats")
+                            .role(Role::Button)
                             .aria_label(l.t("chats.clear_all.label"))
-                            .text_size(px(11.))
-                            .px_1()
+                            .tooltip(crate::icons::tooltip(l.t("chats.clear_all.label"), c))
+                            .focusable()
+                            .tab_stop(true)
+                            .flex_none()
+                            .px_2()
                             .py_1()
+                            .rounded(px(6.))
+                            .border_1()
                             .border_color(c.border)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.5))
+                            .text_color(c.subtle)
+                            .cursor_pointer()
                             .whitespace_nowrap()
+                            .hover(|s| s.bg(c.removed_bg).border_color(c.removed).text_color(c.removed))
+                            .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                            .child(crate::icons::icon(crate::icons::Icon::Trash, 14.0, c.subtle))
+                            .child(l.t("chats.clear_all"))
                             .on_click(cx.listener(|this, _, window, cx| this.prompt_clear_all(window, cx)))
                             .into_any_element()
                     } else {
@@ -7194,17 +7242,23 @@ impl Shell {
                             .id("clear-all-chats-disabled")
                             .role(Role::Button)
                             .aria_label(l.t("chats.clear_all.label"))
-                            .px_1()
+                            .tooltip(crate::icons::tooltip(l.t("chats.clear_all.label"), c))
+                            .flex_none()
+                            .px_2()
                             .py_1()
                             .rounded(px(6.))
                             .border_1()
                             .border_color(c.border)
-                            .text_size(px(11.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.5))
                             .text_color(c.subtle)
                             .opacity(0.45)
                             .cursor_default()
                             .whitespace_nowrap()
-                            .child(SharedString::from(format!("🗑 {}", l.t("chats.clear_all"))))
+                            .child(crate::icons::icon(crate::icons::Icon::Trash, 14.0, c.subtle))
+                            .child(l.t("chats.clear_all"))
                             .into_any_element()
                     }),
             )
@@ -7871,7 +7925,7 @@ impl Shell {
                             .children(details.into_iter().map(|d| div().text_size(px(13.)).text_color(c.subtle).child(d)))
                             .when(show_remove_projects && !lent, |d| {
                                 let label = l.t("chats.clear_all.remove_projects");
-                                let mark = if remove_projects { "☑" } else { "☐" };
+                                let check_icon = if remove_projects { crate::icons::Icon::CheckBox } else { crate::icons::Icon::Square };
                                 d.child(
                                     div()
                                         .id("clear-all-remove-projects")
@@ -7890,7 +7944,7 @@ impl Shell {
                                                 cx.notify();
                                             }
                                         }))
-                                        .child(div().text_size(px(14.)).child(mark))
+                                        .child(crate::icons::icon(check_icon, 16.0, if remove_projects { c.accent } else { c.subtle }))
                                         .child(div().text_size(px(13.)).text_color(c.text).child(label)),
                                 )
                             })
@@ -9163,7 +9217,7 @@ fn theme_name(l: Language, theme: ThemeMode) -> SharedString {
 /// The one button a person most likely wants now. Its focus ring is in the colour of the text, as
 /// the accent could not be seen on itself.
 pub(crate) fn primary(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
-    plain_button(id, label).bg(c.accent).text_color(c.on_accent).hover(|s| s.bg(c.accent.opacity(0.85))).focus_visible(|s| s.border_color(c.text))
+    plain_button(id, label).bg(c.accent).text_color(c.on_accent).hover(|s| s.bg(c.accent.opacity(0.85))).focus_visible(|s| s.border_color(c.text).shadow(crate::icons::focus_ring(c.text)))
 }
 
 /// On or off. The label is for screen readers; what is seen stands beside it.
@@ -9183,9 +9237,9 @@ fn switch(id: &'static str, label: SharedString, on: bool, c: Colors) -> Statefu
         .when(on, |d| d.justify_end().bg(c.accent))
         .when(!on, |d| d.bg(c.raised))
         .rounded_full()
-        .border_2()
+        .border_1()
         .border_color(c.border)
-        .focus_visible(|s| s.border_color(c.text))
+        .focus_visible(|s| s.border_color(c.text).shadow(crate::icons::focus_ring(c.accent)))
         .cursor_pointer()
         .child(div().size(px(18.)).rounded_full().bg(if on { c.on_accent } else { c.subtle }))
 }
@@ -9198,10 +9252,10 @@ pub(crate) fn is_update(entries: &[Entry], at: usize) -> bool {
 }
 
 fn button(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
-    plain_button(id, label).hover(|s| s.bg(c.hairline)).focus_visible(|s| s.border_color(c.accent))
+    plain_button(id, label).hover(|s| s.bg(c.hairline)).focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
 }
 
-/// What every button has. The border is always there, so the focus ring moves nothing.
+/// What every button has. The 1 px border is always there, and the 2 px focus ring uses shadow so nothing moves.
 fn plain_button(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
     div()
         .id(id)
@@ -9213,7 +9267,7 @@ fn plain_button(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> 
         .px_3()
         .py_1()
         .rounded(px(8.))
-        .border_2()
+        .border_1()
         .border_color(gpui::transparent_black())
         .cursor_pointer()
         .line_height(relative(COMPACT_LINE))
@@ -9232,13 +9286,13 @@ fn row(id: impl Into<ElementId>, label: SharedString, chosen: bool, c: Colors) -
         .px_2()
         .py_1()
         .rounded(px(6.))
-        .border_2()
+        .border_1()
         .border_color(gpui::transparent_black())
         .cursor_pointer()
         .line_height(relative(COMPACT_LINE))
         .when(chosen, |d| d.bg(c.raised))
         .hover(|s| s.bg(c.hairline))
-        .focus_visible(|s| s.border_color(c.accent))
+        .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
 }
 
 fn heading(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
@@ -9547,7 +9601,7 @@ impl Render for Shell {
                 .gap_3()
                 .px_4()
                 .py_2()
-                .border_b_2()
+                .border_b_1()
                 .border_color(c.warning)
                 .bg(c.raised)
                 .child(div().flex_1().min_w_0().child(said))

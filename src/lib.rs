@@ -20,6 +20,7 @@ pub mod compact_view;
 pub mod extensions;
 pub mod failed_report;
 pub mod field;
+pub mod icons;
 pub use ks_code_cli::handoff;
 pub mod journal_card_view;
 mod keys;
