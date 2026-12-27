@@ -86,11 +86,24 @@ where
     }
 }
 
+static SUPPRESS_SYSTEM_NOTICES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Silences real OS notifications (`osascript` / PowerShell / `notify-send`) during tests.
+pub fn suppress_system_notices_for_tests() {
+    SUPPRESS_SYSTEM_NOTICES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Default sender that spawns the OS notification tool without blocking the caller or opening a console.
 pub struct SystemSender;
 
 impl NoticeSender for SystemSender {
     fn send(&mut self, command: &NoticeCommand) -> Result<(), String> {
+        if cfg!(test)
+            || SUPPRESS_SYSTEM_NOTICES.load(std::sync::atomic::Ordering::Relaxed)
+            || std::env::var_os("KS_CODE_NO_OS_NOTICES").is_some()
+        {
+            return Ok(());
+        }
         let mut proc_cmd = Command::new(&command.program);
         proc_cmd
             .args(&command.args)

@@ -129,8 +129,21 @@ where
     spawn(&cmd).is_ok()
 }
 
+static SUPPRESS_SYSTEM_SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Silences real OS wait sounds (`afplay` / PowerShell) during tests.
+pub fn suppress_system_sounds_for_tests() {
+    SUPPRESS_SYSTEM_SOUNDS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Spawns `cmd` completely detached (null stdio, hidden console on Windows) and reaps it off-thread.
 pub fn spawn_detached(cmd: &SoundCommand) -> Result<(), String> {
+    if cfg!(test)
+        || SUPPRESS_SYSTEM_SOUNDS.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var_os("KS_CODE_NO_OS_NOTICES").is_some()
+    {
+        return Ok(());
+    }
     let mut proc_cmd = Command::new(&cmd.program);
     proc_cmd
         .args(&cmd.args)

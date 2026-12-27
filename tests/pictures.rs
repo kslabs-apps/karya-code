@@ -65,6 +65,8 @@ fn extensions(base: &std::path::Path, installed: bool) -> Place {
 
 #[test]
 fn the_window_is_drawn_in_both_languages_and_themes() {
+    ks_code::notice::suppress_system_notices_for_tests();
+    ks_code::sound::suppress_system_sounds_for_tests();
     let folder = std::env::var_os("KS_CODE_PICTURES").map(std::path::PathBuf::from);
     for (name, language, theme, (w, h), keys) in [
         ("en-light", Language::English, ThemeMode::Light, (1080., 720.), ""),
