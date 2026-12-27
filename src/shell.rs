@@ -253,6 +253,10 @@ pub struct Shell {
     archived_threads: Vec<Thread>,
     archived_open: bool,
     hovered_thread: Option<ThreadId>,
+    /// Chat entry index currently under the mouse (for hover-only message actions; `Spec 42` win 3).
+    hovered_entry: Option<usize>,
+    /// Folded tool-run groups toggled open by the user (keyed by first tool entry index; `Spec 42` win 4).
+    open_tool_groups: HashSet<usize>,
     /// Last-activity timestamp (`at_ms`) per thread id, refreshed with `reload_sidebar`.
     thread_times: HashMap<String, i64>,
     /// Whether the composer's `+` menu (Add picture, Files, Terminal, Review) is open (`Spec 42`).
@@ -689,6 +693,8 @@ impl Shell {
             archived_threads: Vec::new(),
             archived_open: false,
             hovered_thread: None,
+            hovered_entry: None,
+            open_tool_groups: HashSet::new(),
             thread_times: HashMap::new(),
             plus_menu_open: false,
             archive_undo: None,
@@ -8531,49 +8537,221 @@ impl Shell {
                                 .open
                                 .as_ref()
                                 .is_some_and(|t| self.karya_started_messages.contains(&(t.id.0.clone(), at))));
-                    let name = if mine { l.t("message.you") } else { model.as_ref().map(|m| self.model_name(m)).unwrap_or_default() };
-                    div()
-                        .when(mine, |d| d.px_3().py_2().rounded(px(8.)).bg(c.raised))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(who(name, c))
-                                .when(karya_started, |d| {
-                                    d.child(crate::peer_review_view::started_by_karya_pill(("karya-started", n), l, c))
-                                }),
-                        )
-                        .child(message_text(n, text, l, c, sel_state, on_sel_change))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                // The words stand under the message, not the edge of the button.
-                                .ml(px(-14.))
-                                .text_size(px(13.))
-                                .text_color(c.subtle)
-                                .child(button(("copy", n), l.t("message.copy"), c).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))))
-                                .when(!mine && self.connected.viewing.is_none(), |d| {
-                                    let send_text = text.clone();
-                                    let from_title = self.open.as_ref().map(|t| self.title_of(&t.title).to_string()).unwrap_or_default();
-                                    d.child(button(("send-to", n), l.t("send_to.button"), c).on_click(cx.listener(move |this, _, window, cx| {
+                    // Model name only when the model changes from the previous assistant message (`Spec 42` win 7).
+                    let show_model_name = !mine
+                        && model.is_some()
+                        && self.entries[..n].iter().rev().find_map(|prev| match &prev.body {
+                            Body::Message { role: Writer::Assistant, model: pm, .. } => Some(pm.as_ref()),
+                            _ => None,
+                        }) != Some(model.as_ref());
+                    let model_label = model.as_ref().map(|m| self.model_name(m)).unwrap_or_default();
+                    let is_last_answer = !mine
+                        && !self.entries[n + 1..].iter().any(|next| {
+                            matches!(&next.body, Body::Message { role: Writer::Assistant, .. })
+                        });
+                    let row_hovered = self.hovered_entry == Some(n);
+                    let show_all_actions = row_hovered;
+                    let show_copy_only = !show_all_actions && is_last_answer;
+                    let body_el: AnyElement = if mine {
+                        message_text(n, text, l, c, sel_state, on_sel_change).into_any_element()
+                    } else {
+                        crate::markdown::render_message(n, text, l.t("copy.code_block"), c)
+                    };
+                    let act_btn = |id: ElementId, ik: crate::icons::Icon, label: SharedString, c: Colors| {
+                        div()
+                            .id(id)
+                            .role(Role::Button)
+                            .aria_label(label.clone())
+                            .tooltip(crate::icons::tooltip(label.clone(), c))
+                            .focusable()
+                            .tab_stop(true)
+                            .h(px(24.))
+                            .px_1p5()
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(12.))
+                            .text_color(c.subtle)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c.hairline).text_color(c.text))
+                            .focus_visible(|s| s.shadow(crate::icons::focus_ring(c.accent)))
+                            .child(crate::icons::icon(ik, 13.0, c.subtle))
+                            .child(label)
+                    };
+                    let actions_row = div()
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .when(mine, |d| d.justify_end())
+                        .when(show_all_actions || show_copy_only, |d| {
+                            d.child(
+                                act_btn(("copy", n).into(), crate::icons::Icon::Copy, l.t("message.copy"), c)
+                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))),
+                            )
+                        })
+                        .when(show_all_actions && !mine && self.connected.viewing.is_none(), |d| {
+                            let send_text = text.clone();
+                            let from_title = self.open.as_ref().map(|t| self.title_of(&t.title).to_string()).unwrap_or_default();
+                            d.child(
+                                act_btn(("send-to", n).into(), crate::icons::Icon::SendTo, l.t("send_to.button"), c)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_send_to_picker(n, &from_title, &send_text, window, cx);
-                                    })))
-                                })
-                                // Only a thread of this ledger that is written here can have a branch.
-                                .when(self.connected.viewing.is_none(), |d| d.child(button(("branch", n), l.t("message.branch"), c).on_click(cx.listener(move |this, _, window, cx| this.branch(at, window, cx)))))
-                                .when(mine && self.connected.viewing.is_none() && self.open_turn().is_none(), |d| {
-                                    let undo_text = text.clone();
-                                    d.child(button(("undo", n), l.t(crate::undo_view::ACTION_LABEL_KEY), c).on_click(cx.listener(move |this, _, _, cx| this.open_undo_modal(at, undo_text.clone(), cx))))
-                                }),
-                        )
-                        .when_some(
-                            self.send_to_picker.as_ref().filter(|(idx, _)| *idx == n).map(|(_, p)| p.clone()),
-                            |d, picker| d.child(div().pt_1().child(picker)),
-                        )
+                                    })),
+                            )
+                        })
+                        .when(show_all_actions && self.connected.viewing.is_none(), |d| {
+                            d.child(
+                                act_btn(("branch", n).into(), crate::icons::Icon::Branch, l.t("message.branch"), c)
+                                    .on_click(cx.listener(move |this, _, window, cx| this.branch(at, window, cx))),
+                            )
+                        })
+                        .when(show_all_actions && mine && self.connected.viewing.is_none() && self.open_turn().is_none(), |d| {
+                            let undo_text = text.clone();
+                            d.child(
+                                act_btn(("undo", n).into(), crate::icons::Icon::Undo, l.t(crate::undo_view::ACTION_LABEL_KEY), c)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.open_undo_modal(at, undo_text.clone(), cx))),
+                            )
+                        });
+                    if mine {
+                        div().child(div()
+                            .id(("msg-wrap", n))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap_0p5()
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if this.hovered_entry != Some(n) {
+                                        this.hovered_entry = Some(n);
+                                        cx.notify();
+                                    }
+                                } else if this.hovered_entry == Some(n) {
+                                    this.hovered_entry = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .when(karya_started, |d| {
+                                d.child(crate::peer_review_view::started_by_karya_pill(("karya-started", n), l, c))
+                            })
+                            .child(
+                                div()
+                                    .max_w(relative(0.78))
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .rounded(px(12.))
+                                    .border_1()
+                                    .border_color(c.hairline)
+                                    .bg(c.raised)
+                                    .child(body_el),
+                            )
+                            .child(actions_row))
+                    } else {
+                        div().child(div()
+                            .id(("msg-wrap", n))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if this.hovered_entry != Some(n) {
+                                        this.hovered_entry = Some(n);
+                                        cx.notify();
+                                    }
+                                } else if this.hovered_entry == Some(n) {
+                                    this.hovered_entry = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .when(show_model_name, |d| d.child(who(model_label, c)))
+                            .child(body_el)
+                            .child(actions_row)
+                            .when_some(
+                                self.send_to_picker.as_ref().filter(|(idx, _)| *idx == n).map(|(_, p)| p.clone()),
+                                |d, picker| d.child(div().pt_1().child(picker)),
+                            ))
+                    }
                 }
                 Body::Tool { name, input, result, .. } => {
+                    // Fold consecutive tool rows into a single summary line (`Spec 42` win 4).
+                    // Failed steps and currently running steps always stay visible.
+                    let group_start = {
+                        let mut s = n;
+                        while s > 0 && matches!(self.entries[s - 1].body, Body::Tool { .. }) {
+                            s -= 1;
+                        }
+                        s
+                    };
+                    let mut group_end = n + 1;
+                    while group_end < self.entries.len() && matches!(self.entries[group_end].body, Body::Tool { .. }) {
+                        group_end += 1;
+                    }
+                    let group_len = group_end - group_start;
+                    let group_has_running = (group_start..group_end).any(|idx| {
+                        matches!(&self.entries[idx].body, Body::Tool { result: None, .. })
+                    });
+                    let group_has_failed = (group_start..group_end).any(|idx| {
+                        matches!(&self.entries[idx].body, Body::Tool { result: Some((ks_code_core::ledger::ToolStatus::Failed, _)), .. })
+                    });
+                    let group_open = self.open_tool_groups.contains(&group_start) || group_has_running;
+                    let is_failed = matches!(result, Some((ks_code_core::ledger::ToolStatus::Failed, _)));
+                    if n != group_start && !group_open && !is_failed {
+                        return div().into_any_element();
+                    }
+                    let summary_header = (n == group_start).then(|| {
+                        let label = if group_len == 1 {
+                            l.t("tool.worked_one")
+                        } else {
+                            l.with("tool.worked_steps", "count", &group_len.to_string())
+                        };
+                        let dot_color = if group_has_failed {
+                            c.removed
+                        } else if group_has_running {
+                            c.accent
+                        } else {
+                            c.added
+                        };
+                        let chev = if group_open { crate::icons::Icon::ChevD } else { crate::icons::Icon::ChevR };
+                        div()
+                            .id(("tool-group", group_start))
+                            .role(Role::Button)
+                            .aria_label(label.clone())
+                            .aria_expanded(group_open)
+                            .focusable()
+                            .tab_stop(true)
+                            .py_0p5()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(px(12.5))
+                            .text_color(c.subtle)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c.text))
+                            .child(div().size(px(8.)).rounded_full().bg(dot_color))
+                            .child(label)
+                            .child(crate::icons::icon(chev, 12.0, c.subtle))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.open_tool_groups.remove(&group_start) {
+                                    this.open_tool_groups.insert(group_start);
+                                }
+                                cx.notify();
+                            }))
+                    });
+                    if !group_open && !is_failed {
+                        return div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .px_4()
+                            .py_1()
+                            .child(div().w_full().min_w_0().max_w(px(760.)).children(summary_header))
+                            .into_any_element();
+                    }
                     let seq = entry.seq;
                     let state = match result {
                         None => l.t("tool.running"),
@@ -8634,39 +8812,47 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .children(summary_header)
                         .child(
                             div()
+                                .pl_3()
+                                .border_l_2()
+                                .border_color(if is_failed { c.removed } else { c.hairline })
                                 .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(div().flex_1().min_w_0().child(note(headline)))
-                                .children(target_btn)
-                                .when(
-                                    matches!(name.to_ascii_lowercase().as_str(), "bash" | "shell" | "run_command" | "command" | "execute" | "terminal"),
-                                    |d| {
-                                        d.child(
-                                            button(("tool-term", n), l.t("agni.show_in_terminal"), c)
-                                                .text_size(px(12.))
-                                                .border_color(c.hairline)
-                                                .on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))),
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().flex_1().min_w_0().child(note(headline).when(is_failed, |d| d.text_color(c.removed))))
+                                        .children(target_btn)
+                                        .when(
+                                            matches!(name.to_ascii_lowercase().as_str(), "bash" | "shell" | "run_command" | "command" | "execute" | "terminal"),
+                                            |d| {
+                                                d.child(
+                                                    crate::icons::icon_button(("tool-term", n), crate::icons::Icon::Terminal, l.t("agni.show_in_terminal"), c)
+                                                        .on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))),
+                                                )
+                                            },
                                         )
-                                    },
+                                        .children(toggle_btn),
                                 )
-                                .children(toggle_btn),
+                                .children(detail_text.map(|d| {
+                                    crate::selectable_text::code_block_with_copy(
+                                        ("tool", n),
+                                        n,
+                                        0,
+                                        d,
+                                        l.t("copy.code_block"),
+                                        c,
+                                        sel_state,
+                                        Some(on_sel_change),
+                                    )
+                                })),
                         )
-                        .children(detail_text.map(|d| {
-                            crate::selectable_text::code_block_with_copy(
-                                ("tool", n),
-                                n,
-                                0,
-                                d,
-                                l.t("copy.code_block"),
-                                c,
-                                sel_state,
-                                Some(on_sel_change),
-                            )
-                        }))
                 }
                 Body::Spec { path: Some(path), .. } => note(l.with(if is_update(&self.entries, n) { "spec.updated" } else { "spec.locked" }, "file", path)),
                 Body::Spec { path: None, .. } => note(l.t("plan.approved")),

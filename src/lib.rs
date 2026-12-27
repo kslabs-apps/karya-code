@@ -25,6 +25,7 @@ pub use ks_code_cli::handoff;
 pub mod journal_card_view;
 mod keys;
 pub use ks_code_cli::logs;
+pub mod markdown;
 pub mod mention_view;
 pub mod notice;
 pub mod own_command;
