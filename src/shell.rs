@@ -255,6 +255,8 @@ pub struct Shell {
     hovered_thread: Option<ThreadId>,
     /// Last-activity timestamp (`at_ms`) per thread id, refreshed with `reload_sidebar`.
     thread_times: HashMap<String, i64>,
+    /// Whether the composer's `+` menu (Add picture, Files, Terminal, Review) is open (`Spec 42`).
+    plus_menu_open: bool,
     archive_undo: Option<(ThreadId, SharedString, Instant)>,
     delete_confirm: Option<DeleteConfirm>,
     delete_cancel_focus: FocusHandle,
@@ -497,7 +499,7 @@ impl Shell {
         let initial_drafts: HashMap<String, String> = HashMap::new();
         let shell_entity = cx.entity().clone();
         let agents_view = cx.new(|cx| swarm_view::AgentsPaneView::new(&shell_entity, cx));
-        let composer = cx.new(|cx| Field::new("composer", 10, cx).with_end_room(voice_view::MIC_ROOM));
+        let composer = cx.new(|cx| Field::new("composer", 10, cx).borderless());
         let search = cx.new(|cx| Field::new("search", 1, cx).with_start_room(px(20.)));
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
@@ -688,6 +690,7 @@ impl Shell {
             archived_open: false,
             hovered_thread: None,
             thread_times: HashMap::new(),
+            plus_menu_open: false,
             archive_undo: None,
             delete_confirm: None,
             delete_cancel_focus: cx.focus_handle(),
@@ -2939,7 +2942,6 @@ impl Shell {
         cx.notify();
     }
 
-    #[allow(dead_code)] // wired into composer `+` menu in Step 4
     pub(in crate::shell) fn open_project_changes(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(folder) = self.open.as_ref().and_then(|t| self.project_folder_of(&t.project)) else {
             return;
@@ -9169,23 +9171,110 @@ impl Shell {
             .children(self.codesweep_banner(l, c, cx))
     }
 
-    fn composer(&self, l: Language, c: Colors, height: Pixels, cx: &Context<Self>) -> Div {
-        // What is asked about scrolls in a fifth of the window, so the buttons and the title stay in view.
-        let name = self.model().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(&m));
-        let act = if self.open_turn().is_some() {
-            button("stop", l.t("composer.stop"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.stop(&Stop, window, cx)))
-        } else {
-            let ready = self.can_send(cx);
-            let send = if ready { primary("send", l.t("composer.send"), c) } else { button("send", l.t("composer.send"), c).text_color(c.muted).border_color(c.hairline) };
-            send
-                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+    /// A quiet borderless dropdown trigger for the composer footer line (`Spec 42` message box).
+    fn drop_down_meta(&self, popup: Popup, shown: SharedString, icon_kind: Option<crate::icons::Icon>, warn: bool, cx: &Context<Self>) -> Div {
+        let Look { language: l, colors: c } = *cx.global::<Look>();
+        let (id, label) = match popup {
+            Popup::Mode => ("mode", l.t("composer.mode")),
+            Popup::Trust => ("trust", l.t("composer.trust")),
+            Popup::Model => ("model", l.t("composer.model")),
+            Popup::PeerReviewer => ("peer-reviewer", l.t("swarm.bar.reviewer")),
+            _ => ("meta", shown.clone()),
         };
+        let open = self.popup.filter(|(p, _)| *p == popup).map(|(_, at)| at);
+        let fg = if warn { c.warning } else { c.subtle };
+        let trigger = div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .aria_value(shown.clone())
+            .aria_expanded(open.is_some())
+            .tooltip(crate::icons::tooltip(label.clone(), c))
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .h(px(22.))
+            .px_1()
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(12.))
+            .line_height(px(20.))
+            .text_color(fg)
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .hover(|s| s.bg(c.hairline).text_color(c.text))
+            .focus_visible(|s| s.shadow(crate::icons::focus_ring(c.accent)))
+            .children(icon_kind.map(|ik| crate::icons::icon(ik, 13.0, fg)))
+            .when(!shown.is_empty(), |d| d.child(shown))
+            .child(crate::icons::icon(crate::icons::Icon::ChevD, 11.0, fg))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_popup(popup, window, cx)));
+        let el = div().relative().flex().child(trigger);
+        let Some(at) = open else { return el };
+        el.child(self.popup_panel(popup, label, true, at, cx))
+    }
+
+    fn composer(&self, viewport_w: f32, l: Language, c: Colors, height: Pixels, cx: &Context<Self>) -> Div {
+        let narrow = viewport_w < 600.;
+        let running = self.open_turn().is_some();
+        let has_text = self.can_send(cx);
+        let name = self.model().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(&m));
+        let proj_name = self
+            .open
+            .as_ref()
+            .and_then(|t| self.projects.iter().find(|(p, _)| p.id == t.project))
+            .map(|(p, _)| SharedString::from(p.name.clone()));
+        let show_stop = running && !has_text;
+        let act_label = if show_stop { l.t("composer.stop") } else { l.t("composer.send") };
+        let act_id = if show_stop { "stop" } else { "send" };
+        let act_enabled = show_stop || has_text;
+        let act = div()
+            .id(act_id)
+            .role(Role::Button)
+            .aria_label(act_label.clone())
+            .tooltip(crate::icons::tooltip(act_label, c))
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .size(px(30.))
+            .rounded_full()
+            .bg(c.text)
+            .when(!act_enabled, |d| d.opacity(0.38))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.88))
+            .focus_visible(|s| s.shadow(crate::icons::focus_ring(c.accent)))
+            .child(crate::icons::icon(
+                if show_stop { crate::icons::Icon::Stop } else { crate::icons::Icon::Send },
+                15.0,
+                c.bg,
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if show_stop {
+                    this.stop(&Stop, window, cx);
+                } else {
+                    this.send(window, cx);
+                }
+            }));
         let mode = self.mode();
         let asks = self.model().is_some();
-        let trust = asks.then(|| self.drop_down(Popup::Trust, l.t(&format!("trust.{}", self.trust().word())), cx));
+        let trust_warn = asks && self.trust() == Trust::All;
+        let trust = asks.then(|| {
+            let trust_text = if narrow {
+                SharedString::default()
+            } else {
+                l.t(&format!("trust.{}", self.trust().word()))
+            };
+            self.drop_down_meta(Popup::Trust, trust_text, Some(crate::icons::Icon::Shield), trust_warn, cx)
+        });
         let bypass_pill = (asks && self.trust() == Trust::All).then(|| {
             let open_tid = self.open.as_ref().map(|t| t.id.clone());
             button("bypass-on-toggle", l.t("trust.bypass.active"), c)
+                .text_size(px(11.5))
+                .py_0p5()
                 .border_color(c.warning)
                 .bg(c.warning)
                 .text_color(gpui::hsla(0.11, 1., 0.06, 1.))
@@ -9195,14 +9284,99 @@ impl Shell {
                     }
                 }))
         });
-        // Only when nothing runs: the command would have to cut it off. A thread without a question is still empty.
-        let terminal = (self.open_turn().is_none() && !self.entries.is_empty() && self.settings_path.is_some())
-            .then(|| button("terminal", l.t("terminal.button"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))));
-        let review = (self.open_turn().is_none() && self.standing.plan.is_none() && self.standing.draft.is_none()).then(|| self.reviewer()).flatten().map(|model| {
-            button("review", l.t("review.button"), c)
-                .aria_label(l.with("review.by", "model", &self.model_name(&model)))
+        let can_terminal = !running && !self.entries.is_empty() && self.settings_path.is_some();
+        let can_review = !running && self.standing.plan.is_none() && self.standing.draft.is_none() && self.reviewer().is_some();
+        let has_folder = self.open.as_ref().and_then(|t| self.project_folder_of(&t.project)).is_some();
+        let plus_menu = self.plus_menu_open.then(|| {
+            let shell_add = cx.entity().downgrade();
+            let menu_item = |id: &'static str, ik: crate::icons::Icon, label: SharedString| {
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.5))
+                    .text_color(c.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c.hairline))
+                    .child(crate::icons::icon(ik, 15.0, c.subtle))
+                    .child(label)
+            };
+            div()
+                .id("composer-plus-menu")
+                .role(Role::Menu)
+                .aria_label(l.t("composer.add_tools"))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .w(px(210.))
+                .p_1()
+                .rounded(px(10.))
+                .border_1()
                 .border_color(c.border)
-                .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
+                .bg(c.raised)
+                .shadow_md()
+                .child(menu_item("plus-add-picture", crate::icons::Icon::Image, l.t("pictures.add")).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.plus_menu_open = false;
+                        let prompt = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: true,
+                            prompt: None,
+                        });
+                        let target = shell_add.clone();
+                        cx.spawn(async move |_, cx| {
+                            if let Ok(Ok(Some(paths))) = prompt.await {
+                                let _ = target.update(cx, |this, cx| {
+                                    this.pending_pictures.add_paths(&paths);
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                        cx.notify();
+                    }),
+                ))
+                .when(has_folder, |d| {
+                    d.child(menu_item("plus-files", crate::icons::Icon::File, l.t("sidebar.files")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.plus_menu_open = false;
+                            this.show_files(true, cx);
+                        }),
+                    ))
+                })
+                .when(can_terminal, |d| {
+                    d.child(menu_item("terminal", crate::icons::Icon::Terminal, l.t("terminal.button")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.plus_menu_open = false;
+                            this.open_terminal(cx);
+                        }),
+                    ))
+                })
+                .when(has_folder, |d| {
+                    d.child(menu_item("plus-review-changes", crate::icons::Icon::Diff, l.t("changes.title")).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.plus_menu_open = false;
+                            this.open_project_changes(window, cx);
+                        }),
+                    ))
+                })
+                .when(can_review, |d| {
+                    d.child(menu_item("review", crate::icons::Icon::Check, l.t("review.button")).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.plus_menu_open = false;
+                            this.review(window, cx);
+                        }),
+                    ))
+                })
         });
         let (ctx_pill, ctx_panel) = self.context_pill_and_panel(l, c, cx);
         let active_model_sees = self
@@ -9214,35 +9388,37 @@ impl Shell {
         let shell_rm = cx.entity().downgrade();
         let shell_add = cx.entity().downgrade();
         let shell_sw = cx.entity().downgrade();
-        let pictures_strip = crate::pictures_view::render_attachment_strip(
-            &self.pending_pictures,
-            l,
-            c,
-            move |idx, _, app| {
-                let _ = shell_rm.update(app, |this, cx| {
-                    this.pending_pictures.remove(idx);
-                    cx.notify();
-                });
-            },
-            move |_window, app| {
-                let prompt = app.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: true,
-                    prompt: None,
-                });
-                let target = shell_add.clone();
-                app.spawn(async move |cx| {
-                    if let Ok(Ok(Some(paths))) = prompt.await {
-                        let _ = target.update(cx, |this, cx| {
-                            this.pending_pictures.add_paths(&paths);
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
-            },
-        );
+        let pictures_strip = (!self.pending_pictures.is_empty()).then(|| {
+            crate::pictures_view::render_attachment_strip(
+                &self.pending_pictures,
+                l,
+                c,
+                move |idx, _, app| {
+                    let _ = shell_rm.update(app, |this, cx| {
+                        this.pending_pictures.remove(idx);
+                        cx.notify();
+                    });
+                },
+                move |_window, app| {
+                    let prompt = app.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: true,
+                        prompt: None,
+                    });
+                    let target = shell_add.clone();
+                    app.spawn(async move |cx| {
+                        if let Ok(Ok(Some(paths))) = prompt.await {
+                            let _ = target.update(cx, |this, cx| {
+                                this.pending_pictures.add_paths(&paths);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                },
+            )
+        });
         let cannot_see_banner = crate::pictures_view::render_cannot_see_banner(
             !self.pending_pictures.is_empty(),
             active_model_sees,
@@ -9267,50 +9443,133 @@ impl Shell {
                 let note = l.t("provider.antigravity_no_ask_person");
                 div().id("antigravity-ask-note").text_size(px(11.)).text_color(c.muted).child(text!(note))
             });
+        let reviewer_label = (!narrow).then(|| {
+            let r = self
+                .effective_reviewer_for(self.model().as_ref())
+                .as_ref()
+                .map(|m| self.model_name(m));
+            r.map(|rm| self.drop_down_meta(Popup::PeerReviewer, rm, None, false, cx))
+        }).flatten();
         div()
             .flex_none()
             .flex()
             .justify_center()
             .px_4()
-            .pb_4()
-            .pt_2()
+            .pb_3()
+            .pt_1()
             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
                 this.pending_pictures.add_paths(paths.paths());
                 cx.notify();
             }))
             .child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.peer_review_banner(l, c, cx)).children(self.mail_waiting_card(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children((self.entries.is_empty() && !self.has_hidden_clear_header()).then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.mention_popup.clone()).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).children(cannot_see_banner).child(pictures_strip).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
+                    .w_full()
+                    .max_w(px(760.))
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(self.drop_down(Popup::Model, name, cx))
-                    .child(self.drop_down(
-                        Popup::PeerReviewer,
-                        crate::peer_review_view::reviewer_pill_label(
-                            self.effective_reviewer_for(self.model().as_ref())
-                                .as_ref()
-                                .map(|m| self.model_name(m))
-                                .as_deref(),
-                            l,
-                        ),
-                        cx,
-                    ))
-                    .child(self.drop_down(Popup::Mode, l.t(&format!("mode.{}", mode.word())), cx))
-                    .children(trust)
-                    .children(bypass_pill)
-                    .child(ctx_pill)
-                    // The hint is whole or not there: where it does not fit beside the first, empty part it goes
-                    // to a second line, which is not seen.
+                    .flex_col()
+                    .gap_1p5()
+                    .children(self.swarm_bar(l, c, cx))
+                    .children(self.peer_review_banner(l, c, cx))
+                    .children(self.mail_waiting_card(l, c, cx))
+                    .children(self.own_command_banner(l, c, cx))
+                    .children(self.queue_bar(l, c, cx))
+                    .children(self.fallback_notice_line(l, c, cx))
+                    .children(self.helpers_line(l, c, cx))
+                    .children(self.compact_running_banner(l, c, cx))
+                    .children((self.entries.is_empty() && !self.has_hidden_clear_header()).then(|| self.compact_divider_element(l, c, cx)).flatten())
+                    .children(self.rules_consent_panel(l, c, cx))
+                    .children(self.dictation_line(l, c))
+                    .children(self.decision(l, c, height, cx))
+                    .children(self.mention_popup.clone())
+                    .children(self.slash_popup_element(l, c, cx))
+                    .children(ctx_panel)
+                    .children(plus_menu)
+                    .children(gemini_note)
+                    .children(cannot_see_banner)
+                    // One rounded 18 px message box (`Spec 42` message box).
                     .child(
-                        div().flex_1().min_w_0().h(px(18.)).overflow_hidden().flex().flex_wrap().text_size(px(12.)).line_height(px(18.)).text_color(c.muted)
-                            .child(div().flex_none().w(px(1.)).h(px(18.)))
-                            .child(div().flex_none().whitespace_nowrap().child(l.t("composer.hint"))),
+                        div()
+                            .id("composer-box")
+                            .rounded(px(18.))
+                            .border_1()
+                            .border_color(c.border)
+                            .bg(c.surface)
+                            .px_2p5()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .children(pictures_strip)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .gap_1p5()
+                                    .min_h(px(30.))
+                                    .child(
+                                        crate::icons::icon_button_sized(
+                                            "composer-plus",
+                                            crate::icons::Icon::Plus,
+                                            16.0,
+                                            30.0,
+                                            l.t("composer.add_tools"),
+                                            c.subtle,
+                                            c,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.plus_menu_open = !this.plus_menu_open;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(self.composer.clone()))
+                                    .children(self.mic_button(l, c, cx))
+                                    .child(act),
+                            ),
                     )
-                    .child(div().ml_auto().flex().gap_2().children(terminal).children(review).child(act)),
-            ),
-        )
+                    // Quiet borderless metadata line directly under the box (`Spec 42` message box).
+                    .child(
+                        div()
+                            .h(px(24.))
+                            .px_1p5()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .children(proj_name.map(|pn| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_none()
+                                            .text_size(px(12.))
+                                            .text_color(c.subtle)
+                                            .child(crate::icons::icon(crate::icons::Icon::Folder, 13.0, c.subtle))
+                                            .when(!narrow, |d| d.child(pn))
+                                    }))
+                                    .child(self.drop_down_meta(Popup::Mode, l.t(&format!("mode.{}", mode.word())), None, false, cx))
+                                    .children(trust)
+                                    .children(bypass_pill),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.drop_down_meta(Popup::Model, name, None, false, cx))
+                                    .children(reviewer_label)
+                                    .child(ctx_pill),
+                            ),
+                    ),
+            )
     }
 
     /// What waits for the person above the composer: a program that asks, a plan or a spec. Nothing here takes
@@ -9817,7 +10076,7 @@ impl Render for Shell {
                     ),
                 )
             } else {
-                self.open.is_some().then(|| self.composer(l, c, window.viewport_size().height, cx))
+                self.open.is_some().then(|| self.composer(viewport_w, l, c, window.viewport_size().height, cx))
             };
             let primary = div().flex().flex_col().size_full().child(div().flex_1().min_h_0().child(top)).children(bottom);
             if let Some(beside) = self.beside_view.clone() {

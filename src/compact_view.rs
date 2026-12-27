@@ -734,7 +734,8 @@ where
     Some(body.into_any_element())
 }
 
-/// Renders the compact `"32 %"` context pill beside the message box.
+/// Renders the 16 px circular context usage ring (`Spec 42` message box).
+/// Exact percentage is shown in the tooltip and click opens the breakdown panel; amber from 80% up.
 pub fn render_context_pill<F>(
     view: &ContextView,
     open: bool,
@@ -747,7 +748,57 @@ where
 {
     let pct = format_pill_percent(view.percent);
     let label = lang.with("compact.view.pill", "percent", &pct);
-    chip_button("context-usage-pill", label, open, c)
+    let frac = (view.percent / 100.0).clamp(0.02, 1.0);
+    let ring_color = if view.percent >= 80.0 { c.warning } else { c.accent };
+    let track_color = c.text.opacity(0.16);
+    let ring_canvas = gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let side = bounds.size.width.as_f32().min(bounds.size.height.as_f32()).max(12.0);
+            let cx_f = bounds.origin.x.as_f32() + side * 0.5;
+            let cy_f = bounds.origin.y.as_f32() + side * 0.5;
+            let r = side * 0.35;
+            let draw_arc = |start: f32, sweep: f32, color: Hsla, window: &mut Window| {
+                let segs = 28usize;
+                let mut pb = gpui::PathBuilder::stroke(px(2.0));
+                for i in 0..=segs {
+                    let a = start + sweep * (i as f32 / segs as f32);
+                    let pt = gpui::point(px(cx_f + r * a.cos()), px(cy_f + r * a.sin()));
+                    if i == 0 {
+                        pb.move_to(pt);
+                    } else {
+                        pb.line_to(pt);
+                    }
+                }
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            draw_arc(0.0, std::f32::consts::TAU, track_color, window);
+            draw_arc(-std::f32::consts::FRAC_PI_2, std::f32::consts::TAU * frac, ring_color, window);
+        },
+    )
+    .size(px(16.));
+    div()
+        .id("context-usage-pill")
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .aria_expanded(open)
+        .tooltip(crate::icons::tooltip(label, c))
+        .focusable()
+        .tab_stop(true)
+        .flex_none()
+        .size(px(24.))
+        .rounded_full()
+        .border_1()
+        .border_color(if open { c.border } else { gpui::transparent_black() })
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(c.hairline))
+        .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+        .child(ring_canvas)
         .on_click(move |_, window, cx| on_action(CompactViewAction::ToggleContextPanel, window, cx))
         .into_any_element()
 }
