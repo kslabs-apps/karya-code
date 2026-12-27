@@ -6720,3 +6720,27 @@ fn b35_suggest_next_message_only_from_second_answer_and_non_local(cx: &mut TestA
         assert!(!s.should_opt_in_suggestion(&t2, &model), "local provider must never opt in");
     });
 }
+
+/// Step 8 cold-launch check: `app::run()` installs the macOS notification delegate BEFORE
+/// `gpui_platform::application()` / `app.run(...)` (`applicationDidFinishLaunching:`), and any
+/// queued `thread_id` delivered at cold launch opens that chat and closes Settings once `Shell` opens.
+#[gpui::test]
+fn notification_click_delegate_installs_at_startup_and_opens_waiting_chat(cx: &mut TestAppContext) {
+    let app_src = include_str!("app.rs");
+    let install_at = app_src.find("crate::notice::install_delegate_at_startup();").expect("startup delegate install");
+    let app_run_at = app_src.find("gpui_platform::application()").expect("gpui application start");
+    assert!(install_at < app_run_at, "delegate must be installed before applicationDidFinishLaunching");
+
+    let mut ledger = Ledger::in_memory().unwrap();
+    let proj = ledger.add_project("notify-proj", Some("/work/notify")).unwrap();
+    let t1 = ledger.start_thread(&proj, None).unwrap();
+    let t2 = ledger.start_thread(&proj, None).unwrap();
+    let settings = Settings { thread: Some(t1.0.clone()), ..Default::default() };
+    let (shell, visual) = open_with(cx, ledger, fake(), settings, None);
+    shell.update_in(visual, |s, window, cx| {
+        s.settings_shown = true;
+        s.drain_clicked_thread(Some(t2.0.clone()), window, cx);
+        assert!(!s.settings_shown, "clicking a notice closes Settings");
+        assert_eq!(s.open.as_ref().map(|t| t.id.clone()), Some(t2.clone()));
+    });
+}

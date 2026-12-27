@@ -282,6 +282,20 @@ pub fn mac_status_lang_key() -> Option<&'static str> {
     None
 }
 
+/// Installs the macOS `UNUserNotificationCenterDelegate` before `applicationDidFinishLaunching:`
+/// so cold-launch notification clicks deliver `thread_id`. Never asks for notification permission.
+pub fn install_delegate_at_startup() {
+    #[cfg(target_os = "macos")]
+    {
+        if !cfg!(test)
+            && !SUPPRESS_SYSTEM_NOTICES.load(std::sync::atomic::Ordering::Relaxed)
+            && std::env::var_os("KS_CODE_NO_OS_NOTICES").is_none()
+        {
+            ks_code_cli::mac_notify::install_delegate();
+        }
+    }
+}
+
 /// Refreshes cached macOS notification authorization status without prompting.
 pub fn refresh_mac_status() {
     #[cfg(target_os = "macos")]

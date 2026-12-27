@@ -205,6 +205,10 @@ void ks_mac_notify_install_delegate(void) {
     }
 }
 
+int ks_mac_notify_is_delegate_installed(void) {
+    return atomic_load(&g_delegate_installed) ? 1 : 0;
+}
+
 void ks_mac_notify_request_permission(void) {
     @autoreleasepool {
         if (!ks_is_bundled() || getenv("KS_CODE_NO_OS_NOTICES") != NULL) {

@@ -1062,15 +1062,29 @@ impl Shell {
             cx.activate(true);
         }
         if let Some(clicked_thread) = crate::notice::take_clicked_thread() {
-            self.skipped = 0;
-            self.look_at_ledger(cx);
-            if let Some(id) = clicked_thread.map(ThreadId).filter(|id| self.ledger.thread(id).is_ok_and(|t| t.is_some())) {
-                self.settings_shown = false;
-                self.show(&id, window, cx);
-            }
-            window.activate_window();
-            cx.activate(true);
+            self.drain_clicked_thread(clicked_thread, window, cx);
         }
+    }
+
+    /// Opens the waiting chat attached to a clicked macOS notification (including cold-launch clicks)
+    /// and brings the window to the front.
+    pub(in crate::shell) fn drain_clicked_thread(
+        &mut self,
+        clicked_thread: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.skipped = 0;
+        self.look_at_ledger(cx);
+        if let Some(id) = clicked_thread
+            .map(ThreadId)
+            .filter(|id| self.ledger.thread(id).is_ok_and(|t| t.is_some()))
+        {
+            self.settings_shown = false;
+            self.show(&id, window, cx);
+        }
+        window.activate_window();
+        cx.activate(true);
     }
 
     /// Cheap when nothing happened.
@@ -8898,6 +8912,8 @@ impl Shell {
                         && n + 1 == self.entries.len()
                         && self.open_turn().is_none();
                     let line = note(said.into())
+                        .min_w_0()
+                        .max_w_full()
                         .text_color(if *outcome == TurnOutcome::Failed { c.text } else { c.subtle })
                         .when(*outcome == TurnOutcome::Failed, |d| d.pl_2().border_l_2().border_color(c.warning));
                     let failed_report = (*outcome == TurnOutcome::Failed).then(|| {
@@ -8941,6 +8957,8 @@ impl Shell {
                             )
                     } else if let Some(report_btn) = failed_report {
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_wrap()
                             .items_center()

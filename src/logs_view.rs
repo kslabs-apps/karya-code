@@ -29,7 +29,29 @@ impl Shell {
 
     /// The button for the page is only there when the page has something to work on.
     pub(super) fn logs_button(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        (self.settings.logs == Extension::On && self.logs_project().is_some()).then(|| button("logs", l.t("logs.title"), c).on_click(cx.listener(|this, _, window, cx| this.open_logs(window, cx))))
+        (self.settings.logs == Extension::On && self.logs_project().is_some()).then(|| {
+            div()
+                .id("logs")
+                .role(Role::Button)
+                .aria_label(l.t("logs.title"))
+                .tooltip(crate::icons::tooltip(l.t("logs.title"), c))
+                .focusable()
+                .tab_stop(true)
+                .flex_none()
+                .h(px(30.))
+                .px_2()
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .text_size(px(12.5))
+                .text_color(c.subtle)
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .hover(|s| s.bg(c.hairline).text_color(c.text))
+                .focus_visible(|s| s.shadow(crate::icons::focus_ring(c.accent)))
+                .child(l.t("logs.title"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_logs(window, cx)))
+        })
     }
 
     pub fn open_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {

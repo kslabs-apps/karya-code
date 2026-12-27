@@ -472,12 +472,14 @@ pub fn preview_page(project: &Path, path: &str, offset: u64, max_bytes: usize) -
     {
         bytes.truncate(pos + 1);
     }
+    let mut read_len = bytes.len();
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(e) if has_more && e.utf8_error().error_len().is_none() => {
             let good = e.utf8_error().valid_up_to();
             let mut bytes = e.into_bytes();
             bytes.truncate(good);
+            read_len = good;
             String::from_utf8(bytes).map_err(io::Error::other)?
         }
         Err(_) if offset == 0 => {
@@ -490,10 +492,11 @@ pub fn preview_page(project: &Path, path: &str, offset: u64, max_bytes: usize) -
         }
         Err(e) => {
             let bytes = e.into_bytes();
+            read_len = bytes.len();
             String::from_utf8_lossy(&bytes).into_owned()
         }
     };
-    let next = offset.saturating_add(text.len() as u64);
+    let next = offset.saturating_add(read_len as u64);
     let next_offset = (has_more && next < total_bytes).then_some(next);
     Ok(PreviewPage {
         text,
@@ -519,7 +522,26 @@ fn has_head_commit(project: &Path) -> bool {
     git(project, &["--no-optional-locks", "rev-parse", "--verify", "HEAD"]).is_ok()
 }
 
-fn parse_numstat_z(raw: &str, out: &mut HashMap<String, (usize, usize)>) {
+fn repo_prefix(project: &Path) -> String {
+    let raw = git(project, &["--no-optional-locks", "rev-parse", "--show-prefix"]).unwrap_or_default();
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.contains('\\') {
+        trimmed.replace('\\', "/")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn strip_repo_prefix(path: &str, prefix: &str) -> Option<String> {
+    let norm = if path.contains('\\') { path.replace('\\', "/") } else { path.to_owned() };
+    if prefix.is_empty() {
+        Some(norm)
+    } else {
+        norm.strip_prefix(prefix).filter(|s| !s.is_empty()).map(str::to_owned)
+    }
+}
+
+fn parse_numstat_z(raw: &str, prefix: &str, out: &mut HashMap<String, (usize, usize)>) {
     let mut parts = raw.split('\0');
     while let Some(rec) = parts.next() {
         if rec.is_empty() {
@@ -529,15 +551,18 @@ fn parse_numstat_z(raw: &str, out: &mut HashMap<String, (usize, usize)>) {
         let (Some(add_s), Some(del_s), Some(path_part)) = (cols.next(), cols.next(), cols.next()) else {
             continue;
         };
-        let path = if path_part.is_empty() {
+        let raw_path = if path_part.is_empty() {
             // Rename format in `-z`: "<add>\t<del>\t\0<old>\0<new>\0"
             let _old = parts.next();
             match parts.next() {
-                Some(new_p) if !new_p.is_empty() => new_p.to_owned(),
+                Some(new_p) if !new_p.is_empty() => new_p,
                 _ => continue,
             }
         } else {
-            path_part.to_owned()
+            path_part
+        };
+        let Some(path) = strip_repo_prefix(raw_path, prefix) else {
+            continue;
         };
         let added = add_s.parse::<usize>().unwrap_or(0);
         let removed = del_s.parse::<usize>().unwrap_or(0);
@@ -545,6 +570,55 @@ fn parse_numstat_z(raw: &str, out: &mut HashMap<String, (usize, usize)>) {
         entry.0 = entry.0.saturating_add(added);
         entry.1 = entry.1.saturating_add(removed);
     }
+}
+
+fn parse_status_z(
+    status_raw: &str,
+    prefix: &str,
+    counts: &mut HashMap<String, (usize, usize)>,
+    mut count_new: impl FnMut(&str) -> usize,
+) -> Vec<ChangedFile> {
+    let mut out = Vec::new();
+    let mut parts = status_raw.split('\0');
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry.as_bytes()[0];
+        let y = entry.as_bytes()[1];
+        let raw_rel = &entry[3..];
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            // `git status --porcelain=v1 -z` emits `XY new\0old\0` — `entry` already holds `new`.
+            let _old = parts.next();
+        }
+        let Some(rel) = strip_repo_prefix(raw_rel, prefix) else {
+            continue;
+        };
+        let kind = if x == b'?' && y == b'?' {
+            ChangeKind::Added
+        } else if x == b'R' || y == b'R' {
+            ChangeKind::Renamed
+        } else if x == b'D' || y == b'D' {
+            ChangeKind::Deleted
+        } else if x == b'A' {
+            ChangeKind::Added
+        } else {
+            ChangeKind::Modified
+        };
+        let (added, removed) = if x == b'?' && y == b'?' {
+            (count_new(&rel), 0)
+        } else {
+            counts.remove(&rel).unwrap_or((0, 0))
+        };
+        out.push(ChangedFile {
+            path: rel,
+            kind,
+            added,
+            removed,
+        });
+    }
+    out.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()).then_with(|| a.path.cmp(&b.path)));
+    out
 }
 
 fn count_new_file_lines(project: &Path, rel_path: &str) -> usize {
@@ -584,77 +658,31 @@ pub fn git_changed_files(project: &Path) -> Option<Vec<ChangedFile>> {
     )
     .ok()?;
 
+    let prefix = repo_prefix(project);
     let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
     if has_head_commit(project) {
         if let Ok(ns) = git(
             project,
             &["--no-optional-locks", "-c", "core.quotePath=false", "diff", "HEAD", "--numstat", "-z", "--", "."],
         ) {
-            parse_numstat_z(&ns, &mut counts);
+            parse_numstat_z(&ns, &prefix, &mut counts);
         }
     } else {
         if let Ok(ns) = git(
             project,
             &["--no-optional-locks", "-c", "core.quotePath=false", "diff", "--cached", "--numstat", "-z", "--", "."],
         ) {
-            parse_numstat_z(&ns, &mut counts);
+            parse_numstat_z(&ns, &prefix, &mut counts);
         }
         if let Ok(ns) = git(
             project,
             &["--no-optional-locks", "-c", "core.quotePath=false", "diff", "--numstat", "-z", "--", "."],
         ) {
-            parse_numstat_z(&ns, &mut counts);
+            parse_numstat_z(&ns, &prefix, &mut counts);
         }
     }
 
-    let mut out = Vec::new();
-    let mut parts = status_raw.split('\0');
-    while let Some(entry) = parts.next() {
-        if entry.len() < 4 {
-            continue;
-        }
-        let x = entry.as_bytes()[0];
-        let y = entry.as_bytes()[1];
-        let mut rel = entry[3..].to_owned();
-        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-            let _old = parts.next();
-            if let Some(new_p) = parts.next()
-                && !new_p.is_empty()
-            {
-                // git status -z v1 puts the destination first for R/C, source second!
-                let _ = new_p;
-            }
-        }
-        // `status` outputs paths from repo root; if `project` is a subfolder, strip nothing wrong.
-        let kind = if x == b'?' && y == b'?' {
-            ChangeKind::Added
-        } else if x == b'R' || y == b'R' {
-            ChangeKind::Renamed
-        } else if x == b'D' || y == b'D' {
-            ChangeKind::Deleted
-        } else if x == b'A' {
-            ChangeKind::Added
-        } else {
-            ChangeKind::Modified
-        };
-        let (added, removed) = if x == b'?' && y == b'?' {
-            (count_new_file_lines(project, &rel), 0)
-        } else {
-            counts.remove(&rel).unwrap_or((0, 0))
-        };
-        // Normalize backslashes on Windows.
-        if rel.contains('\\') {
-            rel = rel.replace('\\', "/");
-        }
-        out.push(ChangedFile {
-            path: rel,
-            kind,
-            added,
-            removed,
-        });
-    }
-    out.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()).then_with(|| a.path.cmp(&b.path)));
-    Some(out)
+    Some(parse_status_z(&status_raw, &prefix, &mut counts, |rel| count_new_file_lines(project, rel)))
 }
 
 fn synthetic_new_file_diff(project: &Path, rel_path: &str) -> Option<String> {
@@ -708,16 +736,16 @@ pub fn git_project_diff(project: &Path, only_path: Option<&str>) -> String {
     let pathspec = only_path.unwrap_or(".");
     if has_head_commit(project) {
         append_git(
-            &["--no-optional-locks", "-c", "core.quotePath=false", "diff", "HEAD", "--no-color", "--", pathspec],
+            &["--no-optional-locks", "-c", "core.quotePath=false", "diff", "HEAD", "--relative", "--no-color", "--", pathspec],
             &mut out,
         );
     } else {
         append_git(
-            &["--no-optional-locks", "-c", "core.quotePath=false", "diff", "--cached", "--no-color", "--", pathspec],
+            &["--no-optional-locks", "-c", "core.quotePath=false", "diff", "--cached", "--relative", "--no-color", "--", pathspec],
             &mut out,
         );
         append_git(
-            &["--no-optional-locks", "-c", "core.quotePath=false", "diff", "--no-color", "--", pathspec],
+            &["--no-optional-locks", "-c", "core.quotePath=false", "diff", "--relative", "--no-color", "--", pathspec],
             &mut out,
         );
     }
@@ -988,5 +1016,98 @@ mod tests {
         assert_eq!(normalize_path(Path::new(r"\\?\C:\work\proj")), PathBuf::from(r"C:\work\proj"));
         assert_eq!(normalize_path(Path::new(r"\\?\UNC\srv\share\proj")), PathBuf::from(r"\\srv\share\proj"));
         assert_eq!(normalize_path(Path::new("/work/proj")), PathBuf::from("/work/proj"));
+    }
+
+    #[test]
+    fn git_changed_files_keeps_neighbors_after_rename_and_copy() {
+        // Real temp repo: rename `a.txt` -> `a_new.txt` while modifying `b.txt` and `c.txt`.
+        let place = Place::new("rename-neighbors");
+        let run = |words: &[&str]| git(&place.project(), words).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "user.email", "t@localhost"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        place.put("a.txt", "alpha\n");
+        place.put("b.txt", "beta\n");
+        place.put("c.txt", "gamma\n");
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "initial"]);
+
+        run(&["mv", "a.txt", "a_new.txt"]);
+        place.put("b.txt", "beta changed\n");
+        place.put("c.txt", "gamma changed\n");
+
+        let changed = git_changed_files(&place.project()).unwrap();
+        let names: Vec<_> = changed.iter().map(|f| (f.path.as_str(), f.kind)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("a_new.txt", ChangeKind::Renamed),
+                ("b.txt", ChangeKind::Modified),
+                ("c.txt", ChangeKind::Modified),
+            ],
+            "rename must not swallow b.txt or c.txt"
+        );
+
+        // Copy (`C`) format: `C  c_copy.txt\0c_orig.txt\0 M b.txt\0`
+        let mut counts = HashMap::new();
+        counts.insert("c_copy.txt".to_owned(), (2, 0));
+        counts.insert("b.txt".to_owned(), (1, 1));
+        let parsed = parse_status_z("C  c_copy.txt\0c_orig.txt\0 M b.txt\0", "", &mut counts, |_| 0);
+        let parsed_names: Vec<_> = parsed.iter().map(|f| (f.path.as_str(), f.added, f.removed)).collect();
+        assert_eq!(parsed_names, vec![("b.txt", 1, 1), ("c_copy.txt", 2, 0)]);
+    }
+
+    #[test]
+    fn git_subfolder_project_strips_repo_prefix_for_status_numstat_diff_and_preview() {
+        let place = Place::new("subfolder-repo");
+        let run = |words: &[&str]| git(&place.project(), words).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "user.email", "t@localhost"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        place.put("root.txt", "outside\n");
+        place.put("sub/s.txt", "line one\n");
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "initial"]);
+
+        place.put("root.txt", "outside changed\n");
+        place.put("sub/s.txt", "line one\nline two\n");
+        place.put("sub/new.txt", "hello\nworld\n");
+
+        let sub = place.project().join("sub");
+        let changed = git_changed_files(&sub).unwrap();
+        let by_path: HashMap<_, _> = changed.iter().map(|c| (c.path.as_str(), c)).collect();
+        assert_eq!(changed.len(), 2, "only subfolder files should appear: {changed:?}");
+        assert_eq!(by_path["s.txt"].kind, ChangeKind::Modified);
+        assert_eq!((by_path["s.txt"].added, by_path["s.txt"].removed), (1, 0));
+        assert_eq!(by_path["new.txt"].kind, ChangeKind::Added);
+        assert_eq!((by_path["new.txt"].added, by_path["new.txt"].removed), (2, 0));
+
+        let diff = git_project_diff(&sub, None);
+        assert!(diff.contains("a/s.txt") && diff.contains("+line two"), "{diff}");
+        assert!(diff.contains("new.txt") && diff.contains("+hello"), "{diff}");
+        assert!(!diff.contains("root.txt"), "{diff}");
+
+        let page = preview_page(&sub, "s.txt", 0, PAGE_BYTES).unwrap();
+        assert_eq!(page.text, "line one\nline two\n");
+    }
+
+    #[test]
+    fn preview_page_advances_by_raw_bytes_not_lossy_utf8_len() {
+        let place = Place::new("raw-byte-page");
+        let mut raw = b"first\n".to_vec();
+        // Page 2 contains invalid UTF-8 bytes (0xFF, 0xFE) which expand to 3-byte U+FFFD under lossy decode.
+        raw.extend_from_slice(&[0xFF, 0xFE, b'x', b'\n']);
+        raw.extend_from_slice(b"tail\n");
+        std::fs::write(place.project().join("mixed.txt"), &raw).unwrap();
+
+        let p2 = preview_page(&place.project(), "mixed.txt", 6, 4).unwrap();
+        assert!(!p2.is_binary);
+        assert!(p2.text.len() > 4, "lossy replacement should expand beyond 4 raw bytes");
+        assert_eq!(p2.next_offset, Some(10), "next_offset must use raw bytes read (6+4=10), not text.len()");
+        let p3 = preview_page(&place.project(), "mixed.txt", p2.next_offset.unwrap(), 16).unwrap();
+        assert_eq!(p3.text, "tail\n");
+        assert_eq!(p3.next_offset, None);
     }
 }

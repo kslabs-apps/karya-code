@@ -43,6 +43,9 @@ pub fn start_elapsed_secs() -> f64 {
 
 pub fn run() {
     mark_start();
+    // Install the macOS notification delegate before `applicationDidFinishLaunching:` so
+    // cold-launch notification clicks deliver `thread_id` (never prompts for permission).
+    crate::notice::install_delegate_at_startup();
     // An update that was just installed is told that its app has started.
     confirm::on_start();
     #[cfg(feature = "ks-selftest")]

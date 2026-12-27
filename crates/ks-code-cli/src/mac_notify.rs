@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn ks_mac_notify_refresh_status();
     fn ks_mac_notify_status() -> c_int;
     fn ks_mac_notify_install_delegate();
+    fn ks_mac_notify_is_delegate_installed() -> c_int;
     fn ks_mac_notify_request_permission();
     fn ks_mac_notify_send(title: *const c_char, body: *const c_char, thread_id: *const c_char) -> c_int;
     fn ks_mac_notify_take_clicked_thread(buf: *mut c_char, cap: usize) -> usize;
@@ -58,6 +59,12 @@ pub fn refresh_status() {
 pub fn install_delegate() {
     // SAFETY: guarded with `dispatch_once`/atomic CAS inside Objective-C.
     unsafe { ks_mac_notify_install_delegate() };
+}
+
+/// Returns `true` when the `UNUserNotificationCenterDelegate` has been installed.
+pub fn is_delegate_installed() -> bool {
+    // SAFETY: atomic boolean read in Objective-C.
+    unsafe { ks_mac_notify_is_delegate_installed() != 0 }
 }
 
 /// Asks macOS for notification permission on demand (never called at startup).
@@ -110,6 +117,8 @@ mod tests {
     #[test]
     fn unbundled_test_process_never_uses_user_notifications() {
         assert!(!is_bundled());
+        install_delegate();
+        assert!(!is_delegate_installed());
         assert_eq!(permission_status(), PermissionStatus::Unbundled);
         assert!(!send("Karya Code", "Karya Code needs you", Some("t1")));
         assert_eq!(take_clicked_thread(), None);
