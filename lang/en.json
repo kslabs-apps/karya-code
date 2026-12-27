@@ -928,7 +928,7 @@
   "spec.updated": "You updated this spec: {file}",
   "suggest.a11y": "Suggestion: {text} Press Tab to use it.",
   "suggest.tab_pill": "Tab",
-  "suggest.text": "After an answer, Karya asks the same provider what you may write next and shows it in grey. Tab takes it. It uses some tokens.",
+  "suggest.text": "After an answer, Karya asks the same provider what you may write next and shows it in grey. Tab takes it. It uses some tokens. From the second answer on. Not with models on this computer.",
   "suggest.title": "Suggest my next message",
   "suggest.toggle": "Suggest my next message",
   "swarm.bar.antigravity_own_agents": "Antigravity uses its own agents",
