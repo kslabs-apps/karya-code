@@ -7346,6 +7346,10 @@ impl Shell {
             .border_r_1()
             .border_color(c.hairline)
             .bg(c.surface)
+            // Room for macOS traffic-light buttons inside the transparent title bar (`Spec 42` win 11).
+            .when(cfg!(target_os = "macos"), |d| {
+                d.child(div().flex_none().h(px(36.)).w_full().window_control_area(gpui::WindowControlArea::Drag))
+            })
             .child(
                 div()
                     .p_2()
@@ -9343,7 +9347,82 @@ impl Shell {
         .absolute()
         .inset_0();
         let middle = if self.rows() == 0 {
-            middle.child(bounds_probe).flex().items_center().justify_center().p_4().text_color(c.subtle).child(text!(l.t("thread.empty")))
+            let proj_name = self
+                .projects
+                .iter()
+                .find(|(p, _)| p.id == thread.project)
+                .map(|(p, _)| SharedString::from(p.name.clone()))
+                .unwrap_or_else(|| l.t("thread.empty"));
+            let model_str = self
+                .model()
+                .map(|m| self.model_name(&m))
+                .unwrap_or_default();
+            let changed_n = self.files.git.as_ref().and_then(|g| g.as_ref()).map_or(0, |g| g.changed);
+            let subtitle: SharedString = if changed_n > 0 {
+                format!("{model_str} · {}", l.with("empty.uncommitted", "count", &changed_n.to_string())).into()
+            } else {
+                model_str
+            };
+            let s1 = l.t("empty.starter.explain");
+            let s2 = if changed_n > 0 {
+                l.with("empty.starter.review_changes", "count", &changed_n.to_string())
+            } else {
+                l.t("empty.starter.plan")
+            };
+            let s3 = l.t("empty.starter.check");
+            let chip = |id: &'static str, text: SharedString| {
+                let fill_text = text.clone();
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(text.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .px_3()
+                    .py_1p5()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.surface)
+                    .text_size(px(12.5))
+                    .text_color(c.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c.raised).border_color(c.accent))
+                    .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                    .child(text)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.composer.update(cx, |f, cx| {
+                            f.set(&fill_text, cx);
+                        });
+                        this.focus_main(window, cx);
+                        cx.notify();
+                    }))
+            };
+            middle
+                .child(bounds_probe)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2p5()
+                .p_6()
+                .child(crate::icons::icon(crate::icons::Icon::Agents, 32.0, c.muted))
+                .child(div().text_size(px(18.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text).child(proj_name))
+                .when(!subtitle.is_empty(), |d| {
+                    d.child(div().text_size(px(12.5)).text_color(c.subtle).child(subtitle))
+                })
+                .child(
+                    div()
+                        .pt_2()
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_2()
+                        .child(chip("empty-starter-1", s1))
+                        .child(chip("empty-starter-2", s2))
+                        .child(chip("empty-starter-3", s3)),
+                )
+                .child(div().pt_1().text_size(px(11.5)).text_color(c.muted).child(l.t("empty.hint")))
         } else {
             middle.child(bounds_probe).child(list(self.list.clone(), cx.processor(|this, n: usize, window, cx| this.entry(n, window, cx))).size_full())
         };

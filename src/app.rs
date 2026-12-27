@@ -227,7 +227,11 @@ pub fn window_options(at: Option<&place::Place>, cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(bounds),
         display_id,
-        titlebar: Some(TitlebarOptions { title: Some(APP_NAME.into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions {
+            title: Some(APP_NAME.into()),
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: cfg!(target_os = "macos").then_some(gpui::point(px(14.), px(14.))),
+        }),
         window_min_size: Some(size(px(place::SMALLEST.0), px(place::SMALLEST.1))),
         app_id: Some(APP_ID.into()),
         ..Default::default()
