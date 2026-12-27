@@ -377,9 +377,9 @@ fn settings_button_is_in_main_pane_header_and_not_duplicated_in_settings(cx: &mu
     shell.update_in(cx, |s, window, cx| s.open_logs(window, cx));
     check(cx, 1, "logs");
 
-    // Settings page itself has Back, not a duplicate Settings button
+    // Settings button lives once in the sidebar footer across main views.
     shell.update_in(cx, |s, window, cx| s.show_settings(&ShowSettings, window, cx));
-    check(cx, 0, "settings");
+    check(cx, 1, "settings");
 }
 
 // issue: CD-101

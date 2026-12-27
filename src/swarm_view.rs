@@ -114,8 +114,8 @@ impl Render for RunningRingView {
 
 pub(in crate::shell) const PANE_MIN_WIDTH: f32 = 240.;
 pub(in crate::shell) const PANE_MAX_WIDTH: f32 = 520.;
-pub(in crate::shell) const PANE_DEFAULT_WIDTH: f32 = 340.;
-pub(in crate::shell) const NARROW_VIEWPORT: f32 = 900.;
+pub(in crate::shell) const PANE_DEFAULT_WIDTH: f32 = 300.;
+pub(in crate::shell) const NARROW_VIEWPORT: f32 = 1050.;
 /// Maximum 4 redraws per second while the Agents pane is open.
 pub(in crate::shell) const REDRAW_THROTTLE: Duration = Duration::from_millis(250);
 
@@ -425,14 +425,39 @@ impl Shell {
     }
 
     /// Compact header button showing the active/waiting agent count and opening the right-hand pane.
-    pub(in crate::shell) fn agents_button(&self, l: Language, c: Colors, cx: &Context<Self>) -> Stateful<Div> {
+    /// Below `760 px` shows icon + number only so the single-row top bar never overflows.
+    pub(in crate::shell) fn agents_button(&self, viewport_w: f32, l: Language, c: Colors, cx: &Context<Self>) -> Stateful<Div> {
         let waiting = self.attention.total_count();
         let count = waiting + self.current_helpers().len() + usize::from(self.open_turn().is_some());
         let label = l.with("swarm.pane.open", "count", &count.to_string());
-        button("agents-toggle", label, c)
+        let compact = viewport_w < 760.;
+        let active_color = if waiting > 0 { c.warning } else if self.swarm_ui.open { c.text } else { c.subtle };
+        div()
+            .id("agents-toggle")
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .tooltip(crate::icons::tooltip(label, c))
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .h(px(28.))
+            .px_2()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(if waiting > 0 { c.warning } else if self.swarm_ui.open { c.border } else { c.hairline })
+            .when(self.swarm_ui.open, |d| d.bg(c.raised))
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(12.))
+            .text_color(if waiting > 0 { c.warning } else { c.text })
             .whitespace_nowrap()
-            .text_size(px(13.))
-            .border_color(if waiting > 0 { c.warning } else if self.swarm_ui.open { c.accent } else { c.border })
+            .cursor_pointer()
+            .hover(|s| s.bg(c.raised).border_color(c.border))
+            .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+            .child(crate::icons::icon(crate::icons::Icon::Agents, 15.0, active_color))
+            .when(!compact, |d| d.child(l.t("swarm.pane.title")))
+            .child(div().text_color(if waiting > 0 { c.warning } else { c.subtle }).child(count.to_string()))
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.swarm_ui.open {
                     this.swarm_ui.open = false;
@@ -559,10 +584,10 @@ impl Shell {
                 deferred(
                     div()
                         .absolute()
-                        .top_0()
+                        .top(px(44.))
                         .bottom_0()
                         .right_0()
-                        .h_full()
+                        .w(px(pane_w.min(viewport_w)))
                         .shadow_lg()
                         .occlude()
                         .child(pane_el),
@@ -609,22 +634,22 @@ impl Shell {
 
         let header = div()
             .flex_none()
+            .h(px(44.))
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1()
             .px_3()
-            .py_2()
             .border_b_1()
             .border_color(c.hairline)
-            .child(div().flex_1().min_w_0().font_weight(gpui::FontWeight::MEDIUM).child(l.t("swarm.pane.title")))
-            .child(pane_button("agents-wide-board", l.t("attention.wide_view"), c).text_size(px(12.)).border_color(c.border).on_click(move |_, window, cx| {
+            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(l.t("swarm.pane.title")))
+            .child(crate::icons::icon_button("agents-wide-board", crate::icons::Icon::Board, l.t("attention.wide_view"), c).on_click(move |_, window, cx| {
                 shell_board.update(cx, |this, cx| {
                     this.toggle_wide_board(window, cx);
                 });
             }))
             .when(!narrow, |d| {
                 let label = l.t(if self.swarm_ui.wide { "swarm.pane.narrow" } else { "swarm.pane.wide" });
-                d.child(pane_button("agents-wide", label, c).text_size(px(12.)).border_color(c.border).on_click(move |_, _, cx| {
+                d.child(crate::icons::icon_button("agents-wide", crate::icons::Icon::Wider, label, c).on_click(move |_, _, cx| {
                     shell_wide.update(cx, |this, cx| {
                         this.swarm_ui.wide = !this.swarm_ui.wide;
                         this.invalidate_agents_pane();
@@ -632,7 +657,7 @@ impl Shell {
                     });
                 }))
             })
-            .child(pane_button("agents-close", l.t("swarm.pane.close"), c).text_size(px(12.)).border_color(c.border).on_click(move |_, _, cx| {
+            .child(crate::icons::icon_button("agents-close", crate::icons::Icon::X, l.t("swarm.pane.close"), c).on_click(move |_, _, cx| {
                 shell_close.update(cx, |this, cx| {
                     this.swarm_ui.open = false;
                     this.swarm_ui.selected = None;

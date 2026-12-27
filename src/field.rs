@@ -130,6 +130,8 @@ pub struct Field {
     selecting: bool,
     /// Shown as stars, and not given away: neither copied nor read out.
     secret: bool,
+    /// Kept free at the left end, for a leading icon that lies on the field.
+    start_room: Pixels,
     /// Kept free at the right end, for a button that lies on the field.
     end_room: Pixels,
     /// True after a paste or programmatic untyped insertion (Feature D strict typed-only check).
@@ -163,6 +165,7 @@ impl Field {
             column: None,
             selecting: false,
             secret: false,
+            start_room: px(0.),
             end_room: px(0.),
             has_untyped_insert: false,
             suggestion: None,
@@ -251,6 +254,11 @@ impl Field {
     pub fn insert_newline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edit.insert("\n");
         self.changed(window, cx);
+    }
+
+    /// The text keeps away from the left end, where a leading icon lies on the field.
+    pub fn with_start_room(self, room: Pixels) -> Field {
+        Field { start_room: room, ..self }
     }
 
     /// The text keeps away from the right end, where a button lies on the field.
@@ -496,7 +504,7 @@ impl Render for Field {
             })
             .cursor(CursorStyle::IBeam)
             .w_full()
-            .pl_3()
+            .pl(px(12.) + self.start_room)
             .pr(px(12.) + self.end_room)
             .py_2()
             .rounded(px(8.))
