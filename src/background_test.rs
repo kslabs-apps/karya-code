@@ -416,8 +416,14 @@ fn while_the_app_is_replaced_nothing_stops_it_and_nothing_begins(cx: &mut TestAp
 fn not_now_at_the_last_byte_installs_nothing(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx);
     find_update(&shell, cx);
+    shell.update_in(cx, |s, window, cx| s.install_update(false, window, cx));
+    // Everything has come and is checked, and the window does not know it yet.
+    let progress = shell.read_with(cx, |s, _| s.updating.progress.clone());
+    while Arc::strong_count(&progress) != 3 {
+        assert!(cx.executor().tick());
+    }
     shell.update_in(cx, |s, window, cx| {
-        s.install_update(false, window, cx);
+        assert_eq!(s.updating.step, Step::Downloading);
         s.not_now(window, cx);
     });
     until(&shell, cx, "the end of the download", |s| s.updating.work.is_none());

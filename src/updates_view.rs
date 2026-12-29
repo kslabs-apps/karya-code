@@ -62,7 +62,7 @@ pub(super) struct Updating {
     /// A check runs; `work` may also be a download that was stopped and is still ending.
     checking: bool,
     rolled_back: Option<String>,
-    progress: Arc<Progress>,
+    pub(super) progress: Arc<Progress>,
     /// "Not now", "Release notes" and "Install": Tab stays among them.
     buttons: [FocusHandle; 3],
     pub(super) work: Option<Task<()>>,
