@@ -3974,6 +3974,61 @@ fn window_title_includes_needs_you_badge_and_clears_at_zero(cx: &mut gpui::TestA
 }
 
 #[gpui::test]
+fn badge_title_updates_without_render(cx: &mut gpui::TestAppContext) {
+    let mut ledger = Ledger::in_memory().unwrap();
+    let project = ledger.add_project("notice-project-long-name", None).unwrap();
+    let thread = ledger.start_thread(&project, None).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), None);
+    let base = shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        s.formatted_window_title()
+    });
+    let renders_before = shell.update_in(cx, |s, _, cx| {
+        let before = s.render_count.get();
+        s.unread_done = 1;
+        s.refresh_needs_you_badge();
+        s.sync_badge_title(cx);
+        before
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, _, _| {
+        assert_eq!(s.last_titled_badge, 1);
+        assert_eq!(s.render_count.get(), renders_before, "title update must not require render()");
+    });
+    assert_eq!(cx.window_title().as_deref(), Some(format!("(1) {base}").as_str()));
+    // At wide width (1200x800), trust label text ("Ask first") is shown; at 640x480 narrow mode keeps
+    // Quick (mode), Shield (trust), and Model visible while hiding the long folder name text and trust text.
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+    cx.run_until_parked();
+    let wide_tree = spoken(cx);
+    assert!(wide_tree.contains("\"Ask first\""), "expected full trust label at 1200x800: {wide_tree}");
+    cx.simulate_resize(gpui::size(px(640.), px(480.)));
+    cx.run_until_parked();
+    let tree = spoken(cx);
+    let (mode_label, trust_label, model_label) = shell.read_with(cx, |s, _| {
+        let l = s.language();
+        (l.t("composer.mode").to_string(), l.t("composer.trust").to_string(), l.t("composer.model").to_string())
+    });
+    assert!(tree.contains(&mode_label), "missing mode trigger at 640x480: {tree}");
+    assert!(tree.contains(&trust_label), "missing trust trigger at 640x480: {tree}");
+    assert!(tree.contains(&model_label), "missing model trigger at 640x480: {tree}");
+    assert!(tree.contains("\"value\": \"Quick\""), "expected Quick mode value at 640x480: {tree}");
+    assert!(!tree.contains("\"Ask first\""), "expected icon-only trust trigger at 640x480: {tree}");
+}
+
+#[test]
+fn notice_answer_ready_text_in_en_and_hi_differs_from_needs_you() {
+    let en = Language::English.t("notice.answer_ready");
+    let hi = Language::Hindi.t("notice.answer_ready");
+    assert!(!en.is_empty() && en != "notice.answer_ready");
+    assert!(!hi.is_empty() && hi != "notice.answer_ready");
+    assert_eq!(en.as_ref(), "The answer is ready");
+    assert_ne!(en.as_ref(), crate::notice::NEEDS_YOU_BODY);
+    assert_ne!(hi.as_ref(), en.as_ref());
+}
+
+#[gpui::test]
 fn told_provider_consent_stays_isolated_to_open_conversation(cx: &mut gpui::TestAppContext) {
     let providers = Providers::new(vec![std::sync::Arc::new(ks_code_core::provider::Fake::elsewhere())]);
     let mut ledger = Ledger::in_memory().unwrap();

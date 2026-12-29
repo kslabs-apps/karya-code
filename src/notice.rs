@@ -168,6 +168,17 @@ fn escape_powershell_single(text: &str) -> String {
 /// Builds the platform-specific notification command for already-arbitrary `title` and `body`.
 /// Returns `None` on unsupported platforms or when both fields sanitize to empty strings.
 pub fn build_command(platform: Platform, title: &str, body: &str) -> Option<NoticeCommand> {
+    build_command_for_thread(platform, title, body, None)
+}
+
+/// Builds the platform-specific notification command, adding a protocol `launch` link on Windows
+/// so clicking a toast opens Karya Code directly at `thread_id` when it is a valid thread id.
+pub fn build_command_for_thread(
+    platform: Platform,
+    title: &str,
+    body: &str,
+    thread_id: Option<&str>,
+) -> Option<NoticeCommand> {
     let title = sanitize_text(title, MAX_TITLE_CHARS);
     let body = sanitize_text(body, MAX_BODY_CHARS);
     if title.is_empty() && body.is_empty() {
@@ -181,8 +192,13 @@ pub fn build_command(platform: Platform, title: &str, body: &str) -> Option<Noti
         // inside packaged `.app` bundles only — never via `/usr/bin/osascript`.
         Platform::MacOs => None,
         Platform::Windows => {
+            let launch = thread_id
+                .and_then(crate::handoff::thread_of)
+                .map(|tid| crate::handoff::link(&tid))
+                .unwrap_or_else(|| crate::handoff::LINK.to_owned());
             let xml = format!(
-                "<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>",
+                "<toast activationType=\"protocol\" launch=\"{}\"><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>",
+                escape_xml(&launch),
                 escape_xml(&title),
                 escape_xml(&body),
             );
@@ -397,9 +413,11 @@ pub fn notify_message_for_thread(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = thread_id;
+        let Some(command) = build_command_for_thread(Platform::current(), title, body, thread_id) else {
+            return false;
+        };
         let mut sender = SystemSender;
-        notify_with(enabled, window_focused, Platform::current(), title, body, &mut sender)
+        sender.send(&command).is_ok()
     }
 }
 
@@ -576,6 +594,31 @@ mod tests {
         assert!(script.contains(r"HKCU:\Software\Classes\AppUserModelId\"));
         assert!(script.contains(crate::settings::APP_ID));
         assert!(script.contains(&format!("CreateToastNotifier('{}')", crate::settings::APP_ID)));
+        assert!(script.contains("activationType=\"protocol\""));
+        assert!(script.contains(&format!("launch=\"{}\"", crate::handoff::LINK)));
+    }
+
+    #[test]
+    fn windows_command_links_valid_thread_and_rejects_bad_ids() {
+        let valid_id = "0123456789abcdef0123456789abcdef";
+        let with_id = build_command_for_thread(Platform::Windows, "Alert", "Ready", Some(valid_id)).expect("valid");
+        let script = with_id.args.last().expect("ps script");
+        assert!(script.contains(&format!("launch=\"{}{}\"", crate::handoff::LINK, valid_id)));
+
+        let none_id = build_command_for_thread(Platform::Windows, "Alert", "Ready", None).expect("none");
+        let none_script = none_id.args.last().expect("ps script");
+        assert!(none_script.contains(&format!("launch=\"{}\"", crate::handoff::LINK)));
+
+        let bad_id = build_command_for_thread(
+            Platform::Windows,
+            "Alert",
+            "Ready",
+            Some("\" /><script>evil</script>"),
+        )
+        .expect("bad");
+        let bad_script = bad_id.args.last().expect("ps script");
+        assert!(bad_script.contains(&format!("launch=\"{}\"", crate::handoff::LINK)));
+        assert!(!bad_script.contains("evil"));
     }
 
     #[test]

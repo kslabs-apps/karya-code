@@ -715,6 +715,7 @@
   "notes.remove_short": "Remove",
   "notes.text": "Models note decisions and open tasks here, and models in other threads of the project read them. A note from a private thread stays in that thread.",
   "notes.title": "Notes of this project",
+  "notice.answer_ready": "The answer is ready",
   "notice.status.denied": "Notifications are turned off for Karya Code in System Settings. You will still see the Dock badge.",
   "notice.status.not_asked": "macOS will ask for permission when the first notification is due.",
   "notice.status.unbundled": "System notifications run only in the installed Karya Code app.",

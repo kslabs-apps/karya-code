@@ -361,8 +361,14 @@ pub struct Shell {
     unread_done: usize,
     /// Last badge count sent to the OS Dock/taskbar (avoids redundant updates).
     last_badge: usize,
-    /// Last badge count reflected in the window title (updated in `set_title` / `render`).
+    /// Last badge count reflected in the window title (updated in `set_title` / `sync_badge_title` / `render`).
     last_titled_badge: usize,
+    /// Handle to the shell window so badge title updates work even while minimised.
+    window_handle: gpui::AnyWindowHandle,
+    /// Focus handle bound to the composer's model dropdown button (used by self-test `model-switch`).
+    pub(crate) model_focus: FocusHandle,
+    /// Last theme mode + dark bit pushed to OS window chrome (prevents appearance-observer loops).
+    last_chrome_theme: Option<(ThemeMode, bool)>,
     /// Active quit confirmation dialog `(running_answers, running_helpers)` when closing with work in flight.
     quit_prompt: Option<(usize, usize)>,
     /// Active Bypass confirmation dialog for a thread (`D102`).
@@ -822,6 +828,9 @@ impl Shell {
             rules_skipped: HashSet::new(),
             focus: cx.focus_handle(),
             chat_focus: cx.focus_handle(),
+            model_focus: cx.focus_handle().tab_stop(true),
+            window_handle: window.window_handle(),
+            last_chrome_theme: None,
             chat_selection: std::rc::Rc::new(std::cell::RefCell::new(crate::selectable_text::ChatSelectionState::new())),
             error: None,
             ended: false,
@@ -855,6 +864,7 @@ impl Shell {
                 this.skipped = 0;
                 this.unread_done = 0;
                 this.refresh_needs_you_badge();
+                this.sync_badge_title(cx);
                 this.look_at_ledger(cx);
             }
         });
@@ -948,7 +958,12 @@ impl Shell {
 
     fn apply_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let l = self.language();
-        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        let mode = self.settings.theme;
+        let dark = mode.is_dark(system_is_dark(window));
+        if self.last_chrome_theme != Some((mode, dark)) {
+            self.last_chrome_theme = Some((mode, dark));
+            crate::app::apply_window_chrome_theme(mode, dark, cx);
+        }
         cx.set_global(Look::new(l, dark));
         self.own.set_words(l, cx);
         self.composer.update(cx, |f, cx| f.set_words(l.t("composer.label"), l.t("composer.placeholder"), cx));
@@ -1039,6 +1054,7 @@ impl Shell {
         self.poll_active_chains(cx);
         self.resolve_expired_mail_waits();
         self.drain_requeued_asks();
+        self.sync_badge_title(cx);
         self.drain_door_commands(window, cx);
         self.sync_door_snapshot();
         self.sync_attention_inputs(cx);
@@ -1903,6 +1919,7 @@ impl Shell {
         .detach();
         self.reload_sidebar();
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         cx.notify();
     }
 
@@ -3432,6 +3449,7 @@ impl Shell {
         );
         self.invalidate_agents_pane();
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         self.refresh_wide_board_if_open(cx);
         cx.notify();
     }
@@ -4711,6 +4729,7 @@ impl Shell {
                             ks_code_core::attention::now_ms(),
                         );
                         self.refresh_needs_you_badge();
+                        self.sync_badge_title(cx);
                     }
                     _ => {}
                 }
@@ -5281,6 +5300,7 @@ impl Shell {
                             self.invalidate_agents_pane();
                             self.notify_attention_if_due();
                             self.refresh_needs_you_badge();
+                            self.sync_badge_title(cx);
                             self.refresh_wide_board_if_open(cx);
                         }
                     }
@@ -5296,6 +5316,7 @@ impl Shell {
                 self.sync_beside_if_open(thread, cx);
                 self.invalidate_agents_pane();
                 self.refresh_needs_you_badge();
+                self.sync_badge_title(cx);
                 self.refresh_wide_board_if_open(cx);
             }
             if let Some((call_id, parsed)) = ask_person_snapshot {
@@ -5317,6 +5338,7 @@ impl Shell {
                 self.invalidate_agents_pane();
                 self.notify_attention_if_due();
                 self.refresh_needs_you_badge();
+                self.sync_badge_title(cx);
                 self.refresh_wide_board_if_open(cx);
             }
             if let Some((call_id, tool_name, input)) = mail_call_snapshot {
@@ -5513,11 +5535,13 @@ impl Shell {
                 self.unread_done = self.unread_done.saturating_add(1);
             }
             self.refresh_needs_you_badge();
+            self.sync_badge_title(cx);
+            let ready_body = self.language().t("notice.answer_ready");
             crate::notice::notify_message_for_thread(
                 !self.settings.notices_off,
                 self.window_focused,
                 crate::notice::DEFAULT_TITLE,
-                crate::notice::NEEDS_YOU_BODY,
+                &ready_body,
                 Some(thread.as_str()),
             );
             self.door_broadcast(
@@ -5735,6 +5759,7 @@ impl Shell {
             self.after_turn(thread, cx);
         }
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         None
     }
 
@@ -5790,6 +5815,7 @@ impl Shell {
         self.resolve_mail_waits_for(thread);
         self.deliver_pending_mail_for(thread, cx);
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         let pending_for_thread: Vec<(String, AnswerReply, AnswerFrom)> = {
             let mut run_now = Vec::new();
             let mut keep = Vec::new();
@@ -5849,6 +5875,33 @@ impl Shell {
             self.last_badge = count;
             crate::notice::set_dock_badge(count);
         }
+    }
+
+    /// Updates the OS window/taskbar title for `last_badge` even when the window is minimised and
+    /// `render()` is not called (deferred to avoid GPUI `RefCell` re-entrancy panics).
+    pub(in crate::shell) fn sync_badge_title(&mut self, cx: &mut Context<Self>) {
+        if self.last_titled_badge == self.last_badge {
+            return;
+        }
+        let handle = self.window_handle;
+        let entity = cx.entity().downgrade();
+        let badge = self.last_badge;
+        let title = self.formatted_window_title();
+        cx.defer(move |cx| {
+            let should_update = entity
+                .update(cx, |this, _| {
+                    if this.last_badge == badge && this.last_titled_badge != badge {
+                        this.last_titled_badge = badge;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if should_update {
+                let _ = handle.update(cx, |_, window, _| window.set_window_title(&title));
+            }
+        });
     }
 
     pub(in crate::shell) fn current_answer_from() -> AnswerFrom {
@@ -5978,6 +6031,7 @@ impl Shell {
                 ks_code_core::journal::record_late_answer_restart(true);
                 self.invalidate_agents_pane();
                 self.refresh_needs_you_badge();
+                self.sync_badge_title(cx);
                 cx.notify();
                 return Some(outcome);
             }
@@ -6033,6 +6087,7 @@ impl Shell {
         self.attention_inputs.remove(id);
         self.invalidate_agents_pane();
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         self.refresh_wide_board_if_open(cx);
         cx.notify();
         Some(outcome)
@@ -6286,6 +6341,7 @@ impl Shell {
         }
         self.invalidate_agents_pane();
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         cx.notify();
     }
 
@@ -8018,6 +8074,7 @@ impl Shell {
         self.sync_beside_if_open(thread, cx);
         self.invalidate_agents_pane();
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         cx.notify();
     }
 
@@ -9501,6 +9558,7 @@ impl Shell {
             .aria_expanded(open.is_some())
             .tooltip(crate::icons::tooltip(label.clone(), c))
             .focusable()
+            .when(popup == Popup::Model, |d| d.track_focus(&self.model_focus))
             .tab_stop(true)
             .flex_none()
             .h(px(22.))
@@ -9526,7 +9584,8 @@ impl Shell {
     }
 
     fn composer(&self, viewport_w: f32, l: Language, c: Colors, height: Pixels, cx: &Context<Self>) -> Div {
-        let narrow = viewport_w < 600.;
+        let chat_w = (viewport_w - 240.).max(0.);
+        let narrow = chat_w < 540.;
         let running = self.open_turn().is_some();
         let has_text = self.can_send(cx);
         let name = self.model().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(&m));
@@ -9874,14 +9933,18 @@ impl Shell {
                                     .overflow_hidden()
                                     .children(proj_name.map(|pn| {
                                         div()
+                                            .id("composer-project")
+                                            .tooltip(crate::icons::tooltip(pn.clone(), c))
                                             .flex()
                                             .items_center()
                                             .gap_1()
-                                            .flex_none()
+                                            .min_w_0()
+                                            .when(narrow, |d| d.flex_none())
+                                            .when(!narrow, |d| d.flex_shrink(1.).max_w(px(140.)).overflow_hidden())
                                             .text_size(px(12.))
                                             .text_color(c.subtle)
-                                            .child(crate::icons::icon(crate::icons::Icon::Folder, 13.0, c.subtle))
-                                            .when(!narrow, |d| d.child(pn))
+                                            .child(div().flex_none().child(crate::icons::icon(crate::icons::Icon::Folder, 13.0, c.subtle)))
+                                            .when(!narrow, |d| d.child(div().min_w_0().truncate().child(pn)))
                                     }))
                                     .child(self.drop_down_meta(Popup::Mode, l.t(&format!("mode.{}", mode.word())), None, false, cx))
                                     .children(trust)

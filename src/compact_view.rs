@@ -241,6 +241,7 @@ impl DividerState {
     }
 }
 
+#[cfg(any(unix, test))]
 fn parse_hhmm_offset(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.len() != 5 {

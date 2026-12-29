@@ -360,12 +360,113 @@ pub struct Trouble {
     again: Option<(FocusHandle, Again)>,
 }
 
+/// Syncs the OS window title bar / appearance chrome to Karya's chosen theme.
+pub(crate) fn apply_window_chrome_theme(mode: ks_utility::theme::ThemeMode, dark: bool, cx: &App) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = dark;
+        let appearance = match mode {
+            ks_utility::theme::ThemeMode::System => None,
+            ks_utility::theme::ThemeMode::Light => Some(gpui::WindowAppearance::Light),
+            ks_utility::theme::ThemeMode::Dark => Some(gpui::WindowAppearance::Dark),
+        };
+        cx.set_window_appearance(appearance);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (mode, cx);
+        windows_titlebar::set_dark_mode_for_current_process(dark);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (mode, dark, cx);
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_titlebar {
+    use std::ffi::c_void;
+
+    type Hwnd = *mut c_void;
+    type Bool = i32;
+    type Hresult = i32;
+    type Lparam = isize;
+    type WndEnumProc = unsafe extern "system" fn(Hwnd, Lparam) -> Bool;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(callback: WndEnumProc, lparam: Lparam) -> Bool;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: Hwnd,
+            attribute: u32,
+            value: *const c_void,
+            value_size: u32,
+        ) -> Hresult;
+    }
+
+    struct State {
+        pid: u32,
+        dark: Bool,
+    }
+
+    unsafe extern "system" fn on_window(hwnd: Hwnd, lparam: Lparam) -> Bool {
+        let state = unsafe { &*(lparam as *const State) };
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == state.pid {
+                let hr = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&state.dark as *const Bool).cast(),
+                    std::mem::size_of::<Bool>() as u32,
+                );
+                if hr < 0 {
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE_OLD,
+                        (&state.dark as *const Bool).cast(),
+                        std::mem::size_of::<Bool>() as u32,
+                    );
+                }
+            }
+        }
+        1
+    }
+
+    pub(crate) fn set_dark_mode_for_current_process(dark: bool) {
+        let state = State {
+            pid: unsafe { GetCurrentProcessId() },
+            dark: i32::from(dark),
+        };
+        unsafe {
+            let _ = EnumWindows(on_window, (&state as *const State) as Lparam);
+        }
+    }
+}
+
 impl Trouble {
     pub fn new(language: Language, key: &'static str, reason: &str, window: &mut Window, cx: &mut Context<Self>) -> Trouble {
         set_menus(language, cx);
-        cx.set_global(Look::new(language, shell::system_is_dark(window)));
+        let dark = shell::system_is_dark(window);
+        apply_window_chrome_theme(ks_utility::theme::ThemeMode::System, dark, cx);
+        cx.set_global(Look::new(language, dark));
         cx.observe_window_appearance(window, move |_, window, cx| {
-            cx.set_global(Look::new(language, shell::system_is_dark(window)));
+            let dark = shell::system_is_dark(window);
+            cx.set_global(Look::new(language, dark));
             cx.notify();
         })
         .detach();

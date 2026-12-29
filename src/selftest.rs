@@ -854,8 +854,10 @@ impl Drive {
         check(said.len() == 2 && said[0].0 == HINDI && said[1].0.starts_with("यह टेस्ट जवाब है।") && said[1].1.as_deref() == Some("wide"), &said)?;
         self.passed("hindi-answer", "model-switch")?;
 
-        // From the composer to the model button, and the second model of the list.
-        self.keys("tab enter down enter")?;
+        // Focus the real model button directly (independent of preceding composer toolbar items),
+        // then open the list and pick the second model with the keyboard.
+        self.shell(|s, window, cx| window.focus(&s.model_focus, cx))?;
+        self.keys("enter down enter")?;
         self.shell(|s, window, cx| window.focus(&s.composer.focus_handle(cx), cx))?;
         self.ask("And in English?").await?;
         let said = self.messages()?;
