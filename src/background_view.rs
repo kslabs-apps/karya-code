@@ -119,7 +119,7 @@ impl Shell {
         cx.defer(self.updating.updater.quit);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "ks-selftest"))]
     pub(in crate::shell) fn finished_long_ago(&mut self) {
         let before = Instant::now().checked_sub(LEAVE_AFTER);
         if let Some(b) = &mut self.background {
@@ -130,6 +130,9 @@ impl Shell {
 
     fn stay_awake(&mut self) {
         let wanted = self.works_alone() && !self.ended;
+        // To measure what it is worth.
+        #[cfg(feature = "ks-selftest")]
+        let wanted = wanted && std::env::var_os("KS_CODE_SELFTEST_SLEEPY").is_none();
         if wanted != self.awake.is_some() {
             self.awake = if wanted { ks_code_cli::awake::Awake::start() } else { None };
         }
