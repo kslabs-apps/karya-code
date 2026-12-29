@@ -1065,6 +1065,20 @@ impl Ledger {
         Ok(q.query_map(params![project.0, archived], read_thread)?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Last-activity timestamp (`at_ms` from `disk.events`) per thread id, for sidebar display only.
+    pub fn thread_last_times(&self) -> Result<std::collections::HashMap<String, i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, e.at_ms FROM threads t JOIN disk.events e ON e.seq = t.last_seq",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (id, at_ms) = row?;
+            map.insert(id, at_ms);
+        }
+        Ok(map)
+    }
+
     pub fn thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
         let sql = format!("SELECT {THREAD} FROM threads WHERE id = ?1");
         Ok(self.conn.prepare_cached(&sql)?.query_row([&id.0], read_thread).optional()?)

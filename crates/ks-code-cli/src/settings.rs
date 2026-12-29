@@ -77,6 +77,8 @@ struct File {
     suggest_next_message: bool,
     #[serde(default, skip_serializing_if = "AgniTerminalChoice::is_unset")]
     agni_terminal_choice: AgniTerminalChoice,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    files_pane_open: bool,
 }
 
 /// Remembered answer to the Agni Forge terminal prompt (`Spec 30 §6`).
@@ -153,6 +155,8 @@ pub struct Settings {
     pub suggest_next_message: bool,
     /// Remembered choice for the Agni Forge pop-up (`Spec 30 §6`).
     pub agni_terminal_choice: AgniTerminalChoice,
+    /// Whether the right-hand Files pane is open (`Spec 41 §9`, closed at first start).
+    pub files_pane_open: bool,
 }
 
 /// The one word of Connected Computers in `settings.toml`, which the app reads anyway. Whether its program is
@@ -228,6 +232,7 @@ impl Settings {
                 compact_threshold: f.compact_threshold,
                 suggest_next_message: f.suggest_next_message,
                 agni_terminal_choice: f.agni_terminal_choice,
+                files_pane_open: f.files_pane_open,
             },
             Err(_) => {
                 let _ = std::fs::rename(path, path.with_file_name("settings-unreadable.toml"));
@@ -269,6 +274,7 @@ impl Settings {
             compact_threshold: self.compact_threshold.clone(),
             suggest_next_message: self.suggest_next_message,
             agni_terminal_choice: self.agni_terminal_choice,
+            files_pane_open: self.files_pane_open,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         write_atomic(path, text.as_bytes())
@@ -415,6 +421,7 @@ mod tests {
             compact_threshold: Some("100k".into()),
             suggest_next_message: true,
             agni_terminal_choice: AgniTerminalChoice::UseDefault,
+            files_pane_open: true,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -540,6 +547,7 @@ mod tests {
             compact_threshold: None,
             suggest_next_message: false,
             agni_terminal_choice: AgniTerminalChoice::Unset,
+            files_pane_open: false,
         };
         s.save(&path).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();

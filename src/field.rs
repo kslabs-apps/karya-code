@@ -130,8 +130,12 @@ pub struct Field {
     selecting: bool,
     /// Shown as stars, and not given away: neither copied nor read out.
     secret: bool,
+    /// Kept free at the left end, for a leading icon that lies on the field.
+    start_room: Pixels,
     /// Kept free at the right end, for a button that lies on the field.
     end_room: Pixels,
+    /// When true, renders without its own frame/border so an enclosing rounded composer box owns it.
+    borderless: bool,
     /// True after a paste or programmatic untyped insertion (Feature D strict typed-only check).
     has_untyped_insert: bool,
     /// Optional grey next-message suggestion shown beside/in place of placeholder (`Spec 31`).
@@ -163,7 +167,9 @@ impl Field {
             column: None,
             selecting: false,
             secret: false,
+            start_room: px(0.),
             end_room: px(0.),
+            borderless: false,
             has_untyped_insert: false,
             suggestion: None,
             suggestion_pill: SharedString::default(),
@@ -251,6 +257,16 @@ impl Field {
     pub fn insert_newline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edit.insert("\n");
         self.changed(window, cx);
+    }
+
+    /// The text keeps away from the left end, where a leading icon lies on the field.
+    pub fn with_start_room(self, room: Pixels) -> Field {
+        Field { start_room: room, ..self }
+    }
+
+    /// Renders without its own border/background so a surrounding composer box owns the chrome.
+    pub fn borderless(self) -> Field {
+        Field { borderless: true, ..self }
     }
 
     /// The text keeps away from the right end, where a button lies on the field.
@@ -496,14 +512,19 @@ impl Render for Field {
             })
             .cursor(CursorStyle::IBeam)
             .w_full()
-            .pl_3()
-            .pr(px(12.) + self.end_room)
-            .py_2()
-            .rounded(px(8.))
-            .border_2()
-            .border_color(c.border)
-            .bg(c.surface)
-            .focus(|s| s.border_color(c.accent))
+            .when(!self.borderless, |d| {
+                d.pl(px(12.) + self.start_room)
+                    .pr(px(12.) + self.end_room)
+                    .py_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.surface)
+                    .focus(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+            })
+            .when(self.borderless, |d| {
+                d.pl_1().pr_1().py_1()
+            })
             .line_height(relative(BODY_LINE))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))

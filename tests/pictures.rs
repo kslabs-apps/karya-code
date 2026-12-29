@@ -65,6 +65,8 @@ fn extensions(base: &std::path::Path, installed: bool) -> Place {
 
 #[test]
 fn the_window_is_drawn_in_both_languages_and_themes() {
+    ks_code::notice::suppress_system_notices_for_tests();
+    ks_code::sound::suppress_system_sounds_for_tests();
     let folder = std::env::var_os("KS_CODE_PICTURES").map(std::path::PathBuf::from);
     for (name, language, theme, (w, h), keys) in [
         ("en-light", Language::English, ThemeMode::Light, (1080., 720.), ""),
@@ -276,4 +278,30 @@ fn the_window_is_drawn_in_both_languages_and_themes() {
         }
     }
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("ks-code-pictures-{}", std::process::id())));
+}
+
+/// A focus ring is a frame: a button without its own background keeps what is behind its text.
+#[test]
+fn a_focus_ring_does_not_cover_a_button_without_a_background() {
+    use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, div, rgb};
+    struct Ringed;
+    impl Render for Ringed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().p(px(20.)).bg(rgb(0xffffff)).child(
+                div().w_full().h(px(30.)).rounded(px(6.)).border_1().border_color(rgb(0x008000)).shadow(ks_code::icons::focus_ring(rgb(0x008000).into())),
+            )
+        }
+    }
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(()), gpui_platform::current_headless_renderer);
+    let window = cx.open_window(size(px(200.), px(70.)), |_, cx| cx.new(|_| Ringed)).unwrap();
+    cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+    let picture = cx.capture_screenshot(window.into()).unwrap();
+    let scale = picture.width() as f32 / 200.;
+    let at = |x: f32, y: f32| picture.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+    assert_eq!(at(100., 35.)[..3], [255, 255, 255], "the middle is free");
+    assert_eq!(at(100., 18.)[..3], [255, 255, 255], "nothing outside");
+    for y in [20.5, 21.5] {
+        let [r, g, b, _] = at(100., y);
+        assert!(r < 40 && b < 40 && g > 90, "the ring is 2 px wide, at {y}: {r} {g} {b}");
+    }
 }

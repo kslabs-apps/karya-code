@@ -15,7 +15,8 @@ use ks_code_voice_wire::words::names;
 use super::voice_settings::{Page, Wave, wave};
 use super::*;
 
-/// What the prompt field keeps free at its right end for the microphone.
+/// Kept for existing callers; inline mic sits beside the composer now (`Spec 42`).
+#[allow(dead_code)]
 pub(super) const MIC_ROOM: Pixels = px(36.);
 
 /// The program holds the model in memory, so it ends when nobody has spoken for so long.
@@ -501,25 +502,24 @@ impl Shell {
             return None;
         }
         let name = l.t(if now.is_some() { "voice.finish" } else { "voice.start" });
-        let size = MIC_ROOM - px(8.);
+        let tip = SharedString::from(format!("{name}, Ctrl+Shift+Space"));
         let button = div()
             .id("dictate")
             .role(Role::Button)
-            .aria_label(SharedString::from(format!("{name}, Ctrl+Shift+Space")))
+            .aria_label(tip.clone())
+            .tooltip(crate::icons::tooltip(tip, c))
             .focusable()
             .tab_stop(true)
-            .absolute()
-            .right(px(6.))
-            .bottom(px(6.))
-            .size(size)
+            .flex_none()
+            .size(px(30.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded_full()
-            .border_2()
+            .rounded(px(7.))
+            .border_1()
             .border_color(gpui::transparent_black())
             .cursor_pointer()
-            .focus_visible(|s| s.border_color(c.accent))
+            .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.dictate(&Dictate, window, cx);
                 this.focus_main(window, cx);
@@ -528,8 +528,11 @@ impl Shell {
             Some(now) => button
                 .bg(c.accent)
                 .when(now.stage == Stage::Finishing, |b| b.opacity(0.6))
-                .child(div().size(px(10.)).rounded(px(2.)).bg(c.on_accent)),
-            None => button.text_color(c.subtle).hover(|s| s.bg(c.hairline).text_color(c.text)).child(mic(c.subtle)),
+                .child(crate::icons::icon(crate::icons::Icon::Stop, 14.0, c.on_accent)),
+            None => button
+                .text_color(c.subtle)
+                .hover(|s| s.bg(c.hairline).text_color(c.text))
+                .child(crate::icons::icon(crate::icons::Icon::Mic, 16.0, c.subtle)),
         })
     }
 
@@ -560,6 +563,7 @@ impl Shell {
 }
 
 /// A microphone, drawn in lines of this colour: a capsule on a stand, 18 px square (a 24 px grid at 0.75).
+#[allow(dead_code)]
 fn mic(color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),

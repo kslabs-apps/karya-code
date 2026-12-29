@@ -398,13 +398,13 @@ impl Shell {
         let cancel_bg = Arc::clone(&cancel);
 
         let bg = cx.background_executor().spawn(async move {
-            let mut result: Option<SuggestionResult> = match strategy {
-                Strategy::ClaudeBuiltIn | Strategy::CodexBuiltIn => {
-                    match waiter {
-                        Some(w) => w.wait(SUGGESTION_TIMEOUT, Arc::clone(&cancel_bg)),
-                        None => None,
-                    }
-                }
+            match strategy {
+                Strategy::ClaudeBuiltIn | Strategy::CodexBuiltIn => run_builtin_with_fallback(
+                    waiter,
+                    SUGGESTION_TIMEOUT,
+                    &cancel_bg,
+                    || next_message::run_short_question(&adapter, &short_req, SUGGESTION_TIMEOUT, &cancel_bg),
+                ),
                 Strategy::WholeConversation => match whole_snapshot {
                     Some(snap) => adapter.ask_whole_suggestion(&snap, &last_answer, &cancel_bg),
                     None => None,
@@ -413,16 +413,7 @@ impl Shell {
                     next_message::run_short_question(&adapter, &short_req, SUGGESTION_TIMEOUT, &cancel_bg)
                 }
                 Strategy::Skip => None,
-            };
-            // If a built-in provider (e.g. older Codex without `thread/sample`) returned nothing,
-            // fall back silently to the short question (unless cancelled).
-            if result.is_none()
-                && !cancel_bg.load(Ordering::Acquire)
-                && matches!(strategy, Strategy::CodexBuiltIn)
-            {
-                result = next_message::run_short_question(&adapter, &short_req, SUGGESTION_TIMEOUT, &cancel_bg);
             }
-            result
         });
 
         cx.spawn(async move |this, cx| {
@@ -450,5 +441,86 @@ impl Shell {
             });
         })
         .detach();
+    }
+}
+
+/// Waits on a built-in provider suggestion stream (`ClaudeBuiltIn` or `CodexBuiltIn`) and, when
+/// the waiter returns `None` without cancellation, falls back once to `fallback` (`ShortQuestion`).
+/// Never calls `fallback` when the waiter returned a suggestion or when cancelled.
+pub(crate) fn run_builtin_with_fallback<F>(
+    waiter: Option<Box<dyn SuggestionWaiter>>,
+    timeout: std::time::Duration,
+    cancel: &Arc<AtomicBool>,
+    fallback: F,
+) -> Option<SuggestionResult>
+where
+    F: FnOnce() -> Option<SuggestionResult>,
+{
+    let result = waiter.and_then(|w| w.wait(timeout, Arc::clone(cancel)));
+    if result.is_some() || cancel.load(Ordering::Acquire) {
+        result
+    } else {
+        fallback()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    struct StubWaiter(Option<SuggestionResult>);
+
+    impl SuggestionWaiter for StubWaiter {
+        fn wait(self: Box<Self>, _timeout: Duration, _cancel: Arc<AtomicBool>) -> Option<SuggestionResult> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn builtin_fallback_runs_once_only_when_waiter_returns_none_and_not_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let calls = AtomicUsize::new(0);
+        let fallback_res = SuggestionResult {
+            text: "Run tests next?".to_owned(),
+            usage: Some(Usage { input_tokens: Some(10), output_tokens: Some(4), ..Default::default() }),
+        };
+
+        // Case 1: Claude/Codex built-in waiter returns None -> falls back once.
+        let got = run_builtin_with_fallback(Some(Box::new(StubWaiter(None))), Duration::from_millis(5), &cancel, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some(fallback_res.clone())
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(got.as_ref().map(|r| r.text.as_str()), Some("Run tests next?"));
+
+        // Case 2: waiter returns a built-in suggestion -> fallback never called.
+        calls.store(0, Ordering::Relaxed);
+        let builtin_res = SuggestionResult {
+            text: "Check logs".to_owned(),
+            usage: Some(Usage::default()),
+        };
+        let got2 = run_builtin_with_fallback(
+            Some(Box::new(StubWaiter(Some(builtin_res)))),
+            Duration::from_millis(5),
+            &cancel,
+            || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Some(fallback_res.clone())
+            },
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(got2.as_ref().map(|r| r.text.as_str()), Some("Check logs"));
+
+        // Case 3: cancelled while waiting -> fallback never called.
+        calls.store(0, Ordering::Relaxed);
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let got3 = run_builtin_with_fallback(Some(Box::new(StubWaiter(None))), Duration::from_millis(5), &cancelled, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some(fallback_res.clone())
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(got3.is_none());
     }
 }

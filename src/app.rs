@@ -43,6 +43,9 @@ pub fn start_elapsed_secs() -> f64 {
 
 pub fn run() {
     mark_start();
+    // Install the macOS notification delegate before `applicationDidFinishLaunching:` so
+    // cold-launch notification clicks deliver `thread_id` (never prompts for permission).
+    crate::notice::install_delegate_at_startup();
     // An update that was just installed is told that its app has started.
     confirm::on_start();
     #[cfg(feature = "ks-selftest")]
@@ -227,7 +230,11 @@ pub fn window_options(at: Option<&place::Place>, cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(bounds),
         display_id,
-        titlebar: Some(TitlebarOptions { title: Some(APP_NAME.into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions {
+            title: Some(APP_NAME.into()),
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: cfg!(target_os = "macos").then_some(gpui::point(px(14.), px(14.))),
+        }),
         window_min_size: Some(size(px(place::SMALLEST.0), px(place::SMALLEST.1))),
         app_id: Some(APP_ID.into()),
         ..Default::default()
@@ -353,12 +360,38 @@ pub struct Trouble {
     again: Option<(FocusHandle, Again)>,
 }
 
+/// Syncs the OS window title bar / appearance chrome to Karya's chosen theme.
+pub(crate) fn apply_window_chrome_theme(mode: ks_utility::theme::ThemeMode, dark: bool, cx: &App) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = dark;
+        let appearance = match mode {
+            ks_utility::theme::ThemeMode::System => None,
+            ks_utility::theme::ThemeMode::Light => Some(gpui::WindowAppearance::Light),
+            ks_utility::theme::ThemeMode::Dark => Some(gpui::WindowAppearance::Dark),
+        };
+        cx.set_window_appearance(appearance);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (mode, cx);
+        ks_code_cli::win_titlebar::set_dark_mode_for_current_process(dark);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (mode, dark, cx);
+    }
+}
+
 impl Trouble {
     pub fn new(language: Language, key: &'static str, reason: &str, window: &mut Window, cx: &mut Context<Self>) -> Trouble {
         set_menus(language, cx);
-        cx.set_global(Look::new(language, shell::system_is_dark(window)));
+        let dark = shell::system_is_dark(window);
+        apply_window_chrome_theme(ks_utility::theme::ThemeMode::System, dark, cx);
+        cx.set_global(Look::new(language, dark));
         cx.observe_window_appearance(window, move |_, window, cx| {
-            cx.set_global(Look::new(language, shell::system_is_dark(window)));
+            let dark = shell::system_is_dark(window);
+            cx.set_global(Look::new(language, dark));
             cx.notify();
         })
         .detach();

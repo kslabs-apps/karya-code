@@ -253,6 +253,14 @@ pub struct Shell {
     archived_threads: Vec<Thread>,
     archived_open: bool,
     hovered_thread: Option<ThreadId>,
+    /// Chat entry index currently under the mouse (for hover-only message actions; `Spec 42` win 3).
+    hovered_entry: Option<usize>,
+    /// Folded tool-run groups toggled open by the user (keyed by first tool entry index; `Spec 42` win 4).
+    open_tool_groups: HashSet<usize>,
+    /// Last-activity timestamp (`at_ms`) per thread id, refreshed with `reload_sidebar`.
+    thread_times: HashMap<String, i64>,
+    /// Whether the composer's `+` menu (Add picture, Files, Terminal, Review) is open (`Spec 42`).
+    plus_menu_open: bool,
     archive_undo: Option<(ThreadId, SharedString, Instant)>,
     delete_confirm: Option<DeleteConfirm>,
     delete_cancel_focus: FocusHandle,
@@ -353,8 +361,14 @@ pub struct Shell {
     unread_done: usize,
     /// Last badge count sent to the OS Dock/taskbar (avoids redundant updates).
     last_badge: usize,
-    /// Last badge count reflected in the window title (updated in `set_title` / `render`).
+    /// Last badge count reflected in the window title (updated in `set_title` / `sync_badge_title` / `render`).
     last_titled_badge: usize,
+    /// Handle to the shell window so badge title updates work even while minimised.
+    window_handle: gpui::AnyWindowHandle,
+    /// Focus handle bound to the composer's model dropdown button (used by self-test `model-switch`).
+    pub(crate) model_focus: FocusHandle,
+    /// Last theme mode + dark bit pushed to OS window chrome (prevents appearance-observer loops).
+    last_chrome_theme: Option<(ThemeMode, bool)>,
     /// Active quit confirmation dialog `(running_answers, running_helpers)` when closing with work in flight.
     quit_prompt: Option<(usize, usize)>,
     /// Active Bypass confirmation dialog for a thread (`D102`).
@@ -495,8 +509,8 @@ impl Shell {
         let initial_drafts: HashMap<String, String> = HashMap::new();
         let shell_entity = cx.entity().clone();
         let agents_view = cx.new(|cx| swarm_view::AgentsPaneView::new(&shell_entity, cx));
-        let composer = cx.new(|cx| Field::new("composer", 10, cx).with_end_room(voice_view::MIC_ROOM));
-        let search = cx.new(|cx| Field::new("search", 1, cx));
+        let composer = cx.new(|cx| Field::new("composer", 10, cx).borderless());
+        let search = cx.new(|cx| Field::new("search", 1, cx).with_start_room(px(20.)));
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
         let voice_words = cx.new(|cx| Field::new("voice-words", 4, cx));
@@ -685,6 +699,10 @@ impl Shell {
             archived_threads: Vec::new(),
             archived_open: false,
             hovered_thread: None,
+            hovered_entry: None,
+            open_tool_groups: HashSet::new(),
+            thread_times: HashMap::new(),
+            plus_menu_open: false,
             archive_undo: None,
             delete_confirm: None,
             delete_cancel_focus: cx.focus_handle(),
@@ -810,6 +828,9 @@ impl Shell {
             rules_skipped: HashSet::new(),
             focus: cx.focus_handle(),
             chat_focus: cx.focus_handle(),
+            model_focus: cx.focus_handle().tab_stop(true),
+            window_handle: window.window_handle(),
+            last_chrome_theme: None,
             chat_selection: std::rc::Rc::new(std::cell::RefCell::new(crate::selectable_text::ChatSelectionState::new())),
             error: None,
             ended: false,
@@ -843,6 +864,7 @@ impl Shell {
                 this.skipped = 0;
                 this.unread_done = 0;
                 this.refresh_needs_you_badge();
+                this.sync_badge_title(cx);
                 this.look_at_ledger(cx);
             }
         });
@@ -936,7 +958,12 @@ impl Shell {
 
     fn apply_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let l = self.language();
-        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        let mode = self.settings.theme;
+        let dark = mode.is_dark(system_is_dark(window));
+        if self.last_chrome_theme != Some((mode, dark)) {
+            self.last_chrome_theme = Some((mode, dark));
+            crate::app::apply_window_chrome_theme(mode, dark, cx);
+        }
         cx.set_global(Look::new(l, dark));
         self.own.set_words(l, cx);
         self.composer.update(cx, |f, cx| f.set_words(l.t("composer.label"), l.t("composer.placeholder"), cx));
@@ -1027,6 +1054,7 @@ impl Shell {
         self.poll_active_chains(cx);
         self.resolve_expired_mail_waits();
         self.drain_requeued_asks();
+        self.sync_badge_title(cx);
         self.drain_door_commands(window, cx);
         self.sync_door_snapshot();
         self.sync_attention_inputs(cx);
@@ -1049,6 +1077,30 @@ impl Shell {
             window.activate_window();
             cx.activate(true);
         }
+        if let Some(clicked_thread) = crate::notice::take_clicked_thread() {
+            self.drain_clicked_thread(clicked_thread, window, cx);
+        }
+    }
+
+    /// Opens the waiting chat attached to a clicked macOS notification (including cold-launch clicks)
+    /// and brings the window to the front.
+    pub(in crate::shell) fn drain_clicked_thread(
+        &mut self,
+        clicked_thread: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.skipped = 0;
+        self.look_at_ledger(cx);
+        if let Some(id) = clicked_thread
+            .map(ThreadId)
+            .filter(|id| self.ledger.thread(id).is_ok_and(|t| t.is_some()))
+        {
+            self.settings_shown = false;
+            self.show(&id, window, cx);
+        }
+        window.activate_window();
+        cx.activate(true);
     }
 
     /// Cheap when nothing happened.
@@ -1325,6 +1377,9 @@ impl Shell {
         if let Some((projects, archived)) = self.ok(read) {
             self.projects = projects;
             self.archived_threads = archived;
+            if let Ok(times) = self.ledger.thread_last_times() {
+                self.thread_times = times;
+            }
             let listed = |tid: &str| self.projects.iter().any(|(_, threads)| threads.iter().any(|t| t.id.0 == tid));
             if self.telling.as_ref().is_some_and(|t| !listed(&t.thread.0)) {
                 self.telling = None;
@@ -1379,6 +1434,7 @@ impl Shell {
         if self.btw_view.is_none() {
             self.btw_restore_agents = self.swarm_ui.open;
             self.swarm_ui.open = false;
+            self.files.shown = false;
             self.invalidate_agents_pane();
             let model_ref = self.model();
             let model_label = model_ref
@@ -1404,6 +1460,7 @@ impl Shell {
 
     pub(in crate::shell) fn open_agents_pane(&mut self, cx: &mut Context<Self>) {
         self.btw_restore_agents = false;
+        self.files.shown = false;
         if let Some((_, view, _)) = self.btw_view.take() {
             view.update(cx, |v, cx| v.stop_stream(cx));
         }
@@ -1486,6 +1543,12 @@ impl Shell {
         }
     }
 
+    pub(in crate::shell) fn close_btw_for_other_pane(&mut self) {
+        if let Some((_, _, _)) = self.btw_view.take() {
+            self.btw_restore_agents = false;
+        }
+    }
+
     fn btw_side_pane(&self, viewport_w: f32, _window: &Window, _cx: &Context<Self>) -> Option<AnyElement> {
         let (owner, view, _) = self.btw_view.as_ref()?;
         if self.open.as_ref().map(|t| &t.id) != Some(owner) {
@@ -1497,11 +1560,10 @@ impl Shell {
                 deferred(
                     div()
                         .absolute()
-                        .top_0()
+                        .top(px(44.))
                         .bottom_0()
                         .right_0()
-                        .h_full()
-                        .w(px(pane_w))
+                        .w(px(pane_w.min(viewport_w)))
                         .shadow_lg()
                         .occlude()
                         .child(view.clone()),
@@ -1857,6 +1919,7 @@ impl Shell {
         .detach();
         self.reload_sidebar();
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         cx.notify();
     }
 
@@ -2057,6 +2120,7 @@ impl Shell {
         self.parent = parent.map(|p| self.title_of(&p.title));
         self.settings.thread = Some(id.0.clone());
         self.open = Some(thread);
+        self.sync_files_pane_pref(cx);
         self.sync_btw_owner(cx);
         self.entries.clear();
         self.list.reset(0);
@@ -2925,19 +2989,57 @@ impl Shell {
         cx.notify();
     }
 
-    fn open_project_changes(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn open_project_changes(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(folder) = self.open.as_ref().and_then(|t| self.project_folder_of(&t.project)) else {
             return;
         };
-        let out = std::process::Command::new("git")
-            .args(["--no-optional-locks", "diff", "--no-color"])
-            .current_dir(&folder)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        self.open_changes_view(&out, crate::changes_view::CommentTarget::Conversation, window, cx);
+        let dark = self.settings.theme.is_dark(system_is_dark(window));
+        // Fault 1 & 2 (`Page 41`): run Git off the window's thread and include HEAD + staged + untracked files.
+        let folder_bg = folder.clone();
+        let work = cx.background_executor().spawn(async move {
+            ks_code_core::files::git_project_diff(&folder_bg, None)
+        });
+        cx.spawn(async move |this, cx| {
+            let diff = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let root = this.open.as_ref().and_then(|t| this.project_folder_of(&t.project));
+                let view = cx.new(|cx| {
+                    crate::changes_view::ChangesView::from_diff(
+                        &diff,
+                        crate::changes_view::CommentTarget::Conversation,
+                        dark,
+                        cx,
+                    )
+                    .with_project_root(root)
+                });
+                let sub = cx.subscribe(&view, |this, _, event: &crate::changes_view::ChangesViewEvent, cx| {
+                    let crate::changes_view::ChangesViewEvent::SendComments { target, message, .. } = event;
+                    match target {
+                        crate::changes_view::CommentTarget::Helper(helper_id) => {
+                            if let Some(tid) = this.open.as_ref().map(|t| t.id.clone())
+                                && let Some(running) = this.running.get_mut(tid.as_str())
+                            {
+                                let _ = running.turn.redirect_helper(helper_id, message);
+                            }
+                        }
+                        crate::changes_view::CommentTarget::Conversation => {
+                            this.composer.update(cx, |f, cx| {
+                                f.set("", cx);
+                                f.insert_untyped(message, cx);
+                            });
+                        }
+                    }
+                    this.changes_view = None;
+                    cx.notify();
+                });
+                this._subscriptions.push(sub);
+                this.changes_view = Some(view);
+                this.project_form = None;
+                this.wide_board_shown = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn chain_store_for(&mut self, project_id: &ProjectId) -> &mut ks_code_core::chain::ChainStore {
@@ -3347,6 +3449,7 @@ impl Shell {
         );
         self.invalidate_agents_pane();
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         self.refresh_wide_board_if_open(cx);
         cx.notify();
     }
@@ -4626,6 +4729,7 @@ impl Shell {
                             ks_code_core::attention::now_ms(),
                         );
                         self.refresh_needs_you_badge();
+                        self.sync_badge_title(cx);
                     }
                     _ => {}
                 }
@@ -5196,6 +5300,7 @@ impl Shell {
                             self.invalidate_agents_pane();
                             self.notify_attention_if_due();
                             self.refresh_needs_you_badge();
+                            self.sync_badge_title(cx);
                             self.refresh_wide_board_if_open(cx);
                         }
                     }
@@ -5211,6 +5316,7 @@ impl Shell {
                 self.sync_beside_if_open(thread, cx);
                 self.invalidate_agents_pane();
                 self.refresh_needs_you_badge();
+                self.sync_badge_title(cx);
                 self.refresh_wide_board_if_open(cx);
             }
             if let Some((call_id, parsed)) = ask_person_snapshot {
@@ -5232,6 +5338,7 @@ impl Shell {
                 self.invalidate_agents_pane();
                 self.notify_attention_if_due();
                 self.refresh_needs_you_badge();
+                self.sync_badge_title(cx);
                 self.refresh_wide_board_if_open(cx);
             }
             if let Some((call_id, tool_name, input)) = mail_call_snapshot {
@@ -5428,7 +5535,15 @@ impl Shell {
                 self.unread_done = self.unread_done.saturating_add(1);
             }
             self.refresh_needs_you_badge();
-            crate::notice::notify_needs_you(!self.settings.notices_off, self.window_focused);
+            self.sync_badge_title(cx);
+            let ready_body = self.language().t("notice.answer_ready");
+            crate::notice::notify_message_for_thread(
+                !self.settings.notices_off,
+                self.window_focused,
+                crate::notice::DEFAULT_TITLE,
+                &ready_body,
+                Some(thread.as_str()),
+            );
             self.door_broadcast(
                 ks_code_core::door::DoorDeltaKind::TurnEnded {
                     thread_id: thread.clone(),
@@ -5644,6 +5759,7 @@ impl Shell {
             self.after_turn(thread, cx);
         }
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         None
     }
 
@@ -5699,6 +5815,7 @@ impl Shell {
         self.resolve_mail_waits_for(thread);
         self.deliver_pending_mail_for(thread, cx);
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         let pending_for_thread: Vec<(String, AnswerReply, AnswerFrom)> = {
             let mut run_now = Vec::new();
             let mut keep = Vec::new();
@@ -5760,6 +5877,33 @@ impl Shell {
         }
     }
 
+    /// Updates the OS window/taskbar title for `last_badge` even when the window is minimised and
+    /// `render()` is not called (deferred to avoid GPUI `RefCell` re-entrancy panics).
+    pub(in crate::shell) fn sync_badge_title(&mut self, cx: &mut Context<Self>) {
+        if self.last_titled_badge == self.last_badge {
+            return;
+        }
+        let handle = self.window_handle;
+        let entity = cx.entity().downgrade();
+        let badge = self.last_badge;
+        let title = self.formatted_window_title();
+        cx.defer(move |cx| {
+            let should_update = entity
+                .update(cx, |this, _| {
+                    if this.last_badge == badge && this.last_titled_badge != badge {
+                        this.last_titled_badge = badge;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if should_update {
+                let _ = handle.update(cx, |_, window, _| window.set_window_title(&title));
+            }
+        });
+    }
+
     pub(in crate::shell) fn current_answer_from() -> AnswerFrom {
         if cfg!(target_os = "windows") { AnswerFrom::Windows } else { AnswerFrom::Mac }
     }
@@ -5778,8 +5922,18 @@ impl Shell {
         let now_ms = ks_code_core::attention::now_ms();
         let sound_ids: Vec<&str> = items.iter().map(|i| i.id).collect();
         crate::sound::play_wait_sound_for_items(&sound_ids, self.settings.wait_sound_on);
-        if let Some(msg) = self.notice_tracker.plan(&items, now_ms, !self.settings.notices_off, self.window_focused) {
-            crate::notice::notify_message(!self.settings.notices_off, self.window_focused, &msg.title, &msg.body);
+        if let Some((msg, due_ids)) = self.notice_tracker.plan_due(&items, now_ms, !self.settings.notices_off, self.window_focused) {
+            let target_thread = due_ids
+                .first()
+                .and_then(|id| pending.iter().find(|w| &w.id == id))
+                .map(|w| w.thread.as_str());
+            crate::notice::notify_message_for_thread(
+                !self.settings.notices_off,
+                self.window_focused,
+                &msg.title,
+                &msg.body,
+                target_thread,
+            );
         }
     }
 
@@ -5877,6 +6031,7 @@ impl Shell {
                 ks_code_core::journal::record_late_answer_restart(true);
                 self.invalidate_agents_pane();
                 self.refresh_needs_you_badge();
+                self.sync_badge_title(cx);
                 cx.notify();
                 return Some(outcome);
             }
@@ -5932,6 +6087,7 @@ impl Shell {
         self.attention_inputs.remove(id);
         self.invalidate_agents_pane();
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         self.refresh_wide_board_if_open(cx);
         cx.notify();
         Some(outcome)
@@ -6185,6 +6341,7 @@ impl Shell {
         }
         self.invalidate_agents_pane();
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         cx.notify();
     }
 
@@ -6358,6 +6515,7 @@ impl Shell {
 
     fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_shown = true;
+        crate::notice::refresh_mac_status();
         self.look_at_extensions(cx);
         self.look_at_connected();
         self.logs_page.shown = false;
@@ -6699,7 +6857,7 @@ impl Shell {
             .border_color(c.border)
             .flex()
             .gap_2()
-            .child(div().text_color(c.subtle).child("\u{25BE}"))
+            .child(crate::icons::icon(crate::icons::Icon::ChevD, 12.0, c.subtle))
             .on_click(cx.listener(move |this, _, window, cx| this.open_handover_picker(target.clone(), window, cx)));
         let el = div().relative().flex().child(trigger);
         match open {
@@ -6740,7 +6898,7 @@ impl Shell {
             .border_color(if popup == Popup::Trust && self.trust() == Trust::All { c.warning } else { c.border })
             .flex()
             .gap_2()
-            .child(div().text_color(c.subtle).child("\u{25BE}"))
+            .child(crate::icons::icon(crate::icons::Icon::ChevD, 12.0, c.subtle))
             .on_click(cx.listener(move |this, _, window, cx| this.open_popup(popup, window, cx)));
         let el = div().relative().flex().child(trigger);
         let Some(at) = open else { return el };
@@ -6764,8 +6922,6 @@ impl Shell {
                         .into_any_element(),
                 );
             }
-        } else if self.files_shown() {
-            rows = self.files_rows(l, c, cx);
         } else {
             for (n, (project, threads)) in self.projects.iter().enumerate() {
                 let id = project.id.clone();
@@ -6774,19 +6930,25 @@ impl Shell {
                 let name = SharedString::from(project.name.clone());
                 let waiting_for_project = self.attention.count_for_project(&project.id);
                 let project_badge = (waiting_for_project > 0).then(|| {
-                    let badge_text = l.with("attention.project_badge", "count", &waiting_for_project.to_string());
+                    let badge_aria = l.with("attention.project_badge", "count", &waiting_for_project.to_string());
                     div()
                         .id(ElementId::Name(format!("project-waiting-{n}").into()))
                         .role(Role::Status)
-                        .aria_label(badge_text.clone())
+                        .aria_label(badge_aria.clone())
+                        .tooltip(crate::icons::tooltip(badge_aria, c))
                         .flex_none()
+                        .min_w(px(18.))
+                        .h(px(18.))
                         .px_1()
-                        .rounded(px(10.))
+                        .rounded_full()
                         .bg(c.warning)
                         .text_color(gpui::hsla(0.11, 1., 0.06, 1.))
                         .text_size(px(11.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(badge_text)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(waiting_for_project.to_string())
                 });
                 rows.push(
                     div()
@@ -6796,16 +6958,10 @@ impl Shell {
                         .gap_1()
                         .pt_2()
                         .pl_3()
-                        .child(div().id(("project", n)).role(Role::Heading).aria_label(name.clone()).flex_1().min_w_0().truncate().text_size(px(13.)).text_color(c.subtle).child(name))
+                        .child(div().id(("project", n)).role(Role::Heading).aria_label(name.clone()).flex_1().min_w_0().truncate().text_size(px(12.)).font_weight(gpui::FontWeight::MEDIUM).text_color(c.subtle).child(name))
                         .children(project_badge)
                         .child(
-                            button(("new-grp-in", n), "⊞".into(), c)
-                                .aria_label(l.t("group.new"))
-                                .on_click(cx.listener(move |this, _, window, cx| this.begin_new_group(&id_grp, window, cx))),
-                        )
-                        .child(
-                            button(("ctx-in", n), "⋯".into(), c)
-                                .aria_label(l.t("project_form.edit_title"))
+                            crate::icons::icon_button(("ctx-in", n), crate::icons::Icon::More, l.t("sidebar.more"), c)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if this.project_menu_for.as_ref() == Some(&id_ctx) {
                                         this.project_menu_for = None;
@@ -6816,8 +6972,7 @@ impl Shell {
                                 })),
                         )
                         .child(
-                            button(("new-in", n), "+".into(), c)
-                                .aria_label(l.with("sidebar.new_thread_in", "project", &project.name))
+                            crate::icons::icon_button(("new-in", n), crate::icons::Icon::NewChat, l.with("sidebar.new_thread_in", "project", &project.name), c)
                                 .on_click(cx.listener(move |this, _, window, cx| this.new_thread_in(&id, window, cx))),
                         )
                         .into_any_element(),
@@ -6825,28 +6980,84 @@ impl Shell {
                 if self.project_menu_for.as_ref() == Some(&project.id) {
                     let id_edit = project.id.clone();
                     let id_cs = project.id.clone();
+                    let id_grp_menu = id_grp.clone();
                     rows.push(
                         div()
                             .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1()
-                            .px_3()
-                            .py_1()
+                            .flex_col()
+                            .gap_0p5()
+                            .mx_2()
+                            .my_1()
+                            .p_1()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(c.border)
+                            .bg(c.raised)
                             .child(
-                                button(("proj-edit", n), l.t("project_form.edit_title"), c)
-                                    .text_size(px(12.))
-                                    .border_color(c.border)
+                                div()
+                                    .id(("proj-edit", n))
+                                    .role(Role::Button)
+                                    .aria_label(l.t("project_form.edit_title"))
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(12.5))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c.hairline))
+                                    .child(crate::icons::icon(crate::icons::Icon::Pencil, 14.0, c.subtle))
+                                    .child(l.t("project_form.edit_title"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.project_menu_for = None;
                                         this.open_project_context_form(&id_edit, window, cx);
                                     })),
                             )
+                            .child(
+                                div()
+                                    .id(("new-grp-in", n))
+                                    .role(Role::Button)
+                                    .aria_label(l.t("group.new"))
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(12.5))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c.hairline))
+                                    .child(crate::icons::icon(crate::icons::Icon::FolderPlus, 14.0, c.subtle))
+                                    .child(l.t("group.new"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.project_menu_for = None;
+                                        this.begin_new_group(&id_grp_menu, window, cx);
+                                    })),
+                            )
                             .when(self.codesweep_ready() && project.folder.is_some(), |d| {
                                 d.child(
-                                    button(("proj-cs", n), l.t("codesweep.check_project"), c)
-                                        .text_size(px(12.))
-                                        .border_color(c.border)
+                                    div()
+                                        .id(("proj-cs", n))
+                                        .role(Role::Button)
+                                        .aria_label(l.t("codesweep.check_project"))
+                                        .focusable()
+                                        .tab_stop(true)
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_size(px(12.5))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(c.hairline))
+                                        .child(crate::icons::icon(crate::icons::Icon::Check, 14.0, c.subtle))
+                                        .child(l.t("codesweep.check_project"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.project_menu_for = None;
                                             this.check_whole_project_codesweep(&id_cs, cx);
@@ -6895,12 +7106,29 @@ impl Shell {
                     let tid_str = thread.id.0.clone();
                     let row_open = open == Some(&thread.id);
                     let row_hovered = self.hovered_thread.as_ref() == Some(&thread.id);
-                    let show_row_actions = row_open || row_hovered;
+                    let show_row_actions = row_hovered;
                     let id_hover = thread.id.clone();
                     let id_archive = thread.id.clone();
                     let id_delete = thread.id.clone();
+                    let dark_mode = c.bg == Colors::new(true).bg;
+                    let short_time = if busy {
+                        Some(l.t("sidebar.time.now"))
+                    } else {
+                        self.thread_times.get(thread.id.as_str()).map(|&at_ms| format_short_time(at_ms, l))
+                    };
+                    let state_mark: AnyElement = if waits {
+                        crate::wide_view::render_task_mark(crate::wide_view::TaskMark::NeedsOwner, 12.0, 0, dark_mode, c).into_any_element()
+                    } else if busy {
+                        crate::wide_view::render_task_mark(crate::wide_view::TaskMark::Running, 12.0, 0, dark_mode, c).into_any_element()
+                    } else {
+                        div().size(px(12.)).flex_none().into_any_element()
+                    };
+                    let has_groups = !groups.is_empty();
                     rows.push(
                         row(ElementId::Name(format!("thread-{}", thread.id.as_str()).into()), label, row_open, c)
+                            .h(px(32.))
+                            .relative()
+                            .overflow_hidden()
                             .when(busy, |d| d.aria_description(l.t(if waits { "turn.asks" } else { "turn.waiting" })))
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                 if *hovered {
@@ -6913,71 +7141,84 @@ impl Shell {
                                     cx.notify();
                                 }
                             }))
+                            .when(has_groups, |d| {
+                                d.on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.group_move_for.as_ref().is_some_and(|(p, t)| p == &pid_move && t == &id_move) {
+                                        this.group_move_for = None;
+                                    } else {
+                                        this.group_move_for = Some((pid_move.clone(), id_move.clone()));
+                                    }
+                                    cx.notify();
+                                }))
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| this.show(&id, window, cx)))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
-                                    .child(div().flex_1().min_w_0().truncate().child(title))
-                                    .when(busy, |d| d.child(div().size(px(8.)).rounded_full().bg(if waits { c.warning } else { c.accent })))
+                                    .gap_1p5()
+                                    .size_full()
+                                    .child(state_mark)
+                                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).child(title))
                                     .children(elsewhere)
-                                    .when(show_row_actions, |d| {
-                                        d.child(
-                                            button(ElementId::Name(format!("archive-row-{tid_str}").into()), "⊟".into(), c)
-                                                .aria_label(l.t("chats.archive"))
-                                                .px_1()
-                                                .py_0p5()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.archive_thread_with_undo(&id_archive, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            button(ElementId::Name(format!("delete-row-{tid_str}").into()), "🗑".into(), c)
-                                                .aria_label(l.t("chats.row.delete"))
-                                                .px_1()
-                                                .py_0p5()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.prompt_delete_thread(&id_delete, window, cx);
-                                                })),
-                                        )
-                                    })
-                                    .when(!groups.is_empty(), |d| {
-                                        d.child(
-                                            button(ElementId::Name(format!("grp-mv-{tid_str}").into()), "⇄".into(), c)
-                                                .aria_label(l.t("group.move"))
-                                                .px_1()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if this.group_move_for.as_ref().is_some_and(|(p, t)| p == &pid_move && t == &id_move) {
-                                                        this.group_move_for = None;
-                                                    } else {
-                                                        this.group_move_for = Some((pid_move.clone(), id_move.clone()));
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    })
-                                    .when(open != Some(&thread.id), |d| {
-                                        d.child(
-                                            button(ElementId::Name(format!("beside-open-{tid_str}").into()), "◫".into(), c)
-                                                .aria_label(l.t("beside.open"))
-                                                .min_w(px(28.))
-                                                .min_h(px(24.))
-                                                .px_2()
-                                                .py_0p5()
-                                                .flex()
-                                                .justify_center()
-                                                .items_center()
+                                    .children(short_time.filter(|_| !show_row_actions).map(|t| {
+                                        div().flex_none().text_size(px(11.)).text_color(c.muted).child(t)
+                                    })),
+                            )
+                            .when(show_row_actions, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(4.))
+                                        .top(px(2.))
+                                        .bottom(px(2.))
+                                        .pl_2()
+                                        .flex()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .rounded(px(5.))
+                                        .bg(c.raised)
+                                        .when(open != Some(&thread.id), |tray| {
+                                            tray.child(
+                                                crate::icons::icon_button(
+                                                    ElementId::Name(format!("beside-open-{tid_str}").into()),
+                                                    crate::icons::Icon::Split,
+                                                    l.t("beside.open"),
+                                                    c,
+                                                )
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
                                                     this.open_beside(&id_beside, window, cx);
                                                 })),
+                                            )
+                                        })
+                                        .child(
+                                            crate::icons::icon_button(
+                                                ElementId::Name(format!("archive-row-{tid_str}").into()),
+                                                crate::icons::Icon::Archive,
+                                                l.t("chats.archive"),
+                                                c,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.archive_thread_with_undo(&id_archive, cx);
+                                            })),
                                         )
-                                    }),
-                            )
+                                        .child(
+                                            crate::icons::icon_button_danger(
+                                                ElementId::Name(format!("delete-row-{tid_str}").into()),
+                                                crate::icons::Icon::Trash,
+                                                l.t("chats.row.delete"),
+                                                c,
+                                            )
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.prompt_delete_thread(&id_delete, window, cx);
+                                            })),
+                                        ),
+                                )
+                            })
                             .into_any_element(),
                     );
                     if move_open {
@@ -7028,7 +7269,7 @@ impl Shell {
                         let name_ren = group.name.clone();
                         let pid_rm = project.id.clone();
                         let gid_rm = group.id.clone();
-                        let arrow = if group.collapsed { "▸" } else { "▾" };
+                        let chev = if group.collapsed { crate::icons::Icon::ChevR } else { crate::icons::Icon::ChevD };
                         rows.push(
                             div()
                                 .flex()
@@ -7037,24 +7278,35 @@ impl Shell {
                                 .pl_2()
                                 .pt_1()
                                 .child(
-                                    button(ElementId::Name(format!("grp-tog-{n}-{gi}").into()), SharedString::from(format!("{arrow} {} ({})", group.name, members.len())), c)
+                                    button(ElementId::Name(format!("grp-tog-{n}-{gi}").into()), SharedString::from(format!("{} ({})", group.name, members.len())), c)
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
                                         .flex_1()
                                         .min_w_0()
+                                        .px_1()
                                         .text_size(px(12.))
                                         .text_color(c.subtle)
+                                        .child(crate::icons::icon(chev, 12.0, c.subtle))
                                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_group_collapsed(&pid_tog, &gid_tog, cx))),
                                 )
                                 .child(
-                                    button(ElementId::Name(format!("grp-ren-{n}-{gi}").into()), "✎".into(), c)
-                                        .aria_label(l.t("group.rename"))
-                                        .px_1()
-                                        .on_click(cx.listener(move |this, _, window, cx| this.begin_rename_group(&pid_ren, gid_ren.clone(), name_ren.clone(), window, cx))),
+                                    crate::icons::icon_button(
+                                        ElementId::Name(format!("grp-ren-{n}-{gi}").into()),
+                                        crate::icons::Icon::Pencil,
+                                        l.t("group.rename"),
+                                        c,
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| this.begin_rename_group(&pid_ren, gid_ren.clone(), name_ren.clone(), window, cx))),
                                 )
                                 .child(
-                                    button(ElementId::Name(format!("grp-rm-{n}-{gi}").into()), "×".into(), c)
-                                        .aria_label(l.t("group.remove"))
-                                        .px_1()
-                                        .on_click(cx.listener(move |this, _, _, cx| this.remove_group(&pid_rm, &gid_rm, cx))),
+                                    crate::icons::icon_button(
+                                        ElementId::Name(format!("grp-rm-{n}-{gi}").into()),
+                                        crate::icons::Icon::X,
+                                        l.t("group.remove"),
+                                        c,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_group(&pid_rm, &gid_rm, cx))),
                                 )
                                 .into_any_element(),
                         );
@@ -7102,16 +7354,35 @@ impl Shell {
             rows.extend(self.there_groups(l, c, cx));
             if !self.archived_threads.is_empty() {
                 let count = self.archived_threads.len();
-                let arrow = if self.archived_open { "▾" } else { "▸" };
-                let heading = format!("{arrow} {}", l.with("chats.archived.heading", "count", &count.to_string()));
+                let chev = if self.archived_open { crate::icons::Icon::ChevD } else { crate::icons::Icon::ChevR };
+                let heading = l.with("chats.archived.heading", "count", &count.to_string());
                 rows.push(
                     div()
                         .pt_3()
                         .child(
-                            button("archived-toggle", SharedString::from(heading), c)
+                            div()
+                                .id("archived-toggle")
+                                .role(Role::Button)
+                                .aria_label(heading.clone())
+                                .aria_expanded(self.archived_open)
+                                .focusable()
+                                .tab_stop(true)
                                 .w_full()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(gpui::transparent_black())
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .text_size(px(12.))
                                 .text_color(c.subtle)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c.hairline).text_color(c.text))
+                                .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                                .child(crate::icons::icon(chev, 12.0, c.subtle))
+                                .child(heading)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.archived_open = !this.archived_open;
                                     cx.notify();
@@ -7167,26 +7438,63 @@ impl Shell {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(240.))
+            .w(px(260.))
             .h_full()
             .border_r_1()
             .border_color(c.hairline)
             .bg(c.surface)
+            // Room for macOS traffic-light buttons inside the transparent title bar (`Spec 42` win 11).
+            .when(cfg!(target_os = "macos"), |d| {
+                d.child(div().flex_none().h(px(36.)).w_full().window_control_area(gpui::WindowControlArea::Drag))
+            })
             .child(
                 div()
                     .p_2()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .child(div().flex_1().min_w_0().child(self.search.clone()))
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .relative()
+                            .child(self.search.clone())
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(9.))
+                                    .top_0()
+                                    .bottom_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(crate::icons::icon(crate::icons::Icon::Search, 14.0, c.muted)),
+                            ),
+                    )
                     .child(if total_chats > 0 {
-                        button("clear-all-chats", SharedString::from(format!("🗑 {}", l.t("chats.clear_all"))), c)
+                        div()
+                            .id("clear-all-chats")
+                            .role(Role::Button)
                             .aria_label(l.t("chats.clear_all.label"))
-                            .text_size(px(11.))
-                            .px_1()
+                            .tooltip(crate::icons::tooltip(l.t("chats.clear_all.label"), c))
+                            .focusable()
+                            .tab_stop(true)
+                            .flex_none()
+                            .px_2()
                             .py_1()
+                            .rounded(px(6.))
+                            .border_1()
                             .border_color(c.border)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.5))
+                            .text_color(c.subtle)
+                            .cursor_pointer()
                             .whitespace_nowrap()
+                            .hover(|s| s.bg(c.removed_bg).border_color(c.removed).text_color(c.removed))
+                            .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                            .child(crate::icons::icon(crate::icons::Icon::Trash, 14.0, c.subtle))
+                            .child(l.t("chats.clear_all"))
                             .on_click(cx.listener(|this, _, window, cx| this.prompt_clear_all(window, cx)))
                             .into_any_element()
                     } else {
@@ -7194,26 +7502,31 @@ impl Shell {
                             .id("clear-all-chats-disabled")
                             .role(Role::Button)
                             .aria_label(l.t("chats.clear_all.label"))
-                            .px_1()
+                            .tooltip(crate::icons::tooltip(l.t("chats.clear_all.label"), c))
+                            .flex_none()
+                            .px_2()
                             .py_1()
                             .rounded(px(6.))
                             .border_1()
                             .border_color(c.border)
-                            .text_size(px(11.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.5))
                             .text_color(c.subtle)
                             .opacity(0.45)
                             .cursor_default()
                             .whitespace_nowrap()
-                            .child(SharedString::from(format!("🗑 {}", l.t("chats.clear_all"))))
+                            .child(crate::icons::icon(crate::icons::Icon::Trash, 14.0, c.subtle))
+                            .child(l.t("chats.clear_all"))
                             .into_any_element()
                     }),
             )
-            .children(self.files_switch(l, c, cx))
             .child(
                 div()
                     .id("threads")
                     .role(Role::Navigation)
-                    .aria_label(l.t(if self.files_shown() { "sidebar.files" } else { "sidebar.projects" }))
+                    .aria_label(l.t("sidebar.projects"))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -7224,22 +7537,77 @@ impl Shell {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_0p5()
                     .p_2()
                     .border_t_1()
                     .border_color(c.hairline)
-                    .child(button("new-project", l.t("sidebar.new_project"), c).on_click(cx.listener(|this, _, window, cx| this.open_project_form(window, cx))))
-                    .child(button("open-folder", l.t("sidebar.open_folder"), c).on_click(cx.listener(|this, _, window, cx| this.open_folder(&OpenFolder, window, cx))))
+                    .child(
+                        div()
+                            .id("new-project")
+                            .role(Role::Button)
+                            .aria_label(l.t("sidebar.new_project"))
+                            .focusable()
+                            .tab_stop(true)
+                            .h(px(30.))
+                            .px_2()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(12.5))
+                            .text_color(c.subtle)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c.hairline).text_color(c.text))
+                            .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                            .child(crate::icons::icon(crate::icons::Icon::FolderPlus, 15.0, c.subtle))
+                            .child(l.t("sidebar.new_project"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_project_form(window, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("open-folder")
+                            .role(Role::Button)
+                            .aria_label(l.t("sidebar.open_folder"))
+                            .focusable()
+                            .tab_stop(true)
+                            .h(px(30.))
+                            .px_2()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(12.5))
+                            .text_color(c.subtle)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c.hairline).text_color(c.text))
+                            .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                            .child(crate::icons::icon(crate::icons::Icon::Folder, 15.0, c.subtle))
+                            .child(l.t("sidebar.open_folder"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_folder(&OpenFolder, window, cx))),
+                    )
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
+                            .items_center()
                             .gap_1()
+                            .pt_0p5()
+                            .child(self.settings_button(l, c, cx))
                             .children(self.logs_button(l, c, cx))
                             .child(
-                                button("sidebar-report-problem", l.t("problem_report.title"), c)
-                                    .text_size(px(12.))
-                                    .on_click(cx.listener(|this, _, window, cx| this.open_report_problem(window, cx))),
+                                crate::icons::icon_button_sized(
+                                    "sidebar-report-problem",
+                                    crate::icons::Icon::Flag,
+                                    15.0,
+                                    28.0,
+                                    l.t("problem_report.title"),
+                                    c.subtle,
+                                    c,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| this.open_report_problem(window, cx))),
                             ),
                     ),
             )
@@ -7706,6 +8074,7 @@ impl Shell {
         self.sync_beside_if_open(thread, cx);
         self.invalidate_agents_pane();
         self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
         cx.notify();
     }
 
@@ -7871,7 +8240,7 @@ impl Shell {
                             .children(details.into_iter().map(|d| div().text_size(px(13.)).text_color(c.subtle).child(d)))
                             .when(show_remove_projects && !lent, |d| {
                                 let label = l.t("chats.clear_all.remove_projects");
-                                let mark = if remove_projects { "☑" } else { "☐" };
+                                let check_icon = if remove_projects { crate::icons::Icon::CheckBox } else { crate::icons::Icon::Square };
                                 d.child(
                                     div()
                                         .id("clear-all-remove-projects")
@@ -7890,7 +8259,7 @@ impl Shell {
                                                 cx.notify();
                                             }
                                         }))
-                                        .child(div().text_size(px(14.)).child(mark))
+                                        .child(crate::icons::icon(check_icon, 16.0, if remove_projects { c.accent } else { c.subtle }))
                                         .child(div().text_size(px(13.)).text_color(c.text).child(label)),
                                 )
                             })
@@ -7946,10 +8315,34 @@ impl Shell {
     }
 
     pub(super) fn settings_button(&self, l: Language, c: Colors, cx: &Context<Self>) -> Stateful<Div> {
-        button("settings", l.t("sidebar.settings"), c)
+        let active = self.settings_shown;
+        div()
+            .id("settings")
+            .role(Role::Button)
+            .aria_label(l.t("sidebar.settings"))
+            .aria_selected(active)
+            .tooltip(crate::icons::tooltip(l.t("sidebar.settings"), c))
+            .focusable()
+            .tab_stop(true)
+            .flex_1()
+            .min_w_0()
+            .h(px(30.))
+            .px_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(active, |d| d.bg(c.raised))
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(12.5))
+            .text_color(if active { c.text } else { c.subtle })
+            .cursor_pointer()
             .whitespace_nowrap()
-            .text_size(px(13.))
-            .border_color(c.border)
+            .hover(|s| s.bg(c.hairline).text_color(c.text))
+            .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+            .child(crate::icons::icon(crate::icons::Icon::Settings, 15.0, if active { c.text } else { c.subtle }))
+            .child(div().truncate().child(l.t("sidebar.settings")))
             .on_click(cx.listener(|this, _, window, cx| this.show_settings(&ShowSettings, window, cx)))
     }
 
@@ -8246,49 +8639,221 @@ impl Shell {
                                 .open
                                 .as_ref()
                                 .is_some_and(|t| self.karya_started_messages.contains(&(t.id.0.clone(), at))));
-                    let name = if mine { l.t("message.you") } else { model.as_ref().map(|m| self.model_name(m)).unwrap_or_default() };
-                    div()
-                        .when(mine, |d| d.px_3().py_2().rounded(px(8.)).bg(c.raised))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(who(name, c))
-                                .when(karya_started, |d| {
-                                    d.child(crate::peer_review_view::started_by_karya_pill(("karya-started", n), l, c))
-                                }),
-                        )
-                        .child(message_text(n, text, l, c, sel_state, on_sel_change))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                // The words stand under the message, not the edge of the button.
-                                .ml(px(-14.))
-                                .text_size(px(13.))
-                                .text_color(c.subtle)
-                                .child(button(("copy", n), l.t("message.copy"), c).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))))
-                                .when(!mine && self.connected.viewing.is_none(), |d| {
-                                    let send_text = text.clone();
-                                    let from_title = self.open.as_ref().map(|t| self.title_of(&t.title).to_string()).unwrap_or_default();
-                                    d.child(button(("send-to", n), l.t("send_to.button"), c).on_click(cx.listener(move |this, _, window, cx| {
+                    // Model name only when the model changes from the previous assistant message (`Spec 42` win 7).
+                    let show_model_name = !mine
+                        && model.is_some()
+                        && self.entries[..n].iter().rev().find_map(|prev| match &prev.body {
+                            Body::Message { role: Writer::Assistant, model: pm, .. } => Some(pm.as_ref()),
+                            _ => None,
+                        }) != Some(model.as_ref());
+                    let model_label = model.as_ref().map(|m| self.model_name(m)).unwrap_or_default();
+                    let is_last_answer = !mine
+                        && !self.entries[n + 1..].iter().any(|next| {
+                            matches!(&next.body, Body::Message { role: Writer::Assistant, .. })
+                        });
+                    let row_hovered = self.hovered_entry == Some(n);
+                    let show_all_actions = row_hovered;
+                    let show_copy_only = !show_all_actions && is_last_answer;
+                    let body_el: AnyElement = if mine {
+                        message_text(n, text, l, c, sel_state, on_sel_change).into_any_element()
+                    } else {
+                        crate::markdown::render_message(n, text, l.t("copy.code_block"), c)
+                    };
+                    let act_btn = |id: ElementId, ik: crate::icons::Icon, label: SharedString, c: Colors| {
+                        div()
+                            .id(id)
+                            .role(Role::Button)
+                            .aria_label(label.clone())
+                            .tooltip(crate::icons::tooltip(label.clone(), c))
+                            .focusable()
+                            .tab_stop(true)
+                            .h(px(24.))
+                            .px_1p5()
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(12.))
+                            .text_color(c.subtle)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c.hairline).text_color(c.text))
+                            .focus_visible(|s| s.shadow(crate::icons::focus_ring(c.accent)))
+                            .child(crate::icons::icon(ik, 13.0, c.subtle))
+                            .child(label)
+                    };
+                    let actions_row = div()
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .when(mine, |d| d.justify_end())
+                        .when(show_all_actions || show_copy_only, |d| {
+                            d.child(
+                                act_btn(("copy", n).into(), crate::icons::Icon::Copy, l.t("message.copy"), c)
+                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))),
+                            )
+                        })
+                        .when(show_all_actions && !mine && self.connected.viewing.is_none(), |d| {
+                            let send_text = text.clone();
+                            let from_title = self.open.as_ref().map(|t| self.title_of(&t.title).to_string()).unwrap_or_default();
+                            d.child(
+                                act_btn(("send-to", n).into(), crate::icons::Icon::SendTo, l.t("send_to.button"), c)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_send_to_picker(n, &from_title, &send_text, window, cx);
-                                    })))
-                                })
-                                // Only a thread of this ledger that is written here can have a branch.
-                                .when(self.connected.viewing.is_none(), |d| d.child(button(("branch", n), l.t("message.branch"), c).on_click(cx.listener(move |this, _, window, cx| this.branch(at, window, cx)))))
-                                .when(mine && self.connected.viewing.is_none() && self.open_turn().is_none(), |d| {
-                                    let undo_text = text.clone();
-                                    d.child(button(("undo", n), l.t(crate::undo_view::ACTION_LABEL_KEY), c).on_click(cx.listener(move |this, _, _, cx| this.open_undo_modal(at, undo_text.clone(), cx))))
-                                }),
-                        )
-                        .when_some(
-                            self.send_to_picker.as_ref().filter(|(idx, _)| *idx == n).map(|(_, p)| p.clone()),
-                            |d, picker| d.child(div().pt_1().child(picker)),
-                        )
+                                    })),
+                            )
+                        })
+                        .when(show_all_actions && self.connected.viewing.is_none(), |d| {
+                            d.child(
+                                act_btn(("branch", n).into(), crate::icons::Icon::Branch, l.t("message.branch"), c)
+                                    .on_click(cx.listener(move |this, _, window, cx| this.branch(at, window, cx))),
+                            )
+                        })
+                        .when(show_all_actions && mine && self.connected.viewing.is_none() && self.open_turn().is_none(), |d| {
+                            let undo_text = text.clone();
+                            d.child(
+                                act_btn(("undo", n).into(), crate::icons::Icon::Undo, l.t(crate::undo_view::ACTION_LABEL_KEY), c)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.open_undo_modal(at, undo_text.clone(), cx))),
+                            )
+                        });
+                    if mine {
+                        div().child(div()
+                            .id(("msg-wrap", n))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap_0p5()
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if this.hovered_entry != Some(n) {
+                                        this.hovered_entry = Some(n);
+                                        cx.notify();
+                                    }
+                                } else if this.hovered_entry == Some(n) {
+                                    this.hovered_entry = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .when(karya_started, |d| {
+                                d.child(crate::peer_review_view::started_by_karya_pill(("karya-started", n), l, c))
+                            })
+                            .child(
+                                div()
+                                    .max_w(relative(0.78))
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .rounded(px(12.))
+                                    .border_1()
+                                    .border_color(c.hairline)
+                                    .bg(c.raised)
+                                    .child(body_el),
+                            )
+                            .child(actions_row))
+                    } else {
+                        div().child(div()
+                            .id(("msg-wrap", n))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if this.hovered_entry != Some(n) {
+                                        this.hovered_entry = Some(n);
+                                        cx.notify();
+                                    }
+                                } else if this.hovered_entry == Some(n) {
+                                    this.hovered_entry = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .when(show_model_name, |d| d.child(who(model_label, c)))
+                            .child(body_el)
+                            .child(actions_row)
+                            .when_some(
+                                self.send_to_picker.as_ref().filter(|(idx, _)| *idx == n).map(|(_, p)| p.clone()),
+                                |d, picker| d.child(div().pt_1().child(picker)),
+                            ))
+                    }
                 }
                 Body::Tool { name, input, result, .. } => {
+                    // Fold consecutive tool rows into a single summary line (`Spec 42` win 4).
+                    // Failed steps and currently running steps always stay visible.
+                    let group_start = {
+                        let mut s = n;
+                        while s > 0 && matches!(self.entries[s - 1].body, Body::Tool { .. }) {
+                            s -= 1;
+                        }
+                        s
+                    };
+                    let mut group_end = n + 1;
+                    while group_end < self.entries.len() && matches!(self.entries[group_end].body, Body::Tool { .. }) {
+                        group_end += 1;
+                    }
+                    let group_len = group_end - group_start;
+                    let group_has_running = (group_start..group_end).any(|idx| {
+                        matches!(&self.entries[idx].body, Body::Tool { result: None, .. })
+                    });
+                    let group_has_failed = (group_start..group_end).any(|idx| {
+                        matches!(&self.entries[idx].body, Body::Tool { result: Some((status, _)), .. } if *status != ks_code_core::ledger::ToolStatus::Done)
+                    });
+                    let group_open = self.open_tool_groups.contains(&group_start) || group_has_running;
+                    let is_failed = matches!(result, Some((status, _)) if *status != ks_code_core::ledger::ToolStatus::Done);
+                    if n != group_start && !group_open && !is_failed {
+                        return div().into_any_element();
+                    }
+                    let summary_header = (n == group_start).then(|| {
+                        let label = if group_len == 1 {
+                            l.t("tool.worked_one")
+                        } else {
+                            l.with("tool.worked_steps", "count", &group_len.to_string())
+                        };
+                        let dot_color = if group_has_failed {
+                            c.removed
+                        } else if group_has_running {
+                            c.accent
+                        } else {
+                            c.added
+                        };
+                        let chev = if group_open { crate::icons::Icon::ChevD } else { crate::icons::Icon::ChevR };
+                        div()
+                            .id(("tool-group", group_start))
+                            .role(Role::Button)
+                            .aria_label(label.clone())
+                            .aria_expanded(group_open)
+                            .focusable()
+                            .tab_stop(true)
+                            .py_0p5()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(px(12.5))
+                            .text_color(c.subtle)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c.text))
+                            .child(div().size(px(8.)).rounded_full().bg(dot_color))
+                            .child(label)
+                            .child(crate::icons::icon(chev, 12.0, c.subtle))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.open_tool_groups.remove(&group_start) {
+                                    this.open_tool_groups.insert(group_start);
+                                }
+                                cx.notify();
+                            }))
+                    });
+                    if !group_open && !is_failed {
+                        return div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .px_4()
+                            .py_1()
+                            .child(div().w_full().min_w_0().max_w(px(760.)).children(summary_header))
+                            .into_any_element();
+                    }
                     let seq = entry.seq;
                     let state = match result {
                         None => l.t("tool.running"),
@@ -8349,39 +8914,47 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .children(summary_header)
                         .child(
                             div()
+                                .pl_3()
+                                .border_l_2()
+                                .border_color(if is_failed { c.removed } else { c.hairline })
                                 .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(div().flex_1().min_w_0().child(note(headline)))
-                                .children(target_btn)
-                                .when(
-                                    matches!(name.to_ascii_lowercase().as_str(), "bash" | "shell" | "run_command" | "command" | "execute" | "terminal"),
-                                    |d| {
-                                        d.child(
-                                            button(("tool-term", n), l.t("agni.show_in_terminal"), c)
-                                                .text_size(px(12.))
-                                                .border_color(c.hairline)
-                                                .on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))),
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().flex_1().min_w_0().child(note(headline).when(is_failed, |d| d.text_color(c.removed))))
+                                        .children(target_btn)
+                                        .when(
+                                            matches!(name.to_ascii_lowercase().as_str(), "bash" | "shell" | "run_command" | "command" | "execute" | "terminal"),
+                                            |d| {
+                                                d.child(
+                                                    crate::icons::icon_button(("tool-term", n), crate::icons::Icon::Terminal, l.t("agni.show_in_terminal"), c)
+                                                        .on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))),
+                                                )
+                                            },
                                         )
-                                    },
+                                        .children(toggle_btn),
                                 )
-                                .children(toggle_btn),
+                                .children(detail_text.map(|d| {
+                                    crate::selectable_text::code_block_with_copy(
+                                        ("tool", n),
+                                        n,
+                                        0,
+                                        d,
+                                        l.t("copy.code_block"),
+                                        c,
+                                        sel_state,
+                                        Some(on_sel_change),
+                                    )
+                                })),
                         )
-                        .children(detail_text.map(|d| {
-                            crate::selectable_text::code_block_with_copy(
-                                ("tool", n),
-                                n,
-                                0,
-                                d,
-                                l.t("copy.code_block"),
-                                c,
-                                sel_state,
-                                Some(on_sel_change),
-                            )
-                        }))
                 }
                 Body::Spec { path: Some(path), .. } => note(l.with(if is_update(&self.entries, n) { "spec.updated" } else { "spec.locked" }, "file", path)),
                 Body::Spec { path: None, .. } => note(l.t("plan.approved")),
@@ -8396,6 +8969,8 @@ impl Shell {
                         && n + 1 == self.entries.len()
                         && self.open_turn().is_none();
                     let line = note(said.into())
+                        .min_w_0()
+                        .max_w_full()
                         .text_color(if *outcome == TurnOutcome::Failed { c.text } else { c.subtle })
                         .when(*outcome == TurnOutcome::Failed, |d| d.pl_2().border_l_2().border_color(c.warning));
                     let failed_report = (*outcome == TurnOutcome::Failed).then(|| {
@@ -8439,6 +9014,8 @@ impl Shell {
                             )
                     } else if let Some(report_btn) = failed_report {
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -8657,33 +9234,110 @@ impl Shell {
         }
     }
 
-    fn conversation(&self, thread: &Thread, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+    fn conversation(&self, thread: &Thread, viewport_w: f32, l: Language, c: Colors, cx: &Context<Self>) -> Div {
         let title = self.title_of(&thread.title);
+        let project_name = self.projects.iter().find(|(p, _)| p.id == thread.project).map(|(p, _)| SharedString::from(p.name.clone()));
+        let show_proj_crumb = viewport_w >= 760.;
+        let private_label = l.t("thread.private.label");
+        let private_btn = div()
+            .id("private")
+            .role(Role::Switch)
+            .aria_label(private_label.clone())
+            .aria_toggled(gpui::Toggled::from(thread.private))
+            .tooltip(crate::icons::tooltip(private_label, c))
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .w(px(28.))
+            .h(px(28.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if thread.private { c.accent } else { gpui::transparent_black() })
+            .when(thread.private, |d| d.bg(c.raised))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(c.hairline))
+            .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+            .child(crate::icons::icon(
+                crate::icons::Icon::Lock,
+                15.0,
+                if thread.private { c.accent } else { c.subtle },
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.switch_private(cx)));
         let header = div()
             .flex_none()
-            .px_4()
-            .py_2()
             .border_b_1()
             .border_color(c.hairline)
             .child(
                 div()
+                    .h(px(44.))
+                    .px_3()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().id("thread-title").role(Role::Heading).aria_label(title.clone()).flex_1().min_w(px(120.)).truncate().text_size(px(16.)).child(title))
-                    .child(div().flex_none().text_size(px(13.)).text_color(c.subtle).child(l.t("thread.private")))
-                    .child(switch("private", l.t("thread.private.label"), thread.private, c).on_click(cx.listener(|this, _, _, cx| this.switch_private(cx))))
-                    .child(self.agents_button(l, c, cx))
-                    .child(button("chain-btn", l.t("chain.button"), c).on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(pid) = this.open.as_ref().map(|t| t.project.clone()) {
-                            this.open_chain_view(&pid, window, cx);
-                        }
-                    })))
-                    .when(self.open.as_ref().and_then(|t| self.project_folder_of(&t.project)).is_some(), |d| {
-                        d.child(button("changes-btn", l.t("changes.title"), c).on_click(cx.listener(|this, _, window, cx| this.open_project_changes(window, cx))))
-                    })
-                    .child(self.settings_button(l, c, cx)),
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .when(show_proj_crumb, |d| {
+                                d.children(project_name.map(|pn| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_none()
+                                        .max_w(px(160.))
+                                        .overflow_hidden()
+                                        .child(div().truncate().text_size(px(13.5)).text_color(c.subtle).child(pn))
+                                        .child(div().text_size(px(13.5)).text_color(c.muted).child("/"))
+                                }))
+                            })
+                            .child(
+                                div()
+                                    .id("thread-title")
+                                    .role(Role::Heading)
+                                    .aria_label(title.clone())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(14.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(private_btn)
+                            .child(self.agents_button(viewport_w, l, c, cx))
+                            .child(
+                                crate::icons::icon_button_sized(
+                                    "chain-btn",
+                                    crate::icons::Icon::Chain,
+                                    16.0,
+                                    28.0,
+                                    l.t("chain.button"),
+                                    c.subtle,
+                                    c,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(pid) = this.open.as_ref().map(|t| t.project.clone()) {
+                                        this.open_chain_view(&pid, window, cx);
+                                    }
+                                })),
+                            )
+                            .children(self.files_toggle_button(viewport_w, l, c, cx)),
+                    ),
             )
             .children(self.parent.as_ref().map(|p| div().truncate().text_size(px(13.)).text_color(c.subtle).child(text!(l.with("thread.branch", "title", p)))))
             .when(thread.archived, |d| {
@@ -8795,7 +9449,82 @@ impl Shell {
         .absolute()
         .inset_0();
         let middle = if self.rows() == 0 {
-            middle.child(bounds_probe).flex().items_center().justify_center().p_4().text_color(c.subtle).child(text!(l.t("thread.empty")))
+            let proj_name = self
+                .projects
+                .iter()
+                .find(|(p, _)| p.id == thread.project)
+                .map(|(p, _)| SharedString::from(p.name.clone()))
+                .unwrap_or_else(|| l.t("thread.empty"));
+            let model_str = self
+                .model()
+                .map(|m| self.model_name(&m))
+                .unwrap_or_default();
+            let changed_n = self.files.git.as_ref().and_then(|g| g.as_ref()).map_or(0, |g| g.changed);
+            let subtitle: SharedString = if changed_n > 0 {
+                format!("{model_str} · {}", l.with("empty.uncommitted", "count", &changed_n.to_string())).into()
+            } else {
+                model_str
+            };
+            let s1 = l.t("empty.starter.explain");
+            let s2 = if changed_n > 0 {
+                l.with("empty.starter.review_changes", "count", &changed_n.to_string())
+            } else {
+                l.t("empty.starter.plan")
+            };
+            let s3 = l.t("empty.starter.check");
+            let chip = |id: &'static str, text: SharedString| {
+                let fill_text = text.clone();
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(text.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .px_3()
+                    .py_1p5()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.surface)
+                    .text_size(px(12.5))
+                    .text_color(c.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c.raised).border_color(c.accent))
+                    .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                    .child(text)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.composer.update(cx, |f, cx| {
+                            f.set(&fill_text, cx);
+                        });
+                        this.focus_main(window, cx);
+                        cx.notify();
+                    }))
+            };
+            middle
+                .child(bounds_probe)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2p5()
+                .p_6()
+                .child(crate::icons::icon(crate::icons::Icon::Agents, 32.0, c.muted))
+                .child(div().text_size(px(18.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text).child(proj_name))
+                .when(!subtitle.is_empty(), |d| {
+                    d.child(div().text_size(px(12.5)).text_color(c.subtle).child(subtitle))
+                })
+                .child(
+                    div()
+                        .pt_2()
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_2()
+                        .child(chip("empty-starter-1", s1))
+                        .child(chip("empty-starter-2", s2))
+                        .child(chip("empty-starter-3", s3)),
+                )
+                .child(div().pt_1().text_size(px(11.5)).text_color(c.muted).child(l.t("empty.hint")))
         } else {
             middle.child(bounds_probe).child(list(self.list.clone(), cx.processor(|this, n: usize, window, cx| this.entry(n, window, cx))).size_full())
         };
@@ -8809,23 +9538,112 @@ impl Shell {
             .children(self.codesweep_banner(l, c, cx))
     }
 
-    fn composer(&self, l: Language, c: Colors, height: Pixels, cx: &Context<Self>) -> Div {
-        // What is asked about scrolls in a fifth of the window, so the buttons and the title stay in view.
-        let name = self.model().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(&m));
-        let act = if self.open_turn().is_some() {
-            button("stop", l.t("composer.stop"), c).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.stop(&Stop, window, cx)))
-        } else {
-            let ready = self.can_send(cx);
-            let send = if ready { primary("send", l.t("composer.send"), c) } else { button("send", l.t("composer.send"), c).text_color(c.muted).border_color(c.hairline) };
-            send
-                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+    /// A quiet borderless dropdown trigger for the composer footer line (`Spec 42` message box).
+    fn drop_down_meta(&self, popup: Popup, shown: SharedString, icon_kind: Option<crate::icons::Icon>, warn: bool, cx: &Context<Self>) -> Div {
+        let Look { language: l, colors: c } = *cx.global::<Look>();
+        let (id, label) = match popup {
+            Popup::Mode => ("mode", l.t("composer.mode")),
+            Popup::Trust => ("trust", l.t("composer.trust")),
+            Popup::Model => ("model", l.t("composer.model")),
+            Popup::PeerReviewer => ("peer-reviewer", l.t("swarm.bar.reviewer")),
+            _ => ("meta", shown.clone()),
         };
+        let open = self.popup.filter(|(p, _)| *p == popup).map(|(_, at)| at);
+        let fg = if warn { c.warning } else { c.subtle };
+        let trigger = div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .aria_value(shown.clone())
+            .aria_expanded(open.is_some())
+            .tooltip(crate::icons::tooltip(label.clone(), c))
+            .focusable()
+            .when(popup == Popup::Model, |d| d.track_focus(&self.model_focus))
+            .tab_stop(true)
+            .flex_none()
+            .h(px(22.))
+            .px_1()
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(12.))
+            .line_height(px(20.))
+            .text_color(fg)
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .hover(|s| s.bg(c.hairline).text_color(c.text))
+            .focus_visible(|s| s.shadow(crate::icons::focus_ring(c.accent)))
+            .children(icon_kind.map(|ik| crate::icons::icon(ik, 13.0, fg)))
+            .when(!shown.is_empty(), |d| d.child(shown))
+            .child(crate::icons::icon(crate::icons::Icon::ChevD, 11.0, fg))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_popup(popup, window, cx)));
+        let el = div().relative().flex().child(trigger);
+        let Some(at) = open else { return el };
+        el.child(self.popup_panel(popup, label, true, at, cx))
+    }
+
+    fn composer(&self, viewport_w: f32, l: Language, c: Colors, height: Pixels, cx: &Context<Self>) -> Div {
+        let chat_w = (viewport_w - 240.).max(0.);
+        let narrow = chat_w < 540.;
+        let running = self.open_turn().is_some();
+        let has_text = self.can_send(cx);
+        let name = self.model().map_or_else(|| l.t("composer.choose_model"), |m| self.model_name(&m));
+        let proj_name = self
+            .open
+            .as_ref()
+            .and_then(|t| self.projects.iter().find(|(p, _)| p.id == t.project))
+            .map(|(p, _)| SharedString::from(p.name.clone()));
+        let show_stop = running && !has_text;
+        let act_label = if show_stop { l.t("composer.stop") } else { l.t("composer.send") };
+        let act_id = if show_stop { "stop" } else { "send" };
+        let act_enabled = show_stop || has_text;
+        let act = div()
+            .id(act_id)
+            .role(Role::Button)
+            .aria_label(act_label.clone())
+            .tooltip(crate::icons::tooltip(act_label, c))
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .size(px(30.))
+            .rounded_full()
+            .bg(c.text)
+            .when(!act_enabled, |d| d.opacity(0.38))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.88))
+            .focus_visible(|s| s.shadow(crate::icons::focus_ring(c.accent)))
+            .child(crate::icons::icon(
+                if show_stop { crate::icons::Icon::Stop } else { crate::icons::Icon::Send },
+                15.0,
+                c.bg,
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if show_stop {
+                    this.stop(&Stop, window, cx);
+                } else {
+                    this.send(window, cx);
+                }
+            }));
         let mode = self.mode();
         let asks = self.model().is_some();
-        let trust = asks.then(|| self.drop_down(Popup::Trust, l.t(&format!("trust.{}", self.trust().word())), cx));
+        let trust_warn = asks && self.trust() == Trust::All;
+        let trust = asks.then(|| {
+            let trust_text = if narrow {
+                SharedString::default()
+            } else {
+                l.t(&format!("trust.{}", self.trust().word()))
+            };
+            self.drop_down_meta(Popup::Trust, trust_text, Some(crate::icons::Icon::Shield), trust_warn, cx)
+        });
         let bypass_pill = (asks && self.trust() == Trust::All).then(|| {
             let open_tid = self.open.as_ref().map(|t| t.id.clone());
             button("bypass-on-toggle", l.t("trust.bypass.active"), c)
+                .text_size(px(11.5))
+                .py_0p5()
                 .border_color(c.warning)
                 .bg(c.warning)
                 .text_color(gpui::hsla(0.11, 1., 0.06, 1.))
@@ -8835,14 +9653,118 @@ impl Shell {
                     }
                 }))
         });
-        // Only when nothing runs: the command would have to cut it off. A thread without a question is still empty.
-        let terminal = (self.open_turn().is_none() && !self.entries.is_empty() && self.settings_path.is_some())
-            .then(|| button("terminal", l.t("terminal.button"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))));
-        let review = (self.open_turn().is_none() && self.standing.plan.is_none() && self.standing.draft.is_none()).then(|| self.reviewer()).flatten().map(|model| {
-            button("review", l.t("review.button"), c)
-                .aria_label(l.with("review.by", "model", &self.model_name(&model)))
-                .border_color(c.border)
+        let can_terminal = !running && !self.entries.is_empty() && self.settings_path.is_some();
+        let reviewer_model = (!running && self.standing.plan.is_none() && self.standing.draft.is_none())
+            .then(|| self.reviewer())
+            .flatten();
+        let review_button = reviewer_model.map(|model| {
+            let review_by = l.with("review.by", "model", &self.model_name(&model));
+            div()
+                .id("review")
+                .role(Role::Button)
+                .aria_label(review_by.clone())
+                .tooltip(crate::icons::tooltip(review_by, c))
+                .focusable()
+                .tab_stop(true)
+                .flex_none()
+                .px_1p5()
+                .h(px(22.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(12.))
+                .text_color(c.subtle)
+                .cursor_pointer()
+                .hover(|s| s.bg(c.hairline).text_color(c.text))
+                .focus_visible(|s| s.shadow(crate::icons::focus_ring(c.accent)))
+                .child(crate::icons::icon(crate::icons::Icon::Check, 13.0, c.subtle))
+                .when(!narrow, |d| d.child(l.t("review.button")))
                 .on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))
+        });
+        let has_folder = self.open.as_ref().and_then(|t| self.project_folder_of(&t.project)).is_some();
+        let plus_menu = self.plus_menu_open.then(|| {
+            let shell_add = cx.entity().downgrade();
+            let menu_item = |id: &'static str, ik: crate::icons::Icon, label: SharedString| {
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.5))
+                    .text_color(c.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c.hairline))
+                    .child(crate::icons::icon(ik, 15.0, c.subtle))
+                    .child(label)
+            };
+            div()
+                .id("composer-plus-menu")
+                .role(Role::Menu)
+                .aria_label(l.t("composer.add_tools"))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .w(px(210.))
+                .p_1()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(c.border)
+                .bg(c.raised)
+                .shadow_md()
+                .child(menu_item("plus-add-picture", crate::icons::Icon::Image, l.t("pictures.add")).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.plus_menu_open = false;
+                        let prompt = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: true,
+                            prompt: None,
+                        });
+                        let target = shell_add.clone();
+                        cx.spawn(async move |_, cx| {
+                            if let Ok(Ok(Some(paths))) = prompt.await {
+                                let _ = target.update(cx, |this, cx| {
+                                    this.pending_pictures.add_paths(&paths);
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                        cx.notify();
+                    }),
+                ))
+                .when(has_folder, |d| {
+                    d.child(menu_item("plus-files", crate::icons::Icon::File, l.t("sidebar.files")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.plus_menu_open = false;
+                            this.show_files(true, cx);
+                        }),
+                    ))
+                })
+                .when(can_terminal, |d| {
+                    d.child(menu_item("terminal", crate::icons::Icon::Terminal, l.t("terminal.button")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.plus_menu_open = false;
+                            this.open_terminal(cx);
+                        }),
+                    ))
+                })
+                .when(has_folder, |d| {
+                    d.child(menu_item("plus-review-changes", crate::icons::Icon::Diff, l.t("changes.title")).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.plus_menu_open = false;
+                            this.open_project_changes(window, cx);
+                        }),
+                    ))
+                })
         });
         let (ctx_pill, ctx_panel) = self.context_pill_and_panel(l, c, cx);
         let active_model_sees = self
@@ -8854,35 +9776,37 @@ impl Shell {
         let shell_rm = cx.entity().downgrade();
         let shell_add = cx.entity().downgrade();
         let shell_sw = cx.entity().downgrade();
-        let pictures_strip = crate::pictures_view::render_attachment_strip(
-            &self.pending_pictures,
-            l,
-            c,
-            move |idx, _, app| {
-                let _ = shell_rm.update(app, |this, cx| {
-                    this.pending_pictures.remove(idx);
-                    cx.notify();
-                });
-            },
-            move |_window, app| {
-                let prompt = app.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: true,
-                    prompt: None,
-                });
-                let target = shell_add.clone();
-                app.spawn(async move |cx| {
-                    if let Ok(Ok(Some(paths))) = prompt.await {
-                        let _ = target.update(cx, |this, cx| {
-                            this.pending_pictures.add_paths(&paths);
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
-            },
-        );
+        let pictures_strip = (!self.pending_pictures.is_empty()).then(|| {
+            crate::pictures_view::render_attachment_strip(
+                &self.pending_pictures,
+                l,
+                c,
+                move |idx, _, app| {
+                    let _ = shell_rm.update(app, |this, cx| {
+                        this.pending_pictures.remove(idx);
+                        cx.notify();
+                    });
+                },
+                move |_window, app| {
+                    let prompt = app.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: true,
+                        prompt: None,
+                    });
+                    let target = shell_add.clone();
+                    app.spawn(async move |cx| {
+                        if let Ok(Ok(Some(paths))) = prompt.await {
+                            let _ = target.update(cx, |this, cx| {
+                                this.pending_pictures.add_paths(&paths);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                },
+            )
+        });
         let cannot_see_banner = crate::pictures_view::render_cannot_see_banner(
             !self.pending_pictures.is_empty(),
             active_model_sees,
@@ -8907,50 +9831,138 @@ impl Shell {
                 let note = l.t("provider.antigravity_no_ask_person");
                 div().id("antigravity-ask-note").text_size(px(11.)).text_color(c.muted).child(text!(note))
             });
+        let reviewer_label = (!narrow).then(|| {
+            let r = self
+                .effective_reviewer_for(self.model().as_ref())
+                .as_ref()
+                .map(|m| self.model_name(m));
+            r.map(|rm| self.drop_down_meta(Popup::PeerReviewer, rm, None, false, cx))
+        }).flatten();
         div()
             .flex_none()
             .flex()
             .justify_center()
             .px_4()
-            .pb_4()
-            .pt_2()
+            .pb_3()
+            .pt_1()
             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
                 this.pending_pictures.add_paths(paths.paths());
                 cx.notify();
             }))
             .child(
-            div().w_full().max_w(px(760.)).flex().flex_col().gap_2().children(self.swarm_bar(l, c, cx)).children(self.peer_review_banner(l, c, cx)).children(self.mail_waiting_card(l, c, cx)).children(self.own_command_banner(l, c, cx)).children(self.queue_bar(l, c, cx)).children(self.fallback_notice_line(l, c, cx)).children(self.helpers_line(l, c, cx)).children(self.compact_running_banner(l, c, cx)).children((self.entries.is_empty() && !self.has_hidden_clear_header()).then(|| self.compact_divider_element(l, c, cx)).flatten()).children(self.rules_consent_panel(l, c, cx)).children(self.dictation_line(l, c)).children(self.decision(l, c, height, cx)).children(self.mention_popup.clone()).children(self.slash_popup_element(l, c, cx)).children(ctx_panel).children(gemini_note).children(cannot_see_banner).child(pictures_strip).child(div().relative().child(self.composer.clone()).children(self.mic_button(l, c, cx))).child(
                 div()
+                    .w_full()
+                    .max_w(px(760.))
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(self.drop_down(Popup::Model, name, cx))
-                    .child(self.drop_down(
-                        Popup::PeerReviewer,
-                        crate::peer_review_view::reviewer_pill_label(
-                            self.effective_reviewer_for(self.model().as_ref())
-                                .as_ref()
-                                .map(|m| self.model_name(m))
-                                .as_deref(),
-                            l,
-                        ),
-                        cx,
-                    ))
-                    .child(self.drop_down(Popup::Mode, l.t(&format!("mode.{}", mode.word())), cx))
-                    .children(trust)
-                    .children(bypass_pill)
-                    .child(ctx_pill)
-                    // The hint is whole or not there: where it does not fit beside the first, empty part it goes
-                    // to a second line, which is not seen.
+                    .flex_col()
+                    .gap_1p5()
+                    .children(self.swarm_bar(l, c, cx))
+                    .children(self.peer_review_banner(l, c, cx))
+                    .children(self.mail_waiting_card(l, c, cx))
+                    .children(self.own_command_banner(l, c, cx))
+                    .children(self.queue_bar(l, c, cx))
+                    .children(self.fallback_notice_line(l, c, cx))
+                    .children(self.helpers_line(l, c, cx))
+                    .children(self.compact_running_banner(l, c, cx))
+                    .children((self.entries.is_empty() && !self.has_hidden_clear_header()).then(|| self.compact_divider_element(l, c, cx)).flatten())
+                    .children(self.rules_consent_panel(l, c, cx))
+                    .children(self.dictation_line(l, c))
+                    .children(self.decision(l, c, height, cx))
+                    .children(self.mention_popup.clone())
+                    .children(self.slash_popup_element(l, c, cx))
+                    .children(ctx_panel)
+                    .children(plus_menu)
+                    .children(gemini_note)
+                    .children(cannot_see_banner)
+                    // One rounded 18 px message box (`Spec 42` message box).
                     .child(
-                        div().flex_1().min_w_0().h(px(18.)).overflow_hidden().flex().flex_wrap().text_size(px(12.)).line_height(px(18.)).text_color(c.muted)
-                            .child(div().flex_none().w(px(1.)).h(px(18.)))
-                            .child(div().flex_none().whitespace_nowrap().child(l.t("composer.hint"))),
+                        div()
+                            .id("composer-box")
+                            .rounded(px(18.))
+                            .border_1()
+                            .border_color(c.border)
+                            .bg(c.surface)
+                            .px_2p5()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .children(pictures_strip)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .gap_1p5()
+                                    .min_h(px(30.))
+                                    .child(
+                                        crate::icons::icon_button_sized(
+                                            "composer-plus",
+                                            crate::icons::Icon::Plus,
+                                            16.0,
+                                            30.0,
+                                            l.t("composer.add_tools"),
+                                            c.subtle,
+                                            c,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.plus_menu_open = !this.plus_menu_open;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(self.composer.clone()))
+                                    .children(self.mic_button(l, c, cx))
+                                    .child(act),
+                            ),
                     )
-                    .child(div().ml_auto().flex().gap_2().children(terminal).children(review).child(act)),
-            ),
-        )
+                    // Quiet borderless metadata line directly under the box (`Spec 42` message box).
+                    .child(
+                        div()
+                            .h(px(24.))
+                            .px_1p5()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .children(proj_name.map(|pn| {
+                                        div()
+                                            .id("composer-project")
+                                            .tooltip(crate::icons::tooltip(pn.clone(), c))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .min_w_0()
+                                            .when(narrow, |d| d.flex_none())
+                                            .when(!narrow, |d| d.flex_shrink(1.).max_w(px(140.)).overflow_hidden())
+                                            .text_size(px(12.))
+                                            .text_color(c.subtle)
+                                            .child(div().flex_none().child(crate::icons::icon(crate::icons::Icon::Folder, 13.0, c.subtle)))
+                                            .when(!narrow, |d| d.child(div().min_w_0().truncate().child(pn)))
+                                    }))
+                                    .child(self.drop_down_meta(Popup::Mode, l.t(&format!("mode.{}", mode.word())), None, false, cx))
+                                    .children(trust)
+                                    .children(bypass_pill),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.drop_down_meta(Popup::Model, name, None, false, cx))
+                                    .children(reviewer_label)
+                                    .children(review_button)
+                                    .child(ctx_pill),
+                            ),
+                    ),
+            )
     }
 
     /// What waits for the person above the composer: a program that asks, a plan or a spec. Nothing here takes
@@ -9123,14 +10135,6 @@ impl Shell {
     }
 
     fn welcome(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
-        let header = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_end()
-            .px_4()
-            .py_2()
-            .child(self.settings_button(l, c, cx));
         let el = div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_2().p_6();
         let body = if self.projects.is_empty() {
             el.child(heading("welcome", l.t("welcome.title")))
@@ -9142,7 +10146,24 @@ impl Shell {
         } else {
             el.text_color(c.subtle).child(text!(l.t("welcome.pick")))
         };
-        div().flex().flex_col().size_full().child(header).child(body)
+        div().flex().flex_col().size_full().child(body)
+    }
+}
+
+/// Formats a millisecond epoch timestamp as a compact sidebar age (`now`, `24m`, `3h`, `2d`).
+fn format_short_time(at_ms: i64, l: Language) -> SharedString {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let mins = now_ms.saturating_sub(at_ms).max(0) / 60_000;
+    if mins < 1 {
+        l.t("sidebar.time.now")
+    } else if mins < 60 {
+        l.with("sidebar.time.mins", "n", &mins.to_string())
+    } else if mins < 24 * 60 {
+        l.with("sidebar.time.hours", "n", &(mins / 60).to_string())
+    } else {
+        l.with("sidebar.time.days", "n", &(mins / (24 * 60)).to_string())
     }
 }
 
@@ -9163,7 +10184,7 @@ fn theme_name(l: Language, theme: ThemeMode) -> SharedString {
 /// The one button a person most likely wants now. Its focus ring is in the colour of the text, as
 /// the accent could not be seen on itself.
 pub(crate) fn primary(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
-    plain_button(id, label).bg(c.accent).text_color(c.on_accent).hover(|s| s.bg(c.accent.opacity(0.85))).focus_visible(|s| s.border_color(c.text))
+    plain_button(id, label).bg(c.accent).text_color(c.on_accent).hover(|s| s.bg(c.accent.opacity(0.85))).focus_visible(|s| s.border_color(c.text).shadow(crate::icons::focus_ring(c.text)))
 }
 
 /// On or off. The label is for screen readers; what is seen stands beside it.
@@ -9183,9 +10204,9 @@ fn switch(id: &'static str, label: SharedString, on: bool, c: Colors) -> Statefu
         .when(on, |d| d.justify_end().bg(c.accent))
         .when(!on, |d| d.bg(c.raised))
         .rounded_full()
-        .border_2()
+        .border_1()
         .border_color(c.border)
-        .focus_visible(|s| s.border_color(c.text))
+        .focus_visible(|s| s.border_color(c.text).shadow(crate::icons::focus_ring(c.text)))
         .cursor_pointer()
         .child(div().size(px(18.)).rounded_full().bg(if on { c.on_accent } else { c.subtle }))
 }
@@ -9198,10 +10219,10 @@ pub(crate) fn is_update(entries: &[Entry], at: usize) -> bool {
 }
 
 fn button(id: impl Into<ElementId>, label: SharedString, c: Colors) -> Stateful<Div> {
-    plain_button(id, label).hover(|s| s.bg(c.hairline)).focus_visible(|s| s.border_color(c.accent))
+    plain_button(id, label).hover(|s| s.bg(c.hairline)).focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
 }
 
-/// What every button has. The border is always there, so the focus ring moves nothing.
+/// What every button has. The 1 px border is always there, and the 2 px focus ring uses shadow so nothing moves.
 fn plain_button(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
     div()
         .id(id)
@@ -9213,7 +10234,7 @@ fn plain_button(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> 
         .px_3()
         .py_1()
         .rounded(px(8.))
-        .border_2()
+        .border_1()
         .border_color(gpui::transparent_black())
         .cursor_pointer()
         .line_height(relative(COMPACT_LINE))
@@ -9232,13 +10253,13 @@ fn row(id: impl Into<ElementId>, label: SharedString, chosen: bool, c: Colors) -
         .px_2()
         .py_1()
         .rounded(px(6.))
-        .border_2()
+        .border_1()
         .border_color(gpui::transparent_black())
         .cursor_pointer()
         .line_height(relative(COMPACT_LINE))
         .when(chosen, |d| d.bg(c.raised))
         .hover(|s| s.bg(c.hairline))
-        .focus_visible(|s| s.border_color(c.accent))
+        .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
 }
 
 fn heading(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
@@ -9424,7 +10445,7 @@ impl Render for Shell {
                 (None, Some(viewing)) => self.thread_there_page(viewing, l, c, cx),
                 (Some(thread), _) => match &self.files.preview {
                     Some(shown) => self.preview_page(shown, l, c, cx),
-                    None => self.conversation(thread, l, c, cx),
+                    None => self.conversation(thread, viewport_w, l, c, cx),
                 },
                 (None, None) => self.welcome(l, c, cx),
             };
@@ -9448,7 +10469,7 @@ impl Render for Shell {
                     ),
                 )
             } else {
-                self.open.is_some().then(|| self.composer(l, c, window.viewport_size().height, cx))
+                self.open.is_some().then(|| self.composer(viewport_w, l, c, window.viewport_size().height, cx))
             };
             let primary = div().flex().flex_col().size_full().child(div().flex_1().min_h_0().child(top)).children(bottom);
             if let Some(beside) = self.beside_view.clone() {
@@ -9547,7 +10568,7 @@ impl Render for Shell {
                 .gap_3()
                 .px_4()
                 .py_2()
-                .border_b_2()
+                .border_b_1()
                 .border_color(c.warning)
                 .bg(c.raised)
                 .child(div().flex_1().min_w_0().child(said))
@@ -9675,6 +10696,7 @@ impl Render for Shell {
             )
             .children(self.agents_pane(viewport_w, c, window, cx))
             .children(self.btw_side_pane(viewport_w, window, cx))
+            .children(self.files_pane(viewport_w, l, c, cx))
             .children(self.quit_prompt_panel(l, c, cx))
             .children(self.bypass_confirm_panel(l, c, cx))
             .children(self.delete_confirm_panel(l, c, cx))
