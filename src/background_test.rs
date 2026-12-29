@@ -203,3 +203,50 @@ fn a_chat_that_was_cut_off_goes_on_once(cx: &mut TestAppContext) {
     assert_eq!(all.iter().filter(|l| l.starts_with("The app closed before your last answer")).count(), 1, "{all:?}");
     assert!(shell.read_with(cx, |s, _| !s.is_cut_off()));
 }
+
+#[gpui::test]
+fn a_question_waits_while_the_window_is_away(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    shell.update_in(cx, |s, window, cx| {
+        let project = s.ledger.add_project("demo", None).unwrap();
+        let thread = s.ledger.start_thread(&project, None).unwrap();
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        assert!(s.begin("/ask", &ModelRef::new("fake", "wide"), Mode::Build, window, cx));
+        assert!(!s.close_window(window, cx));
+    });
+    until(&shell, cx, "the question", |s| s.open_turn().is_some_and(|t| t.asked().is_some()));
+    look_later(&shell, cx);
+    shell.read_with(cx, |s, _| {
+        assert!(s.open_turn().is_some_and(|t| t.asked().is_some()), "nobody answers it but the person");
+        assert!(s.background.is_some() && !s.ended);
+        assert!(s.awake.is_none(), "the computer may sleep while only the person is waited for");
+    });
+    assert!(!has_quit(cx));
+    // Nothing else could say it when the notices are off: the window comes back.
+    shell.update_in(cx, |s, window, cx| {
+        s.settings.notices_off = true;
+        s.look_at_background(window, cx);
+        assert!(s.background.is_none() && s.running.len() == 1);
+    });
+}
+
+/// Windows leaves the only open window active while it is minimised, and says nothing when it comes back.
+#[gpui::test]
+fn minimised_is_away_even_when_the_system_calls_it_active(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    shell.update_in(cx, |s, window, cx| {
+        writing(s);
+        assert!(!s.close_window(window, cx));
+    });
+    MINIMISED.set(true);
+    shell.update_in(cx, |s, window, cx| s.look_around(window, cx));
+    shell.update_in(cx, |s, window, _| {
+        assert!(window.is_window_active() && s.background.is_some());
+        assert!(!s.window_focused, "so the notices come");
+        s.running.clear();
+    });
+    MINIMISED.set(false);
+    look_later(&shell, cx);
+    assert!(!away(&shell, cx) && !has_quit(cx), "the person is back");
+}

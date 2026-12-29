@@ -129,8 +129,6 @@ pub(crate) fn check_and_quit_now(cx: &mut App) {
     }
     if let Some(win) = blocked {
         let _ = win.update(cx, |_, window, _| window.activate_window());
-        // Hidden while work goes on, the window alone would not show its question.
-        cx.activate(true);
         return;
     }
     cx.quit();

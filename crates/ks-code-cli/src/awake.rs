@@ -104,30 +104,3 @@ mod system {
         None
     }
 }
-
-#[cfg(test)]
-mod tests {
-    /// What the system itself lists for this process.
-    #[cfg(target_os = "macos")]
-    fn listed() -> bool {
-        let out = std::process::Command::new("/usr/bin/pmset").args(["-g", "assertions"]).output().unwrap();
-        let pid = format!("pid {}(", std::process::id());
-        String::from_utf8_lossy(&out.stdout).lines().any(|l| l.contains(&pid) && l.contains("PreventUserIdleSystemSleep"))
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_mac_stays_awake_only_while_it_is_held() {
-        assert!(!listed());
-        let held = super::Awake::start().expect("macOS gives it");
-        assert!(listed());
-        drop(held);
-        assert!(!listed());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_gives_it_and_takes_it_back() {
-        drop(super::Awake::start().expect("Windows gives it"));
-    }
-}

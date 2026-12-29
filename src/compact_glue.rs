@@ -38,11 +38,11 @@ impl Shell {
 
     pub(in crate::shell) fn save_compact_for(&mut self, thread: &ThreadId, record: &CompactRecord) {
         self.bump_compact_gen(thread);
-        if let Some(data) = self.data_folder() {
-            if let Err(e) = compact::save(&self.ledger, &data, thread, record) {
-                // It holds until the app ends; after the next start the chat would be whole again.
-                self.error = Some(self.language().with("compact.error.failed", "reason", &e.to_string()));
-            }
+        if let Some(data) = self.data_folder()
+            && let Err(e) = compact::save(&self.ledger, &data, thread, record)
+        {
+            // It holds until the app ends; after the next start the chat would be whole again.
+            self.error = Some(self.language().with("compact.error.failed", "reason", &e.to_string()));
         }
         if self.is_open(thread) {
             self.compact_record = Some(record.clone());

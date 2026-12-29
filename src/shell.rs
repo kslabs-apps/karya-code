@@ -865,7 +865,7 @@ impl Shell {
             _subscriptions: subscriptions,
         };
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            this.window_focused = window.is_window_active();
+            this.window_focused = in_front(window);
             this.background_activation(this.window_focused);
             if this.window_focused {
                 this.skipped = 0;
@@ -1053,7 +1053,7 @@ impl Shell {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
-        let is_active = window.is_window_active();
+        let is_active = in_front(window);
         if let Some(stall_secs) = should_record_freeze(is_active, self.window_focused, elapsed, LOOK_EVERY) {
             ks_code_core::journal::record_freeze(stall_secs);
         }
@@ -1067,7 +1067,7 @@ impl Shell {
         self.sync_attention_inputs(cx);
         self.notify_attention_if_due();
         self.look_at_background(window, cx);
-        if window.is_window_active() || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
+        if is_active || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
             self.skipped = 0;
             self.look_at_ledger(cx);
         } else {
@@ -10371,7 +10371,7 @@ impl Render for Shell {
         #[cfg(test)]
         self.render_count.set(self.render_count.get() + 1);
         self.chat_selection.borrow_mut().begin_frame();
-        self.window_focused = window.is_window_active();
+        self.window_focused = in_front(window);
         if self.last_titled_badge != self.last_badge {
             self.set_title(window);
         }
@@ -10835,6 +10835,7 @@ fn ask_snapshot_present_in_attention(hub: &AttentionHub, thread: &ThreadId) -> b
 
 #[path = "background_view.rs"]
 mod background_view;
+use background_view::in_front;
 #[path = "codesweep_glue.rs"]
 mod codesweep_glue;
 #[path = "compact_glue.rs"]

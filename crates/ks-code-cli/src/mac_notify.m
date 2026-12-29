@@ -317,11 +317,12 @@ void ks_mac_notify_set_badge(const char *label_c) {
     }
 }
 
-// Awake (`awake.rs`): no sleep by itself and no App Nap while an agent works.
+// Awake (`awake.rs`): no sleep by itself and no App Nap while an agent works. UserInitiated alone is not enough:
+// about 40 seconds after hiding, macOS makes a wait of 25 ms three times as long. Computing is never slowed.
 void *ks_mac_awake_start(void) {
     @autoreleasepool {
         id<NSObject> activity = [[NSProcessInfo processInfo]
-            beginActivityWithOptions:NSActivityUserInitiated
+            beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
                               reason:@"An agent is working in Karya Code"];
         return activity ? (void *)CFBridgingRetain(activity) : NULL;
     }

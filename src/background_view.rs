@@ -19,6 +19,20 @@ pub(in crate::shell) struct Background {
     idle_since: Option<Instant>,
 }
 
+#[cfg(test)]
+thread_local!(static MINIMISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Whether the person has the window before them. "Active" alone does not say it: when Karya is the only open
+/// window of Windows, it stays active while it is minimised.
+pub(in crate::shell) fn in_front(window: &Window) -> bool {
+    // gpui lets no test outside of it hide a window.
+    #[cfg(test)]
+    if MINIMISED.get() {
+        return false;
+    }
+    window.is_window_active() && window.visibility().is_visible()
+}
+
 /// The window of a test cannot do either.
 #[cfg(test)]
 fn take_away(_: &Window, _: &mut App) {}
@@ -72,7 +86,7 @@ impl Shell {
         self.end_dictation();
         let _ = self.message_queue.persist_now();
         self.save_settings();
-        self.background = Some(Background { gone: !window.is_window_active(), idle_since: None });
+        self.background = Some(Background { gone: !in_front(window), idle_since: None });
         self.stay_awake();
         let body = self.language().t("background.notice");
         crate::notice::notify_message(!self.settings.notices_off, false, crate::notice::DEFAULT_TITLE, &body);
@@ -80,10 +94,10 @@ impl Shell {
         cx.notify();
     }
 
-    /// The window came to the front or went behind.
-    pub(in crate::shell) fn background_activation(&mut self, active: bool) {
+    /// The window came to the front or went behind. Also asked every second: coming back is not always said.
+    pub(in crate::shell) fn background_activation(&mut self, in_front: bool) {
         match &mut self.background {
-            Some(b) if !active => b.gone = true,
+            Some(b) if !in_front => b.gone = true,
             Some(b) if b.gone => self.background = None,
             _ => {}
         }
@@ -92,6 +106,7 @@ impl Shell {
     /// Every second.
     pub(in crate::shell) fn look_at_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stay_awake();
+        self.background_activation(in_front(window));
         self.install_when_finished(window, cx);
         if self.background.is_none() {
             return;

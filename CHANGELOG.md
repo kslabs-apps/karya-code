@@ -12,6 +12,8 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ### Fixed
 - **Installing an update** no longer cuts off running answers without asking.
+- **Notices on Windows** also come when Karya is minimised and no other window is open.
+- **A summary that could not be saved** says so.
 
 ## [1.7.0] - 2026-12-29
 

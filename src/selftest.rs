@@ -1058,16 +1058,17 @@ impl Drive {
         check(self.messages()?.len() == before + 2, "the whole answer is there")?;
         self.passed("closed-goes-on", "closed-ends-itself")?;
 
-        // As if it had been finished for long; the look that comes each second does the rest.
-        self.shell(|s, _, _| s.finished_long_ago())?;
+        // As if it had been finished for long; the look that comes each second does the rest. The step is said
+        // at the end itself: on Windows nothing of this runs any more afterwards.
+        self.shell(|s, _, _| {
+            s.updating.updater.quit = |cx| {
+                println!("{OK}closed-ends-itself");
+                cx.quit();
+            };
+            s.finished_long_ago();
+        })?;
         for _ in 0..400 {
-            match self.shell(|s, _, _| s.ended) {
-                Ok(false) => self.wait().await,
-                _ => {
-                    println!("{OK}closed-ends-itself");
-                    return Ok(());
-                }
-            }
+            self.wait().await;
         }
         Err("the app is still there".into())
     }
@@ -1078,22 +1079,31 @@ impl Drive {
         std::fs::create_dir_all(&project).map_err(|e| e.to_string())?;
         self.shell(|s, window, cx| s.add_folder(project, window, cx))?;
         let start = Instant::now();
-        let mut written = 0;
+        let (mut written, mut busy) = (0, true);
         for second in 0.. {
-            if second == 0 || second == 40 {
+            if second == 0 || (second == 40 && std::env::var_os("KS_CODE_SELFTEST_ONCE").is_none()) {
                 self.shell(|s, window, cx| s.begin("/long", &ModelRef::new("fake", "wide"), Mode::Quick, window, cx))?;
             }
             if second == 10 {
                 let closed = self.shell(|s, window, cx| s.close_window(window, cx))?;
                 println!("closed: {closed}");
             }
+            // Only while something runs: how little the idle app needs is measured from outside.
+            let speed = (second % 5 == 0 && busy).then(|| std::thread::spawn(speed));
             self.cx.background_executor().timer(Duration::from_secs(1)).await;
-            let (all, runs, away, awake, active) = self.shell(|s, window, _| {
-                let open = s.open_turn().map_or(0, |t| t.text.len());
-                (open, s.running.len(), s.background.is_some(), s.awake.is_some(), window.is_window_active())
-            })?;
+            if let Some(speed) = speed.and_then(|s| s.join().ok()) {
+                println!("{second:3} s, {speed}");
+            }
+            // Without drawing the window: that would be most of what an idle app does.
+            let window = self.window.ok_or("no window")?;
+            let (all, runs, away, awake, active) = window
+                .update(&mut self.cx, |s, window, _| {
+                    let open = s.open_turn().map_or(0, |t| t.text.len());
+                    (open, s.running.len(), s.background.is_some(), s.awake.is_some(), in_front(window))
+                })
+                .map_err(|e| e.to_string())?;
             println!("{second:3} s, really {:6.2} s: +{:4} letters, runs {runs}, away {away}, awake {awake}, in front {active}", start.elapsed().as_secs_f32(), all.saturating_sub(written));
-            written = all;
+            (written, busy) = (all, runs > 0);
         }
         Ok(())
     }
@@ -1129,6 +1139,22 @@ impl Drive {
             s.entries.iter().filter_map(message).collect()
         })
     }
+}
+
+/// How long this takes now: a wait of 25 ms (the test model waits so between two words), a fixed amount of
+/// computing here, and computing in a program that was started from here, as an agent is.
+fn speed() -> String {
+    let millis = |from: Instant| from.elapsed().as_secs_f32() * 1000.0;
+    let from = Instant::now();
+    (0..8).for_each(|_| std::thread::sleep(Duration::from_millis(25)));
+    let wait = millis(from) / 8.0;
+    let from = Instant::now();
+    std::hint::black_box((0..40_000_000u64).fold(1u64, |a, n| std::hint::black_box(a.wrapping_mul(31).wrapping_add(n))));
+    let here = millis(from);
+    let from = Instant::now();
+    let child = Command::new("/usr/bin/perl").args(["-e", "my $a = 1; for (1..1500000) { $a = ($a * 31 + $_) % 1000003 }"]).stdin(Stdio::null()).status();
+    let child = if child.is_ok_and(|s| s.success()) { format!("{:.0} ms", millis(from)) } else { "not measured".into() };
+    format!("a wait of 25 ms: {wait:.1} ms, computing here: {here:.0} ms, in a child: {child}")
 }
 
 /// Makes the window of a process larger by so many pixels of the display. The process itself has no

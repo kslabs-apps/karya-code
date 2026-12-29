@@ -42,7 +42,7 @@ Keys go through the app's key bindings and the system's text input. Between the 
 
 ## By hand: the hidden app
 
-`KS_CODE_SELFTEST_PART=away-live` with `KS_CODE_SELFTEST_FOLDER=<empty folder>` shows a real window in front, closes it after 10 seconds in the middle of a long answer and prints each second how much was written, until the app ends by itself (about 2 minutes). `KS_CODE_SELFTEST_SLEEPY=1` leaves out the call that keeps the computer awake, to compare. On macOS start it through the app bundle (`open -n --stdout … --env …`), else the system does not treat it as an app.
+`KS_CODE_SELFTEST_PART=away-live` with `KS_CODE_SELFTEST_FOLDER=<empty folder>` shows a real window in front, closes it after 10 seconds in the middle of a long answer and prints each second how much was written, until the app ends by itself (about 2 minutes). While something runs it also says how long a wait, some computing and a child program take. `KS_CODE_SELFTEST_ONCE=1` asks one long answer instead of two. `KS_CODE_SELFTEST_SLEEPY=1` leaves out the call that keeps the computer awake, to compare. On macOS start it through the app bundle (`open -n --stdout … --env …`), else the system does not treat it as an app.
 
 ## Not proven by it
 
