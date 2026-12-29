@@ -371,6 +371,10 @@ pub struct Shell {
     last_chrome_theme: Option<(ThemeMode, bool)>,
     /// Active quit confirmation dialog `(running_answers, running_helpers)` when closing with work in flight.
     quit_prompt: Option<(usize, usize)>,
+    /// Set while the window is away and the work goes on.
+    background: Option<background_view::Background>,
+    /// Held while an agent works, so that the computer does not fall asleep.
+    awake: Option<ks_code_cli::awake::Awake>,
     /// Active Bypass confirmation dialog for a thread (`D102`).
     bypass_confirm: Option<ThreadId>,
     /// Per-row text/number inputs for free-form `ask_person` questions (`07:59` point 7).
@@ -772,6 +776,8 @@ impl Shell {
             last_badge: 0,
             last_titled_badge: 0,
             quit_prompt: None,
+            background: None,
+            awake: None,
             bypass_confirm: None,
             attention_inputs: HashMap::new(),
             project_form: None,
@@ -860,6 +866,7 @@ impl Shell {
         };
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             this.window_focused = window.is_window_active();
+            this.background_activation(this.window_focused);
             if this.window_focused {
                 this.skipped = 0;
                 this.unread_done = 0;
@@ -869,9 +876,9 @@ impl Shell {
             }
         });
         let entity_for_close = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             entity_for_close
-                .update(cx, |this, cx| this.request_quit(cx))
+                .update(cx, |this, cx| this.close_window(window, cx))
                 .unwrap_or(true)
         });
         shell._subscriptions.push(activation);
@@ -1059,6 +1066,7 @@ impl Shell {
         self.sync_door_snapshot();
         self.sync_attention_inputs(cx);
         self.notify_attention_if_due();
+        self.look_at_background(window, cx);
         if window.is_window_active() || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
             self.skipped = 0;
             self.look_at_ledger(cx);
@@ -5858,7 +5866,7 @@ impl Shell {
     /// Returns `true` when it is safe to quit immediately; otherwise opens the confirmation prompt.
     pub(crate) fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
         let busy = self.busy_for_quit();
-        if busy == (0, 0) {
+        if !self.works() {
             self.quit_prompt = None;
             self.end();
             return true;
@@ -6348,9 +6356,11 @@ impl Shell {
     fn quit_prompt_panel(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
         let (answers, helpers) = self.quit_prompt?;
         let title = l.t("quit.title");
-        let body = l
-            .with("quit.body", "answers", &answers.to_string())
-            .replace("{helpers}", &helpers.to_string());
+        let body = if (answers, helpers) == (0, 0) {
+            l.t("quit.body_other").to_string()
+        } else {
+            l.with("quit.body", "answers", &answers.to_string()).replace("{helpers}", &helpers.to_string())
+        };
         Some(
             deferred(
                 div()
@@ -6366,7 +6376,8 @@ impl Shell {
                             .id("quit-prompt")
                             .role(Role::Alert)
                             .aria_label(title.clone())
-                            .w(px(380.))
+                            .w(px(440.))
+                            .max_w_full()
                             .p_5()
                             .flex()
                             .flex_col()
@@ -6380,16 +6391,20 @@ impl Shell {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .justify_end()
                                     .gap_2()
                                     .child(button("quit-keep", l.t("quit.keep"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
                                         this.quit_prompt = None;
                                         cx.notify();
                                     })))
-                                    .child(primary("quit-stop", l.t("quit.stop"), c).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(button("quit-stop", l.t("quit.stop"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
                                         this.quit_prompt = None;
                                         this.end();
                                         cx.quit();
+                                    })))
+                                    .child(primary("quit-background", l.t("quit.background"), c).on_click(cx.listener(|this, _, window, cx| {
+                                        this.go_to_background(window, cx);
                                     }))),
                             ),
                     ),
@@ -9022,6 +9037,12 @@ impl Shell {
                             .gap_2()
                             .child(line)
                             .child(report_btn)
+                    } else if n + 1 == self.entries.len() && self.is_cut_off() {
+                        div().flex().flex_wrap().items_center().gap_2().child(line).child(
+                            button("turn-continue", l.t("turn.continue"), c)
+                                .border_color(c.border)
+                                .on_click(cx.listener(|this, _, window, cx| this.continue_cut_off(window, cx))),
+                        )
                     } else {
                         line
                     }
@@ -10812,6 +10833,8 @@ fn ask_snapshot_present_in_attention(hub: &AttentionHub, thread: &ThreadId) -> b
     hub.pending().iter().any(|w| &w.thread == thread)
 }
 
+#[path = "background_view.rs"]
+mod background_view;
 #[path = "codesweep_glue.rs"]
 mod codesweep_glue;
 #[path = "compact_glue.rs"]

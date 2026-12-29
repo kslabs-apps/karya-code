@@ -4,6 +4,15 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+### Added
+- **Work goes on without the window:** close it while an agent works, and Karya hides and finishes the work. Click it to come back. When all is done, it closes itself.
+- **Updates wait:** "Install when finished" installs an update after the last answer.
+- **Continue:** an answer that was cut off by a restart or a crash goes on with one click.
+- **The computer stays awake** while an agent works. The screen may go dark.
+
+### Fixed
+- **Installing an update** no longer cuts off running answers without asking.
+
 ## [1.7.0] - 2026-12-29
 
 ### Added

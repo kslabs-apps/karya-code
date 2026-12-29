@@ -56,14 +56,18 @@ pub(super) struct Updating {
     progress: Arc<Progress>,
     /// "Not now", "Release notes" and "Install": Tab stays among them.
     buttons: [FocusHandle; 3],
-    work: Option<Task<()>>,
+    pub(super) work: Option<Task<()>>,
+    /// Chosen: "Install when finished".
+    pub(super) when_finished: bool,
+    /// Since when nothing runs, while an update waits for that.
+    pub(super) idle_since: Option<Instant>,
     ticks: Option<Task<()>>,
 }
 
 impl Updating {
     pub(super) fn new(updater: Updater, cx: &mut Context<Shell>) -> Updating {
         let buttons = std::array::from_fn(|_| cx.focus_handle());
-        Updating { updater, step: Step::Idle, popup: false, asked: false, checking: false, rolled_back: None, progress: Arc::default(), buttons, work: None, ticks: None }
+        Updating { updater, step: Step::Idle, popup: false, asked: false, checking: false, rolled_back: None, progress: Arc::default(), buttons, work: None, when_finished: false, idle_since: None, ticks: None }
     }
 }
 
@@ -105,6 +109,8 @@ impl Shell {
         if self.updating.step != Step::Downloading {
             self.updating.step = Step::Idle;
         }
+        // The person chooses anew.
+        self.updating.when_finished = false;
         self.updating.popup = true;
         // Not "Install": Enter for something else must not start it.
         window.focus(&self.updating.buttons[0], cx);
@@ -181,6 +187,7 @@ impl Shell {
         }
         self.updating.progress.stop();
         self.updating.popup = false;
+        self.updating.when_finished = false;
         self.updating.step = Step::Idle;
         if self.settings.updates.show_at_start {
             self.settings.updates.show_at_start = false;
@@ -190,12 +197,40 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// "Install when finished": the pop-up goes, and [`install_when_finished`](Self::install_when_finished) does it.
+    pub(super) fn wait_with_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.updating.when_finished = true;
+        self.updating.idle_since = None;
+        self.updating.popup = false;
+        self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    /// Every second: installs the update that waits once nothing has run for a moment.
+    pub(super) fn install_when_finished(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.updating.when_finished || self.updating.work.is_some() {
+            return;
+        }
+        // A question to the person also belongs to an answer that runs.
+        if self.works() {
+            self.updating.idle_since = None;
+        } else if self.updating.idle_since.get_or_insert_with(Instant::now).elapsed() >= background_view::INSTALL_AFTER {
+            self.updating.popup = true;
+            self.install_update(false, window, cx);
+        }
+    }
+
+    /// Downloads, checks and installs the update; the app then ends. `stop`: also when that cuts off answers.
+    pub(super) fn install_update(&mut self, stop: bool, window: &mut Window, cx: &mut Context<Self>) {
         // A download that was stopped may still be ending; it finds out within a moment.
         if self.updating.step == Step::Downloading || matches!(self.updating.step, Step::Handed(_)) {
             return;
         }
         let Some(found) = self.settings.updates.known(self.version()).cloned() else { return };
+        if !stop && self.works() {
+            return self.wait_with_update(window, cx);
+        }
+        self.updating.when_finished = false;
         let (u, progress) = (self.updating.updater.clone(), Arc::new(Progress::default()));
         let quit = u.quit;
         self.updating.progress = progress.clone();
@@ -205,8 +240,7 @@ impl Shell {
         let now = progress.clone();
         let proof = self.ledger.proof().ok().flatten();
         let work = cx.background_executor().spawn(async move {
-            let update = updates::download(&*u.net, &found, &u.folder, &u.trust.public_keys, &progress)?;
-            (u.install)(&update, &u.trust, proof.as_ref())
+            updates::download(&*u.net, &found, &u.folder, &u.trust.public_keys, &progress).map(|update| (update, u, proof))
         });
         // The number moves while it runs.
         self.updating.ticks = Some(cx.spawn(async move |this, cx| {
@@ -222,7 +256,25 @@ impl Shell {
             }
         }));
         self.updating.work = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = work.await;
+            let result = match work.await {
+                Ok((update, u, proof)) => {
+                    // An answer that began during the download, as from the terminal, is not cut off either.
+                    let waits = this.update_in(cx, |this, window, cx| {
+                        let waits = !stop && this.works();
+                        if waits {
+                            this.updating.step = Step::Idle;
+                            this.wait_with_update(window, cx);
+                            this.updating.work = None;
+                        }
+                        waits
+                    });
+                    if !matches!(waits, Ok(false)) {
+                        return;
+                    }
+                    cx.background_executor().spawn(async move { (u.install)(&update, &u.trust, proof.as_ref()) }).await
+                }
+                Err(why) => Err(why),
+            };
             let _ = this.update(cx, |this, cx| {
                 // This very task: it ends at its next wait, so nothing may follow here. A stopped download
                 // leaves nothing behind either, or "Check for updates" would do nothing until the app restarts.
@@ -265,6 +317,7 @@ impl Shell {
     pub(super) fn update_status(&self, l: Language) -> Option<SharedString> {
         let news = self.settings.updates.known(self.version());
         Some(match &self.updating.step {
+            Step::Idle if self.updating.when_finished => l.t("update.waits"),
             Step::Idle => l.with("common.appUpdate.availableShort", "version", &news?.version),
             Step::Checking => l.t("common.appUpdate.checking"),
             Step::UpToDate => l.t("common.appUpdate.upToDateShort"),
@@ -336,6 +389,7 @@ impl Shell {
         let notes = found.notes_url();
         let [not_now, release_notes, install] = &self.updating.buttons;
         let handed = matches!(step, Step::Handed(_));
+        let busy = *step == Step::Idle && self.works();
         let body = div()
             .id("update-popup")
             .role(Role::Dialog)
@@ -360,6 +414,7 @@ impl Shell {
                     .children(found.summary.iter().enumerate().map(|(n, line)| div().flex().gap_2().child("\u{2022}").child(div().flex_1().min_w_0().child(text!(id = ("update-news", n), line.clone())))))
             })
             .children(status.map(|said| div().id("update-status").role(Role::Status).aria_label(said.clone()).child(said)))
+            .when(busy, |d| d.child(div().id("update-busy").role(Role::Status).child(text!(l.t("update.busy")))))
             .when(!handed, |d| {
                 d.child(
                     div()
@@ -368,8 +423,16 @@ impl Shell {
                         .justify_end()
                         .gap_2()
                         .child(button("update-not-now", l.t("common.appUpdate.notNow"), c).track_focus(not_now).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.not_now(window, cx))))
-                        .child(button("update-notes", l.t("common.appUpdate.releaseNotes"), c).track_focus(release_notes).border_color(c.border).on_click(move |_, _, cx| cx.open_url(&notes)))
-                        .child(primary("update-install", l.t("common.appUpdate.install"), c).track_focus(install).on_click(cx.listener(|this, _, window, cx| this.install_update(window, cx)))),
+                        .child(if busy {
+                            button("update-stop", l.t("update.stop_and_install"), c).track_focus(release_notes).border_color(c.border).on_click(cx.listener(|this, _, window, cx| this.install_update(true, window, cx)))
+                        } else {
+                            button("update-notes", l.t("common.appUpdate.releaseNotes"), c).track_focus(release_notes).border_color(c.border).on_click(move |_, _, cx| cx.open_url(&notes))
+                        })
+                        .child(
+                            primary("update-install", if busy { l.t("update.when_finished") } else { l.t("common.appUpdate.install") }, c)
+                                .track_focus(install)
+                                .on_click(cx.listener(|this, _, window, cx| this.install_update(false, window, cx))),
+                        ),
                 )
             });
         // Everything behind it waits.

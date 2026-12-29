@@ -316,3 +316,21 @@ void ks_mac_notify_set_badge(const char *label_c) {
         });
     }
 }
+
+// Awake (`awake.rs`): no sleep by itself and no App Nap while an agent works.
+void *ks_mac_awake_start(void) {
+    @autoreleasepool {
+        id<NSObject> activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiated
+                              reason:@"An agent is working in Karya Code"];
+        return activity ? (void *)CFBridgingRetain(activity) : NULL;
+    }
+}
+
+void ks_mac_awake_end(void *held) {
+    @autoreleasepool {
+        if (held) {
+            [[NSProcessInfo processInfo] endActivity:CFBridgingRelease(held)];
+        }
+    }
+}

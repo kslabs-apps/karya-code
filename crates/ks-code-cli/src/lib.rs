@@ -4,6 +4,7 @@
 //! `server`, `space` and `win_titlebar` have `unsafe`, for the calls of the systems.
 #![deny(unsafe_code)]
 
+pub mod awake;
 pub mod cli;
 pub mod credentials;
 #[cfg(target_os = "macos")]

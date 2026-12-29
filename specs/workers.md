@@ -43,7 +43,7 @@ The parent's own model when it is of the tier, then the first one of the tier in
 
 ## The end
 
-Helpers end with the turn: Stop, a failure, closing the window and the end of the answer stop their programs and what those started. Copies are removed when a helper is done. What a crash left is removed before the next copy is made; a lock file tells what is still in use. Git is the person's own program, started without the repository's hooks.
+Helpers end with the turn: Stop, a failure, the end of the app and the end of the answer stop their programs and what those started. Copies are removed when a helper is done. What a crash left is removed before the next copy is made; a lock file tells what is still in use. Git is the person's own program, started without the repository's hooks.
 
 ## Limits
 
