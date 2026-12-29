@@ -4,6 +4,24 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-29
+
+### Added
+- **Files pane on the right:** see what changed in the project and all its files. New, renamed and copied files are listed, also when the project is a folder inside a larger repository.
+- **An empty chat offers three examples** to start with.
+
+### Changed
+- **New look:** one row at the top, one set of icons with their names on hover, Settings at the bottom left, and chats with their time and state.
+- **Answers are easier to read:** headings, lists, tables and coloured code; your own messages stand at the right; steps are folded into one line.
+- **The message box grows** as you write, with a quiet line of choices below it. In a small window the choices stay as icons.
+- **Notices open the right chat:** a click brings Karya to the front with the chat that waits, on the Mac and on Windows. The Mac shows them under Karya's own name and icon, and a finished answer says "The answer is ready".
+- **The title bar follows Karya's own theme**, light or dark.
+
+### Fixed
+- **Suggest my next message:** when Claude or Codex gives no suggestion of its own, Karya asks one short question instead of staying silent. Settings says when suggestions come.
+- **The number of waiting chats** is in the window's title also while the window is minimised.
+- **Keyboard focus:** a button reached with Tab keeps its text readable.
+
 ## [1.6.2] - 2026-12-26
 
 ### Changed
