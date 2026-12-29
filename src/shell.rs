@@ -10206,7 +10206,7 @@ fn switch(id: &'static str, label: SharedString, on: bool, c: Colors) -> Statefu
         .rounded_full()
         .border_1()
         .border_color(c.border)
-        .focus_visible(|s| s.border_color(c.text).shadow(crate::icons::focus_ring(c.accent)))
+        .focus_visible(|s| s.border_color(c.text).shadow(crate::icons::focus_ring(c.text)))
         .cursor_pointer()
         .child(div().size(px(18.)).rounded_full().bg(if on { c.on_accent } else { c.subtle }))
 }

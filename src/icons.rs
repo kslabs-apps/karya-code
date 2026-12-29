@@ -561,14 +561,15 @@ pub fn tooltip(label: SharedString, c: Colors) -> impl Fn(&mut Window, &mut App)
     }
 }
 
-/// 1 px outer shadow ring paired with a 1 px border gives a crisp 2 px focus ring with zero layout shift.
+/// A crisp 2 px focus ring with zero layout shift. It lies inside the element: gpui fills the whole area behind
+/// an outer shadow, so on a button without its own background that one was a solid block over the text.
 pub fn focus_ring(color: Hsla) -> Vec<BoxShadow> {
     vec![BoxShadow {
         color,
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
-        spread_radius: px(1.),
-        inset: false,
+        spread_radius: px(2.),
+        inset: true,
     }]
 }
 
