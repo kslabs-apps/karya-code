@@ -689,6 +689,17 @@ impl<I: BufRead, O: Write> Talk<I, O> {
     }
 
     fn join_door_session(&mut self, client: DoorClient, summary: DoorConversationSummary) -> Done<i32> {
+        // A test types what it was given, and never reads the keyboard of whoever runs it: it would wait for ever.
+        #[cfg(test)]
+        if self.person {
+            let mut typed = Vec::new();
+            self.input.read_to_end(&mut typed)?;
+            let (tx, rx) = std::sync::mpsc::channel::<Option<u8>>();
+            for key in typed.into_iter().map(Some).chain([None]) {
+                let _ = tx.send(key);
+            }
+            return self.join_door_session_with_bytes(client, summary, &rx, false);
+        }
         if self.person {
             // Live terminal: switch TTY to non-canonical, no-echo, no-isig mode (restored on Drop)
             // so bare Esc stops immediately, Ctrl+C restores terminal mode cleanly, Backspace deletes
