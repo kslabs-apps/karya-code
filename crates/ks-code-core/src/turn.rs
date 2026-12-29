@@ -924,6 +924,11 @@ impl Turn {
         self.end(ledger, TurnOutcome::Cancelled, "")
     }
 
+    /// The app ends, not the person's wish for an answer. What has arrived is kept.
+    pub fn interrupt(&mut self, ledger: &mut Ledger) -> Result<()> {
+        self.end(ledger, TurnOutcome::Interrupted, "")
+    }
+
     fn end(&mut self, ledger: &mut Ledger, outcome: TurnOutcome, detail: &str) -> Result<()> {
         self.over.0.store(true, Ordering::Relaxed);
         self.workers = None;

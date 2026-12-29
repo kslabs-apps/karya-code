@@ -40,8 +40,17 @@ pub(super) enum Step {
     CouldNotCheck,
     DevBuild,
     Downloading,
+    /// The app is being replaced, or the installer opened: nothing can stop that.
+    Installing,
     Handed(&'static str),
     Failed(Trouble),
+}
+
+impl Step {
+    /// The app ends in a moment: no way back, and nothing new begins.
+    pub(super) fn is_final(&self) -> bool {
+        matches!(self, Step::Installing | Step::Handed(_))
+    }
 }
 
 pub(super) struct Updating {
@@ -92,7 +101,7 @@ impl Shell {
 
     /// The pop-up, unless an answer is being written: then at the next start.
     fn show_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let busy = !self.running.is_empty();
+        let busy = self.works() || self.background.is_some();
         if self.settings.updates.show_at_start != busy {
             self.settings.updates.show_at_start = busy;
             self.save_settings();
@@ -103,6 +112,9 @@ impl Shell {
     }
 
     fn open_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.updating.step.is_final() {
+            return;
+        }
         if self.popup.is_some() {
             self.close_popup(window, cx);
         }
@@ -123,7 +135,7 @@ impl Shell {
             self.updating.step = Step::DevBuild;
             return cx.notify();
         }
-        if self.updating.step == Step::Downloading || matches!(self.updating.step, Step::Handed(_)) {
+        if self.updating.step == Step::Downloading || self.updating.step.is_final() {
             return;
         }
         if asked {
@@ -182,7 +194,7 @@ impl Shell {
 
     /// Closes the pop-up; a download in progress ends.
     pub(super) fn not_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.updating.step, Step::Handed(_)) {
+        if self.updating.step.is_final() {
             return;
         }
         self.updating.progress.stop();
@@ -206,13 +218,18 @@ impl Shell {
         cx.notify();
     }
 
+    /// Whether installing now would cut something off, or lose a question that waits.
+    fn holds_update(&self) -> bool {
+        self.works() || self.waiting_questions() > 0
+    }
+
     /// Every second: installs the update that waits once nothing has run for a moment.
     pub(super) fn install_when_finished(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.updating.when_finished || self.updating.work.is_some() {
             return;
         }
-        // A question to the person also belongs to an answer that runs.
-        if self.works() {
+        // Nobody has just pressed a button here, so text that was not sent counts too.
+        if self.holds_update() || self.unsent(cx) {
             self.updating.idle_since = None;
         } else if self.updating.idle_since.get_or_insert_with(Instant::now).elapsed() >= background_view::INSTALL_AFTER {
             self.updating.popup = true;
@@ -223,11 +240,11 @@ impl Shell {
     /// Downloads, checks and installs the update; the app then ends. `stop`: also when that cuts off answers.
     pub(super) fn install_update(&mut self, stop: bool, window: &mut Window, cx: &mut Context<Self>) {
         // A download that was stopped may still be ending; it finds out within a moment.
-        if self.updating.step == Step::Downloading || matches!(self.updating.step, Step::Handed(_)) {
+        if self.updating.step == Step::Downloading || self.updating.step.is_final() {
             return;
         }
         let Some(found) = self.settings.updates.known(self.version()).cloned() else { return };
-        if !stop && self.works() {
+        if !stop && self.holds_update() {
             return self.wait_with_update(window, cx);
         }
         self.updating.when_finished = false;
@@ -259,16 +276,23 @@ impl Shell {
             let result = match work.await {
                 Ok((update, u, proof)) => {
                     // An answer that began during the download, as from the terminal, is not cut off either.
-                    let waits = this.update_in(cx, |this, window, cx| {
-                        let waits = !stop && this.works();
-                        if waits {
+                    let goes_on = this.update_in(cx, |this, window, cx| {
+                        // "Not now" as the last byte came.
+                        if now.is_stopped() {
+                            this.updating.work = None;
+                            return false;
+                        }
+                        if !stop && this.holds_update() {
                             this.updating.step = Step::Idle;
                             this.wait_with_update(window, cx);
                             this.updating.work = None;
+                            return false;
                         }
-                        waits
+                        this.updating.step = Step::Installing;
+                        cx.notify();
+                        true
                     });
-                    if !matches!(waits, Ok(false)) {
+                    if !matches!(goes_on, Ok(true)) {
                         return;
                     }
                     cx.background_executor().spawn(async move { (u.install)(&update, &u.trust, proof.as_ref()) }).await
@@ -324,6 +348,7 @@ impl Shell {
             Step::CouldNotCheck => l.t("common.appUpdate.couldNotCheck"),
             Step::DevBuild => l.t("update.dev_build"),
             Step::Downloading => l.with("common.appUpdate.progress", "percent", &self.updating.progress.percent().to_string()),
+            Step::Installing => l.with("common.appUpdate.installing", "app", APP_NAME),
             Step::Handed(said) => l.with(said, "app", APP_NAME),
             Step::Failed(Trouble::Stopped) => return None,
             Step::Failed(Trouble::Download(detail)) => l.with("common.appUpdate.downloadFailed", "detail", detail),
@@ -388,8 +413,8 @@ impl Shell {
         let status = if *step == Step::Idle { None } else { self.update_status(l) };
         let notes = found.notes_url();
         let [not_now, release_notes, install] = &self.updating.buttons;
-        let handed = matches!(step, Step::Handed(_));
-        let busy = *step == Step::Idle && self.works();
+        let handed = step.is_final();
+        let busy = *step == Step::Idle && self.holds_update();
         let body = div()
             .id("update-popup")
             .role(Role::Dialog)

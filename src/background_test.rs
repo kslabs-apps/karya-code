@@ -25,6 +25,23 @@ fn has_quit(cx: &mut VisualTestContext) -> bool {
     cx.update(|_, cx| cx.has_global::<HasQuit>())
 }
 
+/// Hiding has worked. The window of a test cannot do it itself.
+fn hide(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    cx.deactivate_window();
+    shell.update_in(cx, |s, window, cx| s.look_around(window, cx));
+}
+
+/// An update is found, and the window waits for a choice.
+fn find_update(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    shell.update_in(cx, |s, window, cx| s.look_for_updates(true, window, cx));
+    cx.run_until_parked();
+}
+
+fn consent(s: &mut Shell, thread: &str) -> Telling {
+    let project = s.ledger.add_project("asks", None).unwrap();
+    Telling { thread: ThreadId(thread.into()), project, provider: ("p".into(), "P".into()), question: "q".into(), model: ModelRef::new("fake", "wide"), mode: Mode::Quick, handover: None }
+}
+
 /// One look, as if everything had been finished for long.
 fn look_later(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
     shell.update_in(cx, |s, window, cx| {
@@ -56,6 +73,7 @@ fn an_answer_is_completed_after_the_window_was_closed_and_then_the_app_ends(cx: 
         assert!(!s.close_window(window, cx), "it stays while an answer runs");
         assert!(!s.ended && s.quit_prompt.is_none() && s.background.is_some());
     });
+    hide(&shell, cx);
     until(&shell, cx, "the answer", |s| s.running.is_empty());
     assert!(lines(&shell, cx).last().unwrap().contains("test answer"), "{:?}", lines(&shell, cx));
     // Not at once: something may follow.
@@ -96,6 +114,7 @@ fn text_that_was_not_sent_keeps_the_app(cx: &mut TestAppContext) {
         assert!(!s.close_window(window, cx));
         s.running.clear();
     });
+    hide(&shell, cx);
     look_later(&shell, cx);
     assert!(!has_quit(cx));
     shell.update(cx, |s, cx| s.composer.update(cx, |f, cx| f.set("", cx)));
@@ -135,7 +154,7 @@ fn an_update_waits_for_the_running_answer(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let said = spoken(cx);
-    assert!(said.contains("Install when finished") && said.contains("Stop and install now") && said.contains("still working"), "{said}");
+    assert!(said.contains("Install when finished") && said.contains("Stop and install now") && said.contains("Work is still running or waits for you"), "{said}");
     shell.update_in(cx, |s, window, cx| s.install_update(false, window, cx));
     look_later(&shell, cx);
     assert!(!has_quit(cx));
@@ -215,6 +234,7 @@ fn a_question_waits_while_the_window_is_away(cx: &mut TestAppContext) {
         assert!(s.begin("/ask", &ModelRef::new("fake", "wide"), Mode::Build, window, cx));
         assert!(!s.close_window(window, cx));
     });
+    hide(&shell, cx);
     until(&shell, cx, "the question", |s| s.open_turn().is_some_and(|t| t.asked().is_some()));
     look_later(&shell, cx);
     shell.read_with(cx, |s, _| {
@@ -249,4 +269,198 @@ fn minimised_is_away_even_when_the_system_calls_it_active(cx: &mut TestAppContex
     MINIMISED.set(false);
     look_later(&shell, cx);
     assert!(!away(&shell, cx) && !has_quit(cx), "the person is back");
+}
+
+#[gpui::test]
+fn the_app_never_ends_before_the_eyes_of_the_person(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    shell.update_in(cx, |s, window, cx| {
+        writing(s);
+        assert!(!s.close_window(window, cx));
+        assert!(!s.window_focused, "a notice comes, also when the answer ends at once");
+        s.running.clear();
+    });
+    // Back, or never away, before anybody noticed that it was gone.
+    look_later(&shell, cx);
+    look_later(&shell, cx);
+    assert!(!has_quit(cx));
+    shell.update_in(cx, |s, window, cx| {
+        s.background.as_mut().unwrap().since = Instant::now().checked_sub(HIDING).unwrap();
+        s.look_at_background(window, cx);
+        assert!(s.background.is_none(), "still in front: the person is there");
+    });
+}
+
+#[gpui::test]
+fn a_click_on_a_notice_comes_before_the_end(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    shell.update_in(cx, |s, window, cx| {
+        writing(s);
+        assert!(!s.close_window(window, cx));
+        s.running.clear();
+    });
+    hide(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.finished_long_ago();
+        s.drain_clicked_thread(None, window, cx);
+        s.look_at_background(window, cx);
+        assert!(s.background.is_none() && !s.ended);
+    });
+    assert!(!has_quit(cx));
+}
+
+#[gpui::test]
+fn questions_outside_of_the_needs_you_list_keep_the_app(cx: &mut TestAppContext) {
+    type Put = fn(&mut Shell, Telling);
+    type Take = fn(&mut Shell);
+    let kinds: [(Put, Take); 3] = [
+        (|s, t| s.telling = Some(t), |s| s.telling = None),
+        (|s, t| drop(s.background_consents.insert("a".into(), t)), |s| s.background_consents.clear()),
+        (|s, t| drop(s.rules_pending.insert("a".into(), (t.project.clone(), Default::default(), t))), |s| s.rules_pending.clear()),
+    ];
+    let (shell, cx) = open(cx);
+    find_update(&shell, cx);
+    for (put, take) in kinds {
+        shell.update_in(cx, |s, window, cx| {
+            writing(s);
+            s.settings.notices_off = false;
+            s.install_update(false, window, cx);
+            assert!(!s.close_window(window, cx));
+        });
+        hide(&shell, cx);
+        let unread = shell.update(cx, |s, _| {
+            s.running.clear();
+            let t = consent(s, "a");
+            put(s, t);
+            s.unread_done
+        });
+        look_later(&shell, cx);
+        look_later(&shell, cx);
+        shell.update_in(cx, |s, window, cx| {
+            assert!(s.background.is_some() && !s.ended && s.updating.when_finished && s.updating.work.is_none());
+            assert_eq!(s.unread_done, unread + 1, "said once");
+            s.settings.notices_off = true;
+            s.look_at_background(window, cx);
+            assert!(s.background.is_none(), "only the window can say it now");
+            take(s);
+            s.not_now(window, cx);
+        });
+        cx.run_until_parked();
+    }
+    assert!(!has_quit(cx));
+}
+
+#[gpui::test]
+fn work_beside_the_answers_counts(cx: &mut TestAppContext) {
+    type Set = fn(&mut Shell);
+    let kinds: [(Set, Set); 4] = [
+        (|s| s.reviews_to_come = 1, |s| s.reviews_to_come = 0),
+        (|s| s.codesweep_runs.push(Default::default()), |s| s.codesweep_runs.clear()),
+        (|s| s.extensions.doing = Some((crate::extensions::Kind::Voice, extensions_view::Doing::Fetching)), |s| s.extensions.doing = None),
+        (|s| drop(s.running_own_command.insert("a".into(), ("sleep 10".into(), Default::default()))), |s| s.running_own_command.clear()),
+    ];
+    let (shell, cx) = open(cx);
+    for (begin, stop) in kinds {
+        shell.update_in(cx, |s, window, cx| {
+            begin(s);
+            assert!(!s.close_window(window, cx) && s.awake.is_some());
+            s.finished_long_ago();
+            s.look_at_background(window, cx);
+            assert!(s.background.take().is_some() && !s.ended);
+            stop(s);
+            assert!(!s.works());
+        });
+    }
+}
+
+#[gpui::test]
+fn a_message_that_stayed_in_the_queue_keeps_the_app_but_is_no_work(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    shell.update_in(cx, |s, window, cx| {
+        writing(s);
+        assert!(!s.close_window(window, cx));
+        s.running.clear();
+        s.message_queue.push("a", "later".into(), crate::queue_view::QueueKind::NextStep, false).unwrap();
+        assert!(!s.works() && s.unsent(cx));
+    });
+    hide(&shell, cx);
+    look_later(&shell, cx);
+    assert!(!has_quit(cx));
+    // One of an earlier start waits on the disk, as before.
+    shell.update(cx, |s, _| s.unrestored_queue_threads.insert("a".into()));
+    look_later(&shell, cx);
+    assert!(has_quit(cx));
+}
+
+#[gpui::test]
+fn while_the_app_is_replaced_nothing_stops_it_and_nothing_begins(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    find_update(&shell, cx);
+    shell.update_in(cx, |s, window, cx| s.install_update(false, window, cx));
+    let installing = (0..100_000).any(|_| shell.read_with(cx, |s, _| s.updating.step == Step::Installing) || !cx.executor().tick());
+    assert!(installing);
+    shell.update_in(cx, |s, window, cx| {
+        assert_eq!(s.updating.step, Step::Installing);
+        s.not_now(window, cx);
+        assert!(s.updating.step == Step::Installing && s.updating.popup);
+        let project = s.ledger.add_project("demo", None).unwrap();
+        let thread = s.ledger.start_thread(&project, None).unwrap();
+        assert!(!s.begin_on(&thread, "hello", &ModelRef::new("fake", "wide"), Mode::Quick, cx));
+        assert!(s.running.is_empty() && s.error.is_some());
+    });
+    until(&shell, cx, "the hand-over", |s| matches!(s.updating.step, Step::Handed(_)));
+    assert!(has_quit(cx));
+}
+
+#[gpui::test]
+fn not_now_at_the_last_byte_installs_nothing(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    find_update(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.install_update(false, window, cx);
+        s.not_now(window, cx);
+    });
+    until(&shell, cx, "the end of the download", |s| s.updating.work.is_none());
+    assert!(!has_quit(cx) && shell.read_with(cx, |s, _| s.updating.step == Step::Idle && !s.ended));
+}
+
+/// Dock > Quit, logging out and a restart of the computer all end the app this way.
+#[gpui::test]
+fn the_end_of_the_app_leaves_continue_and_stop_does_not(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    let begin = |s: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+        let project = s.ledger.add_project("demo", None).unwrap();
+        let thread = s.ledger.start_thread(&project, None).unwrap();
+        s.reload_sidebar();
+        s.show(&thread, window, cx);
+        assert!(s.begin("/long", &ModelRef::new("fake", "wide"), Mode::Quick, window, cx));
+    };
+    shell.update_in(cx, |s, window, cx| {
+        begin(s, window, cx);
+        s.look_at_background(window, cx);
+        assert!(s.awake.is_some());
+        s.stop_and_end();
+        assert!(s.awake.is_none());
+        s.reload_thread();
+        assert!(matches!(s.entries.last().map(|e| &e.body), Some(Body::TurnEnded { outcome: TurnOutcome::Cancelled, .. })));
+        s.ended = false;
+        begin(s, window, cx);
+    });
+    cx.cx.update(|cx| cx.shutdown());
+    shell.update(cx, |s, _| {
+        assert!(s.ended && s.running.is_empty());
+        s.reload_thread();
+        assert!(s.is_cut_off());
+    });
+}
+
+#[gpui::test]
+fn an_update_found_during_a_summary_or_without_the_window_waits_for_the_next_start(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.reviews_to_come = 1;
+        s.look_for_updates(false, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.settings.updates.show_at_start && !s.updating.popup));
 }

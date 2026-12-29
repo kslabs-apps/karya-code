@@ -500,7 +500,7 @@ fn closing_keeps_the_answer_and_the_place(cx: &mut TestAppContext) {
     let ledger = Ledger::open(&dir, &key).unwrap();
     assert_eq!(ledger.recovered(), 0, "the turn was ended, not found open");
     let (shell, cx) = open_with(cx, ledger, fake(), settings, None);
-    assert_eq!(lines(&shell, cx), ["/long", "Begun", "ended cancelled"]);
+    assert_eq!(lines(&shell, cx), ["/long", "Begun", "ended interrupted"]);
     // Windows removes no file that is open.
     close(shell, cx);
     std::fs::remove_dir_all(&dir).unwrap();

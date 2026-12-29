@@ -9,12 +9,19 @@ pub(in crate::shell) const LEAVE_AFTER: Duration = Duration::from_secs(30);
 /// How long everything has to be finished before a waiting update is installed: between two answers of a chain
 /// or a review nothing runs for a moment.
 pub(in crate::shell) const INSTALL_AFTER: Duration = Duration::from_secs(3);
+/// How long hiding may take. In front after that means that the person is there.
+const HIDING: Duration = Duration::from_secs(2);
 
 /// The window was closed while something ran.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(in crate::shell) struct Background {
+    since: Instant,
     /// The window has been out of front since then. Until that is so, "in front" is only the moment of closing.
     gone: bool,
+    /// How many questions the person knew of when they left; the window does not come back for those.
+    seen: usize,
+    /// How many of the questions outside of the "needs you" list were said with a notice.
+    told: usize,
     /// Since when nothing runs and nobody is waited for.
     idle_since: Option<Instant>,
 }
@@ -55,6 +62,38 @@ impl Shell {
             || !self.compact_running.is_empty()
             || !self.active_chains.is_empty()
             || self.peer_review.values().any(|r| r.machine.is_active() && !r.interrupted)
+            || self.side_work()
+            // The app is being replaced.
+            || self.updating.step == updates_view::Step::Installing
+    }
+
+    /// What runs beside the answers: the look at the changed files before a review, CodeSweep, an extension that
+    /// is installed, and the person's own `!` commands.
+    fn side_work(&self) -> bool {
+        self.reviews_to_come > 0
+            || !self.codesweep_runs.is_empty()
+            || self.extensions.doing.is_some()
+            || self.extensions.batch.is_some()
+            || !self.running_own_command.is_empty()
+    }
+
+    /// Questions that are only kept in memory and not in the "needs you" list: may this provider get the text,
+    /// may the project's rules be used.
+    fn open_questions(&self) -> usize {
+        usize::from(self.telling.is_some()) + self.background_consents.len() + self.rules_pending.len()
+    }
+
+    /// Every question that waits for the person.
+    pub(in crate::shell) fn waiting_questions(&self) -> usize {
+        self.attention.total_count() + self.open_questions()
+    }
+
+    /// Text that was written and not sent, or that waits in the queue and did not start by itself. No work: it
+    /// must not hold up quitting, but nothing ends by itself over it.
+    pub(in crate::shell) fn unsent(&self, cx: &App) -> bool {
+        !self.composer.read(cx).text().trim().is_empty()
+            || self.drafts.values().any(|d| !d.trim().is_empty())
+            || self.message_queue.thread_ids().iter().any(|t| !self.unrestored_queue_threads.contains(t))
     }
 
     /// Whether something goes on without the person. An answer that waits for them lets the computer sleep.
@@ -63,6 +102,7 @@ impl Shell {
             || self.busy_for_quit().1 > 0
             || !self.compact_running.is_empty()
             || self.active_chains.values().any(|c| c.checking)
+            || self.side_work()
     }
 
     /// The window's close button. True: it closes, and the app ends with it.
@@ -86,7 +126,15 @@ impl Shell {
         self.end_dictation();
         let _ = self.message_queue.persist_now();
         self.save_settings();
-        self.background = Some(Background { gone: !in_front(window), idle_since: None });
+        self.background = Some(Background {
+            since: Instant::now(),
+            gone: !in_front(window),
+            seen: self.waiting_questions(),
+            told: self.open_questions(),
+            idle_since: None,
+        });
+        // Windows does not say it when its only open window is minimised, and an answer may end at once.
+        self.window_focused = false;
         self.stay_awake();
         let body = self.language().t("background.notice");
         crate::notice::notify_message(!self.settings.notices_off, false, crate::notice::DEFAULT_TITLE, &body);
@@ -98,9 +146,18 @@ impl Shell {
     pub(in crate::shell) fn background_activation(&mut self, in_front: bool) {
         match &mut self.background {
             Some(b) if !in_front => b.gone = true,
-            Some(b) if b.gone => self.background = None,
+            // Also when the window could not be taken away.
+            Some(b) if b.gone || b.since.elapsed() >= HIDING => self.background = None,
             _ => {}
         }
+    }
+
+    /// Shows the window again: the person asked for it, or something needs them.
+    pub(in crate::shell) fn come_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // At once, not when the system says that it is in front.
+        self.background = None;
+        window.activate_window();
+        cx.activate(true);
     }
 
     /// Every second.
@@ -108,21 +165,21 @@ impl Shell {
         self.stay_awake();
         self.background_activation(in_front(window));
         self.install_when_finished(window, cx);
-        if self.background.is_none() {
-            return;
-        }
-        let waits_for_person = self.attention.total_count() > 0;
-        // Without notices only the window itself can say it.
-        if waits_for_person && self.settings.notices_off {
-            self.background = None;
-            window.activate_window();
-            cx.activate(true);
-            return;
-        }
-        let written = !self.composer.read(cx).text().trim().is_empty() || self.drafts.values().any(|d| !d.trim().is_empty());
-        let finished = !self.works() && !waits_for_person && !written && self.updating.work.is_none();
+        let (waiting, open, works) = (self.waiting_questions(), self.open_questions(), self.works());
         let Some(background) = &mut self.background else { return };
-        if !finished {
+        background.seen = background.seen.min(waiting);
+        let news = waiting > background.seen;
+        let say = open > std::mem::replace(&mut background.told, open);
+        // Without notices only the window itself can say it.
+        if self.settings.notices_off && waiting > 0 && (news || !works) {
+            return self.come_back(window, cx);
+        }
+        if say {
+            self.say_open_question(cx);
+        }
+        let finished = !works && waiting == 0 && !self.unsent(cx) && self.updating.work.is_none();
+        let Some(background) = &mut self.background else { return };
+        if !finished || !background.gone {
             background.idle_since = None;
             return;
         }
@@ -132,6 +189,16 @@ impl Shell {
         self.background = None;
         self.end();
         cx.defer(self.updating.updater.quit);
+    }
+
+    /// The "needs you" list says its own; these questions are not in it.
+    fn say_open_question(&mut self, cx: &mut Context<Self>) {
+        self.unread_done = self.unread_done.saturating_add(1);
+        self.refresh_needs_you_badge();
+        self.sync_badge_title(cx);
+        let thread = self.background_consents.keys().chain(self.rules_pending.keys()).next().cloned();
+        let thread = thread.or_else(|| self.telling.as_ref().map(|t| t.thread.0.clone()));
+        crate::notice::notify_message_for_thread(!self.settings.notices_off, false, crate::notice::DEFAULT_TITLE, crate::notice::NEEDS_YOU_BODY, thread.as_deref());
     }
 
     #[cfg(any(test, feature = "ks-selftest"))]

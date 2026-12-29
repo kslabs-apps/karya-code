@@ -476,7 +476,10 @@ pub struct Shell {
     /// Karya CodeSweep per-thread results, one-shot agent-send guard, and Stop cancel flag (`Spec 30`).
     codesweep_results: HashMap<String, codesweep_glue::CodeSweepSummary>,
     codesweep_sent_threads: HashSet<String>,
-    codesweep_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// One for each CodeSweep that runs; true stops it.
+    codesweep_runs: Vec<Arc<std::sync::atomic::AtomicBool>>,
+    /// Answers whose changed files are still looked at before their review begins.
+    reviews_to_come: usize,
     /// Uncommitted file snapshots captured right before each answer starts (keyed by `thread_id`).
     pre_answer_snapshots: HashMap<String, HashMap<String, String>>,
     /// Spec 31 next-message suggestion state (in memory only, empty while switch is off).
@@ -853,7 +856,8 @@ impl Shell {
             agni_install_status: None,
             codesweep_results: HashMap::new(),
             codesweep_sent_threads: HashSet::new(),
-            codesweep_cancel: None,
+            codesweep_runs: Vec::new(),
+            reviews_to_come: 0,
             pre_answer_snapshots: HashMap::new(),
             next_message: next_message_glue::NextMessageState::default(),
             last_tick: Instant::now(),
@@ -1066,7 +1070,6 @@ impl Shell {
         self.sync_door_snapshot();
         self.sync_attention_inputs(cx);
         self.notify_attention_if_due();
-        self.look_at_background(window, cx);
         if is_active || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
             self.skipped = 0;
             self.look_at_ledger(cx);
@@ -1082,12 +1085,13 @@ impl Shell {
                 self.settings_shown = false;
                 self.show(&id, window, cx);
             }
-            window.activate_window();
-            cx.activate(true);
+            self.come_back(window, cx);
         }
         if let Some(clicked_thread) = crate::notice::take_clicked_thread() {
             self.drain_clicked_thread(clicked_thread, window, cx);
         }
+        // Last: whoever has just come back does not see the app end.
+        self.look_at_background(window, cx);
     }
 
     /// Opens the waiting chat attached to a clicked macOS notification (including cold-launch clicks)
@@ -1107,8 +1111,7 @@ impl Shell {
             self.settings_shown = false;
             self.show(&id, window, cx);
         }
-        window.activate_window();
-        cx.activate(true);
+        self.come_back(window, cx);
     }
 
     /// Cheap when nothing happened.
@@ -1309,7 +1312,7 @@ impl Shell {
                 }
                 DoorCmd::OpenFolder { path, reply } => {
                     self.add_folder(path, window, cx);
-                    window.activate_window();
+                    self.come_back(window, cx);
                     let _ = reply.send(ks_code_core::door::CommandStatus::Ok);
                 }
             }
@@ -4216,6 +4219,12 @@ impl Shell {
             cx.notify();
             return false;
         }
+        // It would be cut off in a moment, also when the terminal asks.
+        if self.updating.step.is_final() {
+            self.error = Some(self.language().t("update.no_new_answer"));
+            cx.notify();
+            return false;
+        }
         let untold = Turn::untold(&self.ledger, &self.providers, thread, model).map(|u| u.map(|(project, p)| (project, (p.known_as(), p.name.clone()))));
         match self.ok(untold) {
             None => return false,
@@ -5601,9 +5610,11 @@ impl Shell {
                         let _ = ks_code_core::undo_store::snapshot_after_turn(&data, &tid, turn_seq, &folder);
                         ks_code_core::undo_store::turn_changed_files(&data, &tid, turn_seq)
                     });
+                    self.reviews_to_come += 1;
                     cx.spawn(async move |this, cx| {
                         let git_changed = bg.await;
                         let _ = this.update(cx, |this, cx| {
+                            this.reviews_to_come -= 1;
                             if this.running.contains_key(t_clone.as_str()) {
                                 return;
                             }
@@ -5771,6 +5782,13 @@ impl Shell {
         None
     }
 
+    /// The runs take themselves off the list when their program has ended.
+    fn stop_codesweep(&self) {
+        for cancel in &self.codesweep_runs {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     fn stop(&mut self, _: &Stop, _: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
         self.stop_thread(&thread, cx);
@@ -5780,9 +5798,7 @@ impl Shell {
     fn stop_thread(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
         self.interrupt_peer_review(thread);
         self.antigravity_swarm_threads.remove(thread.as_str());
-        if let Some(cancel) = self.codesweep_cancel.take() {
-            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+        self.stop_codesweep();
         self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let undo_ctx = running.undo_ctx.take();
@@ -6400,7 +6416,7 @@ impl Shell {
                                     })))
                                     .child(button("quit-stop", l.t("quit.stop"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
                                         this.quit_prompt = None;
-                                        this.end();
+                                        this.stop_and_end();
                                         cx.quit();
                                     })))
                                     .child(primary("quit-background", l.t("quit.background"), c).on_click(cx.listener(|this, _, window, cx| {
@@ -6414,10 +6430,26 @@ impl Shell {
         )
     }
 
-    /// The window closes: what is still being answered is kept as far as it came. Runs once.
+    /// The app ends, and nobody chose to stop the answers: they are kept as far as they came, and the next
+    /// start offers to continue. Also when an update is installed at once.
     fn end(&mut self) {
+        self.end_answers(Turn::interrupt);
+    }
+
+    /// "Stop & Quit": the person stopped them.
+    fn stop_and_end(&mut self) {
+        self.end_answers(Turn::cancel);
+    }
+
+    /// Runs once.
+    fn end_answers(&mut self, how: fn(&mut Turn, &mut Ledger) -> ks_code_core::ledger::Result<()>) {
         if std::mem::replace(&mut self.ended, true) {
             return;
+        }
+        self.awake = None;
+        self.stop_codesweep();
+        for (_, cancel) in self.running_own_command.values() {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.end_dictation();
         self.end_connected();
@@ -6443,7 +6475,7 @@ impl Shell {
         }
         for (_, mut running) in self.running.drain() {
             // If this cannot be written, the next start marks the turn as interrupted.
-            let _ = running.turn.cancel(&mut self.ledger);
+            let _ = how(&mut running.turn, &mut self.ledger);
         }
         self.save_settings();
     }
