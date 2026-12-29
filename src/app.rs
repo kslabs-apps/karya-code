@@ -375,86 +375,11 @@ pub(crate) fn apply_window_chrome_theme(mode: ks_utility::theme::ThemeMode, dark
     #[cfg(target_os = "windows")]
     {
         let _ = (mode, cx);
-        windows_titlebar::set_dark_mode_for_current_process(dark);
+        ks_code_cli::win_titlebar::set_dark_mode_for_current_process(dark);
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (mode, dark, cx);
-    }
-}
-
-#[cfg(target_os = "windows")]
-mod windows_titlebar {
-    use std::ffi::c_void;
-
-    type Hwnd = *mut c_void;
-    type Bool = i32;
-    type Hresult = i32;
-    type Lparam = isize;
-    type WndEnumProc = unsafe extern "system" fn(Hwnd, Lparam) -> Bool;
-
-    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn EnumWindows(callback: WndEnumProc, lparam: Lparam) -> Bool;
-        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcessId() -> u32;
-    }
-
-    #[link(name = "dwmapi")]
-    unsafe extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: Hwnd,
-            attribute: u32,
-            value: *const c_void,
-            value_size: u32,
-        ) -> Hresult;
-    }
-
-    struct State {
-        pid: u32,
-        dark: Bool,
-    }
-
-    unsafe extern "system" fn on_window(hwnd: Hwnd, lparam: Lparam) -> Bool {
-        let state = unsafe { &*(lparam as *const State) };
-        let mut pid: u32 = 0;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == state.pid {
-                let hr = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    (&state.dark as *const Bool).cast(),
-                    std::mem::size_of::<Bool>() as u32,
-                );
-                if hr < 0 {
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_USE_IMMERSIVE_DARK_MODE_OLD,
-                        (&state.dark as *const Bool).cast(),
-                        std::mem::size_of::<Bool>() as u32,
-                    );
-                }
-            }
-        }
-        1
-    }
-
-    pub(crate) fn set_dark_mode_for_current_process(dark: bool) {
-        let state = State {
-            pid: unsafe { GetCurrentProcessId() },
-            dark: i32::from(dark),
-        };
-        unsafe {
-            let _ = EnumWindows(on_window, (&state as *const State) as Lparam);
-        }
     }
 }
 
