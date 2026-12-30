@@ -8,6 +8,7 @@
 
 pub(crate) mod crash;
 mod event;
+mod frame;
 mod leases;
 mod plain;
 mod rewrite;
@@ -1124,16 +1125,6 @@ impl Ledger {
                 },
             )?;
             push(
-                "SELECT t.seq, t.id, t.name, t.input, e.at_ms,
-                        iif(t.finished_seq <= ?2, t.status, NULL) AS status, t.output
-                 FROM tool_calls t JOIN disk.events e USING (seq) WHERE t.thread = ?1 AND t.seq <= ?2",
-                &|r| {
-                    let ended = r.get::<_, Option<String>>("status")?.is_some();
-                    let result = if ended { Some((word(r, "status", ToolStatus::from_word)?, r.get("output")?)) } else { None };
-                    Ok(Body::Tool { id: CallId(r.get("id")?), name: r.get("name")?, input: r.get("input")?, result })
-                },
-            )?;
-            push(
                 "SELECT s.*, e.at_ms FROM model_switches s JOIN disk.events e USING (seq) WHERE s.thread = ?1 AND s.seq <= ?2",
                 &|r| Ok(Body::ModelSwitched { to: ModelRef { provider: r.get("provider")?, model: r.get("model")? } }),
             )?;
@@ -1144,9 +1135,43 @@ impl Ledger {
                  WHERE t.thread = ?1 AND t.ended_seq <= ?2 AND t.outcome <> 'done'",
                 &|r| Ok(Body::TurnEnded { outcome: word(r, "outcome", TurnOutcome::from_word)?, detail: r.get("detail")? }),
             )?;
+            self.tools(id, *until, inherited, &mut out)?;
         }
         out.sort_by_key(|e| e.seq);
         Ok(out)
+    }
+
+    /// Adds the tool calls of one thread up to `until`. What they were given and what they answered is only in the
+    /// events, so it is read and decrypted here.
+    fn tools(&self, thread: &ThreadId, until: Seq, inherited: bool, out: &mut Vec<Entry>) -> Result<()> {
+        // Each place with the number of its call: the call itself, and its end when that is part of the conversation.
+        let mut places: Vec<(Seq, usize)> = Vec::new();
+        let mut calls: Vec<Option<Entry>> = Vec::new();
+        {
+            let mut q = self.conn.prepare_cached("SELECT seq, iif(finished_seq <= ?2, finished_seq, NULL) FROM tool_calls WHERE thread = ?1 AND seq <= ?2")?;
+            let mut rows = q.query(params![thread.0, until])?;
+            while let Some(r) = rows.next()? {
+                places.push((r.get(0)?, calls.len()));
+                places.extend(r.get::<_, Option<Seq>>(1)?.map(|end| (end, calls.len())));
+                calls.push(None);
+            }
+        }
+        places.sort_unstable();
+        let mut events = leases::Reader::new(&self.conn, &self.seal);
+        for (seq, n) in places {
+            let Stored { at_ms, event, .. } = events.event(seq)?;
+            match (event, &mut calls[n]) {
+                (Event::ToolCalled { call: id, name, input, .. }, call @ None) => {
+                    *call = Some(Entry { seq, at_ms, inherited, body: Body::Tool { id, name, input, result: None } });
+                }
+                (Event::ToolFinished { call: ended, status, output, .. }, Some(Entry { body: Body::Tool { id, result, .. }, .. })) if ended == *id => {
+                    *result = Some((status, output));
+                }
+                _ => return Err(LedgerError::BadEvent { seq, reason: "it is not the tool call that it was".into() }),
+            }
+        }
+        out.extend(calls.into_iter().flatten());
+        Ok(())
     }
 
     /// The threads whose title or messages have all the words that were typed, each as a beginning;

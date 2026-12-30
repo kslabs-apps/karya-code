@@ -39,7 +39,7 @@ pub struct RewriteReport {
 
 type ThreadRow = (String, String, String, Option<String>, Option<Seq>, Option<String>, Option<String>, bool, bool);
 type MessageRow = (Seq, String, String, String, String, Option<String>, Option<String>);
-type ToolCallRow = (Seq, String, String, String, String, Option<String>, Option<String>, Option<Seq>);
+type ToolCallRow = (Seq, String, String, String, Option<String>, Option<Seq>);
 type TurnRow = (Seq, String, String, String, String, Option<String>, Option<String>, Option<Seq>, String);
 
 /// Snapshot of surviving views used to verify `.rewriting` matches pre-rewrite state identically.
@@ -248,6 +248,15 @@ fn expand_drop_threads(conn: &Connection, seed: &HashSet<ThreadId>) -> Result<Ha
 
 fn decode_all_events(conn: &Connection, seal: &Seal, expected_end: End) -> Result<Vec<Stored>> {
     let mut out = Vec::new();
+    each_event(conn, seal, expected_end, |stored| {
+        out.push(stored);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Goes through every event of the file, whole, one after the other.
+fn each_event(conn: &Connection, seal: &Seal, expected_end: End, mut each: impl FnMut(Stored) -> Result<()>) -> Result<()> {
     let mut end = End::default();
     let mut q = conn.prepare("SELECT seq, at_ms, version, sealed FROM disk.events ORDER BY seq")?;
     let mut rows = q.query([])?;
@@ -255,13 +264,13 @@ fn decode_all_events(conn: &Connection, seal: &Seal, expected_end: End) -> Resul
         let place = Place { seq: row.get(0)?, at_ms: row.get(1)?, version: row.get(2)? };
         let blob = row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?;
         let (payload, next) = seal.open_event(&place, &end, blob)?;
-        out.push(read_event(place, &payload)?);
+        each(read_event(place, &payload)?)?;
         end = next;
     }
     if end != expected_end {
         return Err(LedgerError::BadEvent { seq: expected_end.seq, reason: "events are missing at the end".into() });
     }
-    Ok(out)
+    Ok(())
 }
 
 fn snapshot_surviving(conn: &Connection, dropped: &HashSet<ThreadId>, remove_all_projects: bool) -> Result<SurvivingSnapshot> {
@@ -297,10 +306,10 @@ fn snapshot_surviving(conn: &Connection, dropped: &HashSet<ThreadId>, remove_all
 
     let tool_calls = {
         let mut q = conn.prepare(
-            "SELECT seq, id, thread, name, input, status, output, finished_seq FROM tool_calls ORDER BY seq",
+            "SELECT seq, id, thread, name, status, finished_seq FROM tool_calls ORDER BY seq",
         )?;
         let rows: Vec<_> = q
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
             .collect::<rusqlite::Result<_>>()?;
         rows.into_iter().filter(|r| keep_thread(&r.2)).collect()
     };
@@ -483,6 +492,7 @@ fn verify_rewritten_conn(
     expected_end_floor: Option<Seq>,
     dropped: &HashSet<ThreadId>,
     expected_snapshot: &SurvivingSnapshot,
+    kept: &[Stored],
     remove_all_projects: bool,
 ) -> Result<End> {
     schema::check(conn, schema::STEPS.len())?;
@@ -509,14 +519,22 @@ fn verify_rewritten_conn(
         return Err(LedgerError::Refused("empty rewritten ledger must reset head to default"));
     }
 
-    // Confirm zero events remain for any dropped thread.
-    let decoded = decode_all_events(conn, seal, new_end)?;
-    for stored in &decoded {
+    // Every event that was kept is there with everything in it, in its place, and nothing else: no event of a dropped
+    // thread. What tools were given and what they answered is in no view, so this is what compares it.
+    let mut wanted = kept.iter();
+    each_event(conn, seal, new_end, |stored| {
         if let Some(t) = stored.event.thread()
             && (remove_all_projects || dropped.contains(t))
         {
             return Err(LedgerError::Refused("dropped thread event survived rewrite"));
         }
+        if wanted.next() != Some(&stored) {
+            return Err(LedgerError::Refused("an event changed during rewrite"));
+        }
+        Ok(())
+    })?;
+    if wanted.next().is_some() {
+        return Err(LedgerError::Refused("an event is missing after rewrite"));
     }
 
     let got_snapshot = snapshot_surviving(conn, &HashSet::new(), false)?;
@@ -594,6 +612,7 @@ fn prepare_before_connected(
             Some(old_end.seq),
             &backup_dropped,
             &expected,
+            &filtered.kept,
             remove_all_projects,
         )?;
         let _ = check.close();
@@ -740,6 +759,7 @@ impl Ledger {
                 expected_end_floor,
                 &dropped,
                 &expected,
+                &filtered.kept,
                 remove_all_projects,
             )?;
             self.conn = new_conn;
@@ -770,6 +790,7 @@ impl Ledger {
                 expected_end_floor,
                 &dropped,
                 &expected,
+                &filtered.kept,
                 remove_all_projects,
             )?;
             let _ = check.close();

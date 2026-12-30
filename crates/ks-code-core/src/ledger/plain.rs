@@ -86,7 +86,7 @@ impl Plain {
             let (seal, mut end) = schema::unseal(&mut conn, schema::STEPS, key)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             self.every(|place, payload| {
-                let (record, next) = seal.close_event(&place, &end, payload)?;
+                let (record, next) = seal.close_event(&place, &end, payload.as_bytes())?;
                 tx.prepare_cached("INSERT INTO disk.events VALUES (?1, ?2, ?3, ?4)")?.execute(params![place.seq, place.at_ms, place.version, record])?;
                 end = next;
                 Ok(true)
@@ -123,7 +123,7 @@ impl Plain {
             let there = Place { seq: r.get(0)?, at_ms: r.get(1)?, version: r.get(2)? };
             let (text, next) = seal.open_event(&there, &end, r.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?)?;
             end = next;
-            Ok(there == place && text.as_str() == payload)
+            Ok(there == place && text.as_slice() == payload.as_bytes())
         })
     }
 

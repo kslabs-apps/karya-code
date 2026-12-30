@@ -157,7 +157,7 @@ fn send_deliver_once_across_restart_and_idle_card() {
     drop(ledger);
     let reopened = Ledger::open(&dir, &key).unwrap();
     assert!(reopened.entries(&t1).unwrap().is_empty());
-    assert_eq!(crate::ledger::EVENT_VERSION, 1);
+    assert_eq!(crate::ledger::EVENT_VERSION, 2);
 
     // Mail tools expose only list_chats, message_chat, wait_chat.
     let tool_names: Vec<&str> = MAIL_TOOLS.iter().map(|t| t.name).collect();

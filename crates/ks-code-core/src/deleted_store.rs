@@ -2,7 +2,7 @@
 //!
 //! Soft-deletion pairs an entry here with the existing `Event::ThreadArchived { archived: true }`
 //! ledger event so Karya Code 1.3.1 sees soft-deleted threads as archived without changing
-//! `EVENT_VERSION` (`1`). Restoring ("Bring back") removes the entry here and unarchives the
+//! `EVENT_VERSION`. Restoring ("Bring back") removes the entry here and unarchives the
 //! thread. Threads older than 5 days stay hidden out of sight until 1.6.0 removes them after
 //! one notice; permanent deletion ("Delete for good") is intentionally out of scope for 1.5.0.
 
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn v131_ledger_compat_with_thread_archived_event() {
-        assert_eq!(EVENT_VERSION, 1);
+        assert_eq!(EVENT_VERSION, 2);
         let mut ledger = Ledger::in_memory().unwrap();
         let project = ledger.add_project("App", None).unwrap();
         let thread = ledger.start_thread(&project, None).unwrap();

@@ -16,7 +16,7 @@ pub(super) type Step = fn(&Transaction<'_>) -> rusqlite::Result<()>;
 const BEFORE: i64 = 1;
 
 /// `STEPS[n]` moves a ledger to version `n + 2`. Append only: a released step never changes.
-pub(super) const STEPS: &[Step] = &[version_2];
+pub(super) const STEPS: &[Step] = &[version_2, version_3];
 
 fn version_2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
@@ -32,6 +32,12 @@ fn version_2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
              BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
          CREATE TABLE disk.ledger_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT, WITHOUT ROWID;",
     )
+}
+
+/// Nothing in the file is different. From here on it may have events of version 2, and Karya Code up to 1.8.0 cannot
+/// read those: with this number it says at once that a newer app wrote the file, before it touches anything.
+fn version_3(_: &Transaction<'_>) -> rusqlite::Result<()> {
+    Ok(())
 }
 
 pub(super) fn pragma(conn: &Connection, name: &str) -> rusqlite::Result<i64> {

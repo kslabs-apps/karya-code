@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::frame;
+
 /// The place of an event in the ledger. Given by SQLite, only ever grows, never used twice: this,
 /// and not a clock, is the order of everything.
 pub type Seq = i64;
@@ -131,10 +133,11 @@ impl Mode {
 
 /// The version of the payload format written today (column `version` of `events`). A change that old
 /// code cannot read gets a new number and a branch in [`Event::decode`].
-pub const EVENT_VERSION: i64 = 1;
+///
+/// 1: TOML, up to Karya Code 1.8.0. 2: [`frame`], compressed.
+pub const EVENT_VERSION: i64 = 2;
 
-/// One fact. The payload is TOML, one table per event; the arguments of a tool stay the text the
-/// model wrote.
+/// One fact. The arguments of a tool stay the text the model wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Event {
@@ -262,14 +265,33 @@ impl Event {
         }
     }
 
-    pub(super) fn encode(&self) -> Result<String, String> {
+    pub(super) fn to_toml(&self) -> Result<String, String> {
         toml::to_string(self).map_err(|e| e.to_string())
     }
 
+    pub(super) fn from_toml(text: &str) -> Result<Event, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    /// The event as it is written today, in [`EVENT_VERSION`].
+    pub(super) fn encode(&self) -> Result<Vec<u8>, String> {
+        frame::write(self)
+    }
+
     /// Reads an event of any version this code knows.
-    pub(super) fn decode(version: i64, payload: &str) -> Result<Event, String> {
+    pub(super) fn decode(version: i64, payload: &[u8]) -> Result<Event, String> {
+        Self::read(version, payload, true)
+    }
+
+    /// What the views need of an event: what a tool was given and what it answered may be left empty.
+    pub(super) fn decode_head(version: i64, payload: &[u8]) -> Result<Event, String> {
+        Self::read(version, payload, false)
+    }
+
+    fn read(version: i64, payload: &[u8], bodies: bool) -> Result<Event, String> {
         match version {
-            1 => toml::from_str(payload).map_err(|e| e.to_string()),
+            1 => Self::from_toml(std::str::from_utf8(payload).map_err(|_| "it is no text")?),
+            2 => frame::read(payload, bodies),
             v => Err(format!("event version {v} is not known")),
         }
     }
@@ -322,16 +344,17 @@ mod tests {
             &every_control,
         ] {
             for event in all_kinds(text) {
-                let payload = event.encode().unwrap();
-                assert_eq!(Event::decode(EVENT_VERSION, &payload).as_ref(), Ok(&event), "{payload}");
+                assert_eq!(Event::decode(EVENT_VERSION, &event.encode().unwrap()).as_ref(), Ok(&event));
+                let first = event.to_toml().unwrap();
+                assert_eq!(Event::decode(1, first.as_bytes()).as_ref(), Ok(&event), "{first}");
             }
         }
     }
 
     #[test]
     fn an_unknown_version_event_or_field_is_an_error_not_a_guess() {
-        assert!(Event::decode(2, "event = \"thread-archived\"").is_err());
-        assert!(Event::decode(1, "event = \"future\"\nthread = \"t\"").is_err());
-        assert!(Event::decode(1, "event = \"thread-renamed\"\nthread = \"t\"\ntitle = \"a\"\nmood = \"b\"").is_err());
+        assert!(Event::decode(3, b"event = \"thread-archived\"").is_err());
+        assert!(Event::decode(1, b"event = \"future\"\nthread = \"t\"").is_err());
+        assert!(Event::decode(1, b"event = \"thread-renamed\"\nthread = \"t\"\ntitle = \"a\"\nmood = \"b\"").is_err());
     }
 }

@@ -433,6 +433,7 @@ fn a_step_is_taken_once_and_a_failing_one_changes_nothing() {
     const FINE: schema::Step = |tx| tx.execute_batch("CREATE TABLE disk.second (x INTEGER) STRICT");
     const BROKEN: schema::Step = |tx| tx.execute_batch("CREATE TABLE disk.third (x INTEGER) STRICT; INSERT INTO nowhere VALUES (1)");
     const FIRST: schema::Step = schema::STEPS[0];
+    const SECOND: schema::Step = schema::STEPS[1];
     let dir = Folder::new("steps");
     let before = {
         let mut l = dir.open().unwrap();
@@ -445,14 +446,14 @@ fn a_step_is_taken_once_and_a_failing_one_changes_nothing() {
         let v = raw.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         (v, raw.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('second', 'third')", [], |r| r.get(0)).unwrap())
     };
-    assert!(with(&[FIRST, FINE, BROKEN]).is_err());
-    assert_eq!(version(&dir), (2, 0), "the good step before the broken one is undone too");
+    assert!(with(&[FIRST, SECOND, FINE, BROKEN]).is_err());
+    assert_eq!(version(&dir), (3, 0), "the good step before the broken one is undone too");
     for _ in 0..2 {
-        assert_eq!(views::dump(&with(&[FIRST, FINE]).unwrap().conn), before);
-        assert_eq!(version(&dir), (3, 1));
+        assert_eq!(views::dump(&with(&[FIRST, SECOND, FINE]).unwrap().conn), before);
+        assert_eq!(version(&dir), (4, 1));
     }
     let newer = dir.files();
-    assert!(matches!(dir.open(), Err(LedgerError::TooNew { found: 3, newest: 2 })));
+    assert!(matches!(dir.open(), Err(LedgerError::TooNew { found: 4, newest: 3 })));
     assert!(dir.files() == newer, "a newer ledger is left as it is");
 }
 
@@ -478,7 +479,7 @@ fn files_of_others_are_refused_and_left_alone() {
 fn an_event_that_cannot_be_read_is_named_not_skipped() {
     let mut l = Ledger::in_memory().unwrap();
     let place = Place { seq: 1, at_ms: 0, version: 99 };
-    let (record, end) = l.seal.close_event(&place, &l.end, "").unwrap();
+    let (record, end) = l.seal.close_event(&place, &l.end, b"").unwrap();
     l.conn.execute("INSERT INTO disk.events VALUES (1, 0, 99, ?1)", [record]).unwrap();
     l.end = end;
     assert!(matches!(l.rebuild_views(), Err(LedgerError::BadEvent { seq: 1, reason }) if reason.contains("99")));
@@ -782,7 +783,7 @@ fn every_change_to_the_file_is_noticed() {
         ("cut short", "UPDATE events SET sealed = substr(sealed, 1, length(sealed) - 1) WHERE seq = 3", 3),
         ("cut to nothing", "UPDATE events SET sealed = x'' WHERE seq = 3", 3),
         ("time", "UPDATE events SET at_ms = at_ms + 1 WHERE seq = 2", 2),
-        ("version", "UPDATE events SET version = 2 WHERE seq = 2", 2),
+        ("version", "UPDATE events SET version = 1 WHERE seq = 2", 2),
         ("swapped", swap, 4),
         ("one missing", "DELETE FROM events WHERE seq = 5", 6),
         ("the first missing", "DELETE FROM events WHERE seq = 1", 2),
@@ -1006,7 +1007,7 @@ fn a_killed_move_loses_nothing() {
         raw.execute_batch("BEGIN").unwrap();
         for n in 0..400 {
             let event = Event::ProjectAdded { project: ProjectId(format!("new{n}")), name: format!("{n} {}", "लंबा ".repeat(200)), folder: None };
-            raw.execute("INSERT INTO events(at_ms, version, payload) VALUES (0, 1, ?1)", [event.encode().unwrap()]).unwrap();
+            raw.execute("INSERT INTO events(at_ms, version, payload) VALUES (0, 1, ?1)", [event.to_toml().unwrap()]).unwrap();
         }
         raw.execute_batch("COMMIT").unwrap();
         raw.close().unwrap();
@@ -1092,4 +1093,259 @@ fn a_killed_app_loses_nothing_it_said_was_saved() {
         // What was written but not said counts from now on.
         saved = there.iter().map(|t| format!("{} ", t.split(' ').next().unwrap())).collect();
     }
+}
+
+// ---- Version 2 of the events, and what a tool was given and answered on demand ----
+
+/// The ledger in `folder`, written as Karya Code 1.8.0 writes it: the same events, all of version 1.
+fn write_as_1_8_0(events: &[Stored], folder: &Path) {
+    let mut conn = attach(&folder.join(FILE)).unwrap();
+    let (seal, mut end) = schema::unseal(&mut conn, &schema::STEPS[..1], &key()).unwrap();
+    let tx = conn.transaction().unwrap();
+    for stored in events {
+        let place = Place { seq: stored.seq, at_ms: stored.at_ms, version: 1 };
+        let (record, next) = seal.close_event(&place, &end, stored.event.to_toml().unwrap().as_bytes()).unwrap();
+        tx.execute("INSERT INTO disk.events VALUES (?1, ?2, 1, ?3)", params![place.seq, place.at_ms, record]).unwrap();
+        end = next;
+    }
+    schema::set_head(&tx, &seal, &end).unwrap();
+    tx.commit().unwrap();
+}
+
+fn all_events(l: &Ledger) -> Vec<Stored> {
+    let mut all = Vec::new();
+    l.each_after(End::default(), |stored| {
+        all.push(stored);
+        Ok(())
+    })
+    .unwrap();
+    all
+}
+
+/// How many events there are of version 1 and of version 2.
+fn versions(l: &Ledger) -> (i64, i64) {
+    l.conn.query_row("SELECT count(*) FILTER (WHERE version = 1), count(*) FILTER (WHERE version = 2) FROM disk.events", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+/// Calls beside each other, calls that never end, long and short texts, branches at any place, other events between.
+fn tools_at_random(l: &mut Ledger, dice: &mut Dice, steps: usize) -> Vec<ThreadId> {
+    let mut threads = use_at_random(l, dice, 10);
+    let mut open: Vec<(ThreadId, CallId)> = Vec::new();
+    for n in 0..steps {
+        let t = threads[dice.roll(threads.len())].clone();
+        let text = |dice: &mut Dice| format!("{n} फ़ाइल \"\\\n").repeat([0, 1, 3, 40, 900][dice.roll(5)]);
+        match dice.roll(6) {
+            0 | 1 => {
+                let input = text(dice);
+                let call = l.call_tool(&t, &a(), ["", "before"][dice.roll(2)], &format!("tool {}", dice.roll(3)), &input).unwrap();
+                open.push((t, call));
+            }
+            2 | 3 if !open.is_empty() => {
+                let (t, call) = open.swap_remove(dice.roll(open.len()));
+                let status = [ToolStatus::Done, ToolStatus::Failed, ToolStatus::NotRun, ToolStatus::Denied][dice.roll(4)];
+                let output = text(dice);
+                l.finish_tool(&t, &call, status, &output).unwrap();
+            }
+            4 => {
+                let entries = l.entries(&t).unwrap();
+                if !entries.is_empty() {
+                    threads.push(l.branch(&t, entries[dice.roll(entries.len())].seq).unwrap());
+                }
+            }
+            _ => ask(l, &t, &text(dice).replace('\n', " x"), "answer"),
+        }
+    }
+    threads
+}
+
+/// The tool calls of a conversation as Karya Code 1.8.0 read them, with its own table and its own question.
+fn tools_of_1_8_0(l: &Ledger, thread: &ThreadId) -> Vec<Entry> {
+    let old = Connection::open_in_memory().unwrap();
+    old.execute_batch("CREATE TABLE tool_calls (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, thread TEXT NOT NULL, name TEXT NOT NULL, input TEXT NOT NULL, status TEXT, output TEXT, finished_seq INTEGER) STRICT;
+                       CREATE TABLE events (seq INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL) STRICT;").unwrap();
+    for Stored { seq, at_ms, event } in all_events(l) {
+        old.execute("INSERT INTO events VALUES (?1, ?2)", params![seq, at_ms]).unwrap();
+        match event {
+            Event::ToolCalled { thread, call, name, input } => old.execute("INSERT INTO tool_calls VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL)", params![seq, call.0, thread.0, name, input]).unwrap(),
+            Event::ToolFinished { thread, call, status, output } => {
+                old.execute("UPDATE tool_calls SET status = ?1, output = ?2, finished_seq = ?3 WHERE id = ?4 AND thread = ?5 AND status IS NULL", params![status.word(), output, seq, call.0, thread.0]).unwrap()
+            }
+            _ => 0,
+        };
+    }
+    let mut out = Vec::new();
+    for views::Part { thread: id, until } in views::lineage(&l.conn, thread).unwrap() {
+        let mut q = old.prepare("SELECT t.seq, t.id, t.name, t.input, e.at_ms, iif(t.finished_seq <= ?2, t.status, NULL) AS status, t.output
+                                 FROM tool_calls t JOIN events e USING (seq) WHERE t.thread = ?1 AND t.seq <= ?2").unwrap();
+        let rows = q.query_map(params![id.0, until], |r| {
+            let ended = r.get::<_, Option<String>>("status")?.is_some();
+            let result = if ended { Some((word(r, "status", ToolStatus::from_word)?, r.get("output")?)) } else { None };
+            Ok(Entry { seq: r.get("seq")?, at_ms: r.get("at_ms")?, inherited: id != *thread, body: Body::Tool { id: CallId(r.get("id")?), name: r.get("name")?, input: r.get("input")?, result } })
+        });
+        out.extend(rows.unwrap().map(|r| r.unwrap()));
+    }
+    out.sort_by_key(|e| e.seq);
+    out
+}
+
+fn tools(l: &Ledger, thread: &ThreadId) -> Vec<Entry> {
+    l.entries(thread).unwrap().into_iter().filter(|e| matches!(e.body, Body::Tool { .. })).collect()
+}
+
+/// The same history in three files: new, as 1.8.0 wrote it, and that one rewritten. All show the same, and the tool
+/// calls are those that 1.8.0 showed.
+#[test]
+fn tool_calls_are_read_from_the_events_as_they_were_from_the_table() {
+    for seed in 1..=8 {
+        let (dir, older) = (Folder::new(&format!("on-demand-{seed}")), Folder::new(&format!("on-demand-1-8-0-{seed}")));
+        let mut l = dir.open().unwrap();
+        let mut threads = tools_at_random(&mut l, &mut Dice(seed), 150);
+        let all: Vec<_> = threads.iter().map(|t| tools(&l, t)).collect();
+        assert!(all.iter().flatten().any(|e| e.inherited) && all.iter().flatten().any(|e| matches!(&e.body, Body::Tool { result: None, .. })), "seed {seed}: it has all that is to be looked at");
+        for (t, tools) in threads.iter().zip(&all) {
+            assert_eq!(*tools, tools_of_1_8_0(&l, t), "seed {seed}");
+        }
+        write_as_1_8_0(&all_events(&l), &older.0);
+        let mut old = older.open().unwrap();
+        assert_eq!(versions(&old).1, 0);
+        assert_eq!(views::dump(&old.conn), views::dump(&l.conn), "seed {seed}");
+        for t in &threads {
+            assert_eq!(old.entries(t).unwrap(), l.entries(t).unwrap(), "seed {seed}");
+        }
+        // It goes on with events of version 2 behind those of version 1, and reads both.
+        let more = tools_at_random(&mut old, &mut Dice(seed + 100), 40);
+        threads.extend(more);
+        assert!(versions(&old).0 > 0 && versions(&old).1 > 0);
+        let before: Vec<_> = threads.iter().map(|t| old.entries(t).unwrap()).collect();
+        drop(old);
+        let mut old = older.open().unwrap();
+        assert!(threads.iter().zip(&before).all(|(t, b)| old.entries(t).unwrap() == *b), "seed {seed}: after a new start");
+        // Rewriting makes all of them version 2. A deleted thread leaves gaps, and what is left reads the same.
+        let dropped = old.rewrite_deleting(&HashSet::from([threads[seed as usize % threads.len()].clone()]), false).unwrap().dropped_threads;
+        assert_eq!(versions(&old).0, 0, "seed {seed}");
+        for _ in 0..2 {
+            for (t, b) in threads.iter().zip(&before).filter(|(t, _)| !dropped.contains(t)) {
+                assert_eq!(old.entries(t).unwrap(), *b, "seed {seed}");
+            }
+            drop(old);
+            old = older.open().unwrap();
+        }
+    }
+}
+
+/// A byte of what a tool was given or answered is not looked at when the ledger opens, but a change to it is found then.
+#[test]
+fn every_changed_byte_of_a_tool_call_is_found_at_the_start() {
+    let mut l = Ledger::in_memory().unwrap();
+    let p = l.add_project("p", None).unwrap();
+    let t = l.start_thread(&p, None).unwrap();
+    let call = l.call_tool(&t, &a(), "", "read", "{}").unwrap();
+    l.finish_tool(&t, &call, ToolStatus::Done, &"a line that comes again\n".repeat(200)).unwrap();
+    ask(&mut l, &t, "q", "a");
+    l.conn.execute_batch("DROP TRIGGER disk.events_are_never_changed").unwrap();
+    for seq in [3, 4] {
+        let good: Vec<u8> = l.conn.query_row("SELECT sealed FROM disk.events WHERE seq = ?1", [seq], |r| r.get(0)).unwrap();
+        for at in 0..good.len() {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            l.conn.execute("UPDATE disk.events SET sealed = ?1 WHERE seq = ?2", params![bad, seq]).unwrap();
+            assert!(matches!(l.rebuild_views(), Err(LedgerError::BadEvent { seq: s, .. }) if s == seq), "byte {at} of {}", good.len());
+        }
+        l.conn.execute("UPDATE disk.events SET sealed = ?1 WHERE seq = ?2", params![good, seq]).unwrap();
+        l.rebuild_views().unwrap();
+        // Changed after the start: whoever looks at the thread gets an error and no other text.
+        let mut bad = good.clone();
+        bad[good.len() / 2] ^= 1;
+        l.conn.execute("UPDATE disk.events SET sealed = ?1 WHERE seq = ?2", params![bad, seq]).unwrap();
+        assert!(matches!(l.entries(&t), Err(LedgerError::BadEvent { seq: s, .. }) if s == seq));
+        l.conn.execute("UPDATE disk.events SET sealed = ?1 WHERE seq = ?2", params![good, seq]).unwrap();
+        assert_eq!(l.entries(&t).unwrap().len(), 3);
+    }
+}
+
+/// Karya Code 1.8.0 knows one step. It looks at the number of the file before anything else, says that a newer app
+/// wrote it, and changes nothing.
+#[test]
+fn version_1_8_0_refuses_a_newer_ledger_and_changes_nothing() {
+    let dir = Folder::new("for-1-8-0");
+    let made = {
+        let mut l = dir.open().unwrap();
+        tools_at_random(&mut l, &mut Dice(1), 20);
+        views::dump(&l.conn)
+    };
+    let before = dir.files();
+    for _ in 0..2 {
+        assert!(matches!(Locked::open_with(&dir.0, system_clock, &schema::STEPS[..1]), Err(LedgerError::TooNew { found: 3, newest: 2 })));
+        assert!(dir.files() == before);
+    }
+    assert_eq!(views::dump(&dir.open().unwrap().conn), made);
+}
+
+/// Frozen: made by Karya Code 1.8.0 itself (commit 6e554da), never edited. It has to open for ever.
+#[test]
+fn a_store_that_1_8_0_made_opens_and_is_upgraded() {
+    let dir = Folder::new("made-by-1-8-0");
+    fs::write(dir.file(), include_bytes!("../../tests/ledger-1.8.0.db")).unwrap();
+    let mut l = dir.open().unwrap();
+    let project = l.projects().unwrap().remove(0);
+    let threads = l.threads(&project.id, false).unwrap();
+    assert_eq!((project.name.as_str(), threads.len()), ("पुराना काम", 2));
+    let show = |l: &Ledger| threads.iter().map(|t| l.entries(&t.id).unwrap()).collect::<Vec<_>>();
+    let before = show(&l);
+    assert!(before.iter().all(|e| matches!(&e[1].body, Body::Tool { name, input, .. } if name == "read" && input == "{\"path\":\"चाय.md\"}")));
+    let results: Vec<_> = before.iter().map(|e| if let Body::Tool { result, .. } = &e[1].body { result.clone() } else { None }).collect();
+    assert_eq!(results, [None, Some((ToolStatus::Done, "a line of 1.8.0\n".repeat(100)))], "the branch began before the end of the call");
+    assert_eq!(versions(&l).1, 0);
+    ask(&mut l, &threads[1].id, "new", "answer");
+    let after = show(&l);
+    l.rewrite_deleting(&HashSet::new(), false).unwrap();
+    assert_eq!((versions(&l).0, show(&l)), (0, after.clone()));
+    drop(l);
+    assert_eq!(show(&dir.open().unwrap()), after);
+}
+
+/// The other half of the next test: rewrites the ledger again and again until it is killed.
+#[test]
+#[ignore = "started by a_killed_rewrite_loses_nothing"]
+fn crash_rewriter() {
+    let Some(path) = std::env::var_os("KS_CODE_CRASH_LEDGER") else { return };
+    let mut l = Ledger::open(Path::new(&path), &key()).unwrap();
+    println!("begins");
+    loop {
+        l.rewrite_deleting(&HashSet::new(), false).unwrap();
+    }
+}
+
+#[test]
+fn a_killed_rewrite_loses_nothing() {
+    use std::io::{BufRead, BufReader};
+    let (events, shown) = {
+        let mut l = Ledger::in_memory().unwrap();
+        tools_at_random(&mut l, &mut Dice(9), 300);
+        (all_events(&l), views::dump(&l.conn))
+    };
+    let mut cut = 0;
+    for round in 0..16u64 {
+        let dir = Folder::new("killed-rewrite");
+        write_as_1_8_0(&events, &dir.0);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["ledger::tests::crash_rewriter", "--exact", "--ignored", "--nocapture"])
+            .env("KS_CODE_CRASH_LEDGER", &dir.0)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let begins = BufReader::new(child.stdout.take().unwrap()).lines().any(|l| l.unwrap().contains("begins"));
+        assert!(begins, "round {round}: it did not begin");
+        std::thread::sleep(Duration::from_millis(7 * round));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        cut += usize::from(fs::read_dir(&dir.0).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains(".rewriting")));
+        let l = dir.open().unwrap();
+        assert_eq!(all_events(&l), events, "round {round}");
+        assert_eq!(views::dump(&l.conn), shown, "round {round}");
+        assert!(matches!(versions(&l), (0, _) | (_, 0)), "round {round}: the whole old one or the whole new one");
+        drop(l);
+        assert!(fs::read_dir(&dir.0).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().contains("rewriting")), "round {round}: nothing is left lying");
+    }
+    assert!(cut > 0, "no round was cut off in the middle");
 }

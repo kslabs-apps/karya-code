@@ -135,17 +135,16 @@ impl Seal {
     }
 
     /// The record of an event that comes after `before`, and the new end.
-    pub fn close_event(&self, place: &Place, before: &End, payload: &str) -> Result<(Vec<u8>, End)> {
-        let record = self.close(payload.as_bytes(), &self.event_bound(place, before))?;
+    pub fn close_event(&self, place: &Place, before: &End, payload: &[u8]) -> Result<(Vec<u8>, End)> {
+        let record = self.close(payload, &self.event_bound(place, before))?;
         let end = End { seq: place.seq, tag: *record.last_chunk().expect("a record ends with its tag") };
         Ok((record, end))
     }
 
     /// The payload of an event, if it is exactly the one that was written there.
-    pub fn open_event(&self, place: &Place, before: &End, record: &[u8]) -> Result<(Zeroizing<String>, End)> {
+    pub fn open_event(&self, place: &Place, before: &End, record: &[u8]) -> Result<(Zeroizing<Vec<u8>>, End)> {
         let bad = |reason: &str| LedgerError::BadEvent { seq: place.seq, reason: reason.into() };
         let text = self.open(record, &self.event_bound(place, before)).ok_or_else(|| bad("it was changed, moved or damaged, or one before it is missing"))?;
-        let text = std::str::from_utf8(&text).map(|t| Zeroizing::new(t.to_owned())).map_err(|_| bad("it is no text"))?;
         Ok((text, End { seq: place.seq, tag: *record.last_chunk().ok_or_else(|| bad("it is too short"))? }))
     }
 
@@ -370,10 +369,10 @@ mod tests {
         let seal = Seal::new(&key, [1; 16]);
         let (first, second) = (Place { seq: 1, at_ms: 10, version: 1 }, Place { seq: 2, at_ms: 20, version: 1 });
         let start = End::default();
-        let (one, end) = seal.close_event(&first, &start, "पहला").unwrap();
-        let (two, _) = seal.close_event(&second, &end, "दूसरा").unwrap();
-        assert_eq!(seal.open_event(&first, &start, &one).map(|(t, e)| (t.to_string(), e)).unwrap(), ("पहला".into(), end));
-        assert_eq!(seal.open_event(&second, &end, &two).unwrap().0.as_str(), "दूसरा");
+        let (one, end) = seal.close_event(&first, &start, "पहला".as_bytes()).unwrap();
+        let (two, _) = seal.close_event(&second, &end, "दूसरा".as_bytes()).unwrap();
+        assert_eq!(seal.open_event(&first, &start, &one).map(|(t, e)| (t.to_vec(), e)).unwrap(), ("पहला".into(), end));
+        assert_eq!(seal.open_event(&second, &end, &two).unwrap().0.as_slice(), "दूसरा".as_bytes());
         for place in [Place { seq: 3, ..second }, Place { at_ms: 21, ..second }, Place { version: 2, ..second }] {
             assert!(seal.open_event(&place, &end, &two).is_err(), "{place:?}");
         }
@@ -551,7 +550,7 @@ mod tests {
     fn the_same_text_never_looks_the_same() {
         let seal = Seal::new(&Key::generate().unwrap(), [0; 16]);
         let place = Place { seq: 1, at_ms: 0, version: 1 };
-        let records: std::collections::HashSet<Vec<u8>> = (0..1000).map(|_| seal.close_event(&place, &End::default(), "x").unwrap().0[..NONCE].to_vec()).collect();
+        let records: std::collections::HashSet<Vec<u8>> = (0..1000).map(|_| seal.close_event(&place, &End::default(), b"x").unwrap().0[..NONCE].to_vec()).collect();
         assert_eq!(records.len(), 1000);
     }
 
