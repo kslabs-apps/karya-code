@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -124,7 +126,7 @@ fn create_private_file(path: &Path) -> Result<()> {
 }
 
 /// Light structural validity check for crash recovery (header, application_id, user_version, schema).
-fn db_looks_valid(path: &Path) -> bool {
+pub(super) fn db_looks_valid(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else { return false };
     if meta.len() < 100 {
         return false;
@@ -133,8 +135,7 @@ fn db_looks_valid(path: &Path) -> bool {
     let Ok(conn) = Connection::open_with_flags(path, flags) else { return false };
     let Ok(app_id) = conn.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0)) else { return false };
     let Ok(version) = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)) else { return false };
-    let newest = schema::STEPS.len() as i64 + 1;
-    if app_id != i64::from(schema::APPLICATION_ID) || version < 2 || version > newest {
+    if app_id != i64::from(schema::APPLICATION_ID) || !(2..=schema::NEWEST).contains(&version) {
         return false;
     }
     let tables: i64 = conn
@@ -149,6 +150,35 @@ fn db_looks_valid(path: &Path) -> bool {
     }
     conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
         .is_ok_and(|res| res == "ok")
+}
+
+/// Whether a structurally valid `conversations.db.old` fallback exists in `folder`.
+pub(super) fn has_valid_old(folder: &Path) -> bool {
+    let old = side_path(&folder.join(FILE), OLD_SUFFIX);
+    old.exists() && db_looks_valid(&old)
+}
+
+/// Restores `conversations.db.old` over `conversations.db` when the new file fails full chain verification.
+pub(super) fn restore_old_db(folder: &Path) -> Result<()> {
+    let db = folder.join(FILE);
+    let old = side_path(&db, OLD_SUFFIX);
+    remove_side_files(&db)?;
+    remove_if_exists(&db)?;
+    rename_with_retry(&old, &db)?;
+    sync_dir(folder)?;
+    Ok(())
+}
+
+/// Deletes `conversations.db.old` (and its side files) only after the new file has passed full
+/// key-authenticated chain verification.
+pub(super) fn remove_old_after_verified(folder: &Path) -> Result<()> {
+    let old = side_path(&folder.join(FILE), OLD_SUFFIX);
+    if old.exists() {
+        remove_side_files(&old)?;
+        remove_if_exists(&old)?;
+        sync_dir(folder)?;
+    }
+    Ok(())
 }
 
 /// Recovers any half-finished rewrite swap for one database file (`conversations.db` or
@@ -196,17 +226,15 @@ fn recover_single_db(db: &Path) -> Result<bool> {
                 remove_if_exists(&rewriting)?;
                 changed = true;
             }
-            if db_looks_valid(db) {
-                // State 3: valid `db` + leftover `.old`.
-                remove_if_exists(&old)?;
-                changed = true;
-            } else if db_looks_valid(&old) {
+            if !db_looks_valid(db) && db_looks_valid(&old) {
                 // State 4: corrupt `db` + valid `.old`.
                 remove_side_files(db)?;
                 remove_if_exists(db)?;
                 rename_with_retry(&old, db)?;
                 changed = true;
             }
+            // State 3: both structurally valid — keep `.old` until full key-authenticated chain
+            // verification passes (`Locked::unlock_as` or `ChainVerifier::verify_and_remove_old`).
         }
         _ => {}
     }
@@ -439,6 +467,7 @@ fn write_rewritten_conn(
     new_owner: i64,
     leases: Option<&Leases>,
     kept: &[Stored],
+    write_version: i64,
 ) -> Result<End> {
     let ledger_id = seal.ledger_id();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -455,17 +484,21 @@ fn write_rewritten_conn(
     }
 
     let mut end = End::default();
+    let mut wrote_v2 = false;
     for stored in kept {
-        let payload = stored.event.encode().map_err(|reason| LedgerError::BadEvent { seq: stored.seq, reason })?;
-        let place = Place { seq: stored.seq, at_ms: stored.at_ms, version: EVENT_VERSION };
+        let payload = stored.event.encode_for(write_version).map_err(|reason| LedgerError::BadEvent { seq: stored.seq, reason })?;
+        let place = Place { seq: stored.seq, at_ms: stored.at_ms, version: write_version };
         let (record, next) = seal.close_event(&place, &end, &payload)?;
         super::leases::insert(&tx, &place, &record)?;
+        if write_version == EVENT_VERSION {
+            wrote_v2 = true;
+        }
         end = next;
     }
 
     schema::set_head(&tx, seal, &end)?;
     tx.pragma_update(Some("disk"), "application_id", schema::APPLICATION_ID)?;
-    tx.pragma_update(Some("disk"), "user_version", schema::STEPS.len() as i64 + 1)?;
+    tx.pragma_update(Some("disk"), "user_version", if wrote_v2 { schema::NEWEST } else { 2 })?;
     tx.commit()?;
     Ok(end)
 }
@@ -503,7 +536,7 @@ fn verify_rewritten_conn(
     seal: &Seal,
     expected: &ExpectedRewrite<'_>,
 ) -> Result<End> {
-    schema::check(conn, schema::STEPS.len())?;
+    schema::check(conn, schema::NEWEST)?;
     let got_ledger: Vec<u8> = conn
         .query_row("SELECT value FROM disk.ledger_meta WHERE key = 'ledger'", [], |r| r.get(0))
         .optional()?
@@ -564,13 +597,14 @@ fn prepare_before_connected(
     dropped: &HashSet<ThreadId>,
     remove_all_projects: bool,
     now_ms: i64,
+    write_version: i64,
 ) -> Result<BackupPlan> {
     let backup = folder.join(BEFORE_FIRST);
     if !backup.exists() {
         return Ok(BackupPlan::None);
     }
     let mut src = attach_readonly(&backup)?;
-    schema::check(&src, schema::STEPS.len())?;
+    schema::check(&src, schema::NEWEST)?;
     let src_ledger: Vec<u8> = src
         .query_row("SELECT value FROM disk.ledger_meta WHERE key = 'ledger'", [], |r| r.get(0))
         .optional()?
@@ -608,7 +642,7 @@ fn prepare_before_connected(
         if let Some(l) = &mut pruned_leases {
             l.remove_threads(&backup_dropped);
         }
-        write_rewritten_conn(&mut dst, seal, &src_key, old_owner + 1, pruned_leases.as_ref(), &filtered.kept)?;
+        write_rewritten_conn(&mut dst, seal, &src_key, old_owner + 1, pruned_leases.as_ref(), &filtered.kept, write_version)?;
         dst.close().map_err(|(_, e)| LedgerError::Sqlite(e))?;
         sync_file(&rewriting)?;
 
@@ -639,13 +673,14 @@ fn prepare_before_connected(
 }
 
 fn swap_file(target: &Path, rewriting: &Path) -> Result<()> {
-    swap_file_inner(target, rewriting, None)
+    swap_file_inner(target, rewriting, None, true)
 }
 
 fn swap_file_inner(
     target: &Path,
     rewriting: &Path,
     before_second_rename: Option<&dyn Fn() -> Result<()>>,
+    remove_old_after: bool,
 ) -> Result<()> {
     let old = side_path(target, OLD_SUFFIX);
     remove_if_exists(&old)?;
@@ -662,10 +697,12 @@ fn swap_file_inner(
     if let Some(parent) = target.parent() {
         sync_dir(parent)?;
     }
-    remove_if_exists(&old)?;
-    remove_side_files(&old)?;
-    if let Some(parent) = target.parent() {
-        sync_dir(parent)?;
+    if remove_old_after {
+        remove_if_exists(&old)?;
+        remove_side_files(&old)?;
+        if let Some(parent) = target.parent() {
+            sync_dir(parent)?;
+        }
     }
     Ok(())
 }
@@ -760,10 +797,11 @@ impl Ledger {
         };
         report.dropped_threads.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let write_version = if self.allow_v2 { EVENT_VERSION } else { 1 };
         // In-memory ledger path (unit and GPUI tests).
         let Some(folder) = self.folder.clone() else {
             let mut new_conn = attach(Path::new(MEMORY))?;
-            write_rewritten_conn(&mut new_conn, &self.seal, &key_id_bytes, new_owner, pruned_leases.as_ref(), &filtered.kept)?;
+            write_rewritten_conn(&mut new_conn, &self.seal, &key_id_bytes, new_owner, pruned_leases.as_ref(), &filtered.kept, write_version)?;
             let new_end = verify_rewritten_conn(
                 &mut new_conn,
                 &self.seal,
@@ -776,6 +814,7 @@ impl Ledger {
                     remove_all_projects,
                 },
             )?;
+            self.file_version = schema::pragma(&new_conn, "user_version")?;
             self.conn = new_conn;
             self.end = new_end;
             self.number = Some(new_owner);
@@ -792,7 +831,7 @@ impl Ledger {
         // Write & verify `.rewriting` and optional `conversations.before-connected.db`.
         let prepare_result = (|| {
             let mut dst = attach(&rewriting)?;
-            write_rewritten_conn(&mut dst, &self.seal, &key_id_bytes, new_owner, pruned_leases.as_ref(), &filtered.kept)?;
+            write_rewritten_conn(&mut dst, &self.seal, &key_id_bytes, new_owner, pruned_leases.as_ref(), &filtered.kept, write_version)?;
             dst.close().map_err(|(_, e)| LedgerError::Sqlite(e))?;
             sync_file(&rewriting)?;
 
@@ -811,7 +850,7 @@ impl Ledger {
             )?;
             let _ = check.close();
 
-            let backup_plan = prepare_before_connected(&folder, &self.seal, &dropped, remove_all_projects, (self.clock)())?;
+            let backup_plan = prepare_before_connected(&folder, &self.seal, &dropped, remove_all_projects, (self.clock)(), write_version)?;
             Ok(backup_plan)
         })();
 
@@ -838,7 +877,7 @@ impl Ledger {
         let old_conn = std::mem::replace(&mut self.conn, Connection::open_in_memory()?);
         let _ = old_conn.close();
 
-        if let Err(e) = swap_file_inner(&db_path, &rewriting, before_second_rename) {
+        if let Err(e) = swap_file_inner(&db_path, &rewriting, before_second_rename, false) {
             if let BackupPlan::Replace { rewriting: ref b_rw, .. } = backup_plan {
                 let _ = remove_if_exists(b_rw);
             }
@@ -862,6 +901,9 @@ impl Ledger {
         let mut new_conn = attach(&db_path)?;
         Locked::prepare(&new_conn)?;
         let new_end = views::rebuild(&mut new_conn, &self.seal)?;
+        // Only remove `.old` once the newly opened file passes full key-authenticated verification.
+        remove_old_after_verified(&folder)?;
+        self.file_version = schema::pragma(&new_conn, "user_version")?;
         self.conn = new_conn;
         self.end = new_end;
         self.seen = schema::pragma(&self.conn, "data_version")?;
@@ -1072,6 +1114,402 @@ pub fn cleanup_deleted_thread_files(
     }
 
     Ok(())
+}
+
+// ---- Streaming background compaction (v1 -> v2) ----
+
+/// Bytes free for writing in `folder`, using safe OS tools (`ks-code-core` forbids `unsafe`).
+/// Returns `None` if free space cannot be determined (fail-safe: background compaction refuses to start).
+pub fn free_disk_bytes(folder: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("/bin/df").arg("-k").arg(folder).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        let line = text.lines().nth(1)?;
+        let kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+        kb.checked_mul(1024)
+    }
+    #[cfg(windows)]
+    {
+        let folder_str = folder.to_str()?;
+        let script = format!(
+            "[System.IO.DriveInfo]::new((Split-Path -Qualifier '{}')).AvailableFreeSpace",
+            folder_str.replace('\'', "''")
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()?.trim().parse::<u64>().ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = folder;
+        None
+    }
+}
+
+/// Minimum free disk bytes required before starting background compaction: 110% of the store size.
+pub fn required_free_bytes(db_bytes: u64) -> u64 {
+    db_bytes.saturating_add(db_bytes / 10)
+}
+
+fn check_free_disk_for(db_bytes: u64, available: Option<u64>) -> Result<()> {
+    let needed = required_free_bytes(db_bytes);
+    match available {
+        Some(avail) if avail >= needed => Ok(()),
+        Some(_) | None => Err(LedgerError::Refused("not enough free disk space to compact")),
+    }
+}
+
+/// Immutable snapshot of what a background streaming compaction needs. Holds no lock on `Ledger`.
+pub struct CompactPlan {
+    folder: PathBuf,
+    db_path: PathBuf,
+    rewriting: PathBuf,
+    seal: Arc<Seal>,
+    key_id_bytes: Vec<u8>,
+    owner: i64,
+    leases_blob: Option<Vec<u8>>,
+    src_end: End,
+}
+
+/// Result of Phase 1 (`stage_compact_to_v2`): a verified `.rewriting` file covering up to `src_end`.
+pub struct StagedCompact {
+    folder: PathBuf,
+    db_path: PathBuf,
+    rewriting: PathBuf,
+    src_end: End,
+    dst_end: End,
+    /// Number of events streamed into `.rewriting`.
+    pub events_written: usize,
+}
+
+impl Drop for StagedCompact {
+    fn drop(&mut self) {
+        // If Phase 2 never consumed `self.rewriting`, clean up so no partial file lingers.
+        if self.rewriting.exists() {
+            let _ = remove_if_exists(&self.rewriting);
+            let _ = remove_side_files(&self.rewriting);
+        }
+    }
+}
+
+/// Thread-safe handle to verify the newly swapped `conversations.db` end-to-end and remove `.old`
+/// only after every event's AEAD tag and chain link checks out.
+#[derive(Clone)]
+pub struct ChainVerifier {
+    seal: Arc<Seal>,
+    expected_end: End,
+}
+
+impl ChainVerifier {
+    /// Streams through every event up to the compacted head on a read-only connection and verifies
+    /// the cryptographic chain. Deletes `conversations.db.old` **only** if verification passes.
+    pub fn verify_and_remove_old(&self, folder: &Path) -> Result<bool> {
+        let db_path = folder.join(FILE);
+        let conn = attach_readonly(&db_path)?;
+        let mut end = End::default();
+        let mut q = conn.prepare(
+            "SELECT seq, at_ms, version, sealed FROM disk.events WHERE seq <= ?1 ORDER BY seq",
+        )?;
+        let mut rows = q.query([self.expected_end.seq])?;
+        while let Some(row) = rows.next()? {
+            let place = Place { seq: row.get(0)?, at_ms: row.get(1)?, version: row.get(2)? };
+            let blob = row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?;
+            let (_payload, next) = self.seal.open_event(&place, &end, blob)?;
+            end = next;
+        }
+        drop(rows);
+        drop(q);
+        let _ = conn.close();
+        if end != self.expected_end {
+            return Err(LedgerError::BadEvent {
+                seq: self.expected_end.seq,
+                reason: "events are missing after compaction".into(),
+            });
+        }
+        remove_old_after_verified(folder)?;
+        Ok(true)
+    }
+}
+
+/// Phase 1 (runs on a background thread with zero lock on `Ledger`): streams events one row at a
+/// time from a second read-only connection into `conversations.db.rewriting`, compressing each as
+/// version 2, then verifies `.rewriting` row-by-row against the source in lockstep (O(1) memory).
+pub fn stage_compact_to_v2(plan: &CompactPlan, cancel: &AtomicBool) -> Result<StagedCompact> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(LedgerError::Refused("rewrite cancelled"));
+    }
+    remove_if_exists(&plan.rewriting)?;
+    remove_side_files(&plan.rewriting)?;
+    create_private_file(&plan.rewriting)?;
+
+    let res = (|| {
+        let src = attach_readonly(&plan.db_path)?;
+        let mut dst = attach(&plan.rewriting)?;
+        let tx = dst.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for step in schema::STEPS {
+            step(&tx)?;
+        }
+        tx.execute(
+            "INSERT INTO disk.ledger_meta VALUES ('ledger', ?1), ('key', ?2)",
+            params![plan.seal.ledger_id(), plan.key_id_bytes],
+        )?;
+        schema::set_owner(&tx, plan.owner)?;
+        if let Some(leases) = &plan.leases_blob {
+            schema::set_leases(&tx, leases)?;
+        }
+
+        let mut src_end = End::default();
+        let mut dst_end = End::default();
+        let mut events_written = 0usize;
+        {
+            let mut q = src.prepare(
+                "SELECT seq, at_ms, version, sealed FROM disk.events WHERE seq <= ?1 ORDER BY seq",
+            )?;
+            let mut rows = q.query([plan.src_end.seq])?;
+            while let Some(row) = rows.next()? {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(LedgerError::Refused("rewrite cancelled"));
+                }
+                let place = Place { seq: row.get(0)?, at_ms: row.get(1)?, version: row.get(2)? };
+                let blob = row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?;
+                let (payload, next_src) = plan.seal.open_event(&place, &src_end, blob)?;
+                let stored = read_event(place, &payload)?;
+                src_end = next_src;
+
+                let v2_payload = stored
+                    .event
+                    .encode_for(EVENT_VERSION)
+                    .map_err(|reason| LedgerError::BadEvent { seq: stored.seq, reason })?;
+                let v2_place = Place { seq: stored.seq, at_ms: stored.at_ms, version: EVENT_VERSION };
+                let (v2_record, next_dst) = plan.seal.close_event(&v2_place, &dst_end, &v2_payload)?;
+                super::leases::insert(&tx, &v2_place, &v2_record)?;
+                dst_end = next_dst;
+                events_written += 1;
+            }
+        }
+        if src_end != plan.src_end {
+            return Err(LedgerError::BadEvent {
+                seq: plan.src_end.seq,
+                reason: "source changed or lost events while streaming".into(),
+            });
+        }
+        schema::set_head(&tx, &plan.seal, &dst_end)?;
+        tx.pragma_update(Some("disk"), "application_id", schema::APPLICATION_ID)?;
+        schema::set_user_version(&tx, schema::NEWEST)?;
+        tx.commit()?;
+        dst.close().map_err(|(_, e)| LedgerError::Sqlite(e))?;
+        sync_file(&plan.rewriting)?;
+
+        // Full lockstep streaming verification of `.rewriting` vs `src` (O(1) memory).
+        let check = attach_readonly(&plan.rewriting)?;
+        schema::check(&check, schema::NEWEST)?;
+        let got_head = schema::head(&check, &plan.seal)?;
+        if got_head != dst_end {
+            return Err(LedgerError::Refused("staged rewrite head mismatch"));
+        }
+        {
+            let mut src_q = src.prepare(
+                "SELECT seq, at_ms, version, sealed FROM disk.events WHERE seq <= ?1 ORDER BY seq",
+            )?;
+            let mut chk_q = check.prepare(
+                "SELECT seq, at_ms, version, sealed FROM disk.events ORDER BY seq",
+            )?;
+            let mut src_rows = src_q.query([plan.src_end.seq])?;
+            let mut chk_rows = chk_q.query([])?;
+            let (mut s_end, mut c_end) = (End::default(), End::default());
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(LedgerError::Refused("rewrite cancelled"));
+                }
+                match (src_rows.next()?, chk_rows.next()?) {
+                    (Some(sr), Some(cr)) => {
+                        let sp = Place { seq: sr.get(0)?, at_ms: sr.get(1)?, version: sr.get(2)? };
+                        let sb = sr.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?;
+                        let (spl, ns) = plan.seal.open_event(&sp, &s_end, sb)?;
+                        let s_ev = read_event(sp, &spl)?;
+                        s_end = ns;
+
+                        let cp = Place { seq: cr.get(0)?, at_ms: cr.get(1)?, version: cr.get(2)? };
+                        let cb = cr.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?;
+                        let (cpl, nc) = plan.seal.open_event(&cp, &c_end, cb)?;
+                        let c_ev = read_event(cp, &cpl)?;
+                        c_end = nc;
+
+                        if cp.version != EVENT_VERSION || s_ev != c_ev {
+                            return Err(LedgerError::Refused("an event changed during streaming compaction"));
+                        }
+                    }
+                    (None, None) => break,
+                    _ => return Err(LedgerError::Refused("event count mismatch during streaming compaction")),
+                }
+            }
+            if s_end != plan.src_end || c_end != dst_end {
+                return Err(LedgerError::Refused("chain end mismatch during streaming compaction"));
+            }
+        }
+        let _ = check.close();
+        let _ = src.close();
+
+        Ok(StagedCompact {
+            folder: plan.folder.clone(),
+            db_path: plan.db_path.clone(),
+            rewriting: plan.rewriting.clone(),
+            src_end: plan.src_end,
+            dst_end,
+            events_written,
+        })
+    })();
+
+    if let Err(e) = res {
+        let _ = remove_if_exists(&plan.rewriting);
+        let _ = remove_side_files(&plan.rewriting);
+        return Err(e);
+    }
+    res
+}
+
+impl Ledger {
+    /// Checks preconditions (owner, not replica, v2 enabled, v1 events present, free disk >= 110%
+    /// of store size) and returns a lock-free [`CompactPlan`] for [`stage_compact_to_v2`].
+    pub fn prepare_background_compact(&self) -> Result<CompactPlan> {
+        self.prepare_background_compact_with_free(free_disk_bytes)
+    }
+
+    pub(crate) fn prepare_background_compact_with_free(
+        &self,
+        free_fn: impl FnOnce(&Path) -> Option<u64>,
+    ) -> Result<CompactPlan> {
+        if !self.is_owner() {
+            return Err(LedgerError::NotOwner);
+        }
+        if self.replica {
+            return Err(LedgerError::Refused("nobody compacts a replica"));
+        }
+        if !self.allow_v2 {
+            return Err(LedgerError::Refused("version 2 events are not enabled yet"));
+        }
+        if !self.has_v1_events()? {
+            return Err(LedgerError::Refused("no version 1 events to compact"));
+        }
+        let folder = self.folder.clone().ok_or(LedgerError::Refused("in-memory ledger cannot compact"))?;
+        let db_path = folder.join(FILE);
+        let db_bytes = fs::metadata(&db_path).map_err(LedgerError::File)?.len();
+        check_free_disk_for(db_bytes, free_fn(&folder))?;
+        let key_id_bytes: Vec<u8> = self
+            .conn
+            .query_row("SELECT value FROM disk.ledger_meta WHERE key = 'key'", [], |r| r.get(0))
+            .optional()?
+            .ok_or(LedgerError::NotALedger)?;
+        let owner = schema::owner(&self.conn)?;
+        let leases_blob = schema::leases(&self.conn)?;
+        Ok(CompactPlan {
+            rewriting: side_path(&db_path, REWRITING_SUFFIX),
+            folder,
+            db_path,
+            seal: Arc::clone(&self.seal),
+            key_id_bytes,
+            owner,
+            leases_blob,
+            src_end: self.end,
+        })
+    }
+
+    /// Phase 2 (short catch-up step holding `&mut self`; keeps in-memory views alive so there is no
+    /// full rebuild pause): appends only delta events written since `staged.src_end`, swaps
+    /// `conversations.db -> .old` and `.rewriting -> conversations.db`, and returns a
+    /// [`ChainVerifier`]. Caller runs `verifier.verify_and_remove_old(folder)` on a background
+    /// thread so `.old` is never deleted until full chain verification passes.
+    pub fn finish_background_compact(&mut self, mut staged: StagedCompact) -> Result<ChainVerifier> {
+        if !self.is_owner() {
+            return Err(LedgerError::NotOwner);
+        }
+        if self.replica {
+            return Err(LedgerError::Refused("nobody compacts a replica"));
+        }
+        if !self.allow_v2 {
+            return Err(LedgerError::Refused("version 2 events are not enabled yet"));
+        }
+        if self.folder.as_deref() != Some(staged.folder.as_path()) {
+            return Err(LedgerError::Refused("staged rewrite belongs to another folder"));
+        }
+        if self.end.seq < staged.src_end.seq {
+            return Err(LedgerError::Refused("ledger was rewritten while staging"));
+        }
+
+        // Collect only delta events appended while Phase 1 streamed.
+        let mut deltas = Vec::new();
+        self.each_after(staged.src_end, |stored| {
+            deltas.push(stored);
+            Ok(())
+        })?;
+        let old_owner = schema::owner(&self.conn)?;
+        let new_owner = old_owner + 1;
+        let leases_blob = schema::leases(&self.conn)?;
+
+        let mut dst = attach(&staged.rewriting)?;
+        let final_end = {
+            let tx = dst.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            schema::set_owner(&tx, new_owner)?;
+            if let Some(leases) = &leases_blob {
+                schema::set_leases(&tx, leases)?;
+            }
+            let mut end = staged.dst_end;
+            for stored in &deltas {
+                let payload = stored
+                    .event
+                    .encode_for(EVENT_VERSION)
+                    .map_err(|reason| LedgerError::BadEvent { seq: stored.seq, reason })?;
+                let place = Place { seq: stored.seq, at_ms: stored.at_ms, version: EVENT_VERSION };
+                let (record, next) = self.seal.close_event(&place, &end, &payload)?;
+                super::leases::insert(&tx, &place, &record)?;
+                end = next;
+            }
+            schema::set_head(&tx, &self.seal, &end)?;
+            schema::set_user_version(&tx, schema::NEWEST)?;
+            tx.commit()?;
+            end
+        };
+        dst.close().map_err(|(_, e)| LedgerError::Sqlite(e))?;
+        sync_file(&staged.rewriting)?;
+
+        // Checkpoint old DB, detach `disk` (leaving all in-memory views untouched!), swap keeping
+        // `.old`, and re-attach the compacted file.
+        self.conn.execute_batch("PRAGMA disk.wal_checkpoint(TRUNCATE)")?;
+        self.conn.flush_prepared_statement_cache();
+        self.conn.execute("DETACH DATABASE disk", [])?;
+
+        let swap_res = swap_file_inner(&staged.db_path, &staged.rewriting, None, false);
+        if let Err(e) = swap_res {
+            let _ = recover_rewrite_files(&staged.folder);
+            let db_str = staged.db_path.to_str().ok_or(LedgerError::Refused("the folder's name is no Unicode text"))?;
+            let _ = self.conn.execute("ATTACH ?1 AS disk", [db_str]);
+            let _ = Locked::prepare(&self.conn);
+            return Err(e);
+        }
+        // Consumed successfully — prevent `StagedCompact::drop` from touching the target path.
+        staged.rewriting = PathBuf::new();
+
+        let db_str = staged.db_path.to_str().ok_or(LedgerError::Refused("the folder's name is no Unicode text"))?;
+        self.conn.execute("ATTACH ?1 AS disk", [db_str])?;
+        Locked::prepare(&self.conn)?;
+        self.end = final_end;
+        self.number = Some(new_owner);
+        self.pen = pen(Some(&staged.folder), new_owner)?;
+        self.seen = schema::pragma(&self.conn, "data_version")?;
+        self.file_version = schema::NEWEST;
+        self.texts.take();
+
+        Ok(ChainVerifier { seal: Arc::clone(&self.seal), expected_end: final_end })
+    }
 }
 
 /// Counts total bytes of `needle` inside every non-lock file under `dir` (test helper).
@@ -1296,7 +1734,8 @@ mod tests {
             assert_eq!(l.projects().unwrap()[0].name, "restored");
         }
 
-        // State 3: valid db + .old -> keep db, delete .old.
+        // State 3: valid db + valid .old -> recover_rewrite_files KEEPS .old until full
+        // key-authenticated chain verification in Ledger::open succeeds and deletes it.
         {
             let dir = TempDir::new("crash-3");
             let other = TempDir::new("crash-3-old");
@@ -1305,9 +1744,10 @@ mod tests {
             fs::copy(other.0.join(FILE), dir.0.join("conversations.db.old")).unwrap();
             recover_rewrite_files(&dir.0).unwrap();
             assert!(dir.0.join(FILE).exists());
-            assert!(!dir.0.join("conversations.db.old").exists());
+            assert!(dir.0.join("conversations.db.old").exists(), ".old must stay until key verification");
             let l = Ledger::reopen_owned(&dir.0, &k);
             assert_eq!(l.projects().unwrap()[0].name, "new-good");
+            assert!(!dir.0.join("conversations.db.old").exists(), ".old deleted after full verification");
         }
 
         // State 4: corrupt db + valid .old -> restore .old -> db.
@@ -1322,6 +1762,92 @@ mod tests {
             let l = Ledger::reopen_owned(&dir.0, &k);
             assert_eq!(l.projects().unwrap()[0].name, "old-good");
         }
+
+        // State 5: structurally valid db (passes quick_check) with tampered event byte + valid .old
+        // -> recover keeps .old; Ledger::open catches tamper and falls back to .old!
+        {
+            let dir = TempDir::new("crash-5");
+            let other = TempDir::new("crash-5-old");
+            make_valid(&dir.0, "tampered-new");
+            make_valid(&other.0, "intact-old");
+            {
+                let raw = Connection::open(dir.0.join(FILE)).unwrap();
+                raw.execute_batch("DROP TRIGGER events_are_never_changed").unwrap();
+                let mut blob: Vec<u8> = raw.query_row("SELECT sealed FROM events WHERE seq = 1", [], |r| r.get(0)).unwrap();
+                let mid = blob.len() / 2;
+                blob[mid] ^= 0xFF;
+                raw.execute("UPDATE events SET sealed = ?1 WHERE seq = 1", [blob]).unwrap();
+            }
+            fs::copy(other.0.join(FILE), dir.0.join("conversations.db.old")).unwrap();
+            recover_rewrite_files(&dir.0).unwrap();
+            assert!(dir.0.join("conversations.db.old").exists());
+            let l = Ledger::reopen_owned(&dir.0, &k);
+            assert_eq!(l.projects().unwrap()[0].name, "intact-old");
+            assert!(!dir.0.join("conversations.db.old").exists());
+        }
+    }
+
+    #[test]
+    fn streaming_compact_converts_v1_to_v2_with_concurrent_writes_and_keeps_old_until_verified() {
+        let dir = TempDir::new("stream-compact");
+        let k = key();
+        let mut l = Ledger::open(&dir.0, &k).unwrap();
+        assert!(!l.allows_v2_events() && l.user_version().unwrap() == 2);
+        let p = l.add_project("App", None).unwrap();
+        let t = l.start_thread(&p, None).unwrap();
+        let big = "line of tool output that compresses cleanly\n".repeat(400);
+        let c1 = l.call_tool(&t, &ModelRef::new("a", "m"), "", "read", "{}").unwrap();
+        l.finish_tool(&t, &c1, crate::ledger::ToolStatus::Done, &big).unwrap();
+        assert!(l.has_v1_events().unwrap() && l.user_version().unwrap() == 2);
+
+        l.enable_v2_events();
+        let plan = l.prepare_background_compact().unwrap();
+        let cancel = AtomicBool::new(false);
+        let staged = stage_compact_to_v2(&plan, &cancel).unwrap();
+        assert!(staged.events_written >= 4);
+
+        // Concurrent write arriving while Phase 1 streamed (before Phase 2 catch-up).
+        let c2 = l.call_tool(&t, &ModelRef::new("a", "m"), "", "read", "{\"n\":2}").unwrap();
+        l.finish_tool(&t, &c2, crate::ledger::ToolStatus::Done, "live concurrent output").unwrap();
+        let before = l.entries(&t).unwrap();
+
+        let verifier = l.finish_background_compact(staged).unwrap();
+        assert!(!l.has_v1_events().unwrap());
+        assert_eq!(l.user_version().unwrap(), 3);
+        assert_eq!(l.entries(&t).unwrap(), before);
+        assert!(dir.0.join("conversations.db.old").exists(), ".old must remain until Phase 3 verifies");
+
+        verifier.verify_and_remove_old(&dir.0).unwrap();
+        assert!(!dir.0.join("conversations.db.old").exists(), ".old deleted after full chain verification");
+        drop(l);
+
+        let reopened = Ledger::reopen_owned(&dir.0, &k);
+        assert!(!reopened.has_v1_events().unwrap());
+        assert_eq!(reopened.user_version().unwrap(), 3);
+        assert_eq!(reopened.entries(&t).unwrap(), before);
+    }
+
+    #[test]
+    fn streaming_compact_refuses_low_disk_and_respects_cancel() {
+        assert!(check_free_disk_for(1_000, Some(1_099)).is_err());
+        assert!(check_free_disk_for(1_000, None).is_err());
+        assert!(check_free_disk_for(1_000, Some(1_100)).is_ok());
+
+        let dir = TempDir::new("stream-cancel");
+        let k = key();
+        let mut l = Ledger::open(&dir.0, &k).unwrap();
+        let p = l.add_project("P", None).unwrap();
+        let t = l.start_thread(&p, None).unwrap();
+        l.begin_turn(&t, "hello", &ModelRef::new("a", "m"), Mode::Quick).unwrap();
+        l.enable_v2_events();
+        assert!(l.prepare_background_compact_with_free(|_| Some(10)).is_err());
+
+        let plan = l.prepare_background_compact().unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(stage_compact_to_v2(&plan, &cancel).is_err());
+        assert!(!dir.0.join("conversations.db.rewriting").exists());
+        assert!(l.has_v1_events().unwrap());
+        assert_eq!(l.user_version().unwrap(), 2);
     }
 
     #[test]

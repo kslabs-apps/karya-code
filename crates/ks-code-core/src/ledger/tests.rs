@@ -125,7 +125,7 @@ fn ids_and_order_do_not_need_a_working_clock() {
     // A clock that stands still, and then one that is an hour behind.
     for clock in [(|| 1_000) as fn() -> i64, || -3_600_000] {
         let dir = Folder::new("clock");
-        let mut l = Locked::open_with(&dir.0, clock, schema::STEPS).unwrap().unlock(&key()).unwrap();
+        let mut l = Locked::open_with(&dir.0, clock, schema::STEPS, schema::NEWEST).unwrap().unlock(&key()).unwrap();
         let p = l.add_project("p", None).unwrap();
         let threads: Vec<ThreadId> = (0..50).map(|_| l.start_thread(&p, None).unwrap()).collect();
         assert_eq!(threads.iter().collect::<HashSet<_>>().len(), 50);
@@ -136,8 +136,8 @@ fn ids_and_order_do_not_need_a_working_clock() {
         assert_eq!(l.threads(&p, false).unwrap()[0].id, threads[0], "the one used last is first");
     }
     let dir = Folder::new("clock-back");
-    drop(Locked::open_with(&dir.0, || 9_000_000_000_000, schema::STEPS).unwrap().unlock(&key()).map(|mut l| l.add_project("later", None).unwrap()));
-    let mut l = Locked::open_with(&dir.0, || 5, schema::STEPS).unwrap().unlock(&key()).unwrap();
+    drop(Locked::open_with(&dir.0, || 9_000_000_000_000, schema::STEPS, schema::NEWEST).unwrap().unlock(&key()).map(|mut l| l.add_project("later", None).unwrap()));
+    let mut l = Locked::open_with(&dir.0, || 5, schema::STEPS, schema::NEWEST).unwrap().unlock(&key()).unwrap();
     l.add_project("earlier", None).unwrap();
     assert_eq!(l.projects().unwrap()[0].name, "earlier", "written last, whatever the clock said");
 }
@@ -433,25 +433,28 @@ fn a_step_is_taken_once_and_a_failing_one_changes_nothing() {
     const FINE: schema::Step = |tx| tx.execute_batch("CREATE TABLE disk.second (x INTEGER) STRICT");
     const BROKEN: schema::Step = |tx| tx.execute_batch("CREATE TABLE disk.third (x INTEGER) STRICT; INSERT INTO nowhere VALUES (1)");
     const FIRST: schema::Step = schema::STEPS[0];
-    const SECOND: schema::Step = schema::STEPS[1];
     let dir = Folder::new("steps");
     let before = {
         let mut l = dir.open().unwrap();
         use_at_random(&mut l, &mut Dice(3), 30);
         views::dump(&l.conn)
     };
-    let with = |steps: &'static [schema::Step]| Locked::open_with(&dir.0, system_clock, steps).unwrap().unlock(&key());
+    let with = |steps: &'static [schema::Step]| {
+        Locked::open_with(&dir.0, system_clock, steps, steps.len() as i64 + 1).unwrap().unlock(&key())
+    };
     let version = |dir: &Folder| -> (i64, i64) {
         let raw = Connection::open(dir.file()).unwrap();
         let v = raw.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         (v, raw.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('second', 'third')", [], |r| r.get(0)).unwrap())
     };
-    assert!(with(&[FIRST, SECOND, FINE, BROKEN]).is_err());
-    assert_eq!(version(&dir), (3, 0), "the good step before the broken one is undone too");
+    assert!(with(&[FIRST, FINE, BROKEN]).is_err());
+    assert_eq!(version(&dir), (2, 0), "the good step before the broken one is undone too");
     for _ in 0..2 {
-        assert_eq!(views::dump(&with(&[FIRST, SECOND, FINE]).unwrap().conn), before);
-        assert_eq!(version(&dir), (4, 1));
+        assert_eq!(views::dump(&with(&[FIRST, FINE]).unwrap().conn), before);
+        assert_eq!(version(&dir), (3, 1));
     }
+    let _ = with(&[FIRST, FINE, |tx| tx.execute_batch("CREATE TABLE disk.fourth (x INTEGER) STRICT")]);
+    assert_eq!(version(&dir).0, 4);
     let newer = dir.files();
     assert!(matches!(dir.open(), Err(LedgerError::TooNew { found: 4, newest: 3 })));
     assert!(dir.files() == newer, "a newer ledger is left as it is");
@@ -765,7 +768,11 @@ fn a_wrong_key_opens_nothing_and_changes_nothing() {
 #[test]
 fn every_change_to_the_file_is_noticed() {
     let dir = Folder::new("tampered");
-    secrets(&mut dir.open().unwrap());
+    {
+        let mut l = dir.open().unwrap();
+        l.enable_v2_events();
+        secrets(&mut l);
+    }
     let good = fs::read(dir.file()).unwrap();
     let older = {
         // The same ledger some events ago, with everything that fits together then.
@@ -1201,6 +1208,7 @@ fn tool_calls_are_read_from_the_events_as_they_were_from_the_table() {
     for seed in 1..=8 {
         let (dir, older) = (Folder::new(&format!("on-demand-{seed}")), Folder::new(&format!("on-demand-1-8-0-{seed}")));
         let mut l = dir.open().unwrap();
+        l.enable_v2_events();
         let mut threads = tools_at_random(&mut l, &mut Dice(seed), 150);
         let all: Vec<_> = threads.iter().map(|t| tools(&l, t)).collect();
         assert!(all.iter().flatten().any(|e| e.inherited) && all.iter().flatten().any(|e| matches!(&e.body, Body::Tool { result: None, .. })), "seed {seed}: it has all that is to be looked at");
@@ -1217,6 +1225,7 @@ fn tool_calls_are_read_from_the_events_as_they_were_from_the_table() {
         }
         write_as_1_8_0(&all_events(&l), &older.0);
         let mut old = older.open().unwrap();
+        old.enable_v2_events();
         assert_eq!(versions(&old).1, 0);
         assert_eq!(views::dump(&old.conn), views::dump(&l.conn), "seed {seed}");
         for t in &threads {
@@ -1281,15 +1290,50 @@ fn version_1_8_0_refuses_a_newer_ledger_and_changes_nothing() {
     let dir = Folder::new("for-1-8-0");
     let made = {
         let mut l = dir.open().unwrap();
+        l.enable_v2_events();
         tools_at_random(&mut l, &mut Dice(1), 20);
         views::dump(&l.conn)
     };
     let before = dir.files();
     for _ in 0..2 {
-        assert!(matches!(Locked::open_with(&dir.0, system_clock, &schema::STEPS[..1]), Err(LedgerError::TooNew { found: 3, newest: 2 })));
+        assert!(matches!(Locked::open_with(&dir.0, system_clock, &schema::STEPS[..1], 2), Err(LedgerError::TooNew { found: 3, newest: 2 })));
         assert!(dir.files() == before);
     }
     assert_eq!(views::dump(&dir.open().unwrap().conn), made);
+}
+
+#[test]
+fn lazy_v3_stays_at_v2_until_first_v2_event_is_written() {
+    let dir = Folder::new("lazy-v3");
+    fs::write(dir.file(), include_bytes!("../../tests/ledger-1.8.0.db")).unwrap();
+    let mut l = dir.open().unwrap();
+    assert_eq!(l.user_version().unwrap(), 2, "opening a 1.8.0 store never bumps user_version");
+    assert!(!l.allows_v2_events());
+    let p = l.projects().unwrap().remove(0);
+    let t = l.threads(&p.id, false).unwrap().remove(0);
+    ask(&mut l, &t.id, "before confirm", "still v1");
+    assert_eq!(l.user_version().unwrap(), 2);
+    assert_eq!(versions(&l).1, 0);
+    drop(l);
+
+    // Simulated 1.8.0 (STEPS[..1], newest=2) still opens and reads the new message cleanly.
+    let as_180 = Locked::open_with(&dir.0, system_clock, &schema::STEPS[..1], 2).unwrap().unlock(&key()).unwrap();
+    assert!(as_180.entries(&t.id).unwrap().iter().any(|e| matches!(&e.body, Body::Message { text, .. } if text == "before confirm")));
+    drop(as_180);
+
+    // Calling enable_v2_events() alone still leaves user_version at 2 until an event is written.
+    let mut l = dir.open().unwrap();
+    l.enable_v2_events();
+    assert_eq!(l.user_version().unwrap(), 2);
+    ask(&mut l, &t.id, "after confirm", "now v2");
+    assert_eq!(l.user_version().unwrap(), 3);
+    assert!(versions(&l).1 > 0);
+    drop(l);
+
+    // Now simulated 1.8.0 refuses cleanly and changes nothing.
+    let snapshot = dir.files();
+    assert!(matches!(Locked::open_with(&dir.0, system_clock, &schema::STEPS[..1], 2), Err(LedgerError::TooNew { found: 3, newest: 2 })));
+    assert!(dir.files() == snapshot);
 }
 
 /// Frozen: made by Karya Code 1.8.0 itself (commit 6e554da), never edited. It has to open for ever.
@@ -1307,10 +1351,14 @@ fn a_store_that_1_8_0_made_opens_and_is_upgraded() {
     let results: Vec<_> = before.iter().map(|e| if let Body::Tool { result, .. } = &e[1].body { result.clone() } else { None }).collect();
     assert_eq!(results, [None, Some((ToolStatus::Done, "a line of 1.8.0\n".repeat(100)))], "the branch began before the end of the call");
     assert_eq!(versions(&l).1, 0);
+    assert_eq!(l.user_version().unwrap(), 2);
     ask(&mut l, &threads[1].id, "new", "answer");
+    assert_eq!(l.user_version().unwrap(), 2, "before enable_v2_events, stays v1 / uv=2");
+    l.enable_v2_events();
     let after = show(&l);
     l.rewrite_deleting(&HashSet::new(), false).unwrap();
     assert_eq!((versions(&l).0, show(&l)), (0, after.clone()));
+    assert_eq!(l.user_version().unwrap(), 3);
     drop(l);
     assert_eq!(show(&dir.open().unwrap()), after);
 }

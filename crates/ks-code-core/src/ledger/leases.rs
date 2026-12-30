@@ -388,7 +388,7 @@ impl Ledger {
             return Ok(None);
         }
         let conn = attach(&file)?;
-        schema::check(&conn, schema::STEPS.len())?;
+        schema::check(&conn, schema::NEWEST)?;
         schema::key_id(&conn)
     }
 
@@ -408,7 +408,7 @@ fn private_file(path: &Path) -> Result<()> {
 }
 
 pub(super) fn insert(tx: &Connection, place: &Place, record: &[u8]) -> Result<()> {
-    debug_assert_eq!(place.version, EVENT_VERSION);
+    debug_assert!(matches!(place.version, 1 | EVENT_VERSION));
     tx.prepare_cached("INSERT INTO disk.events VALUES (?1, ?2, ?3, ?4)")?.execute(params![place.seq, place.at_ms, place.version, record])?;
     Ok(())
 }

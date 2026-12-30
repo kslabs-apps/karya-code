@@ -850,8 +850,8 @@ fn ledger_remains_1_3_1_compatible_and_corrupt_helpers_file_survives() {
     let raw = rusqlite::Connection::open(data.join(crate::ledger::FILE)).unwrap();
     let user_version: i64 = raw.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
     let max_event_version: i64 = raw.query_row("SELECT max(version) FROM events", [], |r| r.get(0)).unwrap();
-    assert_eq!(user_version, 3);
-    assert_eq!(max_event_version, crate::ledger::EVENT_VERSION);
+    assert_eq!(user_version, 2);
+    assert_eq!(max_event_version, 1);
     drop(raw);
 
     // Corrupt <data>/helpers/<thread>: conversation still opens, branches intact, file untouched.

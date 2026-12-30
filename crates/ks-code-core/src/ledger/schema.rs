@@ -15,8 +15,13 @@ pub(super) type Step = fn(&Transaction<'_>) -> rusqlite::Result<()>;
 /// The version before the first step.
 const BEFORE: i64 = 1;
 
+/// The highest `user_version` this code reads and writes. `STEPS` stops at 2 so opening a 1.8.0
+/// store never bumps it eagerly; `user_version = 3` is written lazily in the same transaction as
+/// the first version 2 event (`schema::set_user_version`).
+pub(super) const NEWEST: i64 = 3;
+
 /// `STEPS[n]` moves a ledger to version `n + 2`. Append only: a released step never changes.
-pub(super) const STEPS: &[Step] = &[version_2, version_3];
+pub(super) const STEPS: &[Step] = &[version_2];
 
 fn version_2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
@@ -34,9 +39,12 @@ fn version_2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Nothing in the file is different. From here on it may have events of version 2, and Karya Code up to 1.8.0 cannot
-/// read those: with this number it says at once that a newer app wrote the file, before it touches anything.
-fn version_3(_: &Transaction<'_>) -> rusqlite::Result<()> {
+// `user_version = 3` means events of version 2 may exist (written lazily on the first v2 event,
+// never at open time). Karya Code up to 1.8.0 checks `user_version > 2` before touching anything
+// and refuses cleanly.
+
+pub(super) fn set_user_version(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    tx.pragma_update(Some("disk"), "user_version", version)?;
     Ok(())
 }
 
@@ -45,7 +53,7 @@ pub(super) fn pragma(conn: &Connection, name: &str) -> rusqlite::Result<i64> {
 }
 
 /// Refuses a file that is not ours or comes from a newer app, before anything is written to it.
-pub(super) fn check(conn: &Connection, newest: usize) -> Result<()> {
+pub(super) fn check(conn: &Connection, newest: i64) -> Result<()> {
     let version = pragma(conn, "user_version")?;
     let id = pragma(conn, "application_id")?;
     let tables: i64 = conn.query_row("SELECT count(*) FROM disk.sqlite_schema", [], |r| r.get(0))?;
@@ -55,16 +63,15 @@ pub(super) fn check(conn: &Connection, newest: usize) -> Result<()> {
     if id != i64::from(APPLICATION_ID) || version <= BEFORE {
         return Err(LedgerError::NotALedger);
     }
-    let newest = newest as i64 + BEFORE;
     if version > newest {
         return Err(LedgerError::TooNew { found: version, newest });
     }
     Ok(())
 }
 
-/// Whether the file has every step already, so that opening it changes nothing.
-pub(super) fn is_current(conn: &Connection, newest: usize) -> Result<bool> {
-    Ok(pragma(conn, "user_version")? == newest as i64 + BEFORE)
+/// Whether the file has every open-time step already, so that opening it changes nothing.
+pub(super) fn is_current(conn: &Connection, open_steps: usize) -> Result<bool> {
+    Ok(pragma(conn, "user_version")? >= open_steps as i64 + BEFORE)
 }
 
 fn meta(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>> {
@@ -125,7 +132,7 @@ pub(super) fn unseal(conn: &mut Connection, steps: &[Step], key: &Key) -> Result
     if version != 0 {
         // Before any step: a file that the key does not open is left as it is.
         let seal = read_seal(conn, key)?;
-        if done == steps.len() {
+        if done >= steps.len() {
             return Ok(seal);
         }
     }

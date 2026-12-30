@@ -245,6 +245,8 @@ enum DeleteConfirm {
 
 pub struct Shell {
     ledger: Ledger,
+    ledger_compact_cancel: Arc<std::sync::atomic::AtomicBool>,
+    ledger_compact_started: bool,
     providers: Providers,
     settings: Settings,
     settings_path: Option<PathBuf>,
@@ -698,6 +700,8 @@ impl Shell {
         }));
         let mut shell = Shell {
             ledger,
+            ledger_compact_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ledger_compact_started: false,
             providers,
             settings,
             settings_path,
@@ -5884,12 +5888,57 @@ impl Shell {
         let busy = self.busy_for_quit();
         if !self.works() {
             self.quit_prompt = None;
+            self.ledger_compact_cancel.store(true, std::sync::atomic::Ordering::Release);
             self.end();
             return true;
         }
         self.quit_prompt = Some(busy);
         cx.notify();
         false
+    }
+
+    /// Called once the window has drawn its first picture and the updater has confirmed a good
+    /// start (`confirm::confirm_startup`). Enables version 2 events (so `user_version = 3` is
+    /// written lazily on the first v2 event) and kicks off a single background streaming rewrite
+    /// if the store still holds version 1 events and free disk space is at least 110% of its size.
+    pub(crate) fn on_startup_confirmed(&mut self, cx: &mut Context<Self>) {
+        self.ledger.enable_v2_events();
+        if self.ledger_compact_started || self.ended || !self.ledger.is_owner() {
+            return;
+        }
+        if self.ledger.has_open_turn().unwrap_or(true) || !self.ledger.has_v1_events().unwrap_or(false) {
+            return;
+        }
+        let Some(folder) = self.ledger.data_folder().map(Path::to_path_buf) else {
+            return;
+        };
+        let Ok(plan) = self.ledger.prepare_background_compact() else {
+            return;
+        };
+        self.ledger_compact_started = true;
+        let cancel = Arc::clone(&self.ledger_compact_cancel);
+        let stage_task = cx.background_executor().spawn(async move {
+            ks_code_core::ledger::stage_compact_to_v2(&plan, &cancel)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(staged) = stage_task.await else {
+                return;
+            };
+            let finish = this.update(cx, |this, _| {
+                if this.ended {
+                    return None;
+                }
+                this.ledger.finish_background_compact(staged).ok()
+            });
+            if let Ok(Some(verifier)) = finish {
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = verifier.verify_and_remove_old(&folder);
+                    })
+                    .detach();
+            }
+        })
+        .detach();
     }
 
     /// Recomputes and updates the OS Dock/taskbar "needs you" badge across ALL projects (`Spec 24 §2`).

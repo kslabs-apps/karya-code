@@ -29,7 +29,10 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavio
 
 pub use event::{CallId, EVENT_VERSION, Event, MessageId, Mode, ModelRef, NoteId, ProjectId, Role, Seq, ThreadId, ToolStatus, TurnId, TurnOutcome};
 pub use leases::BEFORE_FIRST;
-pub use rewrite::{RewriteReport, cleanup_deleted_thread_files, recover_rewrite_files};
+pub use rewrite::{
+    ChainVerifier, CompactPlan, RewriteReport, StagedCompact, cleanup_deleted_thread_files,
+    free_disk_bytes, recover_rewrite_files, required_free_bytes, stage_compact_to_v2,
+};
 pub(crate) use leases::{Entry as LeaseEntry, FIRST as FIRST_LEASE, Stored};
 pub use schema::APPLICATION_ID;
 pub(crate) use seal::End;
@@ -214,6 +217,12 @@ pub struct Ledger {
     /// The tool calls that [`Ledger::entries`] read last, by their places: the window reads the open conversation again
     /// after every write.
     texts: RefCell<HashMap<Seq, Stored>>,
+    /// Highest `user_version` currently persisted in `disk`. Stays `2` on existing 1.8.0 stores until
+    /// the first version 2 event is committed (`schema::set_user_version`).
+    file_version: i64,
+    /// Whether new events may be written as version 2 (deflate/framed). Stays `false` until the
+    /// window has drawn and startup is confirmed (or the file is already at `user_version >= 3`).
+    allow_v2: bool,
 }
 
 /// How much text [`Ledger::texts`] may hold.
@@ -310,18 +319,19 @@ pub struct Locked {
     plain_there: bool,
     clock: fn() -> i64,
     steps: &'static [schema::Step],
+    newest: i64,
 }
 
 impl Locked {
     /// The ledger in the app's folder, or a new one.
     pub fn open(folder: &Path) -> Result<Locked> {
-        Self::open_with(folder, system_clock, schema::STEPS)
+        Self::open_with(folder, system_clock, schema::STEPS, schema::NEWEST)
     }
 
-    fn open_with(folder: &Path, clock: fn() -> i64, steps: &'static [schema::Step]) -> Result<Locked> {
+    fn open_with(folder: &Path, clock: fn() -> i64, steps: &'static [schema::Step], newest: i64) -> Result<Locked> {
         rewrite::recover_rewrite_files(folder)?;
         let conn = attach(&folder.join(FILE))?;
-        schema::check(&conn, steps.len())?;
+        schema::check(&conn, newest)?;
         let lock = take_lock(folder)?;
         // Looked at under the lock: without it, another app may have made the ledger just now.
         let (key, current) = (schema::key_id(&conn)?, schema::is_current(&conn, steps.len())?);
@@ -336,7 +346,7 @@ impl Locked {
             plain => plain?,
         };
         let plain_there = folder.join(plain::PLAIN_FILE).exists();
-        Ok(Locked { conn, lock, key, folder: folder.into(), plain, plain_there, clock, steps })
+        Ok(Locked { conn, lock, key, folder: folder.into(), plain, plain_there, clock, steps, newest })
     }
 
     fn prepare(conn: &Connection) -> Result<()> {
@@ -381,19 +391,42 @@ impl Locked {
             self.conn = attach(&self.folder.join(FILE))?;
             Self::prepare(&self.conn)?;
         }
-        let (seal, _) = schema::unseal(&mut self.conn, self.steps, key)?;
-        let seen = schema::pragma(&self.conn, "data_version")?;
-        let end = views::rebuild(&mut self.conn, &seal)?;
+        let (mut seal, _) = schema::unseal(&mut self.conn, self.steps, key)?;
+        let mut seen = schema::pragma(&self.conn, "data_version")?;
+        let in_memory = self.folder.as_os_str().is_empty();
+        let end = match views::rebuild(&mut self.conn, &seal) {
+            Ok(end) => {
+                // Full key-authenticated chain verification passed: safe to remove any leftover `.old`.
+                if !in_memory {
+                    rewrite::remove_old_after_verified(&self.folder)?;
+                }
+                end
+            }
+            Err(e) if !in_memory && !matches!(e, LedgerError::WrongKey) && rewrite::has_valid_old(&self.folder) => {
+                // The new file failed full chain verification (e.g. tampered event): restore `.old`.
+                let _ = self.conn.close();
+                rewrite::restore_old_db(&self.folder)?;
+                self.conn = attach(&self.folder.join(FILE))?;
+                schema::check(&self.conn, self.newest)?;
+                Self::prepare(&self.conn)?;
+                let (old_seal, _) = schema::unseal(&mut self.conn, self.steps, key)?;
+                seal = old_seal;
+                seen = schema::pragma(&self.conn, "data_version")?;
+                views::rebuild(&mut self.conn, &seal)?
+            }
+            Err(e) => return Err(e),
+        };
         let plain_left = match self.plain {
             // The encrypted one is open: now, and only if everything is in it, the plain one goes.
             Some(plain) if plain.is_in(&self.conn, &seal)? => plain.remove().is_err(),
             _ => self.plain_there,
         };
-        let in_memory = self.folder.as_os_str().is_empty();
+        let file_version = schema::pragma(&self.conn, "user_version")?;
+        let allow_v2 = in_memory || file_version >= schema::NEWEST;
         let first = in_memory || self.lock.is_some();
         let mut ledger = Ledger {
             conn: self.conn, seal: Arc::new(seal), end, number: None, lock: self.lock, pen: None, folder: (!in_memory).then_some(self.folder),
-            seen, plain_left, clock: self.clock, recovered: 0, replica, texts: RefCell::default(),
+            seen, plain_left, clock: self.clock, recovered: 0, replica, texts: RefCell::default(), file_version, allow_v2,
         };
         // The first lock may be free while the owner runs: it took over, and the one before has just let go.
         if first && !ledger.own(When::NoAnswerRuns)? {
@@ -437,8 +470,35 @@ impl Ledger {
     /// A ledger that is gone when it is closed, for tests.
     pub fn in_memory() -> Result<Ledger> {
         let conn = attach(Path::new(MEMORY))?;
-        let locked = Locked { conn, lock: None, key: None, folder: PathBuf::new(), plain: None, plain_there: false, clock: system_clock, steps: schema::STEPS };
+        let locked = Locked { conn, lock: None, key: None, folder: PathBuf::new(), plain: None, plain_there: false, clock: system_clock, steps: schema::STEPS, newest: schema::NEWEST };
         locked.unlock(&Key::generate()?)
+    }
+
+    /// Allows writing version 2 events (and lazily bumping `user_version` to 3 in the same
+    /// transaction as the first version 2 event). Called only after the window is up and startup
+    /// has been confirmed so a failed update can still roll back cleanly to 1.8.0.
+    pub fn enable_v2_events(&mut self) {
+        self.allow_v2 = true;
+    }
+
+    /// Whether new events are currently written as version 2.
+    pub fn allows_v2_events(&self) -> bool {
+        self.allow_v2
+    }
+
+    /// Current SQLite `PRAGMA disk.user_version`.
+    pub fn user_version(&self) -> Result<i64> {
+        Ok(schema::pragma(&self.conn, "user_version")?)
+    }
+
+    /// Whether any version 1 (uncompressed TOML) events remain in `disk.events`.
+    pub fn has_v1_events(&self) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM disk.events WHERE version = 1)", [], |r| r.get(0))?)
+    }
+
+    /// Whether any thread currently has an open (unfinished) turn.
+    pub fn has_open_turn(&self) -> Result<bool> {
+        self.open_turn()
     }
 
     /// Encrypts a model's key with this ledger's own one. It opens again only for the same model and address.
@@ -700,6 +760,10 @@ impl Ledger {
             (self.number, self.lock, self.pen) = (None, None, None);
         }
         let new = end != self.end;
+        self.file_version = schema::pragma(&self.conn, "user_version")?;
+        if self.file_version >= schema::NEWEST {
+            self.allow_v2 = true;
+        }
         (self.end, self.seen) = (end, seen);
         Ok(new || lost)
     }
@@ -755,11 +819,13 @@ impl Ledger {
             return Err(LedgerError::NotOwner);
         }
         change.check(&tx, &self.seal, events)?;
+        let write_version = if self.allow_v2 { EVENT_VERSION } else { 1 };
+        let mut bumped_v3 = false;
         let mut places = Vec::with_capacity(events.len());
         let mut end = self.end;
         for (at_ms, event) in events {
-            let payload = event.encode().map_err(|reason| LedgerError::BadEvent { seq: 0, reason })?;
-            let place = Place { seq: end.seq + 1, at_ms: *at_ms, version: EVENT_VERSION };
+            let payload = event.encode_for(write_version).map_err(|reason| LedgerError::BadEvent { seq: 0, reason })?;
+            let place = Place { seq: end.seq + 1, at_ms: *at_ms, version: write_version };
             let (record, next) = self.seal.close_event(&place, &end, &payload)?;
             leases::insert(&tx, &place, &record)?;
             views::apply(&tx, place.seq, event)?;
@@ -767,10 +833,17 @@ impl Ledger {
             end = next;
         }
         if !events.is_empty() {
+            if write_version == EVENT_VERSION && self.file_version < schema::NEWEST {
+                schema::set_user_version(&tx, schema::NEWEST)?;
+                bumped_v3 = true;
+            }
             schema::set_head(&tx, &self.seal, &end)?;
         }
         crash::point()?;
         tx.commit()?;
+        if bumped_v3 {
+            self.file_version = schema::NEWEST;
+        }
         self.end = end;
         crash::point()?;
         Ok(places)

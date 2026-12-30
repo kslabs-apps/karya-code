@@ -274,8 +274,18 @@ impl Event {
     }
 
     /// The event as it is written today, in [`EVENT_VERSION`].
+    #[cfg(test)]
     pub(super) fn encode(&self) -> Result<Vec<u8>, String> {
-        frame::write(self)
+        self.encode_for(EVENT_VERSION)
+    }
+
+    /// The event encoded for a specific `version` (1 = TOML for 1.8.0 rollback safety, 2 = framed/compressed).
+    pub(super) fn encode_for(&self, version: i64) -> Result<Vec<u8>, String> {
+        match version {
+            1 => self.to_toml().map(String::into_bytes),
+            2 => frame::write(self),
+            v => Err(format!("event version {v} is not known")),
+        }
     }
 
     /// Reads an event of any version this code knows.

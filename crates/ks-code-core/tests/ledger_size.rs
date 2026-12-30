@@ -166,6 +166,7 @@ impl Corpus {
 fn fill(folder: &Path, calls: usize) {
     let mut corpus = Corpus::new();
     let mut l = Ledger::open(folder, &key()).unwrap();
+    l.enable_v2_events();
     let project = l.add_project("bench", None).unwrap();
     let threads: Vec<_> = (0..THREADS).map(|_| l.start_thread(&project, Some(ModelRef::new("one", "large"))).unwrap()).collect();
     let (mut bytes, mut waited, mut done) = (0, Duration::ZERO, 0);
@@ -256,4 +257,88 @@ fn ten_thousand_tool_calls() {
     if given.is_none() {
         std::fs::remove_dir_all(&folder).unwrap();
     }
+}
+
+/// Measures peak memory (via `rusage` on Unix / process stats) and Phase 2 writer/UI pause while
+/// streaming-compacting a 1.8.0 (v1) store into v2 with a live concurrent write.
+///
+/// `KS_STREAM_BENCH_SRC=~/aiDevTest/karya-ledger/base cargo test --release -p ks-code-core --test ledger_size streaming_compact_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, not a test"]
+fn streaming_compact_bench() {
+    use std::sync::atomic::AtomicBool;
+    let src = std::env::var_os("KS_STREAM_BENCH_SRC").map(PathBuf::from).expect("set KS_STREAM_BENCH_SRC");
+    let dst = std::env::temp_dir().join(format!("ks-stream-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dst);
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::copy(src.join(FILE), dst.join(FILE)).unwrap();
+    let before_bytes = std::fs::metadata(dst.join(FILE)).unwrap().len();
+    let mut l = Ledger::open(&dst, &key()).unwrap();
+    assert_eq!(l.user_version().unwrap(), 2, "source fixture must stay user_version=2 on open");
+    assert!(l.has_v1_events().unwrap());
+    l.enable_v2_events();
+    let p = l.projects().unwrap().remove(0);
+    let t = l.threads(&p.id, false).unwrap().remove(0);
+    let before_entries_count = l.entries_without_tool_texts(&t.id).unwrap().len();
+
+    let plan = l.prepare_background_compact().unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let rss_kb = || -> u64 {
+        let out = Command::new("/bin/ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().ok();
+        out.and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+    };
+    let rss_before = rss_kb();
+    let (rss_tx, rss_rx) = std::sync::mpsc::channel();
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let done_bg = std::sync::Arc::clone(&done);
+    let sampler = std::thread::spawn(move || {
+        let mut peak = rss_before;
+        while !done_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            peak = peak.max(rss_kb());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = rss_tx.send(peak);
+    });
+
+    let t0 = Instant::now();
+    let staged = ks_code_core::ledger::stage_compact_to_v2(&plan, &cancel).unwrap();
+    let stage_ms = t0.elapsed().as_secs_f64() * 1e3;
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = sampler.join();
+    let rss_peak = rss_rx.recv().unwrap_or(rss_before);
+    let rss_delta_mb = rss_peak.saturating_sub(rss_before) as f64 / 1024.0;
+
+    // Concurrent write arriving before Phase 2 catch-up.
+    let call = l.call_tool(&t.id, &ModelRef::new("one", "large"), "", "read", "{\"live\":true}").unwrap();
+    l.finish_tool(&t.id, &call, ToolStatus::Done, &"live concurrent line\n".repeat(100)).unwrap();
+
+    let t1 = Instant::now();
+    let verifier = l.finish_background_compact(staged).unwrap();
+    let pause_ms = t1.elapsed().as_secs_f64() * 1e3;
+    assert!(dst.join("conversations.db.old").exists());
+    assert!(!l.has_v1_events().unwrap());
+    assert_eq!(l.user_version().unwrap(), 3);
+    assert_eq!(l.entries_without_tool_texts(&t.id).unwrap().len(), before_entries_count + 1);
+
+    let t2 = Instant::now();
+    verifier.verify_and_remove_old(&dst).unwrap();
+    let verify_ms = t2.elapsed().as_secs_f64() * 1e3;
+    assert!(!dst.join("conversations.db.old").exists());
+    let after_bytes = std::fs::metadata(dst.join(FILE)).unwrap().len();
+    drop(l);
+    let _ = std::fs::remove_dir_all(&dst);
+
+    println!(
+        "stream_compact: {:.1} MB -> {:.1} MB (-{:.1}%), stage={:.0} ms, rss_before={:.1} MB, rss_peak={:.1} MB, rss_delta={:.1} MB, phase2_pause={:.1} ms, verify_and_rm_old={:.0} ms",
+        before_bytes as f64 / 1e6,
+        after_bytes as f64 / 1e6,
+        (1.0 - after_bytes as f64 / before_bytes as f64) * 100.0,
+        stage_ms,
+        rss_before as f64 / 1024.0,
+        rss_peak as f64 / 1024.0,
+        rss_delta_mb,
+        pause_ms,
+        verify_ms
+    );
 }
