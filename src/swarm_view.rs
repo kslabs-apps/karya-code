@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::WeakEntity;
+use ks_code_core::agent_gate::{Gate, GateCounts};
 use ks_code_core::attention::{Reason, Waiting};
 use ks_code_core::helpers_store::{HelperRecord, HelperRecordState};
 use ks_code_core::provider::plainly;
@@ -24,6 +25,10 @@ use crate::wide_view::{RING_STEPS, TaskMark, render_task_mark};
 /// Tick interval for the turning ring (~12 steps/s = 83 ms). Only active while a task runs.
 pub(crate) const RING_FRAME: Duration = Duration::from_millis(200);
 const LEADER_RING_KEY: &str = "__leader__";
+/// The clocks of the lanes move on once a second, only while the pane is drawn and an agent runs.
+const CLOCK_FRAME: Duration = Duration::from_secs(1);
+/// A pane that was asked to draw and did not for this long is not seen.
+const UNSEEN_AFTER: Duration = Duration::from_millis(2_500);
 
 /// Formats the Agents pane heading when active or completed tasks are shown together.
 pub(crate) fn running_completed_heading(running: usize, completed: usize, l: Language) -> SharedString {
@@ -129,10 +134,45 @@ pub(in crate::shell) struct AgentsPaneView {
     swarm_seen_active: bool,
     /// Self-contained turning ring entities keyed by helper id (and `LEADER_RING_KEY`).
     rings: HashMap<String, Entity<RunningRingView>>,
+    /// The clock's tick; none while nothing runs or the pane is not seen.
+    tick: Option<Task<()>>,
+    drawn_at: Instant,
     _observe: Subscription,
 }
 
 impl AgentsPaneView {
+    #[cfg(test)]
+    pub fn ticks(&self) -> bool {
+        self.tick.is_some()
+    }
+
+    fn sync_clock(&mut self, wanted: bool, cx: &mut Context<Self>) {
+        if !wanted {
+            self.tick = None;
+            return;
+        }
+        if self.tick.is_some() {
+            return;
+        }
+        self.tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CLOCK_FRAME).await;
+                let goes_on = this.update(cx, |this, cx| {
+                    let open = this.shell.upgrade().is_some_and(|s| s.read(cx).swarm_ui.open);
+                    if !open || this.drawn_at.elapsed() > UNSEEN_AFTER {
+                        this.tick = None;
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(goes_on, Ok(true)) {
+                    return;
+                }
+            }
+        }));
+    }
+
     pub fn new(shell: &Entity<Shell>, cx: &mut Context<Self>) -> Self {
         let weak = shell.downgrade();
         let _observe = cx.observe(shell, |_, shell, cx| {
@@ -147,6 +187,8 @@ impl AgentsPaneView {
             pinned_key: None,
             swarm_seen_active: false,
             rings: HashMap::new(),
+            tick: None,
+            drawn_at: Instant::now(),
             _observe,
         }
     }
@@ -202,6 +244,9 @@ impl Render for AgentsPaneView {
             running_ids.push(LEADER_RING_KEY.to_owned());
         }
         self.sync_rings(&running_ids, dark, reduced_motion, cx);
+        self.drawn_at = Instant::now();
+        let clock_runs = !running_ids.is_empty() || !shell.read(cx).running.is_empty();
+        self.sync_clock(clock_runs, cx);
         let keep_finished = self.swarm_seen_active;
         shell
             .read(cx)
@@ -284,6 +329,100 @@ impl SwarmUi {
             budget_limit: self.budget,
         })
     }
+}
+
+/// What a lane's clock shows. None when it is not known since when the agent works or worked: a helper that
+/// came back from the disk has no start, and one that ended without saying when has no length.
+pub(in crate::shell) fn clock_ms(state: HelperState, started_at_ms: u64, ended_at_ms: Option<u64>, now_ms: u64) -> Option<u64> {
+    let end = match (state, ended_at_ms) {
+        (_, Some(end)) => end,
+        (HelperState::Running, None) => now_ms,
+        _ => return None,
+    };
+    (started_at_ms > 0).then(|| end.saturating_sub(started_at_ms))
+}
+
+/// `2:14`, or `1:02:05` from an hour on.
+pub(in crate::shell) fn format_clock(ms: u64) -> String {
+    let secs = ms / 1_000;
+    let (h, m, s) = (secs / 3_600, secs % 3_600 / 60, secs % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+fn gate_key(gate: Gate) -> (&'static str, &'static str) {
+    match gate {
+        Gate::Waiting => ("swarm.gate.waiting", "! "),
+        Gate::AutoAllowed => ("swarm.gate.auto", "✓ "),
+        Gate::UserApproved => ("swarm.gate.user", "✓ "),
+        Gate::Denied => ("swarm.gate.denied", "✕ "),
+    }
+}
+
+/// The counts that are not nothing, each with its sign, so colour is never the only signal.
+pub(in crate::shell) fn gate_parts(counts: GateCounts, l: Language) -> Vec<(Gate, String)> {
+    [(Gate::AutoAllowed, counts.auto_allowed), (Gate::UserApproved, counts.user_approved), (Gate::Waiting, counts.waiting), (Gate::Denied, counts.denied)]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(gate, n)| {
+            let (key, sign) = gate_key(gate);
+            (gate, format!("{sign}{} {n}", l.t(key)))
+        })
+        .collect()
+}
+
+/// What a lane says besides its name, only as far as the provider and the tool gate said it.
+#[derive(Default)]
+struct Facts {
+    tokens: Option<u64>,
+    tool: Option<String>,
+    context: Option<(u64, u64)>,
+    gates: GateCounts,
+}
+
+impl Facts {
+    /// For a screen reader.
+    fn said(&self, l: Language) -> String {
+        let mut out = String::new();
+        if let Some(tool) = &self.tool {
+            out.push_str(&format!(". {}", l.with("swarm.lane.tool", "name", tool)));
+        }
+        if let Some(n) = self.tokens {
+            out.push_str(&format!(". {}", l.with("swarm.lane.tokens", "n", &format_token_count(n))));
+        }
+        if let Some((used, window)) = self.context {
+            out.push_str(&format!(". {}", context_words(used, window, l)));
+        }
+        for (_, part) in gate_parts(self.gates, l) {
+            out.push_str(&format!(". {part}"));
+        }
+        out
+    }
+
+    fn add_to(&self, mut card: Stateful<Div>, l: Language, c: Colors) -> Stateful<Div> {
+        if let Some(tool) = &self.tool {
+            card = card.child(
+                div().flex().child(
+                    div().min_w_0().truncate().px_2().rounded_full().border_1().border_color(c.border).text_size(px(11.)).child(l.with("swarm.lane.tool", "name", tool)),
+                ),
+            );
+        }
+        if let Some((used, window)) = self.context {
+            let part = (used as f32 / window.max(1) as f32).clamp(0., 1.);
+            card = card
+                .child(div().w_full().h(px(4.)).rounded_full().bg(c.hairline).child(div().w(relative(part)).h_full().rounded_full().bg(c.accent)))
+                .child(div().text_size(px(11.)).text_color(c.subtle).child(context_words(used, window, l)));
+        }
+        let gates = gate_parts(self.gates, l);
+        if !gates.is_empty() {
+            let line = gates.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join(" · ");
+            card = card.child(div().text_size(px(11.)).text_color(c.subtle).child(line));
+        }
+        card
+    }
+}
+
+fn context_words(used: u64, window: u64, l: Language) -> SharedString {
+    l.t("swarm.lane.context").replace("{used}", &format_token_count(used)).replace("{window}", &format_token_count(window)).into()
 }
 
 pub(in crate::shell) fn format_elapsed(ms: u64) -> String {
@@ -738,6 +877,7 @@ impl Shell {
         let part = partition_helpers(helpers, &self.thread_helper_records, keep_finished);
 
         let mut out = div().flex().flex_col().gap_3();
+        out = out.children(self.gate_strip(l, c));
 
         // Level 1: Waiting for you (amber header + count).
         if !waiting.is_empty() {
@@ -749,28 +889,21 @@ impl Shell {
 
         // Leader row (when a turn is actively running).
         if let Some(turn) = self.open_turn() {
-            let toks = turn.usage().map_or_else(|| "–".into(), |u| format_token_count(u.billable_tokens()));
-            let elapsed = format_elapsed(turn.started_elapsed().as_millis() as u64);
-            let model_name = self.model_name(&turn.model);
-            let leader_mark: AnyElement = if let Some(ring) = rings.get(LEADER_RING_KEY) {
-                ring.clone().into_any_element()
-            } else {
-                let dark = c.bg == Colors::new(true).bg;
-                render_task_mark(TaskMark::Running, 16.0, 0, dark, c).into_any_element()
+            let waits = turn.waits_for_person();
+            let mark: AnyElement = match rings.get(LEADER_RING_KEY) {
+                _ if waits => render_task_mark(TaskMark::NeedsOwner, 16.0, 0, c.bg == Colors::new(true).bg, c).into_any_element(),
+                Some(ring) => ring.clone().into_any_element(),
+                None => render_task_mark(TaskMark::Running, 16.0, 0, c.bg == Colors::new(true).bg, c).into_any_element(),
             };
-            out = out.child(bucket_heading("agents-heading-leader", l.t("swarm.pane.leader"), c.subtle)).child(
-                div()
-                    .p_2()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(c.hairline)
-                    .bg(c.raised)
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().flex().items_center().gap_2().child(leader_mark).child(div().font_weight(gpui::FontWeight::MEDIUM).text_size(px(13.)).child(model_name)))
-                    .child(div().text_size(px(12.)).text_color(c.subtle).child(format!("{} · {elapsed} · {toks}", l.t("swarm.state.working")))),
-            );
+            let facts = Facts {
+                tokens: turn.tokens(),
+                tool: turn.active_tool().map(plainly),
+                context: turn.context_meter(),
+                gates: turn.gates().counts(Some(ks_code_core::agent_gate::LEADER)),
+            };
+            out = out
+                .child(bucket_heading("agents-heading-leader", l.t("swarm.pane.leader"), c.subtle))
+                .child(self.lane("agent-lane-leader".into(), mark, self.model_name(&turn.model).to_string(), None, waits, turn.started_elapsed(), facts, l, c));
         }
 
         // Level 2: Running + finished tasks held in place during the swarm.
@@ -824,10 +957,142 @@ impl Shell {
             }
         }
 
-        if waiting.is_empty() && part.visible.is_empty() && part.settled.is_empty() && self.open_turn().is_none() {
+        let others = self.other_lanes(l, c, shell);
+        if !others.is_empty() {
+            out = out.child(bucket_heading("agents-heading-others", l.t("swarm.lane.others"), c.subtle)).children(others);
+        } else if waiting.is_empty() && part.visible.is_empty() && part.settled.is_empty() && self.open_turn().is_none() {
             out = out.child(div().text_size(px(13.)).text_color(c.muted).child(text!(l.t("swarm.pane.empty"))));
         }
         out
+    }
+
+    /// What the tool gate decided in the latest answer of the open chat.
+    fn gate_strip(&self, l: Language, c: Colors) -> Option<Stateful<Div>> {
+        let log = self.gate_logs.get(self.open.as_ref()?.id.as_str())?;
+        let parts = gate_parts(log.counts(None), l);
+        if parts.is_empty() {
+            return None;
+        }
+        let said = parts.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(". ");
+        let chips = parts.into_iter().map(|(gate, text)| {
+            let waits = gate == Gate::Waiting;
+            div()
+                .px_2()
+                .rounded_full()
+                .border_1()
+                .border_color(if waits { c.warning } else { c.border })
+                .when(waits, |d| d.text_color(c.warning))
+                .text_size(px(11.))
+                .child(text)
+        });
+        let latest = log.latest().into_iter().take(4).map(|row| {
+            let (key, sign) = gate_key(row.gate);
+            let what = plainly(row.what.lines().next().unwrap_or_default());
+            div().truncate().text_size(px(11.)).text_color(c.subtle).child(format!("{sign}{} · {what}", l.t(key)))
+        });
+        Some(
+            div()
+                .id("agents-gates")
+                .role(Role::Group)
+                .aria_label(format!("{}. {said}", l.t("swarm.gate.title")))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pb_2()
+                .border_b_1()
+                .border_color(c.hairline)
+                .child(div().text_size(px(11.)).text_color(c.subtle).child(l.t("swarm.gate.title")))
+                .child(div().flex().flex_wrap().gap_1().children(chips))
+                .children(latest),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lane(
+        &self,
+        id: SharedString,
+        mark: AnyElement,
+        name: String,
+        under: Option<String>,
+        waits: bool,
+        elapsed: Duration,
+        facts: Facts,
+        l: Language,
+        c: Colors,
+    ) -> Stateful<Div> {
+        let state = l.t(if waits { "swarm.lane.waiting_you" } else { "swarm.state.working" });
+        let clock = format_clock(elapsed.as_millis() as u64);
+        let line = match &under {
+            Some(under) => format!("{under} · {state}"),
+            None => state.to_string(),
+        };
+        let aria = format!("{name}. {line}. {clock}{}", facts.said(l));
+        let card = div()
+            .id(ElementId::Name(id))
+            .role(Role::Group)
+            .aria_label(aria)
+            .p_2()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if waits { c.warning } else { c.hairline })
+            .bg(c.raised)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(mark)
+                    .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM).text_size(px(13.)).child(name))
+                    .child(div().flex_none().text_size(px(12.)).child(clock)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .text_color(c.subtle)
+                    .child(div().flex_1().min_w_0().child(line))
+                    .children(facts.tokens.map(|n| div().flex_none().child(l.with("swarm.lane.tokens", "n", &format_token_count(n))))),
+            );
+        facts.add_to(card, l, c)
+    }
+
+    /// One lane for every other chat that is being answered; a click opens it.
+    fn other_lanes(&self, l: Language, c: Colors, shell: &Entity<Shell>) -> Vec<Stateful<Div>> {
+        let open = self.open.as_ref().map(|t| t.id.0.as_str());
+        let mut others: Vec<_> = self.running.iter().filter(|(id, _)| open != Some(id.as_str())).collect();
+        others.sort_by(|a, b| a.0.cmp(b.0));
+        others
+            .into_iter()
+            .map(|(thread, running)| {
+                let turn = &running.turn;
+                let waits = turn.waits_for_person();
+                let title = self.ledger.thread(&ThreadId(thread.clone())).ok().flatten().map(|t| plainly(&t.title)).filter(|t| !t.is_empty());
+                let title = title.unwrap_or_else(|| l.t("pill.untitled").to_string());
+                let helpers = turn.helpers().iter().filter(|h| h.state == HelperState::Running).count();
+                let mut under = self.model_name(&turn.model).to_string();
+                if helpers > 0 {
+                    under = format!("{under} · {}", l.with("swarm.lane.helpers", "n", &helpers.to_string()));
+                }
+                let mark_state = if waits { TaskMark::NeedsOwner } else { TaskMark::Running };
+                let mark = render_task_mark(mark_state, 16.0, 0, c.bg == Colors::new(true).bg, c).into_any_element();
+                let facts = Facts { tokens: turn.tokens(), tool: turn.active_tool().map(plainly), context: turn.context_meter(), gates: GateCounts::default() };
+                let (shell, id) = (shell.clone(), thread.clone());
+                self.lane(format!("agent-lane-chat-{thread}").into(), mark, title, Some(under), waits, turn.started_elapsed(), facts, l, c)
+                    .role(Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .focus_visible(|s| s.border_color(c.accent))
+                    .on_click(move |_, window, cx| {
+                        shell.update(cx, |this, cx| this.show(&ThreadId(id.clone()), window, cx));
+                    })
+            })
+            .collect()
     }
 
     fn waiting_card(&self, w: &Waiting, now_ms: u64, l: Language, c: Colors, shell: &Entity<Shell>) -> Stateful<Div> {
@@ -1079,12 +1344,13 @@ impl Shell {
         let state_word = l.t(helper_state_key(h.state));
         let mark_el = self.helper_mark_element(&h.id, h.state, c, rings);
         let model_name = self.model_name(&h.model);
-        let elapsed = if h.started_at_ms > 0 {
-            format_elapsed(h.ended_at_ms.unwrap_or(now_ms).saturating_sub(h.started_at_ms))
-        } else {
-            "–".into()
+        let clock = clock_ms(h.state, h.started_at_ms, h.ended_at_ms, now_ms).map(format_clock);
+        let facts = Facts {
+            tokens: h.usage.map(|u| u.billable_tokens()),
+            tool: h.tool.clone().filter(|_| h.state == HelperState::Running),
+            context: h.context,
+            gates: self.open.as_ref().and_then(|t| self.gate_logs.get(t.id.as_str())).map(|g| g.counts(Some(&h.id))).unwrap_or_default(),
         };
-        let toks = h.usage.map_or_else(|| "–".into(), |u| format_token_count(u.billable_tokens()));
         let action = plainly(&h.current_action);
         let steps_bar = (!h.steps.is_empty()).then(|| {
             let done = h.steps.iter().filter(|(_, d)| *d).count();
@@ -1107,7 +1373,7 @@ impl Shell {
         let mut card = div()
             .id(ElementId::Name(format!("agent-card-{}", h.id).into()))
             .role(Role::Button)
-            .aria_label(format!("{title}. {state_word}"))
+            .aria_label(format!("{title}. {state_word}{}{}", clock.as_ref().map(|t| format!(". {t}")).unwrap_or_default(), facts.said(l)))
             .focusable()
             .tab_stop(true)
             .p_2()
@@ -1144,12 +1410,23 @@ impl Shell {
                             .child(mark_el)
                             .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(format!("{} {title}", h.id))),
                     )
-                    .child(div().flex_none().text_size(px(11.)).text_color(c.subtle).child(state_word)),
+                    .children(clock.map(|t| div().flex_none().text_size(px(12.)).child(t))),
             )
-            .child(div().text_size(px(11.)).text_color(c.subtle).child(format!("{model_name} · {elapsed} · {toks}")))
-            .when(!action.trim().is_empty(), |d| d.child(div().truncate().text_size(px(11.)).text_color(c.subtle).child(action)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .text_color(c.subtle)
+                    .child(div().flex_1().min_w_0().child(format!("{model_name} · {state_word}")))
+                    .children(facts.tokens.map(|n| div().flex_none().child(l.with("swarm.lane.tokens", "n", &format_token_count(n))))),
+            )
+            // The tool has its own line; this is what a helper last wrote.
+            .when(!action.trim().is_empty() && Some(&action) != facts.tool.as_ref(), |d| d.child(div().truncate().text_size(px(11.)).text_color(c.subtle).child(action)))
             .children(steps_bar)
             .children(stats_summary.map(|s| div().text_size(px(11.)).text_color(c.subtle).child(s)));
+        card = facts.add_to(card, l, c);
 
         if is_settled && let Some(tid) = self.open.as_ref().map(|t| t.id.clone()) {
             let shell_back = shell.clone();
@@ -1429,6 +1706,8 @@ mod tests {
             applied: false,
             steps: Vec::new(),
             usage: None,
+            tool: None,
+            context: None,
             current_action: String::new(),
             started_at_ms: 0,
             ended_at_ms: None,
@@ -1502,6 +1781,26 @@ mod tests {
         let folded = partition_helpers(&all_done, &[], false);
         assert!(folded.visible.is_empty());
         assert_eq!(folded.settled.len(), 5);
+    }
+
+    #[test]
+    fn an_agent_that_ends_while_its_clock_runs_stops_at_its_end() {
+        assert_eq!(clock_ms(HelperState::Running, 1_000, None, 5_000), Some(4_000));
+        assert_eq!(clock_ms(HelperState::Done, 1_000, Some(6_000), 90_000), Some(5_000));
+        assert_eq!(clock_ms(HelperState::Failed, 1_000, Some(6_000), 120_000), Some(5_000));
+        // Nothing is made up: no end said, or no start known.
+        assert_eq!(clock_ms(HelperState::Stopped, 1_000, None, 90_000), None);
+        assert_eq!(clock_ms(HelperState::Running, 0, None, 90_000), None);
+        assert_eq!((format_clock(4_000), format_clock(134_000), format_clock(3_725_000)), ("0:04".into(), "2:14".into(), "1:02:05".into()));
+    }
+
+    #[test]
+    fn the_strip_says_only_what_happened() {
+        assert!(gate_parts(GateCounts::default(), Language::English).is_empty());
+        let counts = GateCounts { auto_allowed: 6, denied: 1, ..Default::default() };
+        let said: Vec<String> = gate_parts(counts, Language::English).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(said, ["✓ auto-allowed 6", "✕ denied 1"]);
+        assert_eq!(gate_parts(GateCounts { waiting: 2, ..Default::default() }, Language::Hindi)[0].1, "! आपकी प्रतीक्षा 2");
     }
 
     #[test]

@@ -911,6 +911,8 @@ impl Drive {
                 applied: false,
                 steps: Vec::new(),
                 usage: None,
+                tool: None,
+                context: None,
                 current_action: String::new(),
                 started_at_ms: 0,
                 ended_at_ms: None,

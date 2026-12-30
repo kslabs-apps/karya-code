@@ -70,6 +70,8 @@ struct File {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     notices_off: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    live_pill_off: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     wait_sound_on: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compact_threshold: Option<String>,
@@ -146,6 +148,8 @@ pub struct Settings {
     pub journal_mirror_pending_push: bool,
     /// When true, unfocused-window system notices ("Karya Code needs you") are disabled.
     pub notices_off: bool,
+    /// No "2 running" in the menu bar or tray.
+    pub live_pill_off: bool,
     /// When true, plays a short non-blocking OS sound when an agent waits (`Spec 08 §4e.1`). OFF by default.
     pub wait_sound_on: bool,
     /// Persisted global `"Compact at"` threshold word (`auto`, `50k`, `100k`, `200k`, `never`).
@@ -228,6 +232,7 @@ impl Settings {
                 journal_mirror_remote: f.journal_mirror_remote,
                 journal_mirror_pending_push: f.journal_mirror_pending_push,
                 notices_off: f.notices_off,
+                live_pill_off: f.live_pill_off,
                 wait_sound_on: f.wait_sound_on,
                 compact_threshold: f.compact_threshold,
                 suggest_next_message: f.suggest_next_message,
@@ -270,6 +275,7 @@ impl Settings {
             journal_mirror_remote: self.journal_mirror_remote.clone(),
             journal_mirror_pending_push: self.journal_mirror_pending_push,
             notices_off: self.notices_off,
+            live_pill_off: self.live_pill_off,
             wait_sound_on: self.wait_sound_on,
             compact_threshold: self.compact_threshold.clone(),
             suggest_next_message: self.suggest_next_message,
@@ -417,6 +423,7 @@ mod tests {
             journal_mirror_remote: Some("https://github.com/example/private.git".into()),
             journal_mirror_pending_push: true,
             notices_off: true,
+            live_pill_off: true,
             wait_sound_on: true,
             compact_threshold: Some("100k".into()),
             suggest_next_message: true,
@@ -543,6 +550,7 @@ mod tests {
             journal_mirror_remote: None,
             journal_mirror_pending_push: false,
             notices_off: false,
+            live_pill_off: false,
             wait_sound_on: false,
             compact_threshold: None,
             suggest_next_message: false,

@@ -357,6 +357,10 @@ pub struct Shell {
     swarm_tell: Entity<Field>,
     expanded_tools: HashSet<Seq>,
     window_focused: bool,
+    /// What the tool gate decided in the latest answer of each chat.
+    gate_logs: HashMap<String, ks_code_core::agent_gate::GateLog>,
+    /// What the live pill shows now.
+    pill: Option<ks_code_cli::pill::View>,
     /// Unread answers finished while the window was unfocused (cleared on activation).
     unread_done: usize,
     /// Last badge count sent to the OS Dock/taskbar (avoids redundant updates).
@@ -775,6 +779,8 @@ impl Shell {
             swarm_tell,
             expanded_tools: HashSet::new(),
             window_focused: true,
+            gate_logs: HashMap::new(),
+            pill: None,
             unread_done: 0,
             last_badge: 0,
             last_titled_badge: 0,
@@ -1077,6 +1083,9 @@ impl Shell {
             self.skipped += 1;
         }
         let asked = self.settings_path.as_deref().and_then(Path::parent).and_then(handoff::asked_to_show);
+        if let Some(clicked) = ks_code_cli::pill::take_clicked() {
+            self.drain_clicked_thread(clicked, window, cx);
+        }
         if let Some(thread) = asked {
             // The command may have made the thread a moment ago.
             self.skipped = 0;
@@ -1092,6 +1101,7 @@ impl Shell {
         }
         // Last: whoever has just come back does not see the app end.
         self.look_at_background(window, cx);
+        self.sync_pill();
     }
 
     /// Opens the waiting chat attached to a clicked macOS notification (including cold-launch clicks)
@@ -3263,6 +3273,7 @@ impl Shell {
             && let Some(store) = self.helper_store(&thread)
         {
             let w = Workers::new(helpers_cfg, folder.clone(), plan.model.clone(), true, &format!("ch-{}", thread.as_str()), agreed.clone())
+                .with_gates(self.gate_logs.entry(thread.0.clone()).or_default().clone())
                 .with_store(store);
             self.standalone_workers.insert(key.clone(), w);
         }
@@ -4369,9 +4380,11 @@ impl Shell {
                         }
                     });
                 });
+                self.gate_logs.insert(thread.0.clone(), turn.gates());
                 self.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx, _task: launch });
             } else {
                 let task = self.ask(thread.clone(), next, cx);
+                self.gate_logs.insert(thread.0.clone(), turn.gates());
                 self.running.insert(thread.0.clone(), Running { turn, stopper: None, decided: None, undo_ctx: None, _task: task });
             }
         } else if let Some((data, turn_seq, folder)) = undo_target {
@@ -5016,7 +5029,7 @@ impl Shell {
                 && self.project_always_allows(&project, &folder_str, &ask.what)
             {
                 if let Some(running) = self.running.get_mut(thread.as_str()) {
-                    let _ = running.turn.decide(&ask.id, Reply::Allow);
+                    let _ = running.turn.allow_remembered(&ask.id);
                 }
                 continue;
             }
@@ -5117,6 +5130,7 @@ impl Shell {
                         .await;
                     answer = same;
                     let cur_usage = answer.usage();
+                    let cur_context = answer.context_tokens();
                     let cur_billed = cur_usage.map_or(0, |u| u.billable_tokens());
                     let billed_delta = cur_billed.saturating_sub(last_billed);
                     if cur_billed > last_billed {
@@ -5127,6 +5141,11 @@ impl Shell {
                     } else {
                         (None, None)
                     };
+                    let _ = this.update(cx, |this, _| {
+                        if let Some(running) = this.running.get_mut(thread.as_str()) {
+                            running.turn.note_live(cur_usage, cur_context);
+                        }
+                    });
                     let after = this.update(cx, |this, cx| match piece {
                         Ok(Some(piece)) => {
                             let is_text = matches!(&piece, Delta::Text(_));
@@ -5275,7 +5294,7 @@ impl Shell {
                     && self.project_always_allows(&project, &folder_str, &ask.what)
                 {
                     if let Some(running) = self.running.get_mut(thread.as_str()) {
-                        let _ = running.turn.decide(&ask.id, Reply::Allow);
+                        let _ = running.turn.allow_remembered(&ask.id);
                         if let Some(waker) = running.decided.take() {
                             waker.wake();
                         }
@@ -8538,6 +8557,7 @@ impl Shell {
         if !self.standalone_workers.contains_key(&key) {
             let store = self.helper_store(&thread.id).ok_or_else(|| "No data folder.".to_owned())?;
             let w = Workers::new(helpers, folder, model.clone(), true, &format!("ho-{}", thread.id.as_str()), agreed.clone())
+                .with_gates(self.gate_logs.entry(thread.id.0.clone()).or_default().clone())
                 .with_store(store);
             self.standalone_workers.insert(key.clone(), w);
         }
@@ -10882,6 +10902,8 @@ mod connected_threads;
 mod extensions_view;
 #[path = "files_view.rs"]
 mod files_view;
+#[path = "live_pill.rs"]
+mod live_pill;
 #[path = "logs_view.rs"]
 mod logs_view;
 #[path = "models_view.rs"]
