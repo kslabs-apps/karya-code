@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::agent_gate::{self, Gate, GateLog};
 use crate::compact::{self, CompactRecord};
 use crate::context::{self, CompileError, Message, Part, Request};
 use crate::fallback::{FallbackDecision, FallbackEntry, FallbackState};
@@ -84,6 +85,14 @@ pub struct Turn {
     asks: VecDeque<Ask>,
     /// Calls that the person did not allow.
     denied: HashSet<String>,
+    /// What the tool gate decided in this answer, also for its helpers.
+    gates: GateLog,
+    /// The provider's program's tools that run now: its id of the call and the tool's name, the newest last.
+    active: Vec<(String, String)>,
+    /// How many tokens the last request held, as the provider said it.
+    context_tokens: Option<u64>,
+    /// What the provider counts for the request that is arriving, before [`Turn::record_usage`].
+    live_usage: Option<Usage>,
     providers: Providers,
     /// Takes what the program waits for.
     replier: Option<Replier>,
@@ -126,11 +135,12 @@ pub struct Turn {
 
 /// Says to what still runs beside the window that the turn has ended, also when it is only dropped.
 #[derive(Default)]
-struct Over(Arc<AtomicBool>);
+struct Over(Arc<AtomicBool>, GateLog);
 
 impl Drop for Over {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+        self.1.close();
     }
 }
 
@@ -266,6 +276,10 @@ impl Turn {
             mode,
             asks: VecDeque::new(),
             denied: HashSet::new(),
+            gates: GateLog::default(),
+            active: Vec::new(),
+            context_tokens: None,
+            live_usage: None,
             providers: providers.clone(),
             replier: None,
             workers: None,
@@ -287,6 +301,7 @@ impl Turn {
             requeue_asks: Arc::new(Mutex::new(VecDeque::new())),
             over: Over::default(),
         };
+        turn.over.1 = turn.gates.clone();
         if let (Some(helpers), Some(folder), true) = (providers.helpers(), &turn.folder, adapter.takes_tools()) {
             let store = match shared_store {
                 Some(existing) => existing,
@@ -295,7 +310,7 @@ impl Turn {
                     None => HelperStore::in_memory(),
                 })),
             };
-            let mut w = Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str(), agreed).with_store(store);
+            let mut w = Workers::new(helpers.clone(), folder.clone(), model.clone(), mode.may_change(), turn.id.as_str(), agreed).with_store(store).with_gates(turn.gates.clone());
             if swarm.is_some() {
                 w.set_swarm(swarm);
             }
@@ -639,6 +654,10 @@ impl Turn {
         self.helper = helper;
         self.asks.clear();
         self.uses.clear();
+        self.gates.close();
+        self.active.clear();
+        self.context_tokens = None;
+        self.live_usage = None;
         self.replier = None;
         self.called = false;
         if let Some(w) = &mut self.workers {
@@ -743,6 +762,7 @@ impl Turn {
             }
             Wants::Person(ask) => {
                 self.uses.insert(ask.id.clone(), call);
+                self.gates.waiting(agent_gate::LEADER, &ask.id, &ask.what);
                 self.asks.push_back(*ask);
             }
             Wants::Nothing => {}
@@ -767,9 +787,14 @@ impl Turn {
                 let call = ledger.call_tool(&self.thread, &self.model, &self.text, &name, &input)?;
                 self.text.clear();
                 self.needs_continuation = false;
+                self.active.push((id.clone(), name));
                 self.runs.insert(id, call);
             }
             Delta::ToolEnded { id, good, output } => {
+                self.active.retain(|(call, _)| call != &id);
+                for ask in self.asks.iter().filter(|a| a.call == id) {
+                    self.gates.gone(agent_gate::LEADER, &ask.id);
+                }
                 self.asks.retain(|a| a.call != id);
                 if let Some(call) = self.runs.remove(&id) {
                     let status = match good {
@@ -780,9 +805,16 @@ impl Turn {
                     ledger.finish_tool(&self.thread, &call, status, &output)?;
                 }
             }
-            Delta::Asks(ask) => self.asks.push_back(ask.guarded()),
+            Delta::Asks(ask) => {
+                let ask = ask.guarded();
+                self.gates.waiting(agent_gate::LEADER, &ask.id, &ask.what);
+                self.asks.push_back(ask);
+            }
             Delta::Uses(call) => self.use_tool(ledger, call)?,
-            Delta::AskGone(id) => self.asks.retain(|a| a.id != id),
+            Delta::AskGone(id) => {
+                self.gates.gone(agent_gate::LEADER, &id);
+                self.asks.retain(|a| a.id != id);
+            }
         }
         Ok(())
     }
@@ -799,7 +831,12 @@ impl Turn {
 
     /// What the person allowed beforehand decides about `id`. Never about a tool of a server.
     pub fn allow_beforehand(&mut self, id: &str) -> bool {
-        self.asks.iter().any(|a| a.id == id && a.kind != AskKind::Other && a.server.is_none()) && self.decide(id, Reply::Allow)
+        self.asks.iter().any(|a| a.id == id && a.kind != AskKind::Other && a.server.is_none()) && self.allow_remembered(id)
+    }
+
+    /// Allows a question that the person is not asked: an earlier choice of theirs covers it.
+    pub fn allow_remembered(&mut self, id: &str) -> bool {
+        self.decide_with_cancel(id, Reply::Allow, None, Gate::AutoAllowed)
     }
 
     /// Resolves a waiting `ask_person` tool call with the person's reply text.
@@ -826,7 +863,7 @@ impl Turn {
         if self.bypass_revoked.load(Ordering::Relaxed) {
             self.bypass_revoked = Arc::new(AtomicBool::new(false));
         }
-        self.decide_with_cancel(id, Reply::Allow, Some(Arc::clone(&self.bypass_revoked)))
+        self.decide_with_cancel(id, Reply::Allow, Some(Arc::clone(&self.bypass_revoked)), Gate::AutoAllowed)
     }
 
     /// Retracts any unused Bypass approval issued during this turn (`08:07` point 4).
@@ -837,7 +874,8 @@ impl Turn {
 
     /// The person has decided about `id`, and whoever waits is told. False when nothing waits under it.
     pub fn decide(&mut self, id: &str, reply: Reply) -> bool {
-        self.decide_with_cancel(id, reply, None)
+        let gate = if reply == Reply::Deny { Gate::Denied } else { Gate::UserApproved };
+        self.decide_with_cancel(id, reply, None, gate)
     }
 
     /// Moves any asks put back when Bypass was turned off mid-`approver` back into `self.asks`
@@ -846,14 +884,16 @@ impl Turn {
         let mut drained = Vec::new();
         let mut q = self.requeue_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while let Some(ask) = q.pop_front() {
+            self.gates.taken_back(agent_gate::LEADER, &ask.id, &ask.what);
             self.asks.push_front(ask.clone());
             drained.push(ask);
         }
         drained
     }
 
-    fn decide_with_cancel(&mut self, id: &str, reply: Reply, extra_cancel: Option<Arc<AtomicBool>>) -> bool {
+    fn decide_with_cancel(&mut self, id: &str, reply: Reply, extra_cancel: Option<Arc<AtomicBool>>, gate: Gate) -> bool {
         let Some(ask) = self.asks.iter().position(|a| a.id == id).and_then(|n| self.asks.remove(n)) else { return false };
+        self.gates.decided(agent_gate::LEADER, &ask.id, &ask.what, gate);
         if let Some(call) = self.uses.remove(id) {
             let wants = match &mut self.workers {
                 Some(workers) if reply != Reply::Deny => workers.go(&call, &self.providers, self.replier.as_ref()),
@@ -896,8 +936,47 @@ impl Turn {
         true
     }
 
+    /// What the tool gate decided in this answer; the handle stays good after the turn.
+    pub fn gates(&self) -> GateLog {
+        self.gates.clone()
+    }
+
+    /// The tool that the provider's program runs now, by its name. None when it says of none.
+    pub fn active_tool(&self) -> Option<&str> {
+        self.active.last().map(|(_, name)| name.as_str())
+    }
+
+    /// Whether this answer cannot go on until the person says something.
+    pub fn waits_for_person(&self) -> bool {
+        !self.asks.is_empty() || self.person_uses.values().any(|c| c.name == crate::attention::ASK_PERSON.name)
+    }
+
+    /// Takes what the provider says while a request arrives: its counts, and what the request held.
+    pub fn note_live(&mut self, usage: Option<Usage>, context_tokens: Option<u64>) {
+        self.live_usage = usage;
+        if context_tokens.is_some() {
+            self.context_tokens = context_tokens;
+        }
+    }
+
+    /// The tokens of this answer so far, as far as the provider counted them.
+    pub fn tokens(&self) -> Option<u64> {
+        let mut all = self.usage;
+        if let Some(live) = self.live_usage {
+            all.get_or_insert_default().add_assign(live);
+        }
+        all.map(|u| u.billable_tokens())
+    }
+
+    /// What the last request held and what the model can hold. None when the provider did not say the first.
+    pub fn context_meter(&self) -> Option<(u64, u64)> {
+        let window = u64::from(self.description.context_window);
+        self.context_tokens.filter(|_| window > 0).map(|used| (used, window))
+    }
+
     /// Records provider-reported token usage for this turn.
     pub fn record_usage(&mut self, usage: Option<Usage>) {
+        self.live_usage = None;
         if let Some(u) = usage.filter(|u| !u.is_empty()) {
             self.usage.get_or_insert_default().add_assign(u);
         }
@@ -1422,6 +1501,34 @@ mod tests {
         fn next(&mut self) -> std::result::Result<Option<Delta>, ProviderError> {
             let first = !std::mem::replace(&mut self.0, true);
             Ok(first.then(|| Delta::ToolCall { name: "again".into(), input: "{}".into() }))
+        }
+    }
+
+    #[test]
+    fn the_gate_log_says_what_was_asked_and_what_was_answered() {
+        use crate::agent_gate::{Gate, GateCounts};
+        for (reply, gate) in [(Reply::Deny, Gate::Denied), (Reply::Allow, Gate::UserApproved)] {
+            let (mut l, providers, t) = setup(Arc::new(Fake::instant()));
+            let (mut turn, next) = Turn::start(&mut l, &providers, &t, "/ask", &fake("wide"), Mode::Build).unwrap().unwrap();
+            let Next::Ask(adapter, request) = next else { panic!("no request") };
+            let mut answer = adapter.ask(&request).unwrap();
+            turn.listen(answer.replier());
+            while turn.asked().is_none() {
+                let piece = answer.next().unwrap().expect("a question before the end");
+                turn.add(&mut l, piece).unwrap();
+            }
+            let log = turn.gates();
+            assert_eq!(log.counts(None), GateCounts { waiting: 1, ..Default::default() });
+            assert!(turn.waits_for_person() && turn.active_tool().is_some(), "the tool that asks is the one that runs");
+            let id = turn.asked().unwrap().id.clone();
+            assert!(turn.decide(&id, reply));
+            assert_eq!(log.latest()[0].gate, gate);
+            while let Some(piece) = answer.next().unwrap() {
+                turn.add(&mut l, piece).unwrap();
+            }
+            assert_eq!((turn.active_tool(), turn.waits_for_person()), (None, false));
+            drop(turn);
+            assert_eq!(log.counts(None).waiting, 0, "the counts stay, nothing waits");
         }
     }
 

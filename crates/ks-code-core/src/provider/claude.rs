@@ -308,6 +308,10 @@ impl Answer for Reading {
         self.script.usage
     }
 
+    fn context_tokens(&self) -> Option<u64> {
+        self.script.context_tokens
+    }
+
     fn take_suggestion_waiter(&mut self) -> Option<Box<dyn crate::next_message::SuggestionWaiter>> {
         if !self.want_suggestion || !self.over {
             return None;
@@ -406,6 +410,8 @@ struct Script {
     calls: HashSet<String>,
     /// The last question of the program to the person, whole.
     asked: Option<Value>,
+    /// What the latest request held, from its `assistant` event. The `result` event adds all requests up.
+    context_tokens: Option<u64>,
     /// Token usage from the `result` event, when present.
     usage: Option<super::Usage>,
     /// Exhausted window reset time from the most recent `rate_limit_event`.
@@ -442,6 +448,11 @@ impl Script {
                         super::LimitScope::Provider
                     };
                     return Err(err.with_reset(reset).with_scope(scope));
+                }
+                let u = &said["message"]["usage"];
+                if let Some(input) = u["input_tokens"].as_u64() {
+                    let cached = |key: &str| u[key].as_u64().unwrap_or(0);
+                    self.context_tokens = Some(input.saturating_add(cached("cache_creation_input_tokens")).saturating_add(cached("cache_read_input_tokens")));
                 }
                 for block in blocks() {
                     match block["type"].as_str() {
@@ -798,6 +809,18 @@ mod tests {
             assert_eq!(script.read(&line, &mut out), Ok(false));
         }
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn what_a_request_held_comes_from_its_own_message_and_not_from_the_sum() {
+        let (mut script, mut out) = (Script::default(), VecDeque::new());
+        let mut one = said(json!([{ "type": "text", "text": "a" }]));
+        assert_eq!(script.context_tokens, None);
+        one["message"]["usage"] = json!({ "input_tokens": 10, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 300, "output_tokens": 40 });
+        script.read(&one.to_string(), &mut out).unwrap();
+        assert_eq!(script.context_tokens, Some(510));
+        script.read(&json!({ "type": "result", "is_error": false, "usage": { "input_tokens": 9000 } }).to_string(), &mut out).unwrap();
+        assert_eq!(script.context_tokens, Some(510));
     }
 
     #[test]

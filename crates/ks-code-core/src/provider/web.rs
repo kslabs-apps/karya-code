@@ -1319,6 +1319,10 @@ impl Answer for Talk {
         total
     }
 
+    fn context_tokens(&self) -> Option<u64> {
+        request_tokens(self.source.kind, self.heard.usage?)
+    }
+
     fn stop_next_round(&self) -> bool {
         self.no_next_round.store(true, Ordering::Release);
         true
@@ -1723,6 +1727,16 @@ fn curl() -> std::io::Result<PathBuf> {
     } else {
         Ok("/usr/bin/curl".into())
     }
+}
+
+/// What one request held, from its counts. Anthropic counts the cached parts beside the input; the others
+/// count them inside it.
+fn request_tokens(kind: Kind, usage: super::Usage) -> Option<u64> {
+    let input = usage.input_tokens?;
+    Some(match kind {
+        Kind::Anthropic => input.saturating_add(usage.cache_creation_input_tokens.unwrap_or(0)).saturating_add(usage.cache_read_input_tokens.unwrap_or(0)),
+        Kind::OpenAi | Kind::Google => input,
+    })
 }
 
 #[cfg(test)]
