@@ -574,6 +574,19 @@ fn soon<T>(mut what: impl FnMut() -> Result<T>) -> T {
     }
 }
 
+/// A program that is being started has a copy of every open file for a moment. Before, it kept the lock for that long,
+/// and now and then a test here, or of the key's entries, met an owner that had gone.
+#[test]
+fn a_lock_is_free_at_once_although_somebody_has_a_copy_of_the_file() {
+    let dir = Folder::new("copy");
+    let held = take_lock(&dir.0).unwrap().unwrap();
+    let copy = held.0.try_clone().unwrap();
+    assert!(take_lock(&dir.0).unwrap().is_none());
+    drop(held);
+    assert!(take_lock(&dir.0).unwrap().is_some());
+    drop(copy);
+}
+
 /// The window and the command take turns without a word, but never into the middle of an answer.
 #[test]
 fn whoever_writes_takes_over_unless_an_answer_is_running() {

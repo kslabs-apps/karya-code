@@ -197,9 +197,9 @@ pub struct Ledger {
     /// This app's number while it is the owner.
     number: Option<i64>,
     /// Let go of after `conn`, so the next owner finds a closed file.
-    lock: Option<File>,
+    lock: Option<Held>,
     /// The lock of `number`, see [`pen`].
-    pen: Option<File>,
+    pen: Option<Held>,
     folder: Option<PathBuf>,
     /// `data_version` of the file at the last look: it changes when another app writes.
     seen: i64,
@@ -250,7 +250,7 @@ enum When {
 
 /// The lock that the owner with this number holds as long as it runs; none when it is held. The one before
 /// may still hold its own, so there are a few that take turns.
-fn pen(folder: Option<&Path>, number: i64) -> Result<Option<File>> {
+fn pen(folder: Option<&Path>, number: i64) -> Result<Option<Held>> {
     match folder {
         Some(folder) => lock(&folder.join(format!("owner-{}.lock", number % 4))),
         None => Ok(None),
@@ -258,24 +258,34 @@ fn pen(folder: Option<&Path>, number: i64) -> Result<Option<File>> {
 }
 
 /// The right to show the window: one process at a time has it, until it ends. None: another one has it.
-pub fn only_window(folder: &Path) -> Result<Option<File>> {
+pub fn only_window(folder: &Path) -> Result<Option<Held>> {
     lock(&folder.join("window.lock"))
 }
 
 /// The owner's lock, or none when a running app has it.
-fn take_lock(folder: &Path) -> Result<Option<File>> {
+fn take_lock(folder: &Path) -> Result<Option<Held>> {
     lock(&folder.join(LOCK))
 }
 
+/// A file that is held. It is given back by a call and not only by being closed: a program that is started in the same
+/// moment has a copy of every open file until it runs, and would keep the lock for that long.
+pub struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock(); // it is closed next, which gives it back too
+    }
+}
+
 /// Holds a file as long as the result lives; none when another app does.
-pub(crate) fn lock(path: &Path) -> Result<Option<File>> {
+pub(crate) fn lock(path: &Path) -> Result<Option<Held>> {
     let mut options = File::options();
     options.create(true).truncate(false).write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options.open(path).map_err(LedgerError::File)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(Held(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(LedgerError::File(e)),
     }
@@ -284,7 +294,7 @@ pub(crate) fn lock(path: &Path) -> Result<Option<File>> {
 /// A ledger that is not open yet: its key has to come from the system's key store first.
 pub struct Locked {
     conn: Connection,
-    lock: Option<File>,
+    lock: Option<Held>,
     key: Option<String>,
     folder: PathBuf,
     plain: Option<Plain>,

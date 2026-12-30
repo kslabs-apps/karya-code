@@ -25,7 +25,7 @@ use crate::theme::{BODY_LINE, ui_font};
 actions!(app, [Quit]);
 
 /// The right to be the one window, see [`ledger::only_window`].
-struct Only(#[allow(dead_code)] Option<std::fs::File>);
+struct Only(#[allow(dead_code)] Option<ledger::Held>);
 
 impl gpui::Global for Only {}
 

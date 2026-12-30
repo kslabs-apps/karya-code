@@ -196,6 +196,10 @@ fn watched(other: UnixStream, stop: Stop) -> io::Result<BufReader<io::PipeReader
 mod tests {
     use super::*;
 
+    /// The name of the folder is this process and the time, and the clock of macOS only counts microseconds. The app makes
+    /// one for each process; two tests at the same moment would get the same one. So only one test has one at a time.
+    static ONE_MEETING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn it_knows_when_it_is_in_its_app() {
         let app = app_around(Path::new("/a/Karya Computer.app/Contents/MacOS/karya-computer"));
@@ -205,6 +209,7 @@ mod tests {
 
     #[test]
     fn lines_go_both_ways_and_the_end_is_not_a_stop() {
+        let _one = ONE_MEETING.lock().unwrap_or_else(|e| e.into_inner());
         let meeting = Meeting::new().unwrap();
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&meeting.0).unwrap().permissions()) & 0o777, 0o700);
         let listener = UnixListener::bind(meeting.place()).unwrap();
@@ -241,6 +246,7 @@ mod tests {
 
     #[test]
     fn nobody_who_comes_is_not_waited_for_for_ever() {
+        let _one = ONE_MEETING.lock().unwrap_or_else(|e| e.into_inner());
         let meeting = Meeting::new().unwrap();
         let listener = UnixListener::bind(meeting.place()).unwrap();
         assert!(accept(&listener, Duration::from_millis(30)).is_err());

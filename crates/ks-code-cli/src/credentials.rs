@@ -265,10 +265,26 @@ mod tests {
         assert!(System.read("a").unwrap_err().contains("Windows"));
     }
 
+    /// Windows gives a session over SSH no Credential Manager (error 1312). Only there a test may leave out what needs
+    /// it, and it says so past the test's own output, which is not shown when a test passes.
+    #[cfg(windows)]
+    fn no_store_over_ssh(store: &impl Store) -> bool {
+        let none = std::env::var_os("SSH_CONNECTION").is_some() && store.read("com.ks.code.dev/nothing").is_err_and(|e| e.contains("(os error 1312)"));
+        if none {
+            use std::io::Write;
+            let test = std::thread::current().name().unwrap_or_default().to_owned();
+            let _ = writeln!(std::io::stderr(), "NOT RUN: {test}: no Credential Manager over SSH, start it in a window on the computer");
+        }
+        none
+    }
+
     /// With a throw-away name: written, read and removed by the same code that the command uses.
     #[cfg(windows)]
     #[test]
     fn the_credential_manager_keeps_what_is_written() {
+        if no_store_over_ssh(&System) {
+            return;
+        }
         let name = format!("{}/throw-away/{}", crate::settings::APP_ID, std::process::id());
         let secret = [7u8, 0, 255, 1, 2, 3];
         assert_eq!(System.read(&name).unwrap(), None);
