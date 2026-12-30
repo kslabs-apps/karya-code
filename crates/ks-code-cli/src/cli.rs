@@ -370,7 +370,7 @@ pub fn talk(opened: Opened, wish: Wish, l: Language) -> i32 {
         palette,
         width,
         local_notice_shown: false,
-        input: io::stdin().lock(),
+        input: SharedStdin::new(),
         out: io::stdout().lock(),
     };
     match talk.run(wish) {
@@ -430,7 +430,102 @@ struct Talk<I, O> {
     out: O,
 }
 
-impl<I: BufRead, O: Write> Talk<I, O> {
+/// Single owner of stdin across line-oriented prompts and raw live-join mode.
+/// Releases `io::stdin().lock()` before spawning the raw byte reader thread so the two never
+/// deadlock, while keeping any unread bytes already buffered by `io::stdin()`'s shared reader.
+struct SharedStdin(Option<io::StdinLock<'static>>);
+
+impl SharedStdin {
+    fn new() -> Self {
+        Self(Some(io::stdin().lock()))
+    }
+
+    fn lock_mut(&mut self) -> &mut io::StdinLock<'static> {
+        self.0.get_or_insert_with(|| io::stdin().lock())
+    }
+}
+
+impl io::Read for SharedStdin {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.lock_mut().read(buf)
+    }
+}
+
+impl BufRead for SharedStdin {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.lock_mut().fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        if let Some(lock) = self.0.as_mut() {
+            lock.consume(amt);
+        }
+    }
+}
+
+trait TalkInput: BufRead {
+    /// True when reading from the process's real interactive stdin (and thus safe to switch
+    /// terminal mode with `stty`).
+    #[cfg(unix)]
+    fn is_live_stdin(&self) -> bool {
+        false
+    }
+
+    /// Hands off ownership of the input stream to a byte channel for `join_door_session`.
+    fn spawn_byte_reader(&mut self) -> io::Result<std::sync::mpsc::Receiver<Option<u8>>>;
+}
+
+impl TalkInput for SharedStdin {
+    #[cfg(unix)]
+    fn is_live_stdin(&self) -> bool {
+        true
+    }
+
+    fn spawn_byte_reader(&mut self) -> io::Result<std::sync::mpsc::Receiver<Option<u8>>> {
+        // Release the stdin lock BEFORE spawning the thread that reads `std::io::stdin()`.
+        // Dropping `StdinLock` unlocks the mutex without discarding any unread bytes already
+        // buffered inside `io::stdin()`'s shared `BufReader`.
+        drop(self.0.take());
+        let (tx, rx) = std::sync::mpsc::channel::<Option<u8>>();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 1024];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                    Ok(n) => {
+                        for &b in &buf[..n] {
+                            if tx.send(Some(b)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(rx)
+    }
+}
+
+#[cfg(test)]
+impl<T: AsRef<[u8]>> TalkInput for io::Cursor<T> {
+    fn spawn_byte_reader(&mut self) -> io::Result<std::sync::mpsc::Receiver<Option<u8>>> {
+        use std::io::Read;
+        let mut typed = Vec::new();
+        self.read_to_end(&mut typed)?;
+        let (tx, rx) = std::sync::mpsc::channel::<Option<u8>>();
+        for key in typed.into_iter().map(Some).chain([None]) {
+            let _ = tx.send(key);
+        }
+        Ok(rx)
+    }
+}
+
+impl<I: TalkInput, O: Write> Talk<I, O> {
     /// A line of the app's own words, or of a model's, which is never trusted with the terminal.
     fn say(&mut self, text: &str) -> Done {
         Ok(writeln!(self.out, "{}", plainly(text))?)
@@ -689,29 +784,21 @@ impl<I: BufRead, O: Write> Talk<I, O> {
     }
 
     fn join_door_session(&mut self, client: DoorClient, summary: DoorConversationSummary) -> Done<i32> {
-        // A test types what it was given, and never reads the keyboard of whoever runs it: it would wait for ever.
-        #[cfg(test)]
-        if self.person {
-            let mut typed = Vec::new();
-            self.input.read_to_end(&mut typed)?;
-            let (tx, rx) = std::sync::mpsc::channel::<Option<u8>>();
-            for key in typed.into_iter().map(Some).chain([None]) {
-                let _ = tx.send(key);
-            }
-            return self.join_door_session_with_bytes(client, summary, &rx, false);
-        }
         if self.person {
             // Live terminal: switch TTY to non-canonical, no-echo, no-isig mode (restored on Drop)
             // so bare Esc stops immediately, Ctrl+C restores terminal mode cleanly, Backspace deletes
             // full grapheme clusters (Hindi/emoji), and streamed output redraws above our live input.
             #[cfg(unix)]
-            struct SttyRawGuard(Option<String>);
+            struct SttyRawGuard {
+                saved: Option<String>,
+                active: bool,
+            }
             #[cfg(unix)]
             impl SttyRawGuard {
-                fn enter() -> Self {
+                fn enter(live_stdin: bool) -> Self {
                     use std::io::IsTerminal;
-                    if !std::io::stdin().is_terminal() {
-                        return Self(None);
+                    if !live_stdin || !std::io::stdin().is_terminal() {
+                        return Self { saved: None, active: false };
                     }
                     let saved = std::process::Command::new("stty")
                         .arg("-g")
@@ -721,19 +808,19 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                         .filter(|o| o.status.success())
                         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
                         .filter(|s| !s.is_empty());
-                    if saved.is_some() {
-                        let _ = std::process::Command::new("stty")
+                    let active = saved.is_some()
+                        && std::process::Command::new("stty")
                             .args(["-icanon", "-echo", "-isig", "min", "1"])
                             .stdin(std::process::Stdio::inherit())
-                            .status();
-                    }
-                    Self(saved)
+                            .status()
+                            .is_ok_and(|s| s.success());
+                    Self { saved, active }
                 }
             }
             #[cfg(unix)]
             impl Drop for SttyRawGuard {
                 fn drop(&mut self) {
-                    if let Some(saved) = self.0.take() {
+                    if let Some(saved) = self.saved.take() {
                         let _ = std::process::Command::new("stty")
                             .arg(saved)
                             .stdin(std::process::Stdio::inherit())
@@ -742,33 +829,13 @@ impl<I: BufRead, O: Write> Talk<I, O> {
                 }
             }
             #[cfg(unix)]
-            let raw_guard = SttyRawGuard::enter();
+            let raw_guard = SttyRawGuard::enter(self.input.is_live_stdin());
             #[cfg(unix)]
-            let is_raw = raw_guard.0.is_some();
+            let is_raw = raw_guard.active;
             #[cfg(not(unix))]
             let is_raw = false;
 
-            let (tx, rx) = std::sync::mpsc::channel::<Option<u8>>();
-            std::thread::spawn(move || {
-                use std::io::Read;
-                let mut stdin = std::io::stdin();
-                let mut buf = [0u8; 1024];
-                loop {
-                    match stdin.read(&mut buf) {
-                        Ok(0) | Err(_) => {
-                            let _ = tx.send(None);
-                            break;
-                        }
-                        Ok(n) => {
-                            for &b in &buf[..n] {
-                                if tx.send(Some(b)).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+            let rx = self.input.spawn_byte_reader()?;
             self.join_door_session_with_bytes(client, summary, &rx, is_raw)
         } else {
             let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
