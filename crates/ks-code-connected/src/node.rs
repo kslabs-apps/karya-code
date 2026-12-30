@@ -825,13 +825,18 @@ impl Inner {
             }
             return Err(PairingTrouble::NotReached);
         }
-        allowed
-            .into_iter()
-            .find_map(|a| {
-                let stream = TcpStream::connect_timeout(&a, self.pace.greeting).ok()?;
-                Some((stream, a.ip().to_canonical()))
-            })
-            .ok_or(PairingTrouble::NotReached)
+        let mut saw_toctou_ts = false;
+        let connected = allowed.into_iter().find_map(|a| {
+            let stream = TcpStream::connect_timeout(&a, self.pace.greeting).ok()?;
+            let ip = a.ip().to_canonical();
+            // Defense-in-depth against route changes between route lookup and connect().
+            if ways::is_tailscale(ip) && !stream.local_addr().ok().is_some_and(|l| ways::is_tailscale(l.ip())) {
+                saw_toctou_ts = true;
+                return None;
+            }
+            Some((stream, ip))
+        });
+        connected.ok_or(if saw_toctou_ts { PairingTrouble::TailscaleOff } else { PairingTrouble::NotReached })
     }
 
     // ---- A running link ----

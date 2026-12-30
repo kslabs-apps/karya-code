@@ -80,10 +80,16 @@ pub fn local_ip_for(target: IpAddr) -> Option<IpAddr> {
     socket.local_addr().ok().map(|a| a.ip().to_canonical())
 }
 
-/// True when the local end of a connection to `target` is itself a Tailscale address.
+/// True when the OS route source toward `target` is itself a Tailscale address.
+/// Strictly checks the route to `target` (never falls back to another interface's Tailscale address,
+/// so ISP CGNAT `100.64.0.0/10` routed over a WAN interface is never treated as Tailscale).
 pub fn local_has_tailscale_for(target: IpAddr) -> bool {
-    let canonical = target.to_canonical();
-    local_ip_for(canonical).is_some_and(is_tailscale) || own_tailscale_ip().is_some()
+    route_allows_tailscale(target, local_ip_for(target.to_canonical()))
+}
+
+/// Pure check: for a Tailscale target, the route/socket local address for *that* connection must be Tailscale.
+pub fn route_allows_tailscale(target: IpAddr, local_source: Option<IpAddr>) -> bool {
+    !is_tailscale(target) || local_source.is_some_and(is_tailscale)
 }
 
 /// This computer's own Tailscale address, if the OS routes Tailscale ranges from a Tailscale address.
@@ -255,6 +261,22 @@ mod tests {
         assert_eq!(clean_own_name("Sumits-Mac"), Some("sumits-mac.local".into()));
         assert_eq!(clean_own_name("Sumits-Mac.local."), Some("sumits-mac.local".into()));
         assert_eq!(clean_own_name("a.b"), None);
+    }
+
+    #[test]
+    fn non_tailscale_route_source_is_refused_for_cgnat_target() {
+        let ts_v4 = ip("100.64.0.2");
+        let ts_v6 = ip("fd7a:115c:a1e0::2");
+        let home_v6 = ip("fd00::2");
+        // ISP CGNAT target routed via WAN/LAN source must be refused even when Tailscale exists on another interface.
+        assert!(!route_allows_tailscale(ts_v4, Some(ip("192.168.1.10"))));
+        assert!(!route_allows_tailscale(ts_v4, Some(ip("203.0.113.5"))));
+        assert!(!route_allows_tailscale(ts_v4, None));
+        assert!(route_allows_tailscale(ts_v4, Some(ip("100.64.0.1"))));
+        assert!(!route_allows_tailscale(ts_v6, Some(ip("fd00::1"))));
+        assert!(route_allows_tailscale(ts_v6, Some(ip("fd7a:115c:a1e0::1"))));
+        // Non-Tailscale home IPv6 target does not require a Tailscale local source.
+        assert!(route_allows_tailscale(home_v6, Some(ip("fd00::1"))));
     }
 
     #[test]
