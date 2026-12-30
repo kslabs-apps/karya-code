@@ -6495,6 +6495,7 @@ impl Shell {
         if std::mem::replace(&mut self.ended, true) {
             return;
         }
+        self.ledger_compact_cancel.store(true, std::sync::atomic::Ordering::Release);
         self.awake = None;
         self.stop_codesweep();
         for (_, cancel) in self.running_own_command.values() {

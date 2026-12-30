@@ -1134,13 +1134,17 @@ pub fn free_disk_bytes(folder: &Path) -> Option<u64> {
     }
     #[cfg(windows)]
     {
-        let folder_str = folder.to_str()?;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let raw = folder.to_str()?;
+        let clean = strip_windows_extended_prefix(raw);
         let script = format!(
             "[System.IO.DriveInfo]::new((Split-Path -Qualifier '{}')).AvailableFreeSpace",
-            folder_str.replace('\'', "''")
+            clean.replace('\'', "''")
         );
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
         if !out.status.success() {
@@ -1152,6 +1156,17 @@ pub fn free_disk_bytes(folder: &Path) -> Option<u64> {
     {
         let _ = folder;
         None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_extended_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
     }
 }
 
@@ -1173,6 +1188,7 @@ pub struct CompactPlan {
     folder: PathBuf,
     db_path: PathBuf,
     rewriting: PathBuf,
+    db_bytes: u64,
     seal: Arc<Seal>,
     key_id_bytes: Vec<u8>,
     owner: i64,
@@ -1247,6 +1263,7 @@ pub fn stage_compact_to_v2(plan: &CompactPlan, cancel: &AtomicBool) -> Result<St
     if cancel.load(Ordering::Acquire) {
         return Err(LedgerError::Refused("rewrite cancelled"));
     }
+    check_free_disk_for(plan.db_bytes, free_disk_bytes(&plan.folder))?;
     remove_if_exists(&plan.rewriting)?;
     remove_side_files(&plan.rewriting)?;
     create_private_file(&plan.rewriting)?;
@@ -1378,16 +1395,11 @@ pub fn stage_compact_to_v2(plan: &CompactPlan, cancel: &AtomicBool) -> Result<St
 }
 
 impl Ledger {
-    /// Checks preconditions (owner, not replica, v2 enabled, v1 events present, free disk >= 110%
-    /// of store size) and returns a lock-free [`CompactPlan`] for [`stage_compact_to_v2`].
+    /// Checks preconditions (owner, not replica, v2 enabled, v1 events present) and returns a
+    /// lock-free [`CompactPlan`] for [`stage_compact_to_v2`]. The free-disk check runs on the
+    /// background thread at the start of [`stage_compact_to_v2`] so calling this from the UI thread
+    /// never spawns a subprocess.
     pub fn prepare_background_compact(&self) -> Result<CompactPlan> {
-        self.prepare_background_compact_with_free(free_disk_bytes)
-    }
-
-    pub(crate) fn prepare_background_compact_with_free(
-        &self,
-        free_fn: impl FnOnce(&Path) -> Option<u64>,
-    ) -> Result<CompactPlan> {
         if !self.is_owner() {
             return Err(LedgerError::NotOwner);
         }
@@ -1403,7 +1415,6 @@ impl Ledger {
         let folder = self.folder.clone().ok_or(LedgerError::Refused("in-memory ledger cannot compact"))?;
         let db_path = folder.join(FILE);
         let db_bytes = fs::metadata(&db_path).map_err(LedgerError::File)?.len();
-        check_free_disk_for(db_bytes, free_fn(&folder))?;
         let key_id_bytes: Vec<u8> = self
             .conn
             .query_row("SELECT value FROM disk.ledger_meta WHERE key = 'key'", [], |r| r.get(0))
@@ -1415,12 +1426,23 @@ impl Ledger {
             rewriting: side_path(&db_path, REWRITING_SUFFIX),
             folder,
             db_path,
+            db_bytes,
             seal: Arc::clone(&self.seal),
             key_id_bytes,
             owner,
             leases_blob,
             src_end: self.end,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_background_compact_with_free(
+        &self,
+        free_fn: impl FnOnce(&Path) -> Option<u64>,
+    ) -> Result<CompactPlan> {
+        let plan = self.prepare_background_compact()?;
+        check_free_disk_for(plan.db_bytes, free_fn(&plan.folder))?;
+        Ok(plan)
     }
 
     /// Phase 2 (short catch-up step holding `&mut self`; keeps in-memory views alive so there is no
@@ -1832,6 +1854,9 @@ mod tests {
         assert!(check_free_disk_for(1_000, Some(1_099)).is_err());
         assert!(check_free_disk_for(1_000, None).is_err());
         assert!(check_free_disk_for(1_000, Some(1_100)).is_ok());
+        assert_eq!(strip_windows_extended_prefix(r"\\?\C:\Users\demo"), r"C:\Users\demo");
+        assert_eq!(strip_windows_extended_prefix(r"\\?\UNC\srv\share\dir"), r"\\srv\share\dir");
+        assert_eq!(strip_windows_extended_prefix(r"C:\plain"), r"C:\plain");
 
         let dir = TempDir::new("stream-cancel");
         let k = key();
