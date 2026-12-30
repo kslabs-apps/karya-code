@@ -879,3 +879,67 @@ fn v1_link_refuses_can_and_at_fields_in_greeting() {
     session.send(&Greeting::Hello { protocol: PROTOCOL, name: "x".into(), token: Some(token), can: vec!["pack".into()], at: vec![] }).unwrap();
     assert!(matches!(session.receive(), Ok(Greeting::No { why: Trouble::Broken })));
 }
+
+#[test]
+fn race_connect_does_not_wait_for_blackhole_loser() {
+    // Unresponsive listener: accepts TCP and never speaks TLS, forcing the loser to block up to `greeting` (10 s).
+    let blackhole = TcpListener::bind("127.0.0.1:0").unwrap();
+    let blackhole_at = blackhole.local_addr().unwrap();
+    let stop_hole = Arc::new(AtomicBool::new(false));
+    let stop_hole_t = stop_hole.clone();
+    let hole_thread = thread::spawn(move || {
+        if let Ok((stream, _)) = blackhole.accept() {
+            let until = Instant::now() + Duration::from_secs(12);
+            while !stop_hole_t.load(Ordering::SeqCst) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
+            }
+            drop(stream);
+        }
+    });
+
+    let (send_a, says_a) = channel();
+    let (send_b, says_b) = channel();
+    let pace = Pace {
+        greeting: Duration::from_secs(10),
+        race_delay: Duration::from_millis(500),
+        ..quick()
+    };
+    let mac = Node::start_app(
+        ToProgram::Start { protocol: PROTOCOL, name: "Mac".into(), key: None, listen: Some("127.0.0.1:0".parse().unwrap()), computers: vec![] },
+        pace,
+        true,
+        Box::new(move |s| drop(send_a.send(s))),
+    )
+    .unwrap();
+    let FromProgram::Ready { key: mac_key, listens: Some(mac_at), .. } = says_a.recv_timeout(SOON).unwrap() else { panic!() };
+    let own_b_secret = Own::generate();
+    let own_b = Own::read(&own_b_secret).unwrap();
+    let token = Secret::new("4".repeat(64));
+    mac.0.state().computers.insert(own_b.key, Computer { key: own_b.key, name: "Win".into(), way: Way::Waits { token_hash: token_hash(&token) } });
+    let of_mac = Computer { key: mac_key, name: "Mac".into(), way: Way::Connects { address: blackhole_at.to_string(), token } };
+    let win = Node::start_app(
+        ToProgram::Start { protocol: PROTOCOL, name: "Win".into(), key: Some(own_b_secret), listen: None, computers: vec![] },
+        pace,
+        true,
+        Box::new(move |s| drop(send_b.send(s))),
+    )
+    .unwrap();
+    let _ = says_b.recv_timeout(SOON).unwrap();
+    win.0.state().computers.insert(mac_key, of_mac.clone());
+    win.hear(ToProgram::Addresses { key: mac_key, at: vec![blackhole_at.to_string(), mac_at.to_string()] }).unwrap();
+
+    let begun = Instant::now();
+    win.0.clone().keep_connected(of_mac);
+    let connected = std::iter::repeat_with(|| says_b.recv_timeout(Duration::from_secs(5)).expect("connected promptly"))
+        .find(|s| matches!(s, FromProgram::Connected { key, .. } if *key == mac_key));
+    let elapsed = begun.elapsed();
+    assert!(connected.is_some());
+    eprintln!("race_connect_does_not_wait_for_blackhole_loser: connected in {:.1} ms", elapsed.as_secs_f64() * 1000.0);
+    assert!(elapsed < Duration::from_secs(2), "winner waited on blackhole loser: {elapsed:?}");
+
+    stop_hole.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect_timeout(&blackhole_at, Duration::from_millis(200));
+    win.end();
+    mac.end();
+    let _ = hole_thread.join();
+}

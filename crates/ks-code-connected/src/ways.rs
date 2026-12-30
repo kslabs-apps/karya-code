@@ -81,8 +81,10 @@ pub fn local_ip_for(target: IpAddr) -> Option<IpAddr> {
 }
 
 /// True when the OS route source toward `target` is itself a Tailscale address.
-/// Strictly checks the route to `target` (never falls back to another interface's Tailscale address,
-/// so ISP CGNAT `100.64.0.0/10` routed over a WAN interface is never treated as Tailscale).
+/// Strictly checks the route to `target` (never falls back to another interface's Tailscale address).
+/// Note: if this computer itself holds an ISP CGNAT `100.64.0.0/10` address (some mobile/fibre links),
+/// that address IS treated as Tailscale; this is harmless because the switch is off by default and the
+/// pinned Ed25519 TLS 1.3 key stays mandatory.
 pub fn local_has_tailscale_for(target: IpAddr) -> bool {
     route_allows_tailscale(target, local_ip_for(target.to_canonical()))
 }

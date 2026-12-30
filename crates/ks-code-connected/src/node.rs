@@ -689,8 +689,10 @@ impl Inner {
     }
 
     /// Races candidate addresses: starts the first immediately, and the next after `race_delay` or immediately
-    /// when an earlier attempt fails. Only the first attempt to complete TLS with the pinned key sends `Hello`.
-    fn race_connect(&self, key: &Bytes32, candidates: &[String], token: &Secret, epoch: u64) -> Result<(Session, HelloMeta, String, IpAddr), Trouble> {
+    /// when an earlier attempt fails. Uses ordinary spawned threads (`Arc<Self>`) instead of `thread::scope`
+    /// so the winner returns immediately without waiting for dead/slow losers (up to `pace.greeting`), and
+    /// `epoch` changes cancel promptly. Only the first attempt to complete TLS with the pinned key sends `Hello`.
+    fn race_connect(self: &Arc<Self>, key: &Bytes32, candidates: &[String], token: &Secret, epoch: u64) -> Result<(Session, HelloMeta, String, IpAddr), Trouble> {
         if candidates.is_empty() {
             return Err(Trouble::NotReached);
         }
@@ -699,64 +701,63 @@ impl Inner {
         let mut started = 0usize;
         let mut best_err: Option<Trouble> = None;
 
-        thread::scope(|scope| {
+        loop {
+            if self.epoch.load(Ordering::SeqCst) != epoch {
+                won.store(true, Ordering::SeqCst);
+                return Err(Trouble::Lost);
+            }
+            if started < candidates.len() {
+                let addr = candidates[started].clone();
+                let (inner, won, done_pair, key) = (self.clone(), won.clone(), done_pair.clone(), *key);
+                started += 1;
+                thread::spawn(move || {
+                    let outcome = inner.try_tls(&key, &addr, &won, epoch);
+                    let mut st = done_pair.0.lock().unwrap();
+                    match outcome {
+                        Ok((session, peer_ip)) => {
+                            if !won.swap(true, Ordering::SeqCst) {
+                                st.winner = Some((session, addr, peer_ip));
+                            }
+                            // Otherwise drop `session` immediately without sending Hello.
+                        }
+                        Err(why) => {
+                            st.failures += 1;
+                            st.errors.push(why);
+                        }
+                    }
+                    done_pair.1.notify_all();
+                });
+            }
+
+            let deadline = Instant::now() + self.pace.race_delay;
+            let mut st = done_pair.0.lock().unwrap();
             loop {
+                if let Some((mut session, addr, peer_ip)) = st.winner.take() {
+                    drop(st);
+                    return self.finish_hello(&mut session, token, peer_ip).map(|meta| (session, meta, addr, peer_ip));
+                }
+                for err in st.errors.drain(..) {
+                    best_err = Some(prefer_trouble(best_err, err));
+                }
+                if st.failures >= candidates.len() {
+                    return Err(best_err.unwrap_or(Trouble::NotReached));
+                }
+                if started < candidates.len() && st.failures >= started {
+                    break; // previous attempt(s) failed: launch next immediately
+                }
+                let rest = if started < candidates.len() {
+                    let Some(r) = deadline.checked_duration_since(Instant::now()) else { break };
+                    r
+                } else {
+                    Duration::from_millis(200)
+                };
                 if self.epoch.load(Ordering::SeqCst) != epoch {
                     won.store(true, Ordering::SeqCst);
                     return Err(Trouble::Lost);
                 }
-                if started < candidates.len() {
-                    let addr = candidates[started].clone();
-                    let (won, done_pair, key) = (won.clone(), done_pair.clone(), *key);
-                    started += 1;
-                    scope.spawn(move || {
-                        let outcome = self.try_tls(&key, &addr, &won, epoch);
-                        let mut st = done_pair.0.lock().unwrap();
-                        match outcome {
-                            Ok((session, peer_ip)) => {
-                                if !won.swap(true, Ordering::SeqCst) {
-                                    st.winner = Some((session, addr, peer_ip));
-                                }
-                            }
-                            Err(why) => {
-                                st.failures += 1;
-                                st.errors.push(why);
-                            }
-                        }
-                        done_pair.1.notify_all();
-                    });
-                }
-
-                let deadline = Instant::now() + self.pace.race_delay;
-                let mut st = done_pair.0.lock().unwrap();
-                loop {
-                    if let Some((mut session, addr, peer_ip)) = st.winner.take() {
-                        drop(st);
-                        return self.finish_hello(&mut session, token, peer_ip).map(|meta| (session, meta, addr, peer_ip));
-                    }
-                    for err in st.errors.drain(..) {
-                        best_err = Some(prefer_trouble(best_err, err));
-                    }
-                    if st.failures >= candidates.len() {
-                        return Err(best_err.unwrap_or(Trouble::NotReached));
-                    }
-                    if started < candidates.len() && st.failures >= started {
-                        break; // previous attempt(s) failed: launch next immediately
-                    }
-                    let rest = if started < candidates.len() {
-                        let Some(r) = deadline.checked_duration_since(Instant::now()) else { break };
-                        r
-                    } else {
-                        Duration::from_millis(200)
-                    };
-                    if self.epoch.load(Ordering::SeqCst) != epoch {
-                        won.store(true, Ordering::SeqCst);
-                        return Err(Trouble::Lost);
-                    }
-                    st = done_pair.1.wait_timeout(st, rest).unwrap().0;
-                }
+                st = done_pair.1.wait_timeout(st, rest).unwrap().0;
             }
-        })
+        }
     }
 
     fn try_tls(&self, key: &Bytes32, address: &str, won: &AtomicBool, epoch: u64) -> Result<(Session, IpAddr), Trouble> {
