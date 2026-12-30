@@ -141,11 +141,6 @@ pub(in crate::shell) struct AgentsPaneView {
 }
 
 impl AgentsPaneView {
-    #[cfg(test)]
-    pub fn ticks(&self) -> bool {
-        self.tick.is_some()
-    }
-
     fn sync_clock(&mut self, wanted: bool, cx: &mut Context<Self>) {
         if !wanted {
             self.tick = None;
@@ -358,15 +353,46 @@ fn gate_key(gate: Gate) -> (&'static str, &'static str) {
     }
 }
 
+fn gate_id(gate: Gate) -> &'static str {
+    match gate {
+        Gate::Waiting => "waiting",
+        Gate::AutoAllowed => "auto",
+        Gate::UserApproved => "user",
+        Gate::Denied => "denied",
+    }
+}
+
+fn gate_counts_list(counts: GateCounts) -> impl Iterator<Item = (Gate, usize)> {
+    [
+        (Gate::AutoAllowed, counts.auto_allowed),
+        (Gate::UserApproved, counts.user_approved),
+        (Gate::Waiting, counts.waiting),
+        (Gate::Denied, counts.denied),
+    ]
+    .into_iter()
+    .filter(|(_, n)| *n > 0)
+}
+
+/// Screen-reader label for a permission count, without raw glyphs (`✓`, `!`, `✕`).
+pub(in crate::shell) fn gate_aria_text(gate: Gate, count: usize, l: Language) -> String {
+    let (key, _) = gate_key(gate);
+    format!("{} {count}", l.t(key))
+}
+
 /// The counts that are not nothing, each with its sign, so colour is never the only signal.
 pub(in crate::shell) fn gate_parts(counts: GateCounts, l: Language) -> Vec<(Gate, String)> {
-    [(Gate::AutoAllowed, counts.auto_allowed), (Gate::UserApproved, counts.user_approved), (Gate::Waiting, counts.waiting), (Gate::Denied, counts.denied)]
-        .into_iter()
-        .filter(|(_, n)| *n > 0)
+    gate_counts_list(counts)
         .map(|(gate, n)| {
             let (key, sign) = gate_key(gate);
             (gate, format!("{sign}{} {n}", l.t(key)))
         })
+        .collect()
+}
+
+/// The counts that are not nothing, as spoken labels without glyphs.
+pub(in crate::shell) fn gate_aria_parts(counts: GateCounts, l: Language) -> Vec<(Gate, String)> {
+    gate_counts_list(counts)
+        .map(|(gate, n)| (gate, gate_aria_text(gate, n, l)))
         .collect()
 }
 
@@ -392,13 +418,13 @@ impl Facts {
         if let Some((used, window)) = self.context {
             out.push_str(&format!(". {}", context_words(used, window, l)));
         }
-        for (_, part) in gate_parts(self.gates, l) {
+        for (_, part) in gate_aria_parts(self.gates, l) {
             out.push_str(&format!(". {part}"));
         }
         out
     }
 
-    fn add_to(&self, mut card: Stateful<Div>, l: Language, c: Colors) -> Stateful<Div> {
+    fn add_to(&self, mut card: Stateful<Div>, lane_id: &str, l: Language, c: Colors) -> Stateful<Div> {
         if let Some(tool) = &self.tool {
             card = card.child(
                 div().flex().child(
@@ -415,7 +441,16 @@ impl Facts {
         let gates = gate_parts(self.gates, l);
         if !gates.is_empty() {
             let line = gates.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join(" · ");
-            card = card.child(div().text_size(px(11.)).text_color(c.subtle).child(line));
+            let spoken = gate_aria_parts(self.gates, l).into_iter().map(|(_, s)| s).collect::<Vec<_>>().join(". ");
+            card = card.child(
+                div()
+                    .id(ElementId::Name(format!("{lane_id}-gates").into()))
+                    .role(Role::Status)
+                    .aria_label(spoken)
+                    .text_size(px(11.))
+                    .text_color(c.subtle)
+                    .child(line),
+            );
         }
         card
     }
@@ -423,15 +458,6 @@ impl Facts {
 
 fn context_words(used: u64, window: u64, l: Language) -> SharedString {
     l.t("swarm.lane.context").replace("{used}", &format_token_count(used)).replace("{window}", &format_token_count(window)).into()
-}
-
-pub(in crate::shell) fn format_elapsed(ms: u64) -> String {
-    let secs = ms / 1_000;
-    if secs < 60 {
-        format!("{secs}s")
-    } else {
-        format!("{}m {}s", secs / 60, secs % 60)
-    }
 }
 
 fn format_wait(since_ms: u64, now_ms: u64, l: Language) -> SharedString {
@@ -969,14 +995,19 @@ impl Shell {
     /// What the tool gate decided in the latest answer of the open chat.
     fn gate_strip(&self, l: Language, c: Colors) -> Option<Stateful<Div>> {
         let log = self.gate_logs.get(self.open.as_ref()?.id.as_str())?;
-        let parts = gate_parts(log.counts(None), l);
+        let counts = log.counts(None);
+        let parts = gate_parts(counts, l);
         if parts.is_empty() {
             return None;
         }
-        let said = parts.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(". ");
-        let chips = parts.into_iter().map(|(gate, text)| {
+        let aria_parts = gate_aria_parts(counts, l);
+        let said = aria_parts.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(". ");
+        let chips = parts.into_iter().zip(aria_parts).map(|((gate, text), (_, aria))| {
             let waits = gate == Gate::Waiting;
             div()
+                .id(ElementId::Name(format!("agents-gate-{}", gate_id(gate)).into()))
+                .role(Role::Status)
+                .aria_label(aria)
                 .px_2()
                 .rounded_full()
                 .border_1()
@@ -985,10 +1016,18 @@ impl Shell {
                 .text_size(px(11.))
                 .child(text)
         });
-        let latest = log.latest().into_iter().take(4).map(|row| {
+        let latest = log.latest().into_iter().take(4).enumerate().map(|(idx, row)| {
             let (key, sign) = gate_key(row.gate);
+            let label = l.t(key);
             let what = plainly(row.what.lines().next().unwrap_or_default());
-            div().truncate().text_size(px(11.)).text_color(c.subtle).child(format!("{sign}{} · {what}", l.t(key)))
+            div()
+                .id(ElementId::Name(format!("agents-gate-row-{idx}").into()))
+                .role(Role::Status)
+                .aria_label(format!("{label}: {what}"))
+                .truncate()
+                .text_size(px(11.))
+                .text_color(c.subtle)
+                .child(format!("{sign}{label} · {what}"))
         });
         Some(
             div()
@@ -1027,6 +1066,7 @@ impl Shell {
             None => state.to_string(),
         };
         let aria = format!("{name}. {line}. {clock}{}", facts.said(l));
+        let lane_id = id.clone();
         let card = div()
             .id(ElementId::Name(id))
             .role(Role::Group)
@@ -1058,7 +1098,7 @@ impl Shell {
                     .child(div().flex_1().min_w_0().child(line))
                     .children(facts.tokens.map(|n| div().flex_none().child(l.with("swarm.lane.tokens", "n", &format_token_count(n))))),
             );
-        facts.add_to(card, l, c)
+        facts.add_to(card, lane_id.as_ref(), l, c)
     }
 
     /// One lane for every other chat that is being answered; a click opens it.
@@ -1426,7 +1466,7 @@ impl Shell {
             .when(!action.trim().is_empty() && Some(&action) != facts.tool.as_ref(), |d| d.child(div().truncate().text_size(px(11.)).text_color(c.subtle).child(action)))
             .children(steps_bar)
             .children(stats_summary.map(|s| div().text_size(px(11.)).text_color(c.subtle).child(s)));
-        card = facts.add_to(card, l, c);
+        card = facts.add_to(card, &format!("agent-card-{}", hid), l, c);
 
         if is_settled && let Some(tid) = self.open.as_ref().map(|t| t.id.clone()) {
             let shell_back = shell.clone();
@@ -1801,6 +1841,21 @@ mod tests {
         let said: Vec<String> = gate_parts(counts, Language::English).into_iter().map(|(_, s)| s).collect();
         assert_eq!(said, ["✓ auto-allowed 6", "✕ denied 1"]);
         assert_eq!(gate_parts(GateCounts { waiting: 2, ..Default::default() }, Language::Hindi)[0].1, "! आपकी प्रतीक्षा 2");
+        let aria_en: Vec<String> = gate_aria_parts(GateCounts { auto_allowed: 6, user_approved: 1, waiting: 2, denied: 3 }, Language::English)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(aria_en, ["auto-allowed 6", "user-approved 1", "waiting for you 2", "denied 3"]);
+        for label in &aria_en {
+            assert!(!label.contains(['✓', '!', '✕']), "{label}");
+        }
+        let aria_hi = gate_aria_parts(GateCounts { waiting: 2, denied: 1, ..Default::default() }, Language::Hindi);
+        assert_eq!(aria_hi[0].1, "आपकी प्रतीक्षा 2");
+        assert_eq!(aria_hi[1].1, "मना की गई 1");
+        let facts = Facts { gates: GateCounts { auto_allowed: 2, waiting: 1, denied: 1, ..Default::default() }, ..Default::default() };
+        let spoken = facts.said(Language::English);
+        assert!(!spoken.contains(['✓', '!', '✕']), "{spoken}");
+        assert!(spoken.contains("auto-allowed 2") && spoken.contains("waiting for you 1") && spoken.contains("denied 1"), "{spoken}");
     }
 
     #[test]
