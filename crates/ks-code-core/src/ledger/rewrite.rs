@@ -489,15 +489,19 @@ fn attach_readonly(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+struct ExpectedRewrite<'a> {
+    key_id: &'a [u8],
+    end_floor: Option<Seq>,
+    dropped: &'a HashSet<ThreadId>,
+    snapshot: &'a SurvivingSnapshot,
+    kept: &'a [Stored],
+    remove_all_projects: bool,
+}
+
 fn verify_rewritten_conn(
     conn: &mut Connection,
     seal: &Seal,
-    expected_key_id: &[u8],
-    expected_end_floor: Option<Seq>,
-    dropped: &HashSet<ThreadId>,
-    expected_snapshot: &SurvivingSnapshot,
-    kept: &[Stored],
-    remove_all_projects: bool,
+    expected: &ExpectedRewrite<'_>,
 ) -> Result<End> {
     schema::check(conn, schema::STEPS.len())?;
     let got_ledger: Vec<u8> = conn
@@ -511,11 +515,11 @@ fn verify_rewritten_conn(
         .query_row("SELECT value FROM disk.ledger_meta WHERE key = 'key'", [], |r| r.get(0))
         .optional()?
         .ok_or(LedgerError::NotALedger)?;
-    if got_key.as_slice() != expected_key_id {
+    if got_key.as_slice() != expected.key_id {
         return Err(LedgerError::Refused("rewritten key id mismatch"));
     }
     let new_end = views::rebuild(conn, seal)?;
-    if let Some(floor) = expected_end_floor {
+    if let Some(floor) = expected.end_floor {
         if new_end.seq < floor {
             return Err(LedgerError::Refused("rewritten ledger seq ceiling went backwards"));
         }
@@ -525,10 +529,10 @@ fn verify_rewritten_conn(
 
     // Every event that was kept is there with everything in it, in its place, and nothing else: no event of a dropped
     // thread. What tools were given and what they answered is in no view, so this is what compares it.
-    let mut wanted = kept.iter();
+    let mut wanted = expected.kept.iter();
     each_event(conn, seal, new_end, |stored| {
         if let Some(t) = stored.event.thread()
-            && (remove_all_projects || dropped.contains(t))
+            && (expected.remove_all_projects || expected.dropped.contains(t))
         {
             return Err(LedgerError::Refused("dropped thread event survived rewrite"));
         }
@@ -542,7 +546,7 @@ fn verify_rewritten_conn(
     }
 
     let got_snapshot = snapshot_surviving(conn, &HashSet::new(), false)?;
-    if got_snapshot != *expected_snapshot {
+    if got_snapshot != *expected.snapshot {
         return Err(LedgerError::Refused("surviving ledger state changed during rewrite"));
     }
     Ok(new_end)
@@ -612,12 +616,14 @@ fn prepare_before_connected(
         verify_rewritten_conn(
             &mut check,
             seal,
-            &src_key,
-            Some(old_end.seq),
-            &backup_dropped,
-            &expected,
-            &filtered.kept,
-            remove_all_projects,
+            &ExpectedRewrite {
+                key_id: &src_key,
+                end_floor: Some(old_end.seq),
+                dropped: &backup_dropped,
+                snapshot: &expected,
+                kept: &filtered.kept,
+                remove_all_projects,
+            },
         )?;
         let _ = check.close();
         Ok(())
@@ -761,12 +767,14 @@ impl Ledger {
             let new_end = verify_rewritten_conn(
                 &mut new_conn,
                 &self.seal,
-                &key_id_bytes,
-                expected_end_floor,
-                &dropped,
-                &expected,
-                &filtered.kept,
-                remove_all_projects,
+                &ExpectedRewrite {
+                    key_id: &key_id_bytes,
+                    end_floor: expected_end_floor,
+                    dropped: &dropped,
+                    snapshot: &expected,
+                    kept: &filtered.kept,
+                    remove_all_projects,
+                },
             )?;
             self.conn = new_conn;
             self.end = new_end;
@@ -792,12 +800,14 @@ impl Ledger {
             verify_rewritten_conn(
                 &mut check,
                 &self.seal,
-                &key_id_bytes,
-                expected_end_floor,
-                &dropped,
-                &expected,
-                &filtered.kept,
-                remove_all_projects,
+                &ExpectedRewrite {
+                    key_id: &key_id_bytes,
+                    end_floor: expected_end_floor,
+                    dropped: &dropped,
+                    snapshot: &expected,
+                    kept: &filtered.kept,
+                    remove_all_projects,
+                },
             )?;
             let _ = check.close();
 

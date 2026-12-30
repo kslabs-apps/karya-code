@@ -1287,7 +1287,7 @@ impl Shell {
                 DoorCmd::Snapshot { thread_id, reply } => {
                     let recent: Vec<String> = self
                         .ledger
-                        .entries(&thread_id)
+                        .entries_without_tool_texts(&thread_id)
                         .map(|entries| {
                             entries
                                 .into_iter()
@@ -2165,7 +2165,7 @@ impl Shell {
     fn new_thread_in(&mut self, project: &ProjectId, window: &mut Window, cx: &mut Context<Self>) {
         // A thread nobody wrote in yet is used again instead of a second empty one.
         let empty = self.projects.iter().find(|(p, _)| p.id == *project).and_then(|(_, threads)| {
-            threads.iter().find(|t| t.title.is_empty() && t.branch.is_none() && self.ledger.entries(&t.id).is_ok_and(|e| !e.iter().any(|e| matches!(e.body, Body::Message { .. }))))
+            threads.iter().find(|t| t.title.is_empty() && t.branch.is_none() && self.ledger.entries_without_tool_texts(&t.id).is_ok_and(|e| !e.iter().any(|e| matches!(e.body, Body::Message { .. }))))
         });
         let id = match empty.map(|thread| thread.id.clone()) {
             Some(id) => Some(id),
@@ -2849,7 +2849,7 @@ impl Shell {
             .map(|t| {
                 let last_answer = self
                     .ledger
-                    .entries(&t.id)
+                    .entries_without_tool_texts(&t.id)
                     .ok()
                     .and_then(|es| {
                         es.into_iter().rev().find_map(|e| match e.body {
@@ -3694,7 +3694,7 @@ impl Shell {
     }
 
     fn beside_messages_of(&self, thread_id: &ThreadId) -> Vec<crate::beside_view::BesideMessage> {
-        let Ok(entries) = self.ledger.entries(thread_id) else {
+        let Ok(entries) = self.ledger.entries_without_tool_texts(thread_id) else {
             return Vec::new();
         };
         entries
@@ -4332,7 +4332,7 @@ impl Shell {
             && let Some(data) = self.data_folder()
             && let Some(pid) = self.ledger.thread(thread).ok().flatten().map(|t| t.project)
             && let Some(folder) = self.project_folder_of(&pid)
-            && let Some(turn_seq) = self.ledger.entries(thread).ok().and_then(|es| {
+            && let Some(turn_seq) = self.ledger.entries_without_tool_texts(thread).ok().and_then(|es| {
                 es.into_iter().rev().find_map(|e| match e.body {
                     Body::Message { role: Writer::User, .. } => Some(e.seq),
                     _ => None,
@@ -4670,7 +4670,7 @@ impl Shell {
     }
 
     fn turn_changed_files_heuristic(&self, thread: &ThreadId) -> bool {
-        let Ok(entries) = self.ledger.entries(thread) else { return false };
+        let Ok(entries) = self.ledger.entries_without_tool_texts(thread) else { return false };
         for e in entries.iter().rev() {
             match &e.body {
                 Body::Message { role: Writer::User, .. } => break,
@@ -4683,7 +4683,7 @@ impl Shell {
 
     fn last_assistant_text(&self, thread: &ThreadId) -> String {
         self.ledger
-            .entries(thread)
+            .entries_without_tool_texts(thread)
             .ok()
             .and_then(|es| {
                 es.into_iter().rev().find_map(|e| match e.body {
@@ -4695,7 +4695,7 @@ impl Shell {
     }
 
     fn mark_last_user_karya_started(&mut self, thread: &ThreadId) {
-        if let Some(seq) = self.ledger.entries(thread).ok().and_then(|es| {
+        if let Some(seq) = self.ledger.entries_without_tool_texts(thread).ok().and_then(|es| {
             es.into_iter().rev().find_map(|e| match e.body {
                 Body::Message { role: Writer::User, .. } => Some(e.seq),
                 _ => None,
@@ -5739,7 +5739,7 @@ impl Shell {
             let retry_after = self.running.get(thread.as_str()).and_then(|r| {
                 let model = r.turn.model.clone();
                 let mode = r.turn.mode;
-                let last_q = self.ledger.entries(thread).ok()?.into_iter().rev().find_map(|e| match e.body {
+                let last_q = self.ledger.entries_without_tool_texts(thread).ok()?.into_iter().rev().find_map(|e| match e.body {
                     Body::Message { role: Writer::User, text, .. } => Some(text),
                     _ => None,
                 })?;
