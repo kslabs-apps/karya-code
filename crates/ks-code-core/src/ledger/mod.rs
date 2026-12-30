@@ -1313,4 +1313,6 @@ impl ChainSeal {
 }
 
 #[cfg(test)]
+mod bench;
+#[cfg(test)]
 mod tests;
