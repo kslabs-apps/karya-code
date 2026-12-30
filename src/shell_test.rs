@@ -9,7 +9,7 @@ use crate::updates::Trouble;
 use ks_utility::app_update::manifest::MANIFEST_URL;
 use crate::updates::tests::{Answers, KEY, release_two};
 
-fn fake() -> Providers {
+pub(super) fn fake() -> Providers {
     Providers::new(vec![Arc::new(Fake::instant())])
 }
 
@@ -18,7 +18,7 @@ fn open_with(cx: &mut TestAppContext, ledger: Ledger, providers: Providers, sett
 }
 
 /// The same for a given version of the app, with a network that gives these answers.
-fn open_at<'a>(cx: &'a mut TestAppContext, version: &'static str, net: Arc<Answers>, ledger: Ledger, providers: Providers, settings: Settings, path: Option<PathBuf>) -> (Entity<Shell>, &'a mut VisualTestContext) {
+pub(super) fn open_at<'a>(cx: &'a mut TestAppContext, version: &'static str, net: Arc<Answers>, ledger: Ledger, providers: Providers, settings: Settings, path: Option<PathBuf>) -> (Entity<Shell>, &'a mut VisualTestContext) {
     cx.update(crate::app::bind_keys);
     let mut trust = crate::updates::trust();
     trust.public_keys = vec![KEY.into()];
@@ -45,7 +45,7 @@ fn say(cx: &mut VisualTestContext, text: &str) {
 }
 
 /// Waits for what a thread of its own brings: the test's clock does not know it.
-fn until(shell: &Entity<Shell>, cx: &mut VisualTestContext, what: &str, done: impl Fn(&Shell) -> bool) {
+pub(super) fn until(shell: &Entity<Shell>, cx: &mut VisualTestContext, what: &str, done: impl Fn(&Shell) -> bool) {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         cx.run_until_parked();
@@ -64,7 +64,7 @@ fn press_enter(cx: &mut VisualTestContext) {
 }
 
 /// The texts of the open thread: messages, tools by name, ended turns by outcome.
-fn lines(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
+pub(super) fn lines(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
     shell.read_with(cx, |s, _| {
         let line = |e: &Entry| match &e.body {
             Body::Message { text, .. } => text.clone(),
@@ -83,7 +83,7 @@ fn draft(shell: &Entity<Shell>, cx: &VisualTestContext) -> String {
 }
 
 /// What a screen reader is given.
-fn spoken(cx: &mut VisualTestContext) -> String {
+pub(super) fn spoken(cx: &mut VisualTestContext) -> String {
     cx.simulate_accessibility_activation();
     cx.update(|window, cx| {
         window.refresh();
@@ -500,7 +500,7 @@ fn closing_keeps_the_answer_and_the_place(cx: &mut TestAppContext) {
     let ledger = Ledger::open(&dir, &key).unwrap();
     assert_eq!(ledger.recovered(), 0, "the turn was ended, not found open");
     let (shell, cx) = open_with(cx, ledger, fake(), settings, None);
-    assert_eq!(lines(&shell, cx), ["/long", "Begun", "ended cancelled"]);
+    assert_eq!(lines(&shell, cx), ["/long", "Begun", "ended interrupted"]);
     // Windows removes no file that is open.
     close(shell, cx);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -565,7 +565,7 @@ fn messages_are_cut_at_code_lines() {
     assert_eq!(cut("```\n```\n\n"), []);
 }
 
-fn automatic(on: bool) -> Settings {
+pub(super) fn automatic(on: bool) -> Settings {
     let mut s = Settings::default();
     s.updates.automatic = on;
     s
@@ -623,13 +623,13 @@ fn a_file_that_is_not_ours_is_refused_and_said(cx: &mut TestAppContext) {
     net.put("https://github.com/kslabs-apps/karya-code/releases/download/v2.0.0/SHA256SUMS", "other");
     let (shell, cx) = open_at(cx, "1.0.0", net.clone(), Ledger::in_memory().unwrap(), fake(), automatic(true), None);
     cx.run_until_parked();
-    shell.update_in(cx, |s, window, cx| s.install_update(window, cx));
+    shell.update_in(cx, |s, window, cx| s.install_update(false, window, cx));
     cx.run_until_parked();
     assert_eq!(step(&shell, cx), (Step::Failed(Trouble::NotVerified), true));
     assert!(spoken(cx).contains("could not be verified, so nothing was installed"));
 }
 
-struct HasQuit;
+pub(super) struct HasQuit;
 impl gpui::Global for HasQuit {}
 
 // issue: CD-016
@@ -641,7 +641,7 @@ fn the_app_quits_by_itself_when_the_update_is_ready(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| {
         s.updating.updater.install = |_, _, _| Ok(crate::updates::Handed { said: "common.appUpdate.installing", quit_after: Duration::from_millis(1_500) });
         s.updating.updater.quit = |cx| cx.set_global(HasQuit);
-        s.install_update(window, cx);
+        s.install_update(false, window, cx);
     });
     until(&shell, cx, "the hand-over", |s| matches!(s.updating.step, Step::Handed(_)));
     assert!(!cx.update(|_, cx| cx.has_global::<HasQuit>()), "first it is said");
@@ -685,7 +685,7 @@ fn list_changes(net: &Answers) -> impl Fn() + '_ {
 }
 
 /// An answer is being written in a new thread.
-fn writing(s: &mut Shell) {
+pub(super) fn writing(s: &mut Shell) {
     let project = s.ledger.add_project("demo", None).unwrap();
     let thread = s.ledger.start_thread(&project, None).unwrap();
     let (turn, _) = Turn::start(&mut s.ledger, &s.providers, &thread, "/long", &ModelRef::new("fake", "wide"), Mode::Quick).unwrap().unwrap();
@@ -754,7 +754,7 @@ fn a_stopped_download_does_not_stop_later_checks(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.update_in(cx, |s, window, cx| {
         s.updating.updater.install = |_, _, _| Err(Trouble::Stopped);
-        s.install_update(window, cx);
+        s.install_update(false, window, cx);
         s.not_now(window, cx);
     });
     cx.run_until_parked();

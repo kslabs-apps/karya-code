@@ -663,7 +663,8 @@ impl Shell {
         let req_format = self.settings.codesweep.format;
         let tid = thread.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.codesweep_cancel = Some(Arc::clone(&cancel));
+        self.codesweep_runs.push(Arc::clone(&cancel));
+        let ended = Arc::clone(&cancel);
         let snapshot = self.pre_answer_snapshots.remove(thread.as_str());
         let folder_bg = folder.clone();
         let bg = cx.background_executor().spawn(async move {
@@ -742,7 +743,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let done = bg.await;
             let _ = this.update(cx, |this, cx| {
-                this.codesweep_cancel = None;
+                this.codesweep_runs.retain(|run| !Arc::ptr_eq(run, &ended));
                 let Some((
                     res,
                     readonly_roots,
@@ -887,7 +888,8 @@ impl Shell {
             cx.notify();
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.codesweep_cancel = Some(Arc::clone(&cancel));
+        self.codesweep_runs.push(Arc::clone(&cancel));
+        let ended = Arc::clone(&cancel);
         let folder_bg = folder.clone();
         let bg = cx.background_executor().spawn(async move {
             let req = CsRequest {
@@ -909,7 +911,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let res = bg.await;
             let _ = this.update(cx, |this, cx| {
-                this.codesweep_cancel = None;
+                this.codesweep_runs.retain(|run| !Arc::ptr_eq(run, &ended));
                 match res {
                     Ok(resp) => {
                         let mut all = resp.findings;

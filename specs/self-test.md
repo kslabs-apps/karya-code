@@ -22,7 +22,8 @@ Code: `src/selftest.rs`. The first process only watches. It starts the same prog
 | first | a first start at a saved window place; a project; a Hindi question and its answer; another model in the middle of the thread; search; both themes; both languages; another window size |
 | second | the same threads, look, window size and position; a second copy of the app is refused |
 | crash | killed while a long answer arrives |
-| after | the cut turn is marked as interrupted, and the thread goes on |
+| after | the cut turn is marked as interrupted, goes on with "Continue" (once, also when pressed twice), and the thread goes on |
+| away | the window is closed while an answer is written: the app stays, the whole answer arrives, and then the app ends by itself |
 | lost-key | started without the key: a window says so, and the ledger stays byte for byte the same |
 | all | right after the kill, nothing typed or answered can be read in any file of the folder, the WAL included (`nothing-readable`); the window is never active (`no-focus`); nothing is left in the temp folder (`clean-up`) |
 
@@ -38,6 +39,10 @@ Keys go through the app's key bindings and the system's text input. Between the 
 
 - **macOS:** the app has no Dock icon and no menu bar (`WindowingRequest::Headless` sets the accessory policy before the app starts), never activates, and its window is a real one that is never ordered to the screen. Checked from outside with the system's window list: every window of the run was off screen.
 - **Windows:** a window that was never shown has no place there, so it has to be shown, without being activated. That only happens with `KS_CODE_SELFTEST_SHOW=1`, which the round on the Windows test laptop sets. Without it the self-test fails at once and opens nothing, so it cannot cover the work of a person. `WindowingRequest::Headless` must not be used there: despite gpui's documentation it forbids every window (CD-002). Nor must gpui's `Window::resize`, which the app itself never calls: on Windows it activates the window (CD-003). The test changes the size from outside instead, through a hidden PowerShell that calls `SetWindowPos` with `SWP_NOACTIVATE`. The check is the same everywhere, also on a CI computer: the window must not become the active one even of its own process, which is stricter than not being in front.
+
+## By hand: the hidden app
+
+`KS_CODE_SELFTEST_PART=away-live` with `KS_CODE_SELFTEST_FOLDER=<empty folder>` shows a real window in front, closes it after 10 seconds in the middle of a long answer and prints each second how much was written, until the app ends by itself (about 2 minutes). While something runs it also says how long a wait, some computing and a child program take. `KS_CODE_SELFTEST_ONCE=1` asks one long answer instead of two. `KS_CODE_SELFTEST_SLEEPY=1` leaves out the call that keeps the computer awake, to compare. On macOS start it through the app bundle (`open -n --stdout … --env …`), else the system does not treat it as an app.
 
 ## Not proven by it
 

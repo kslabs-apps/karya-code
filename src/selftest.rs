@@ -34,13 +34,17 @@ const FAULT: &str = "KS_CODE_SELFTEST_FAULT";
 
 /// Each start of the app, and the steps it must report, in this order. The app can end without an
 /// error and without having done anything, so the steps count and not how it ended.
-const PARTS: [(&str, &[&str]); 5] = [
+const PARTS: [(&str, &[&str]); 6] = [
     ("first", &["start", "project", "hindi-answer", "model-switch", "search", "handover-popup", "themes", "languages", "window-resized"]),
     ("second", &["restart-threads", "restart-look", "restart-window", "one-copy"]),
     ("crash", &[CUT]),
-    ("after", &["crash-recovered"]),
+    ("after", &["cut-off-continued", "crash-recovered"]),
+    ("away", &["closed-goes-on", "closed-ends-itself"]),
     (LOST_KEY, &[LOST_KEY]),
 ];
+/// Not one of [`PARTS`]: started by hand with a folder of its own, it shows a real window in front, closes it in
+/// the middle of a long answer and says each second how much was written, until the app ends by itself.
+const AWAY_LIVE: &str = "away-live";
 /// The step at which the app is killed.
 const CUT: &str = "crash-cut";
 /// The part that is started without the key.
@@ -678,8 +682,10 @@ pub(crate) fn no_window(reason: &str) {
 fn part_main(part: &str, folder: PathBuf) -> i32 {
     let part = part.to_owned();
     let fault = std::env::var(FAULT).unwrap_or_default();
+    let live = part == AWAY_LIVE;
     let showing = match fault.as_str() {
         "silent" => return 0,
+        _ if live => Showing::InFront,
         "no-window" => Showing::Refused,
         _ if may_show() => Showing::NotInFront,
         _ => Showing::Hidden,
@@ -692,7 +698,7 @@ fn part_main(part: &str, folder: PathBuf) -> i32 {
     // same. On Windows it means that no window can be opened at all, whatever gpui's documentation of
     // `with_windowing` says.
     // issue: CD-002
-    let app = if cfg!(target_os = "macos") { app.with_windowing(WindowingRequest::Headless) } else { app };
+    let app = if cfg!(target_os = "macos") && !live { app.with_windowing(WindowingRequest::Headless) } else { app };
     app.run(move |cx| {
         app::start(Ok(folder.clone()), keys, showing, cx);
         cx.spawn(async move |cx| {
@@ -738,11 +744,16 @@ impl Drive {
             return self.lost_key().await;
         }
         self.window = Some(self.find_window().await?);
+        if part == AWAY_LIVE {
+            return self.away_live().await;
+        }
         match part {
             "first" => self.first().await,
             "second" => self.second().await,
             "crash" => self.crash().await,
             "after" => self.after().await,
+            // The app has ended itself; there is no window left to look at.
+            "away" => return self.away().await,
             other => Err(format!("no part {other}")),
         }?;
         self.not_in_front()
@@ -1014,14 +1025,87 @@ impl Drive {
     }
 
     async fn after(&mut self) -> Step {
-        self.at = "crash-recovered";
+        self.at = "cut-off-continued";
         let (recovered, last) = self.shell(|s, _, _| (s.ledger.recovered(), s.entries.last().map(|e| e.body.clone())))?;
         check(recovered == 1 && matches!(last, Some(Body::TurnEnded { outcome: TurnOutcome::Interrupted, .. })), (recovered, &last))?;
+        let before = self.messages()?.len();
+        self.shell(|s, window, cx| {
+            s.continue_cut_off(window, cx);
+            s.continue_cut_off(window, cx);
+        })?;
+        self.until("the answer goes on", |s| s.running.is_empty()).await?;
+        check(self.messages()?.len() == before + 2 && !self.shell(|s, _, _| s.is_cut_off())?, "one question and one answer")?;
+        self.passed("cut-off-continued", "crash-recovered")?;
+
         let before = self.messages()?.len();
         self.ask("once more").await?;
         let said = self.messages()?;
         check(said.len() == before + 2 && said[before].0 == "once more", &said)?;
         self.passed("crash-recovered", "end")
+    }
+
+    async fn away(&mut self) -> Step {
+        self.at = "closed-goes-on";
+        let before = self.messages()?.len();
+        self.type_text("while I am away")?;
+        self.keys("enter")?;
+        let closed = self.shell(|s, window, cx| {
+            s.settings.notices_off = true;
+            s.close_window(window, cx)
+        })?;
+        check(!closed && self.shell(|s, _, _| !s.ended && s.background.is_some() && !s.running.is_empty())?, "it is away and works")?;
+        self.until("the answer", |s| s.running.is_empty()).await?;
+        check(self.messages()?.len() == before + 2, "the whole answer is there")?;
+        self.passed("closed-goes-on", "closed-ends-itself")?;
+
+        // As if it had been finished for long; the look that comes each second does the rest. The step is said
+        // at the end itself: on Windows nothing of this runs any more afterwards.
+        self.shell(|s, _, _| {
+            s.updating.updater.quit = |cx| {
+                println!("{OK}closed-ends-itself");
+                cx.quit();
+            };
+            s.finished_long_ago();
+        })?;
+        for _ in 0..400 {
+            self.wait().await;
+        }
+        Err("the app is still there".into())
+    }
+
+    async fn away_live(&mut self) -> Step {
+        self.at = AWAY_LIVE;
+        let project = self.folder.join("demo project");
+        std::fs::create_dir_all(&project).map_err(|e| e.to_string())?;
+        self.shell(|s, window, cx| s.add_folder(project, window, cx))?;
+        let start = Instant::now();
+        let (mut written, mut busy) = (0, true);
+        for second in 0.. {
+            if second == 0 || (second == 40 && std::env::var_os("KS_CODE_SELFTEST_ONCE").is_none()) {
+                self.shell(|s, window, cx| s.begin("/long", &ModelRef::new("fake", "wide"), Mode::Quick, window, cx))?;
+            }
+            if second == 10 {
+                let closed = self.shell(|s, window, cx| s.close_window(window, cx))?;
+                println!("closed: {closed}");
+            }
+            // Only while something runs: how little the idle app needs is measured from outside.
+            let speed = (second % 5 == 0 && busy).then(|| std::thread::spawn(speed));
+            self.cx.background_executor().timer(Duration::from_secs(1)).await;
+            if let Some(speed) = speed.and_then(|s| s.join().ok()) {
+                println!("{second:3} s, {speed}");
+            }
+            // Without drawing the window: that would be most of what an idle app does.
+            let window = self.window.ok_or("no window")?;
+            let (all, runs, away, awake, active) = window
+                .update(&mut self.cx, |s, window, _| {
+                    let open = s.open_turn().map_or(0, |t| t.text.len());
+                    (open, s.running.len(), s.background.is_some(), s.awake.is_some(), in_front(window))
+                })
+                .map_err(|e| e.to_string())?;
+            println!("{second:3} s, really {:6.2} s: +{:4} letters, runs {runs}, away {away}, awake {awake}, in front {active}", start.elapsed().as_secs_f32(), all.saturating_sub(written));
+            (written, busy) = (all, runs > 0);
+        }
+        Ok(())
     }
 
     /// The window that says why there are no conversations: its text, and whether it took the focus.
@@ -1055,6 +1139,22 @@ impl Drive {
             s.entries.iter().filter_map(message).collect()
         })
     }
+}
+
+/// How long this takes now: a wait of 25 ms (the test model waits so between two words), a fixed amount of
+/// computing here, and computing in a program that was started from here, as an agent is.
+fn speed() -> String {
+    let millis = |from: Instant| from.elapsed().as_secs_f32() * 1000.0;
+    let from = Instant::now();
+    (0..8).for_each(|_| std::thread::sleep(Duration::from_millis(25)));
+    let wait = millis(from) / 8.0;
+    let from = Instant::now();
+    std::hint::black_box((0..40_000_000u64).fold(1u64, |a, n| std::hint::black_box(a.wrapping_mul(31).wrapping_add(n))));
+    let here = millis(from);
+    let from = Instant::now();
+    let child = Command::new("/usr/bin/perl").args(["-e", "my $a = 1; for (1..1500000) { $a = ($a * 31 + $_) % 1000003 }"]).stdin(Stdio::null()).status();
+    let child = if child.is_ok_and(|s| s.success()) { format!("{:.0} ms", millis(from)) } else { "not measured".into() };
+    format!("a wait of 25 ms: {wait:.1} ms, computing here: {here:.0} ms, in a child: {child}")
 }
 
 /// Makes the window of a process larger by so many pixels of the display. The process itself has no

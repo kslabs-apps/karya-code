@@ -371,6 +371,10 @@ pub struct Shell {
     last_chrome_theme: Option<(ThemeMode, bool)>,
     /// Active quit confirmation dialog `(running_answers, running_helpers)` when closing with work in flight.
     quit_prompt: Option<(usize, usize)>,
+    /// Set while the window is away and the work goes on.
+    background: Option<background_view::Background>,
+    /// Held while an agent works, so that the computer does not fall asleep.
+    awake: Option<ks_code_cli::awake::Awake>,
     /// Active Bypass confirmation dialog for a thread (`D102`).
     bypass_confirm: Option<ThreadId>,
     /// Per-row text/number inputs for free-form `ask_person` questions (`07:59` point 7).
@@ -472,7 +476,10 @@ pub struct Shell {
     /// Karya CodeSweep per-thread results, one-shot agent-send guard, and Stop cancel flag (`Spec 30`).
     codesweep_results: HashMap<String, codesweep_glue::CodeSweepSummary>,
     codesweep_sent_threads: HashSet<String>,
-    codesweep_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// One for each CodeSweep that runs; true stops it.
+    codesweep_runs: Vec<Arc<std::sync::atomic::AtomicBool>>,
+    /// Answers whose changed files are still looked at before their review begins.
+    reviews_to_come: usize,
     /// Uncommitted file snapshots captured right before each answer starts (keyed by `thread_id`).
     pre_answer_snapshots: HashMap<String, HashMap<String, String>>,
     /// Spec 31 next-message suggestion state (in memory only, empty while switch is off).
@@ -772,6 +779,8 @@ impl Shell {
             last_badge: 0,
             last_titled_badge: 0,
             quit_prompt: None,
+            background: None,
+            awake: None,
             bypass_confirm: None,
             attention_inputs: HashMap::new(),
             project_form: None,
@@ -847,7 +856,8 @@ impl Shell {
             agni_install_status: None,
             codesweep_results: HashMap::new(),
             codesweep_sent_threads: HashSet::new(),
-            codesweep_cancel: None,
+            codesweep_runs: Vec::new(),
+            reviews_to_come: 0,
             pre_answer_snapshots: HashMap::new(),
             next_message: next_message_glue::NextMessageState::default(),
             last_tick: Instant::now(),
@@ -859,7 +869,8 @@ impl Shell {
             _subscriptions: subscriptions,
         };
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            this.window_focused = window.is_window_active();
+            this.window_focused = in_front(window);
+            this.background_activation(this.window_focused);
             if this.window_focused {
                 this.skipped = 0;
                 this.unread_done = 0;
@@ -869,9 +880,9 @@ impl Shell {
             }
         });
         let entity_for_close = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             entity_for_close
-                .update(cx, |this, cx| this.request_quit(cx))
+                .update(cx, |this, cx| this.close_window(window, cx))
                 .unwrap_or(true)
         });
         shell._subscriptions.push(activation);
@@ -1046,7 +1057,7 @@ impl Shell {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
-        let is_active = window.is_window_active();
+        let is_active = in_front(window);
         if let Some(stall_secs) = should_record_freeze(is_active, self.window_focused, elapsed, LOOK_EVERY) {
             ks_code_core::journal::record_freeze(stall_secs);
         }
@@ -1059,7 +1070,7 @@ impl Shell {
         self.sync_door_snapshot();
         self.sync_attention_inputs(cx);
         self.notify_attention_if_due();
-        if window.is_window_active() || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
+        if is_active || !self.running.is_empty() || self.skipped + 1 >= LOOK_RARELY {
             self.skipped = 0;
             self.look_at_ledger(cx);
         } else {
@@ -1074,12 +1085,13 @@ impl Shell {
                 self.settings_shown = false;
                 self.show(&id, window, cx);
             }
-            window.activate_window();
-            cx.activate(true);
+            self.come_back(window, cx);
         }
         if let Some(clicked_thread) = crate::notice::take_clicked_thread() {
             self.drain_clicked_thread(clicked_thread, window, cx);
         }
+        // Last: whoever has just come back does not see the app end.
+        self.look_at_background(window, cx);
     }
 
     /// Opens the waiting chat attached to a clicked macOS notification (including cold-launch clicks)
@@ -1099,8 +1111,7 @@ impl Shell {
             self.settings_shown = false;
             self.show(&id, window, cx);
         }
-        window.activate_window();
-        cx.activate(true);
+        self.come_back(window, cx);
     }
 
     /// Cheap when nothing happened.
@@ -1301,7 +1312,7 @@ impl Shell {
                 }
                 DoorCmd::OpenFolder { path, reply } => {
                     self.add_folder(path, window, cx);
-                    window.activate_window();
+                    self.come_back(window, cx);
                     let _ = reply.send(ks_code_core::door::CommandStatus::Ok);
                 }
             }
@@ -4208,6 +4219,12 @@ impl Shell {
             cx.notify();
             return false;
         }
+        // It would be cut off in a moment, also when the terminal asks.
+        if self.updating.step.is_final() {
+            self.error = Some(self.language().t("update.no_new_answer"));
+            cx.notify();
+            return false;
+        }
         let untold = Turn::untold(&self.ledger, &self.providers, thread, model).map(|u| u.map(|(project, p)| (project, (p.known_as(), p.name.clone()))));
         match self.ok(untold) {
             None => return false,
@@ -5593,9 +5610,11 @@ impl Shell {
                         let _ = ks_code_core::undo_store::snapshot_after_turn(&data, &tid, turn_seq, &folder);
                         ks_code_core::undo_store::turn_changed_files(&data, &tid, turn_seq)
                     });
+                    self.reviews_to_come += 1;
                     cx.spawn(async move |this, cx| {
                         let git_changed = bg.await;
                         let _ = this.update(cx, |this, cx| {
+                            this.reviews_to_come -= 1;
                             if this.running.contains_key(t_clone.as_str()) {
                                 return;
                             }
@@ -5763,6 +5782,13 @@ impl Shell {
         None
     }
 
+    /// The runs take themselves off the list when their program has ended.
+    fn stop_codesweep(&self) {
+        for cancel in &self.codesweep_runs {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     fn stop(&mut self, _: &Stop, _: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.open.as_ref().map(|t| t.id.clone()) else { return };
         self.stop_thread(&thread, cx);
@@ -5772,9 +5798,7 @@ impl Shell {
     fn stop_thread(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
         self.interrupt_peer_review(thread);
         self.antigravity_swarm_threads.remove(thread.as_str());
-        if let Some(cancel) = self.codesweep_cancel.take() {
-            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+        self.stop_codesweep();
         self.flush_fallback_usage(thread);
         if let Some(mut running) = self.running.remove(thread.as_str()) {
             let undo_ctx = running.undo_ctx.take();
@@ -5858,7 +5882,7 @@ impl Shell {
     /// Returns `true` when it is safe to quit immediately; otherwise opens the confirmation prompt.
     pub(crate) fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
         let busy = self.busy_for_quit();
-        if busy == (0, 0) {
+        if !self.works() {
             self.quit_prompt = None;
             self.end();
             return true;
@@ -6348,9 +6372,11 @@ impl Shell {
     fn quit_prompt_panel(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
         let (answers, helpers) = self.quit_prompt?;
         let title = l.t("quit.title");
-        let body = l
-            .with("quit.body", "answers", &answers.to_string())
-            .replace("{helpers}", &helpers.to_string());
+        let body = if (answers, helpers) == (0, 0) {
+            l.t("quit.body_other").to_string()
+        } else {
+            l.with("quit.body", "answers", &answers.to_string()).replace("{helpers}", &helpers.to_string())
+        };
         Some(
             deferred(
                 div()
@@ -6366,7 +6392,8 @@ impl Shell {
                             .id("quit-prompt")
                             .role(Role::Alert)
                             .aria_label(title.clone())
-                            .w(px(380.))
+                            .w(px(440.))
+                            .max_w_full()
                             .p_5()
                             .flex()
                             .flex_col()
@@ -6380,16 +6407,20 @@ impl Shell {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .justify_end()
                                     .gap_2()
                                     .child(button("quit-keep", l.t("quit.keep"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
                                         this.quit_prompt = None;
                                         cx.notify();
                                     })))
-                                    .child(primary("quit-stop", l.t("quit.stop"), c).on_click(cx.listener(|this, _, _, cx| {
+                                    .child(button("quit-stop", l.t("quit.stop"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
                                         this.quit_prompt = None;
-                                        this.end();
+                                        this.stop_and_end();
                                         cx.quit();
+                                    })))
+                                    .child(primary("quit-background", l.t("quit.background"), c).on_click(cx.listener(|this, _, window, cx| {
+                                        this.go_to_background(window, cx);
                                     }))),
                             ),
                     ),
@@ -6399,10 +6430,26 @@ impl Shell {
         )
     }
 
-    /// The window closes: what is still being answered is kept as far as it came. Runs once.
+    /// The app ends, and nobody chose to stop the answers: they are kept as far as they came, and the next
+    /// start offers to continue. Also when an update is installed at once.
     fn end(&mut self) {
+        self.end_answers(Turn::interrupt);
+    }
+
+    /// "Stop & Quit": the person stopped them.
+    fn stop_and_end(&mut self) {
+        self.end_answers(Turn::cancel);
+    }
+
+    /// Runs once.
+    fn end_answers(&mut self, how: fn(&mut Turn, &mut Ledger) -> ks_code_core::ledger::Result<()>) {
         if std::mem::replace(&mut self.ended, true) {
             return;
+        }
+        self.awake = None;
+        self.stop_codesweep();
+        for (_, cancel) in self.running_own_command.values() {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.end_dictation();
         self.end_connected();
@@ -6428,7 +6475,7 @@ impl Shell {
         }
         for (_, mut running) in self.running.drain() {
             // If this cannot be written, the next start marks the turn as interrupted.
-            let _ = running.turn.cancel(&mut self.ledger);
+            let _ = how(&mut running.turn, &mut self.ledger);
         }
         self.save_settings();
     }
@@ -9022,6 +9069,12 @@ impl Shell {
                             .gap_2()
                             .child(line)
                             .child(report_btn)
+                    } else if n + 1 == self.entries.len() && self.is_cut_off() {
+                        div().flex().flex_wrap().items_center().gap_2().child(line).child(
+                            button("turn-continue", l.t("turn.continue"), c)
+                                .border_color(c.border)
+                                .on_click(cx.listener(|this, _, window, cx| this.continue_cut_off(window, cx))),
+                        )
                     } else {
                         line
                     }
@@ -10350,7 +10403,7 @@ impl Render for Shell {
         #[cfg(test)]
         self.render_count.set(self.render_count.get() + 1);
         self.chat_selection.borrow_mut().begin_frame();
-        self.window_focused = window.is_window_active();
+        self.window_focused = in_front(window);
         if self.last_titled_badge != self.last_badge {
             self.set_title(window);
         }
@@ -10812,6 +10865,9 @@ fn ask_snapshot_present_in_attention(hub: &AttentionHub, thread: &ThreadId) -> b
     hub.pending().iter().any(|w| &w.thread == thread)
 }
 
+#[path = "background_view.rs"]
+mod background_view;
+use background_view::in_front;
 #[path = "codesweep_glue.rs"]
 mod codesweep_glue;
 #[path = "compact_glue.rs"]

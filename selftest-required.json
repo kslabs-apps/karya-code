@@ -14,7 +14,10 @@
   "one-copy",
   "crash-cut",
   "nothing-readable",
+  "cut-off-continued",
   "crash-recovered",
+  "closed-goes-on",
+  "closed-ends-itself",
   "lost-key",
   "no-focus",
   "clean-up"
