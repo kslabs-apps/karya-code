@@ -210,3 +210,138 @@ fn a_file_with_keys_is_not_read_by_its_headings_either() {
     }
     let _ = std::fs::remove_dir_all(here);
 }
+
+/// The search of Karya Code 1.8.0, word for word, to compare with.
+fn search_until_1_8_0(folder: &Path, text: &str, whole: bool, within: &str, limit: &Limits) -> io::Result<String> {
+    if text.is_empty() {
+        return Err(io::Error::other("Say what to look for."));
+    }
+    let (start, root) = (Instant::now(), folder.canonicalize()?);
+    let prefix = match within.trim_matches('/') {
+        "" | "." => String::new(),
+        part => format!("{}/", inside(folder, part)?.strip_prefix(&root).map_err(|_| io::Error::other("This is not in the project."))?.to_string_lossy().replace('\\', "/")),
+    };
+    let mut all: Vec<String> = files(&root).into_iter().filter(|f| f.starts_with(&prefix)).collect();
+    all.sort_unstable();
+    let (wanted, mut out, mut found, mut looked, mut read) = (text.to_lowercase(), String::new(), 0, 0, 0);
+    let mut stopped = None;
+    for file in &all {
+        let path = root.join(file);
+        let name = file.rsplit('/').next().unwrap_or(file);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.is_file() || meta.len() > LARGEST_FILE || file.split('/').any(may_be_secret) || name.is_empty() {
+            continue;
+        }
+        stopped = if looked >= limit.files {
+            Some("it looked at as many files as it may")
+        } else if read + meta.len() > limit.bytes {
+            Some("it read as much as it may")
+        } else if start.elapsed() > limit.time {
+            Some("it took as long as it may")
+        } else {
+            None
+        };
+        if stopped.is_some() {
+            break;
+        }
+        looked += 1;
+        read += meta.len();
+        let Ok(content) = std::fs::read(&path).map_err(drop).and_then(|b| if b.contains(&0) { Err(()) } else { String::from_utf8(b).map_err(drop) }) else { continue };
+        for (n, line) in content.lines().enumerate() {
+            if !has(&line.to_lowercase(), &wanted, whole) {
+                continue;
+            }
+            let shown = line.trim();
+            let shown = &shown[..shown.floor_char_boundary(limit.line)];
+            out.push_str(&format!("{file}:{}: {shown}\n", n + 1));
+            found += 1;
+            if found >= limit.matches || out.len() > LONGEST - 400 {
+                stopped = Some("it found as many matches as it shows");
+                break;
+            }
+        }
+        if stopped.is_some() {
+            break;
+        }
+    }
+    let (searched, cut) = (format!("{looked} of {} files", all.len()), stopped.map(|why| format!("[Cut: {why}; narrow it with folder or other words.]")));
+    Ok(match (found, cut) {
+        (0, None) => format!("Nothing found in {searched}."),
+        (0, Some(cut)) => format!("Nothing found in {searched}.\n{cut}"),
+        (_, None) => format!("{out}[{found} matches in {searched}.]"),
+        (_, Some(cut)) => format!("{out}{cut}"),
+    })
+}
+
+/// The same answer to the letter, whatever stops it. Only the time is left out: by the clock no two runs are the same.
+#[test]
+fn the_search_by_blocks_says_exactly_what_the_one_by_lines_said() {
+    let here = std::env::temp_dir().join(format!("ks-code-search-same-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&here);
+    let mut state = 0x4B61_7279_6131_3930u64;
+    let mut roll = |sides: usize| {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % sides
+    };
+    let words = ["needle", "Needle", "NEEDLES", "a_needle", "\u{212A}elvin", "kelvin", "\u{130}stanbul", "i\u{307}stanbul", "ΟΔΟΣ", "οδος", "ςς", "फ़ाइल", "ß", "x", " ", "\t", "\r", "\r\n", "\n", "\n", "\n"];
+    for n in 0..700 {
+        let folder = here.join(["", "src", "src/deep", "Zed"][roll(4)]);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut text: Vec<u8> = (0..roll(120)).flat_map(|_| words[if roll(3) == 0 { roll(words.len()) } else { 13 + roll(8) }].bytes()).collect();
+        match roll(25) {
+            0 => text.push(0),
+            1 => text.push(0xFF),
+            2 => text.extend("needle ".repeat(400).bytes()),
+            _ => {}
+        }
+        std::fs::write(folder.join(format!("{}{n}.{}", ["a", "B", "z"][roll(3)], ["rs", "txt", "pem", "md"][roll(4)])), text).unwrap();
+    }
+    let forever = Limits { time: Duration::from_secs(3600), ..Limits::USUAL };
+    let all = Limits { matches: usize::MAX, ..forever };
+    let (mut cut, mut whole_answers) = (0, 0);
+    for text in ["needle", "NEEDLE", "kelvin", "k", "istanbul", "\u{130}", "i", "οδος", "ΟΔΟΣ", "ς", "σ", "फ़ाइल", "ss", "x x", "e\nn", "\r", "absent"] {
+        for whole in [false, true] {
+            for within in ["", "src", "src/deep/"] {
+                for limit in [&forever, &all, &Limits { files: 7, ..forever }, &Limits { files: 300, ..forever }, &Limits { files: 0, ..forever }, &Limits { bytes: 9000, ..forever }, &Limits { bytes: 0, ..forever }, &Limits { matches: 1, ..forever }, &Limits { matches: 0, ..forever }, &Limits { matches: 13, line: 9, ..forever }] {
+                    let (old, new) = (search_until_1_8_0(&here, text, whole, within, limit).unwrap(), search(&here, text, whole, within, limit).unwrap());
+                    assert_eq!(new, old, "{text:?} whole {whole} in {within:?}");
+                    cut += usize::from(old.contains("[Cut:"));
+                    whole_answers += usize::from(old.contains(" matches in "));
+                }
+            }
+        }
+    }
+    assert!(cut > 50 && whole_answers > 50, "{cut} {whole_answers}");
+    std::fs::remove_dir_all(here).unwrap();
+}
+
+/// The look through the whole file must never say no where a line would say yes: only two letters outside of ASCII
+/// have a small one in ASCII. If a later Unicode adds a third, this fails.
+#[test]
+fn no_other_letter_becomes_a_small_one_of_ascii() {
+    let found: Vec<char> = ('\u{80}'..=char::MAX).filter(|c| c.to_lowercase().any(|l| l.is_ascii())).collect();
+    assert_eq!(found, ['\u{130}', '\u{212A}']);
+}
+
+/// `KS_BENCH_FOLDER=... cargo test --release -p ks-code-core --lib -- --ignored --nocapture --exact lookup::tests::time_of_a_search`
+#[test]
+#[ignore = "a measurement, not a test"]
+fn time_of_a_search() {
+    let Some(folder) = std::env::var_os("KS_BENCH_FOLDER").map(PathBuf::from) else { return };
+    let whole = Limits { files: usize::MAX, bytes: u64::MAX, matches: usize::MAX, line: 200, time: Duration::from_secs(3600) };
+    let took = |what: &dyn Fn() -> String| {
+        let mut all: Vec<_> = (0..7).map(|_| { let start = Instant::now(); let said = what(); (start.elapsed().as_secs_f64() * 1e3, said) }).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        (all[3].0, all[0].0, all.swap_remove(0).1)
+    };
+    for (what, text) in [("common", "self"), ("rare", "ledger"), ("missing", "zqxjkvbzqx")] {
+        for (name, limit) in [("no limits", &whole), ("usual limits", &Limits::USUAL)] {
+            let old = took(&|| search_until_1_8_0(&folder, text, false, "", limit).unwrap());
+            let new = took(&|| search(&folder, text, false, "", limit).unwrap());
+            let last = new.2.lines().last().unwrap_or_default();
+            println!("{what}, {name}: old median {:.0} ms (best {:.0}), new {:.0} ms (best {:.0}), same {}; {last}", old.0, old.1, new.0, new.1, old.2 == new.2);
+        }
+    }
+}
