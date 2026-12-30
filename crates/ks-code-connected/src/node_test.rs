@@ -16,6 +16,8 @@ fn quick() -> Pace {
         agree: Duration::from_secs(5),
         again: Duration::from_millis(30),
         again_most: Duration::from_millis(200),
+        race_delay: Duration::from_millis(100),
+        watch: Duration::from_millis(100),
     }
 }
 
@@ -361,7 +363,7 @@ fn one_that_says_nothing_any_more_is_gone() {
     mac.node.0.state().computers.insert(own.key, Computer { key: own.key, name: "x".into(), way: Way::Waits { token_hash: token_hash(&token) } });
     let enter = || {
         let mut session = Session::connect(TcpStream::connect(mac.at.unwrap()).unwrap(), &own, Purpose::Link, Arc::new(|_| true), SOON).unwrap();
-        session.send(&Greeting::Hello { protocol: PROTOCOL, name: "x".into(), token: Some(token.clone()) }).unwrap();
+        session.send(&Greeting::Hello { protocol: PROTOCOL, name: "x".into(), token: Some(token.clone()), can: vec![], at: vec![] }).unwrap();
         session.receive::<serde_json::Value>().unwrap();
         session
     };
@@ -416,7 +418,7 @@ fn too_much_that_waits_ends_the_link_and_is_told() {
     let token = Secret::new("1".repeat(64));
     mac.node.0.state().computers.insert(own.key, Computer { key: own.key, name: "x".into(), way: Way::Waits { token_hash: token_hash(&token) } });
     let mut session = Session::connect(TcpStream::connect(mac.at.unwrap()).unwrap(), &own, Purpose::Link, Arc::new(|_| true), SOON).unwrap();
-    session.send(&Greeting::Hello { protocol: PROTOCOL, name: "x".into(), token: Some(token) }).unwrap();
+    session.send(&Greeting::Hello { protocol: PROTOCOL, name: "x".into(), token: Some(token), can: vec![], at: vec![] }).unwrap();
     mac.connected();
     // The other side reads nothing.
     for number in 0..6 {
@@ -466,7 +468,7 @@ impl Peer {
     /// With the token it had first.
     fn enter(&self, at: SocketAddr) -> Option<Session> {
         let mut session = self.reach(at, Purpose::Link)?;
-        session.send(&Greeting::Hello { protocol: PROTOCOL, name: "peer".into(), token: Some(self.token.clone()) }).ok()?;
+        session.send(&Greeting::Hello { protocol: PROTOCOL, name: "peer".into(), token: Some(self.token.clone()), can: vec![], at: vec![] }).ok()?;
         matches!(session.receive(), Ok(Greeting::Hello { .. })).then_some(session)
     }
 
@@ -796,4 +798,84 @@ fn at_most_eight_computers_are_paired() {
     let windows = Side::with("Windows", quick(), None, None, known(MOST_COMPUTERS));
     windows.join(mac.at.unwrap(), "123456");
     assert_eq!(windows.failed().0, PairingTrouble::TooManyComputers);
+}
+
+#[test]
+fn tailscale_addresses_are_refused_with_switch_off_and_report_tailscale_off_in_v2() {
+    let (send, says) = channel();
+    let start = ToProgram::Start { protocol: PROTOCOL, name: "Win".into(), key: None, listen: None, computers: vec![] };
+    let node = Node::start_app(start, quick(), true, Box::new(move |said| drop(send.send(said)))).unwrap();
+    let _ = says.recv_timeout(SOON).unwrap(); // Ready
+    for addr in ["100.64.0.1:47531", "[fd7a:115c:a1e0::1]:47531", "[::ffff:100.64.0.1]:47531"] {
+        node.hear(ToProgram::JoinPairing { address: addr.into(), pin: Secret::new("123456".into()) }).unwrap();
+        let failed = std::iter::repeat_with(|| says.recv_timeout(SOON).unwrap())
+            .find_map(|s| if let FromProgram::PairingFailed { why, .. } = s { Some(why) } else { None })
+            .unwrap();
+        assert_eq!(failed, PairingTrouble::TailscaleOff, "{addr}");
+    }
+    // Non-Tailscale home IPv6 ULA is NOT blocked as TailscaleOff.
+    node.hear(ToProgram::JoinPairing { address: "[fd00::1]:47531".into(), pin: Secret::new("123456".into()) }).unwrap();
+    let failed = std::iter::repeat_with(|| says.recv_timeout(SOON).unwrap())
+        .find_map(|s| if let FromProgram::PairingFailed { why, .. } = s { Some(why) } else { None })
+        .unwrap();
+    assert_eq!(failed, PairingTrouble::NotReached, "home LAN IPv6 ULA stays allowed");
+    node.end();
+}
+
+#[test]
+fn v2_app_gets_peer_capabilities_and_races_to_a_good_address() {
+    let (send_a, says_a) = channel();
+    let (send_b, says_b) = channel();
+    let mac = Node::start_app(
+        ToProgram::Start { protocol: PROTOCOL, name: "Mac".into(), key: None, listen: Some("127.0.0.1:0".parse().unwrap()), computers: vec![] },
+        quick(),
+        true,
+        Box::new(move |s| drop(send_a.send(s))),
+    )
+    .unwrap();
+    let FromProgram::Ready { key: mac_key, listens: Some(mac_at), .. } = says_a.recv_timeout(SOON).unwrap() else { panic!() };
+    let own_b_secret = Own::generate();
+    let own_b = Own::read(&own_b_secret).unwrap();
+    let token = Secret::new("2".repeat(64));
+    mac.0.state().computers.insert(own_b.key, Computer { key: own_b.key, name: "Win".into(), way: Way::Waits { token_hash: token_hash(&token) } });
+    let of_mac = Computer { key: mac_key, name: "Mac".into(), way: Way::Connects { address: "127.0.0.1:1".into(), token } };
+    let win = Node::start_app(
+        ToProgram::Start { protocol: PROTOCOL, name: "Win".into(), key: Some(own_b_secret), listen: None, computers: vec![] },
+        quick(),
+        true,
+        Box::new(move |s| drop(send_b.send(s))),
+    )
+    .unwrap();
+    let _ = says_b.recv_timeout(SOON).unwrap();
+    // Register peer with a dead typed address, then provide a dead candidate before the working one via ToProgram::Addresses.
+    win.0.state().computers.insert(mac_key, of_mac.clone());
+    win.hear(ToProgram::Addresses { key: mac_key, at: vec!["127.0.0.1:47539".into(), mac_at.to_string()] }).unwrap();
+    win.0.clone().keep_connected(of_mac);
+    let mut got_peer = false;
+    let mut got_addr = false;
+    let deadline = Instant::now() + SOON;
+    while Instant::now() < deadline && !(got_peer && got_addr) {
+        if let Ok(said) = says_b.recv_timeout(Duration::from_millis(100)) {
+            match said {
+                FromProgram::Peer { key, commands } if key == mac_key && commands => got_peer = true,
+                FromProgram::Addresses { key, at } if key == mac_key && at.first().map(String::as_str) == Some(&mac_at.to_string()) => got_addr = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(got_peer, "expected Peer with commands=true on karya-link-2");
+    assert!(got_addr, "expected Addresses promoted with winning address first");
+    win.end();
+    mac.end();
+}
+
+#[test]
+fn v1_link_refuses_can_and_at_fields_in_greeting() {
+    let mac = Side::mac();
+    let own = Own::read(&Own::generate()).unwrap();
+    let token = Secret::new("3".repeat(64));
+    mac.node.0.state().computers.insert(own.key, Computer { key: own.key, name: "x".into(), way: Way::Waits { token_hash: token_hash(&token) } });
+    let mut session = Session::connect(TcpStream::connect(mac.at.unwrap()).unwrap(), &own, Purpose::Link, Arc::new(|_| true), SOON).unwrap();
+    session.send(&Greeting::Hello { protocol: PROTOCOL, name: "x".into(), token: Some(token), can: vec!["pack".into()], at: vec![] }).unwrap();
+    assert!(matches!(session.receive(), Ok(Greeting::No { why: Trouble::Broken })));
 }

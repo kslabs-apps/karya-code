@@ -133,7 +133,7 @@ fn id(thread: &ThreadId) -> Id {
 #[gpui::test]
 fn the_other_computers_threads_are_listed_continued_here_copied_and_gone_when_it_is_revoked(cx: &mut TestAppContext) {
     let folder = Folder::new("two");
-    let on = Settings { connected: crate::settings::ConnectedSwitch { on: true }, ..Settings::default() };
+    let on = Settings { connected: crate::settings::ConnectedSwitch { on: true, tailscale: false }, ..Settings::default() };
 
     // A, the Mac, with two threads in a shared project; B with nothing yet.
     let a_kept = Kept { key: Some(Secret::new("a".into())), computers: vec![Computer { key: B, name: "PC B".into(), way: Way::Waits { token_hash: Bytes32([1; 32]) } }], shared: Vec::new() };

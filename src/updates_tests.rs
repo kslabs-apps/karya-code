@@ -266,7 +266,7 @@ fn models_keys_and_settings_survive_an_in_app_update() {
         max_helpers: 8,
         helpers_unasked: true,
         logs: Extension::Off,
-        connected: ConnectedSwitch { on: true },
+        connected: ConnectedSwitch { on: true, tailscale: false },
         connectors: Connectors { claude: true, gemini: true, ..Default::default() },
         own: vec![source.clone()],
         pinned: vec!["note-1".into()],

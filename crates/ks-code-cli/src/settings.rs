@@ -159,17 +159,21 @@ pub struct Settings {
     pub files_pane_open: bool,
 }
 
-/// The one word of Connected Computers in `settings.toml`, which the app reads anyway. Whether its program is
+/// Settings of Connected Computers in `settings.toml`, which the app reads anyway. Whether its program is
 /// installed is decided by the program on the disk.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectedSwitch {
     pub on: bool,
+    /// Allows Tailscale addresses (`100.64.0.0/10` IPv4 and `fd7a:115c:a1e0::/48` IPv6) when this computer
+    /// has a Tailscale address itself. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tailscale: bool,
 }
 
 impl ConnectedSwitch {
     fn is_off(&self) -> bool {
-        !self.on
+        !self.on && !self.tailscale
     }
 }
 
@@ -405,7 +409,7 @@ mod tests {
             peer_partner: Some(ModelRef::new("gemini", "pro")),
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
-            connected: ConnectedSwitch { on: true },
+            connected: ConnectedSwitch { on: true, tailscale: false },
             codesweep: CodeSweepSettings::default(),
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],
@@ -431,8 +435,14 @@ mod tests {
         assert_eq!(Settings::load(&path).connectors, Connectors::default(), "off until the person turns them on");
         assert!(!Settings::load(&path).voice.is_on(), "not there until the person installs it");
         assert!(!Settings::load(&path).connected.on, "Connected Computers is off until the person turns it on");
+        assert!(!Settings::load(&path).connected.tailscale, "Tailscale is off until the person turns it on");
         Settings::default().save(&path).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("connected"), "nothing is written of it while it is off");
+        let ts_only = Settings { connected: ConnectedSwitch { on: false, tailscale: true }, ..Settings::default() };
+        ts_only.save(&path).unwrap();
+        let ts_toml = std::fs::read_to_string(&path).unwrap();
+        assert!(ts_toml.contains("tailscale = true"), "{ts_toml}");
+        assert_eq!(Settings::load(&path).connected, ConnectedSwitch { on: false, tailscale: true });
         std::fs::write(&path, "[connectors]\nclaude = true\n").unwrap();
         assert_eq!(Settings::load(&path).connectors, Connectors { claude: true, ..Default::default() });
         for (said, counts) in [("", 5), ("max_helpers = 3", 3), ("max_helpers = 12", 12), ("max_helpers = 500", 5)] {
@@ -531,7 +541,7 @@ mod tests {
             peer_partner: None,
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
-            connected: ConnectedSwitch { on: true },
+            connected: ConnectedSwitch { on: true, tailscale: false },
             codesweep: CodeSweepSettings { on: true, check: true, format: false },
             connectors: Connectors { gemini: true, ..Default::default() },
             own: vec![Source::new("own-1", ks_code_core::provider::Kind::Anthropic, "https://api.example.org/v1", "some-model", "32000", true).unwrap()],

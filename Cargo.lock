@@ -2859,7 +2859,9 @@ name = "ks-code-connected"
 version = "0.0.0"
 dependencies = [
  "curve25519-dalek",
+ "flate2",
  "ks-code-connected-wire",
+ "ks-code-core",
  "ring",
  "rustls",
  "rustls-webpki",

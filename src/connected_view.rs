@@ -51,6 +51,8 @@ pub(super) enum ConnectedAsk {
     Share { key: Bytes32, project: String, on: bool },
     /// The switch of Connected Computers.
     TurnOn(bool),
+    /// The single Tailscale switch covering both `100.64.0.0/10` and `fd7a:115c:a1e0::/48`.
+    Tailscale(bool),
 }
 
 /// The two fields for a PIN of another computer, made when the person first wants them.
@@ -129,6 +131,7 @@ fn why_key(why: PairingTrouble) -> &'static str {
         PairingTrouble::TooManyComputers => "connected.why.too_many_computers",
         PairingTrouble::NotReached => "connected.why.not_reached",
         PairingTrouble::NotPrivate => "connected.why.not_private",
+        PairingTrouble::TailscaleOff => "connected.why.tailscale_off",
         PairingTrouble::OtherVersion => "connected.why.other_version",
         PairingTrouble::Broken => "connected.why.broken",
     }
@@ -168,7 +171,7 @@ impl Shell {
         match &ask {
             ConnectedAsk::OpenPairing | ConnectedAsk::ClosePairing => page.pairing = Pairing::Closed,
             ConnectedAsk::Join { .. } => page.pairing = Pairing::Joining,
-            ConnectedAsk::Agreed { .. } | ConnectedAsk::Share { .. } | ConnectedAsk::TurnOn(_) => {}
+            ConnectedAsk::Agreed { .. } | ConnectedAsk::Share { .. } | ConnectedAsk::TurnOn(_) | ConnectedAsk::Tailscale(_) => {}
             ConnectedAsk::Revoke(key) => {
                 page.computers.retain(|p| p.key != *key);
                 page.revoking = None;
@@ -224,6 +227,7 @@ impl Shell {
         let page = &self.connected;
         let full = page.computers.len() >= MOST_COMPUTERS;
         let on = self.settings.connected.on;
+        let tailscale = self.settings.connected.tailscale;
         let installed = page.running.installed != Some(false);
         // Each text with an id of its own: the same place in the code shows several, and a screen reader needs them apart.
         let small = |id: ElementId, text: SharedString| div().text_size(px(13.)).text_color(c.subtle).child(text!(id = id, text));
@@ -326,12 +330,36 @@ impl Shell {
                 })
         });
 
+        let tailscale_row = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        share_switch(
+                            ElementId::from("connected-tailscale"),
+                            l.t("connected.tailscale.switch"),
+                            l.t("connected.tailscale.switch"),
+                            tailscale,
+                            c,
+                        )
+                        .on_click(ask(ConnectedAsk::Tailscale(!tailscale))),
+                    ),
+            )
+            .child(small(ElementId::from("connected-tailscale-about"), l.t("connected.tailscale.about")));
+
         div()
             .id("connected-page")
             .flex()
             .flex_col()
             .gap_3()
             .when(on && installed, |d| d.child(pairing))
+            .when(installed, |d| d.child(tailscale_row))
             .child(
                 div()
                     .flex()

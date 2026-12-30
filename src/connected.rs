@@ -17,7 +17,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 use ks_code_cli::voice::{self, Voice};
-use ks_code_connected_wire::{Bytes32, Computer, FromProgram, LARGEST_MESSAGE, MOST_WAITING, PROTOCOL, Secret, ToProgram, Trouble as Why, Way, is_computer_name};
+use ks_code_connected_wire::receipts::{ReceiptState, Receipts};
+use ks_code_connected_wire::{Bytes32, Computer, FromProgram, LARGEST_MESSAGE, MOST_WAITING, Outcome, PROTOCOL, Secret, ToProgram, Trouble as Why, Way, is_computer_name};
 use ks_code_core::connected::{Connected, Notice, Trouble};
 use ks_code_core::ledger::TurnId;
 use ks_utility::atomic::write_atomic;
@@ -67,6 +68,56 @@ impl Kept {
 
 fn kept_file(data: &Path) -> PathBuf {
     data.join("connected").join("computers")
+}
+
+fn addresses_file(data: &Path) -> PathBuf {
+    data.join("connected").join("addresses")
+}
+
+fn receipts_file(data: &Path) -> PathBuf {
+    data.join("connected").join("receipts")
+}
+
+/// Saved per-peer addresses (last good first), sealed with the ledger's key (`connected/addresses`).
+/// Never overwritten when unreadable.
+pub(super) fn read_addresses(ledger: &Ledger, data: &Path) -> io::Result<HashMap<Bytes32, Vec<String>>> {
+    let sealed = match std::fs::read(addresses_file(data)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        sealed => sealed?,
+    };
+    let text = ledger.open_connected_addresses(&sealed).ok_or_else(|| io::Error::other("the saved addresses cannot be opened"))?;
+    let pairs: Vec<(Bytes32, Vec<String>)> = serde_json::from_slice(&text).map_err(io::Error::other)?;
+    Ok(pairs.into_iter().collect())
+}
+
+pub(super) fn keep_addresses(ledger: &Ledger, data: &Path, addresses: &HashMap<Bytes32, Vec<String>>) -> io::Result<()> {
+    let pairs: Vec<(Bytes32, Vec<String>)> = addresses.iter().map(|(k, v)| (*k, v.clone())).collect();
+    let text = Zeroizing::new(serde_json::to_vec(&pairs).map_err(io::Error::other)?);
+    let sealed = ledger.close_connected_addresses(&text).map_err(io::Error::other)?;
+    let file = addresses_file(data);
+    let mut folder = std::fs::DirBuilder::new();
+    folder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder.create(file.parent().expect("it is in a folder"))?;
+    write_atomic(&file, &sealed)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Local `.local` host name(s) advertised on `karya-link-2` (C10, page 75).
+fn own_local_names() -> Vec<String> {
+    let raw = if cfg!(target_os = "macos") {
+        quiet("/usr/sbin/scutil").args(["--get", "LocalHostName"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    } else {
+        std::env::var("COMPUTERNAME").ok()
+    };
+    raw.into_iter()
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .map(|n| if n.to_ascii_lowercase().ends_with(".local") { n } else { format!("{n}.local") })
+        .collect()
 }
 
 /// What is kept; nothing when nothing was paired. An error when it does not open (another ledger's, or changed):
@@ -137,7 +188,7 @@ pub(super) fn to_program(ask: &ConnectedAsk) -> Option<ToProgram> {
         ConnectedAsk::Join { address, pin } => ToProgram::JoinPairing { address: with_port(address), pin: Secret::new(pin.clone()) },
         ConnectedAsk::Agreed { number, yes } => ToProgram::Agreed { number: *number, yes: *yes },
         ConnectedAsk::Revoke(key) => ToProgram::Revoke { key: *key },
-        ConnectedAsk::Share { .. } | ConnectedAsk::TurnOn(_) => return None,
+        ConnectedAsk::Share { .. } | ConnectedAsk::TurnOn(_) | ConnectedAsk::Tailscale(_) => return None,
     })
 }
 
@@ -223,7 +274,7 @@ impl Process {
     /// it is told, and at the end waits for it, [`ENDS`] at most.
     pub fn spawn(program: &Path, mut said: Said) -> io::Result<Process> {
         let mut command = Command::new(program);
-        command.current_dir(std::env::temp_dir()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        command.arg("--app=2").current_dir(std::env::temp_dir()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // no window
         let mut child = command.spawn()?;
@@ -299,6 +350,8 @@ pub(super) enum Problem {
     CannotKeep(String),
     /// That computer did what it must not; nothing more is taken from it while this program runs.
     Peer(Bytes32),
+    /// A paired computer uses a Tailscale address while the Tailscale switch is off (or no local Tailscale).
+    TailscaleOff(Bytes32),
     NotOn,
 }
 
@@ -337,10 +390,21 @@ pub(super) struct Runner {
     pub notices: Vec<(Bytes32, Notice)>,
     /// The threads of the other computers may have changed: the window reads them again.
     pub threads_stale: bool,
+    /// True once the helper answered `FromProgram::Talks { version: 2 }`.
+    pub helper_v2: bool,
+    /// Whether the owner turned on Tailscale addresses (off by default).
+    pub tailscale: bool,
+    /// Saved addresses per paired computer, sealed in `connected/addresses`.
+    pub addresses: HashMap<Bytes32, Vec<String>>,
+    /// True if `connected/addresses` exists but could not be opened (never overwrite).
+    addresses_locked: bool,
+    /// Durable receipt book for numbered remote commands (`connected/receipts`, C9).
+    pub receipts: Option<Receipts>,
 }
 
 impl Runner {
     pub fn new(data: &Path, kept: Kept, listen: Option<SocketAddr>) -> Runner {
+        let receipts = Receipts::open(receipts_file(data)).ok();
         Runner {
             data: data.into(),
             kept,
@@ -358,6 +422,29 @@ impl Runner {
             asked: false,
             notices: Vec::new(),
             threads_stale: false,
+            helper_v2: false,
+            tailscale: false,
+            addresses: HashMap::new(),
+            addresses_locked: false,
+            receipts,
+        }
+    }
+
+    pub fn load_addresses(&mut self, ledger: &Ledger) {
+        match read_addresses(ledger, &self.data) {
+            Ok(addresses) => {
+                self.addresses = addresses;
+                self.addresses_locked = false;
+            }
+            Err(_) => {
+                self.addresses_locked = true;
+            }
+        }
+    }
+
+    pub fn nudge(&mut self) {
+        if self.helper_v2 {
+            self.say(ToProgram::Nudge);
         }
     }
 
@@ -391,6 +478,10 @@ impl Runner {
             ConnectedAsk::Revoke(key) => {
                 self.kept.computers.retain(|c| c.key != *key);
                 self.kept.shared.retain(|(k, _)| k != key);
+                self.addresses.remove(key);
+                if !self.addresses_locked {
+                    let _ = keep_addresses(ledger, &self.data, &self.addresses);
+                }
                 self.keep(ledger);
                 if let Some(sync) = &mut self.sync {
                     sync.close(*key); // what it sent stays on the disk until the person removes it
@@ -400,6 +491,12 @@ impl Runner {
                 // Nothing of it reaches the window any more: its threads go at once.
                 self.notices.retain(|(k, _)| k != key);
                 self.threads_stale = true;
+            }
+            ConnectedAsk::Tailscale(on) => {
+                self.tailscale = *on;
+                if self.helper_v2 {
+                    self.say(ToProgram::Here { names: own_local_names(), tailscale: *on });
+                }
             }
             ConnectedAsk::Share { key, project, on } => {
                 if !self.kept.computers.iter().any(|c| c.key == *key) {
@@ -496,6 +593,33 @@ impl Runner {
             self.asked = false;
         }
         match said {
+            FromProgram::Talks { version } => {
+                self.helper_v2 = version >= 2;
+                if self.helper_v2 {
+                    self.out.push(ToProgram::Here { names: own_local_names(), tailscale: self.tailscale });
+                    for (key, at) in self.addresses.clone() {
+                        if !at.is_empty() && self.kept.computers.iter().any(|c| c.key == key) {
+                            self.out.push(ToProgram::Addresses { key, at });
+                        }
+                    }
+                }
+            }
+            FromProgram::Peer { key, commands } => {
+                if let Some(sync) = &mut self.sync
+                    && self.kept.computers.iter().any(|c| c.key == key)
+                {
+                    let _ = sync.set_peer_commands(key, commands);
+                    self.pump(ledger, key);
+                }
+            }
+            FromProgram::Addresses { key, at } => {
+                if self.kept.computers.iter().any(|c| c.key == key) {
+                    self.addresses.insert(key, at);
+                    if !self.addresses_locked {
+                        let _ = keep_addresses(ledger, &self.data, &self.addresses);
+                    }
+                }
+            }
             FromProgram::Ready { key, new_key, listens } => {
                 if let Some(new_key) = new_key {
                     // Kept before anything is paired, or nothing that is paired later could be used again.
@@ -552,13 +676,16 @@ impl Runner {
                     self.pump(ledger, key);
                 }
             }
-            FromProgram::Disconnected { key, .. } => {
+            FromProgram::Disconnected { key, why } => {
                 if let Some(sync) = &mut self.sync {
                     sync.disconnected(key);
                 }
                 self.online.remove(&key);
                 self.waiting.remove(&key);
                 self.threads_stale = true;
+                if why == Why::TailscaleOff {
+                    self.problem = Some(Problem::TailscaleOff(key));
+                }
             }
             FromProgram::Got { from, message } => {
                 if self.cut.contains(&from) {
@@ -568,15 +695,28 @@ impl Runner {
                 match sync.got(ledger, from, message) {
                     Ok(notices) => {
                         for notice in notices {
-                            let Notice::Words { entries, gone } = notice else {
-                                self.notices.push((from, notice));
-                                continue;
-                            };
-                            if let Ok(Some(words)) = voice::take_words(ledger, &self.data, voice, entries, gone) {
-                                // Merged and sealed with this ledger's key; the others get the result.
-                                let (entries, gone) = voice::words_to_send(&words);
-                                let _ = sync.tell_words(entries, gone);
-                                heard.words = true;
+                            match notice {
+                                Notice::Words { entries, gone } => {
+                                    if let Ok(Some(words)) = voice::take_words(ledger, &self.data, voice, entries, gone) {
+                                        // Merged and sealed with this ledger's key; the others get the result.
+                                        let (entries, gone) = voice::words_to_send(&words);
+                                        let _ = sync.tell_words(entries, gone);
+                                        heard.words = true;
+                                    }
+                                }
+                                Notice::DoStop { number, thread, turn } => {
+                                    let existing = self.receipts.as_mut().and_then(|r| r.begin(from, number).ok().flatten());
+                                    if let Some(state) = existing {
+                                        let _ = sync.answer_done(from, number, state.to_outcome());
+                                    } else {
+                                        self.notices.push((from, Notice::DoStop { number, thread, turn }));
+                                    }
+                                }
+                                Notice::HowAsked { number } => {
+                                    let outcome = self.receipts.as_ref().and_then(|r| r.get(from, number)).map_or(Outcome::NotFound, ReceiptState::to_outcome);
+                                    let _ = sync.answer_done(from, number, outcome);
+                                }
+                                other => self.notices.push((from, other)),
                             }
                         }
                     }
@@ -701,6 +841,7 @@ impl Shell {
             Problem::Locked => l.t("connected.locked"),
             Problem::CannotKeep(reason) => l.with("connected.cannot_keep", "reason", &reason),
             Problem::Peer(key) => l.with("connected.peer", "name", &name(key)),
+            Problem::TailscaleOff(key) => l.with("connected.tailscale.stopped", "name", &name(key)),
             Problem::NotOn => l.t("connected.turn_on"),
         });
     }
@@ -747,6 +888,7 @@ impl Shell {
         for ask in asks {
             match ask {
                 ConnectedAsk::TurnOn(on) => self.turn_connected(on, cx),
+                ConnectedAsk::Tailscale(on) => self.turn_tailscale(on, cx),
                 ConnectedAsk::Revoke(_) | ConnectedAsk::Share { .. } => {
                     // Kept at once, with the program or without.
                     if let Some(runner) = &mut self.connected.running.runner {
@@ -815,12 +957,31 @@ impl Shell {
         }
     }
 
+    fn turn_tailscale(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.connected.tailscale = on;
+        self.save_settings();
+        if let Some(runner) = &mut self.connected.running.runner {
+            runner.ask(&mut self.ledger, &ConnectedAsk::Tailscale(on));
+        }
+        self.connected_said(cx);
+    }
+
+    /// Tells `karya-connected` that the window came to the front or the network may have changed (C3).
+    pub(super) fn connected_nudge(&mut self, cx: &mut Context<Self>) {
+        if let Some(runner) = &mut self.connected.running.runner {
+            runner.nudge();
+            self.connected_said(cx);
+        }
+    }
+
     /// Starts the program, with what is kept and what the person asked for now.
     fn start_connected(&mut self, kept: Kept, cx: &mut Context<Self>) {
         let Some(data) = self.data_folder() else { return };
         let at = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), PORT);
         let listen = listens(&kept, &self.connected.asks).then_some(at);
-        let runner = Runner::new(&data, kept, listen);
+        let mut runner = Runner::new(&data, kept, listen);
+        runner.tailscale = self.settings.connected.tailscale;
+        runner.load_addresses(&self.ledger);
         let running = &mut self.connected.running;
         running.number += 1;
         let number = running.number;

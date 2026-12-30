@@ -218,6 +218,19 @@ impl Seal {
         self.open(record, &self.computers_bound())
     }
 
+    /// Known addresses of paired computers (`connected/addresses`), bound to this ledger and to being that.
+    fn connected_addresses_bound(&self) -> Vec<u8> {
+        [b"ks-code connected addresses 1\0", &self.ledger[..]].concat()
+    }
+
+    pub fn close_connected_addresses(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.close(text, &self.connected_addresses_bound())
+    }
+
+    pub fn open_connected_addresses(&self, record: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.open(record, &self.connected_addresses_bound())
+    }
+
     /// A user-written problem report note in the local journal, bound to this ledger and to being that.
     fn note_bound(&self) -> Vec<u8> {
         [b"ks-code journal note 1\0", &self.ledger[..]].concat()

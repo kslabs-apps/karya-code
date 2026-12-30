@@ -452,6 +452,16 @@ impl Ledger {
         self.seal.open_computers(record)
     }
 
+    /// Seals known addresses of paired computers (`connected/addresses`).
+    pub fn close_connected_addresses(&self, text: &[u8]) -> Result<Vec<u8>> {
+        self.seal.close_connected_addresses(text)
+    }
+
+    /// Opens known addresses of paired computers sealed by [`Self::close_connected_addresses`].
+    pub fn open_connected_addresses(&self, record: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.seal.open_connected_addresses(record)
+    }
+
     /// Encrypts a user-written problem report note for the local journal with this ledger's key.
     pub fn close_note(&self, note: &[u8]) -> Result<Vec<u8>> {
         self.seal.close_note(note)

@@ -33,7 +33,7 @@ fn open(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
 
 /// Turned on: the page shows pairing only then.
 fn on() -> Settings {
-    Settings { connected: crate::settings::ConnectedSwitch { on: true }, ..Settings::default() }
+    Settings { connected: crate::settings::ConnectedSwitch { on: true, tailscale: false }, ..Settings::default() }
 }
 
 fn spoken(cx: &mut VisualTestContext) -> String {

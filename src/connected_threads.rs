@@ -9,7 +9,8 @@
 
 use std::time::Instant;
 
-use ks_code_connected_wire::{Bytes32, Refusal};
+use ks_code_connected_wire::receipts::ReceiptState;
+use ks_code_connected_wire::{Bytes32, Outcome, Refusal};
 use ks_code_core::connected::{Connected, Notice};
 
 use super::connected_view::{Handover, ThreadThere, Viewing};
@@ -153,6 +154,11 @@ impl Shell {
         self.entries.clear();
         self.list.reset(0);
         self.connected.viewing = Some(Viewing { copy, thread, project });
+        if let Some(peer) = copy
+            && let Some(sync) = self.connected.running.runner.as_mut().and_then(|r| r.sync.as_mut())
+        {
+            sync.prefer_thread(peer, Some(id.clone()));
+        }
         self.reload_there();
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
@@ -259,13 +265,24 @@ impl Shell {
         self.connected_said(cx);
     }
 
+    fn command_number(&self) -> u64 {
+        use std::hash::{BuildHasher, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+        h.finish()
+    }
+
     /// The person said yes to the question: the answer there is stopped, and the thread asked for once it has.
     pub(super) fn stop_and_continue(&mut self, cx: &mut Context<Self>) {
         self.connected.stop_first = false;
         let Some((peer, id)) = self.connected.viewing.as_ref().and_then(|v| Some((v.copy?, v.thread.id.clone()))) else { return };
+        let number = self.command_number();
         let Some(runner) = &mut self.connected.running.runner else { return };
         if let Some(sync) = &mut runner.sync
-            && sync.stop(peer, &id).is_ok()
+            && sync.stop_numbered(peer, &id, number).is_ok()
         {
             self.connected.handover = Some((peer, id, Handover::Stopping));
             runner.pump(&mut self.ledger, peer);
@@ -276,9 +293,10 @@ impl Shell {
     /// Stop: the computer that writes is asked to stop its answer. It decides; the thread stays there.
     pub(super) fn stop_there(&mut self, cx: &mut Context<Self>) {
         let Some((peer, id)) = self.connected.viewing.as_ref().and_then(|v| Some((v.copy?, v.thread.id.clone()))) else { return };
+        let number = self.command_number();
         let Some(runner) = &mut self.connected.running.runner else { return };
         if let Some(sync) = &mut runner.sync {
-            let _ = sync.stop(peer, &id);
+            let _ = sync.stop_numbered(peer, &id, number);
             runner.pump(&mut self.ledger, peer);
         }
         self.connected_said(cx);
@@ -376,8 +394,34 @@ impl Shell {
             match notice {
                 Notice::Offers | Notice::Words { .. } | Notice::Arrived(_) => {}
                 Notice::Thread(id) | Notice::Live(id) => again |= viewed.as_ref() == Some(&id),
-                // The other computer asks to stop the answer that runs here.
+                // The other computer asks to stop the answer that runs here (legacy v1).
                 Notice::StopAsked(id) => self.stop_thread(&id, cx),
+                // Numbered stop for a specific turn (C9): never stops a later turn, records durable outcome.
+                Notice::DoStop { number, thread, turn } => {
+                    let matches_turn = self.running.get(thread.as_str()).is_some_and(|r| r.turn.id() == &turn);
+                    let state = if matches_turn {
+                        self.stop_thread(&thread, cx);
+                        ReceiptState::Done
+                    } else {
+                        ReceiptState::NotFound
+                    };
+                    if let Some(runner) = &mut self.connected.running.runner {
+                        if let Some(receipts) = &mut runner.receipts {
+                            let _ = receipts.record(peer, number, state);
+                        }
+                        if let Some(sync) = &mut runner.sync {
+                            let _ = sync.answer_done(peer, number, state.to_outcome());
+                        }
+                        runner.pump(&mut self.ledger, peer);
+                    }
+                }
+                Notice::HowAsked { .. } => {}
+                Notice::CommandDone { thread, how: Outcome::Unknown, .. } => {
+                    if let Some(id) = thread {
+                        self.connected.note = Some((id, l.with("connected.thread.stop_unknown", "name", &self.computer_name(&peer))));
+                    }
+                }
+                Notice::CommandDone { .. } => {}
                 // Given away: here it can only be read from now on.
                 Notice::Given(id) => {
                     if self.is_open(&id) {
