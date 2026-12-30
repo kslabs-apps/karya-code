@@ -710,6 +710,8 @@ impl Ledger {
             return Err(LedgerError::HeldElsewhere);
         }
 
+        // Nothing of a deleted thread stays in memory.
+        self.texts.take();
         let dropped = if remove_all_projects {
             let mut q = self.conn.prepare("SELECT id FROM threads")?;
             q.query_map([], |r| r.get::<_, String>(0).map(ThreadId))?
@@ -934,7 +936,7 @@ pub fn cleanup_deleted_thread_files(
                                     if dropped_set.contains(&t.id) {
                                         continue;
                                     }
-                                    let entries = match ledger.entries(&t.id) {
+                                    let entries = match ledger.entries_without_tool_texts(&t.id) {
                                         Ok(es) => es,
                                         Err(_) => {
                                             scan_failed = true;

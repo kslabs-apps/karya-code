@@ -1206,6 +1206,14 @@ fn tool_calls_are_read_from_the_events_as_they_were_from_the_table() {
         assert!(all.iter().flatten().any(|e| e.inherited) && all.iter().flatten().any(|e| matches!(&e.body, Body::Tool { result: None, .. })), "seed {seed}: it has all that is to be looked at");
         for (t, tools) in threads.iter().zip(&all) {
             assert_eq!(*tools, tools_of_1_8_0(&l, t), "seed {seed}");
+            let mut whole = l.entries(t).unwrap();
+            for e in &mut whole {
+                if let Body::Tool { input, result, .. } = &mut e.body {
+                    input.clear();
+                    if let Some((_, output)) = result { output.clear() }
+                }
+            }
+            assert_eq!(l.entries_without_tool_texts(t).unwrap(), whole, "seed {seed}: all but the texts");
         }
         write_as_1_8_0(&all_events(&l), &older.0);
         let mut old = older.open().unwrap();
@@ -1258,8 +1266,9 @@ fn every_changed_byte_of_a_tool_call_is_found_at_the_start() {
         // Changed after the start: whoever looks at the thread gets an error and no other text.
         let mut bad = good.clone();
         bad[good.len() / 2] ^= 1;
+        l.texts.take(); // as after a look at another conversation
         l.conn.execute("UPDATE disk.events SET sealed = ?1 WHERE seq = ?2", params![bad, seq]).unwrap();
-        assert!(matches!(l.entries(&t), Err(LedgerError::BadEvent { seq: s, .. }) if s == seq));
+        assert!(matches!(l.entries(&t), Err(LedgerError::BadEvent { seq: s, .. }) if s == seq) && l.texts.borrow().is_empty());
         l.conn.execute("UPDATE disk.events SET sealed = ?1 WHERE seq = ?2", params![good, seq]).unwrap();
         assert_eq!(l.entries(&t).unwrap().len(), 4);
     }
@@ -1357,4 +1366,33 @@ fn a_killed_rewrite_loses_nothing() {
         assert!(fs::read_dir(&dir.0).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().contains("rewriting")), "round {round}: nothing is left lying");
     }
     assert!(cut > 0, "no round was cut off in the middle");
+}
+
+/// What is kept of the last conversation never hides something new, and nothing of a deleted thread stays.
+#[test]
+fn a_conversation_that_is_read_again_is_always_the_present_one() {
+    let mut l = Ledger::in_memory().unwrap();
+    let p = l.add_project("p", None).unwrap();
+    let (t, other) = (l.start_thread(&p, None).unwrap(), l.start_thread(&p, None).unwrap());
+    let call = l.call_tool(&t, &a(), "", "read", "input").unwrap();
+    assert!(matches!(&tools(&l, &t)[0].body, Body::Tool { result: None, .. }));
+    let side = l.branch(&t, l.entries(&t).unwrap()[0].seq).unwrap();
+    l.finish_tool(&t, &call, ToolStatus::Done, "output").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(&tools(&l, &t)[0].body, Body::Tool { result: Some((_, out)), .. } if out == "output"));
+        assert!(matches!(&tools(&l, &side)[0], Entry { inherited: true, body: Body::Tool { result: None, input, .. }, .. } if input == "input"));
+        assert!(tools(&l, &other).is_empty() && l.texts.borrow().is_empty());
+    }
+    // More than may be kept: all of it is read all the same.
+    let long = "0123456789abcdef".repeat(MOST_TEXTS / 16 - 1);
+    let call = l.call_tool(&t, &a(), "", "read", "").unwrap();
+    l.finish_tool(&t, &call, ToolStatus::Done, &long).unwrap();
+    let call = l.call_tool(&t, &a(), "", "read", "").unwrap();
+    l.finish_tool(&t, &call, ToolStatus::Done, "one more line of text").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(&tools(&l, &t)[..], [_, Entry { body: Body::Tool { result: Some((_, one)), .. }, .. }, Entry { body: Body::Tool { result: Some((_, two)), .. }, .. }] if *one == long && two == "one more line of text"));
+        assert!(l.texts.borrow().len() < 6);
+    }
+    l.rewrite_deleting(&HashSet::from([t]), false).unwrap();
+    assert!(l.texts.borrow().is_empty());
 }

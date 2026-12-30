@@ -241,7 +241,15 @@ fn ten_thousand_tool_calls() {
     let (n, tools) = (entries.len(), entries.iter().filter(|e| matches!(e.body, Body::Tool { .. })).count());
     drop(entries);
     let (median, best) = timed(9, || l.entries(&largest.id).unwrap());
+    let other = l.threads(&project.id, false).unwrap().into_iter().find(|t| t.id != largest.id).unwrap();
+    let first: Vec<f64> = (0..5).map(|_| {
+        l.entries(&other.id).unwrap(); // so that nothing of the largest one is kept
+        timed(1, || l.entries(&largest.id).unwrap()).0
+    }).collect();
+    println!("(d) the first time: {first:.1?} ms");
     println!("(d) entries() of the largest thread ({n} entries, {tools} calls, {:.1} MB): median {median:.1} ms, best {best:.1} ms", bytes as f64 / 1e6);
+    let (median, best) = timed(5, || l.threads(&project.id, false).unwrap().iter().map(|t| l.entries(&t.id).unwrap().len()).sum::<usize>());
+    println!("(e) entries() of all {THREADS} threads: median {median:.0} ms, best {best:.0} ms");
     drop(l);
     let (median, best) = timed(5, || Ledger::open(&folder, &key()).unwrap());
     println!("(c) Ledger::open with rebuild: median {median:.0} ms, best {best:.0} ms");

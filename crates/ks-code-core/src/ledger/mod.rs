@@ -17,6 +17,8 @@ mod seal;
 mod search;
 mod views;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -209,7 +211,13 @@ pub struct Ledger {
     recovered: usize,
     /// Another computer's threads ([`Ledger::open_replica`]).
     replica: bool,
+    /// The tool calls that [`Ledger::entries`] read last, by their places: the window reads the open conversation again
+    /// after every write.
+    texts: RefCell<HashMap<Seq, Stored>>,
 }
+
+/// How much text [`Ledger::texts`] may hold.
+const MOST_TEXTS: usize = 32 << 20;
 
 fn system_clock() -> i64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -385,7 +393,7 @@ impl Locked {
         let first = in_memory || self.lock.is_some();
         let mut ledger = Ledger {
             conn: self.conn, seal: Arc::new(seal), end, number: None, lock: self.lock, pen: None, folder: (!in_memory).then_some(self.folder),
-            seen, plain_left, clock: self.clock, recovered: 0, replica,
+            seen, plain_left, clock: self.clock, recovered: 0, replica, texts: RefCell::default(),
         };
         // The first lock may be free while the owner runs: it took over, and the one before has just let go.
         if first && !ledger.own(When::NoAnswerRuns)? {
@@ -1098,6 +1106,16 @@ impl Ledger {
     /// The whole conversation of a thread, what it shares with the threads it was branched from
     /// included, in order.
     pub fn entries(&self, thread: &ThreadId) -> Result<Vec<Entry>> {
+        self.conversation(thread, true)
+    }
+
+    /// The same for whoever wants the messages, or the names and ends of the tool calls: what tools were given and what
+    /// they answered is left empty. That is much faster, since those texts have to be read from the file.
+    pub fn entries_without_tool_texts(&self, thread: &ThreadId) -> Result<Vec<Entry>> {
+        self.conversation(thread, false)
+    }
+
+    fn conversation(&self, thread: &ThreadId, texts: bool) -> Result<Vec<Entry>> {
         let mut out: Vec<Entry> = Vec::new();
         let parts = views::lineage(&self.conn, thread)?;
         // A result that came after the branch is not part of it, also when it is in a shared thread.
@@ -1135,34 +1153,55 @@ impl Ledger {
                  WHERE t.thread = ?1 AND t.ended_seq <= ?2 AND t.outcome <> 'done'",
                 &|r| Ok(Body::TurnEnded { outcome: word(r, "outcome", TurnOutcome::from_word)?, detail: r.get("detail")? }),
             )?;
-            self.tools(id, *until, inherited, &mut out)?;
+            if !texts {
+                push(
+                    "SELECT t.seq, t.id, t.name, iif(t.finished_seq <= ?2, t.status, NULL) AS status, e.at_ms
+                     FROM tool_calls t JOIN disk.events e USING (seq) WHERE t.thread = ?1 AND t.seq <= ?2",
+                    &|r| {
+                        let ended = r.get::<_, Option<String>>("status")?.is_some();
+                        let result = if ended { Some((word(r, "status", ToolStatus::from_word)?, String::new())) } else { None };
+                        Ok(Body::Tool { id: CallId(r.get("id")?), name: r.get("name")?, input: String::new(), result })
+                    },
+                )?;
+            }
+        }
+        if texts {
+            self.tools(thread, &parts, &mut out)?;
         }
         out.sort_by_key(|e| e.seq);
         Ok(out)
     }
 
-    /// Adds the tool calls of one thread up to `until`. What they were given and what they answered is only in the
+    /// Adds the tool calls of a conversation. What they were given and what they answered is only in the
     /// events, so it is read and decrypted here.
-    fn tools(&self, thread: &ThreadId, until: Seq, inherited: bool, out: &mut Vec<Entry>) -> Result<()> {
+    fn tools(&self, thread: &ThreadId, parts: &[views::Part], out: &mut Vec<Entry>) -> Result<()> {
         // Each place with the number of its call: the call itself, and its end when that is part of the conversation.
         let mut places: Vec<(Seq, usize)> = Vec::new();
-        let mut calls: Vec<Option<Entry>> = Vec::new();
-        {
+        let (mut calls, mut inherited): (Vec<Option<Entry>>, Vec<bool>) = Default::default();
+        for views::Part { thread: id, until } in parts {
             let mut q = self.conn.prepare_cached("SELECT seq, iif(finished_seq <= ?2, finished_seq, NULL) FROM tool_calls WHERE thread = ?1 AND seq <= ?2")?;
-            let mut rows = q.query(params![thread.0, until])?;
+            let mut rows = q.query(params![id.0, until])?;
             while let Some(r) = rows.next()? {
                 places.push((r.get(0)?, calls.len()));
                 places.extend(r.get::<_, Option<Seq>>(1)?.map(|end| (end, calls.len())));
                 calls.push(None);
+                inherited.push(id != thread);
             }
         }
         places.sort_unstable();
         let mut events = leases::Reader::new(&self.conn, &self.seal);
+        let mut before = self.texts.take();
+        let (mut kept, mut size) = (HashMap::new(), 0);
         for (seq, n) in places {
-            let Stored { at_ms, event, .. } = events.event(seq)?;
+            let stored = before.remove(&seq).map_or_else(|| events.event(seq), Ok)?;
+            size += if let Event::ToolCalled { input: text, .. } | Event::ToolFinished { output: text, .. } = &stored.event { text.len() } else { 0 };
+            if size <= MOST_TEXTS {
+                kept.insert(seq, stored.clone());
+            }
+            let Stored { at_ms, event, .. } = stored;
             match (event, &mut calls[n]) {
                 (Event::ToolCalled { call: id, name, input, .. }, call @ None) => {
-                    *call = Some(Entry { seq, at_ms, inherited, body: Body::Tool { id, name, input, result: None } });
+                    *call = Some(Entry { seq, at_ms, inherited: inherited[n], body: Body::Tool { id, name, input, result: None } });
                 }
                 (Event::ToolFinished { call: ended, status, output, .. }, Some(Entry { body: Body::Tool { id, result, .. }, .. })) if ended == *id => {
                     *result = Some((status, output));
@@ -1171,6 +1210,7 @@ impl Ledger {
             }
         }
         out.extend(calls.into_iter().flatten());
+        self.texts.replace(kept);
         Ok(())
     }
 
