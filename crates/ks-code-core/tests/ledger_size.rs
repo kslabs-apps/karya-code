@@ -1,6 +1,6 @@
 //! How large and how slow a store with 10,000 tool calls is. A measurement, not a test:
 //!
-//! `KS_BENCH_DIR=~/aiDevTest/karya-ledger/new cargo test --release -p ks-code-core --lib -- --ignored --nocapture --exact ledger::bench::ten_thousand_tool_calls`
+//! `KS_BENCH_DIR=~/aiDevTest/karya-ledger/new cargo test --release -p ks-code-core --test ledger_size -- --ignored --nocapture`
 //!
 //! It asks git for [`COMMIT`], so it has to run inside the repository. Without `KS_BENCH_DIR` the store goes to a temporary folder and is removed. With it, a store that is there is only
 //! measured, so an older version's store can be opened by a newer version. `KS_BENCH_CALLS` makes a smaller one.
@@ -12,11 +12,24 @@
 //! 5 % are JSON. The size of each is between 10 and 200 KB, evenly on a logarithmic scale (63 KB on average), which
 //! gives about 0.6 GB. Everything follows from [`SEED`] except the nonces.
 
-use super::tests::Dice;
-use super::*;
-use std::path::PathBuf;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use ks_code_core::ledger::{Body, CallId, Event, FILE, Key, Ledger, MessageId, Mode, ModelRef, Role, ToolStatus, TurnId, TurnOutcome};
+
+/// A small generator with a fixed start (xorshift64*), as in the ledger's own tests.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % sides
+    }
+}
 
 const COMMIT: &str = "6e554da";
 const SEED: u64 = 0x4B61_7279_6131_3930;

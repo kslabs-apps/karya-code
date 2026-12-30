@@ -29,7 +29,7 @@ fn a_ledger_of_1_0_3_stays_what_it_is_until_a_thread_is_passed_on() {
     let (private, branch, main) = (&threads[0], &threads[1], &threads[2]);
     l.add_note(main, "by the new app").unwrap();
     drop(l);
-    assert_eq!(rows(&w.a.folder), (vec!["head".into(), "key".into(), "ledger".into(), "owner".into()], 2, 1));
+    assert_eq!(rows(&w.a.folder), (vec!["head".into(), "key".into(), "ledger".into(), "owner".into()], 3, 2), "since 1.9.0 the first look moves the file on; no row for this feature");
     let files: Vec<String> = std::fs::read_dir(&w.a.folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|f| !f.ends_with(".lock")).collect();
     assert_eq!(files, [FILE]);
 
@@ -49,7 +49,7 @@ fn a_ledger_of_1_0_3_stays_what_it_is_until_a_thread_is_passed_on() {
     w.a.ask(main, "and back", "ok");
     assert!(w.a.own().holds(main).unwrap() && !w.a.own().holds(branch).unwrap());
     w.a.on = None;
-    assert_eq!(rows(&w.a.folder), (vec!["head".into(), "key".into(), "leases".into(), "ledger".into(), "owner".into()], 2, 1));
+    assert_eq!(rows(&w.a.folder), (vec!["head".into(), "key".into(), "leases".into(), "ledger".into(), "owner".into()], 3, 2));
     if let Some(to) = std::env::var_os("KS_CODE_LEAVE") {
         std::fs::copy(w.a.folder.join(FILE), Path::new(&to).join(FILE)).unwrap();
     }

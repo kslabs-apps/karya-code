@@ -1056,19 +1056,21 @@ fn a_killed_app_loses_nothing_it_said_was_saved() {
     use std::io::{BufRead, BufReader};
     let dir = Folder::new("crash");
     let mut saved: Vec<String> = Vec::new();
+    let words = dir.0.join("writer.txt");
     for round in 0..6usize {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["ledger::tests::crash_writer", "--exact", "--ignored", "--nocapture"])
             .env("KS_CODE_CRASH_LEDGER", &dir.0)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(File::create(&words).unwrap())
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let heard = |line: std::io::Result<String>| line.ok().and_then(|l| l.split_once("saved ").map(|(_, w)| w.to_owned()));
         let stop = saved.len() + 15 + round * 7;
         while saved.len() < stop {
-            let line = lines.next().expect("the writer stopped by itself");
+            // Its own words say why: whoever only reads that it stopped knows nothing.
+            let line = lines.next().unwrap_or_else(|| panic!("round {round}: the writer stopped by itself: {:?}, {}", child.wait(), fs::read_to_string(&words).unwrap()));
             saved.extend(heard(line));
         }
         child.kill().unwrap(); // SIGKILL: no cleanup of any kind, in the middle of the next write
@@ -1259,7 +1261,7 @@ fn every_changed_byte_of_a_tool_call_is_found_at_the_start() {
         l.conn.execute("UPDATE disk.events SET sealed = ?1 WHERE seq = ?2", params![bad, seq]).unwrap();
         assert!(matches!(l.entries(&t), Err(LedgerError::BadEvent { seq: s, .. }) if s == seq));
         l.conn.execute("UPDATE disk.events SET sealed = ?1 WHERE seq = ?2", params![good, seq]).unwrap();
-        assert_eq!(l.entries(&t).unwrap().len(), 3);
+        assert_eq!(l.entries(&t).unwrap().len(), 4);
     }
 }
 
@@ -1336,10 +1338,17 @@ fn a_killed_rewrite_loses_nothing() {
             .unwrap();
         let begins = BufReader::new(child.stdout.take().unwrap()).lines().any(|l| l.unwrap().contains("begins"));
         assert!(begins, "round {round}: it did not begin");
-        std::thread::sleep(Duration::from_millis(7 * round));
+        // From the moment that the new file is there, a little later in each round: while it is written, compared, and
+        // while the two change places.
+        let half = || fs::read_dir(&dir.0).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains(".rewriting"));
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !half() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(11 * round));
         child.kill().unwrap();
         child.wait().unwrap();
-        cut += usize::from(fs::read_dir(&dir.0).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains(".rewriting")));
+        cut += usize::from(half());
         let l = dir.open().unwrap();
         assert_eq!(all_events(&l), events, "round {round}");
         assert_eq!(views::dump(&l.conn), shown, "round {round}");

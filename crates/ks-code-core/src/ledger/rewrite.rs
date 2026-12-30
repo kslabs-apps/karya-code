@@ -25,6 +25,8 @@ const REWRITING_SUFFIX: &str = ".rewriting";
 const OLD_SUFFIX: &str = ".old";
 const WAL_SUFFIX: &str = "-wal";
 const SHM_SUFFIX: &str = "-shm";
+/// The new file is written without a WAL. A journal that a crash left would be played back into the next new file.
+const JOURNAL_SUFFIX: &str = "-journal";
 const RENAME_RETRIES: usize = 10;
 const RENAME_RETRY_DELAY: Duration = Duration::from_millis(50);
 
@@ -70,9 +72,10 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-fn remove_wal_shm(base: &Path) -> Result<()> {
+fn remove_side_files(base: &Path) -> Result<()> {
     remove_if_exists(&side_path(base, WAL_SUFFIX))?;
     remove_if_exists(&side_path(base, SHM_SUFFIX))?;
+    remove_if_exists(&side_path(base, JOURNAL_SUFFIX))?;
     Ok(())
 }
 
@@ -160,6 +163,7 @@ fn recover_single_db(db: &Path) -> Result<bool> {
         side_path(&old, SHM_SUFFIX),
         side_path(&rewriting, WAL_SUFFIX),
         side_path(&rewriting, SHM_SUFFIX),
+        side_path(&rewriting, JOURNAL_SUFFIX),
     ] {
         if stray.exists() {
             remove_if_exists(&stray)?;
@@ -179,7 +183,7 @@ fn recover_single_db(db: &Path) -> Result<bool> {
         }
         // State 2: crash mid-swap (`.old` present, `db` missing, with or without `.rewriting`).
         (false, true, _) => {
-            remove_wal_shm(db)?;
+            remove_side_files(db)?;
             rename_with_retry(&old, db)?;
             if has_rewriting {
                 remove_if_exists(&rewriting)?;
@@ -198,7 +202,7 @@ fn recover_single_db(db: &Path) -> Result<bool> {
                 changed = true;
             } else if db_looks_valid(&old) {
                 // State 4: corrupt `db` + valid `.old`.
-                remove_wal_shm(db)?;
+                remove_side_files(db)?;
                 remove_if_exists(db)?;
                 rename_with_retry(&old, db)?;
                 changed = true;
@@ -591,7 +595,7 @@ fn prepare_before_connected(
 
     let rewriting = side_path(&backup, REWRITING_SUFFIX);
     remove_if_exists(&rewriting)?;
-    remove_wal_shm(&rewriting)?;
+    remove_side_files(&rewriting)?;
     create_private_file(&rewriting)?;
 
     let res = (|| {
@@ -621,7 +625,7 @@ fn prepare_before_connected(
 
     if let Err(e) = res {
         let _ = remove_if_exists(&rewriting);
-        let _ = remove_wal_shm(&rewriting);
+        let _ = remove_side_files(&rewriting);
         return Err(e);
     }
 
@@ -639,8 +643,8 @@ fn swap_file_inner(
 ) -> Result<()> {
     let old = side_path(target, OLD_SUFFIX);
     remove_if_exists(&old)?;
-    remove_wal_shm(&old)?;
-    remove_wal_shm(target)?;
+    remove_side_files(&old)?;
+    remove_side_files(target)?;
     rename_with_retry(target, &old)?;
     if let Some(parent) = target.parent() {
         sync_dir(parent)?;
@@ -653,7 +657,7 @@ fn swap_file_inner(
         sync_dir(parent)?;
     }
     remove_if_exists(&old)?;
-    remove_wal_shm(&old)?;
+    remove_side_files(&old)?;
     if let Some(parent) = target.parent() {
         sync_dir(parent)?;
     }
@@ -772,7 +776,7 @@ impl Ledger {
         let db_path = folder.join(FILE);
         let rewriting = side_path(&db_path, REWRITING_SUFFIX);
         remove_if_exists(&rewriting)?;
-        remove_wal_shm(&rewriting)?;
+        remove_side_files(&rewriting)?;
         create_private_file(&rewriting)?;
 
         // Write & verify `.rewriting` and optional `conversations.before-connected.db`.
@@ -803,7 +807,7 @@ impl Ledger {
             Ok(plan) => plan,
             Err(e) => {
                 let _ = remove_if_exists(&rewriting);
-                let _ = remove_wal_shm(&rewriting);
+                let _ = remove_side_files(&rewriting);
                 return Err(e);
             }
         };
@@ -834,7 +838,7 @@ impl Ledger {
             BackupPlan::None => {}
             BackupPlan::Remove => {
                 let backup = folder.join(BEFORE_FIRST);
-                remove_wal_shm(&backup)?;
+                remove_side_files(&backup)?;
                 remove_if_exists(&backup)?;
                 sync_dir(&folder)?;
             }

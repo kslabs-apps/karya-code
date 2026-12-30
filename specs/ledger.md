@@ -11,8 +11,9 @@ Code: `crates/ks-code-core/src/ledger/`. One encrypted file, `conversations.db`,
 
 ## Events and views
 
-- `events` holds facts in TOML, one encrypted row each, and is append-only: two triggers refuse every `UPDATE` and `DELETE`. The kinds are the variants of `Event` (`event.rs`).
+- `events` holds facts, one encrypted row each ([format](#the-format-of-an-event)), and is append-only: two triggers refuse every `UPDATE` and `DELETE`. The kinds are the variants of `Event` (`event.rs`).
 - The views (`projects`, `threads`, `messages`, `tool_calls`, `model_switches`, `turns`, the FTS5 table `search`) are in memory only and are worked out from the events by one function, `views::apply`. It runs when an event is added and for all events at every start, so they cannot disagree. It refuses an event that makes no sense, and the whole command is undone.
+- **What a tool was given and what it answered is in no view.** `tool_calls` has only the place, id, thread, name, state and end of a call. `entries` reads the texts of one conversation from its events when somebody looks at it, and checks each against the record before it.
 - **Order and ids need no clock.** The order of everything is `seq`, the next number after the last event, never used twice. An id is 128 random bits. `at_ms` is written for showing only.
 - **A branch copies nothing.** It names its parent and the last shared event. A tool result that came after that event is not part of the branch.
 - **Turns.** `begin_turn` writes the question and the start of the turn together. A thread has one open turn at most.
@@ -40,10 +41,27 @@ The number is not encrypted or signed. Someone who can write the file can change
 
 | What | Number | When it changes |
 |---|---|---|
-| The file | `PRAGMA user_version`, `schema::STEPS`; 1 was the plain file, 2 is the first encrypted one | A new step at the end of the list. All missing steps run in one transaction; a released step never changes and no step rewrites an event |
-| Payload of an event | `EVENT_VERSION`, stored per row | A change old code cannot read. `Event::decode` keeps reading every older version |
+| The file | `PRAGMA user_version`, `schema::STEPS`; 1 was the plain file, 2 the first encrypted one (up to 1.8.0), 3 may have events of version 2 (from 1.9.0) | A new step at the end of the list. All missing steps run in one transaction; a released step never changes and no step rewrites an event |
+| Payload of an event | `EVENT_VERSION`, stored per row: 1 is TOML, 2 is compressed | A change old code cannot read. `Event::decode` keeps reading every older version |
 
 A file of a newer app, of another program, or that is no database is refused before anything is written to it. An event that cannot be read is an error with its number, never skipped.
+
+## The format of an event
+
+What is encrypted, for version 2 (`frame.rs`). Version 1 is the event as TOML. Both may be in one file, in any order: the chain goes over them all, and the version is a part of the associated data. "Delete for good" writes every event that stays as version 2.
+
+| Kind (1 byte) | Behind it |
+|---|---|
+| 0: any event | text: the event as TOML |
+| 1: a tool is called | word: thread, word: call, word: name; text: input |
+| 2: it has ended | word: thread, word: call, word: status; text: output |
+
+A word is its length (4 bytes, the lowest first) and UTF-8. A text is one byte for how it is kept (0 as it is, 1 deflate), its length (8 bytes, the lowest first) and the kept bytes up to the end of the record. From 256 bytes on it is compressed, before it is encrypted, when that makes it shorter; it is unpacked again and compared at once.
+
+- **A start** checks and decrypts every record as before, but reads of a tool call only the words. A changed byte in the text is still found: the record is authenticated as a whole.
+- **Never more than 64 MB is unpacked**, and never more than the length that the record says. A longer text is written as it is, so nothing that was written is refused later.
+- **Other computers** get events as before: JSON with the version 1 ([connected computers](connected-computers.md)). The version in the file is nobody else's concern.
+- **Karya Code 1.8.0** finds the number 3 in the file, says that a newer version saved the threads, and changes nothing. There is no way back to it with the same file.
 
 ## Search
 
