@@ -881,6 +881,7 @@ impl Shell {
                 this.refresh_needs_you_badge();
                 this.sync_badge_title(cx);
                 this.look_at_ledger(cx);
+                this.connected_nudge(cx);
             }
         });
         let entity_for_close = cx.entity().downgrade();

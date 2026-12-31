@@ -20,7 +20,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ks_code_connected_wire::{Bytes32, Id, LARGEST_MESSAGE, Lease, MOST_ENTRIES, MOST_EVENTS, Mark, Message, Offered, Origin, Project, Refusal, USUAL_MESSAGE};
+use ks_code_connected_wire::{Bytes32, Command, Id, LARGEST_MESSAGE, Lease, MOST_ENTRIES, MOST_EVENTS, Mark, Message, Offered, Origin, Outcome, Project, Refusal, USUAL_MESSAGE};
 pub use ks_code_connected_wire::{WordEntry, WordGone};
 
 use crate::ledger::{End, Ledger, LedgerError, ProjectId, ThreadId, TurnId};
@@ -73,8 +73,14 @@ pub enum Notice {
     Thread(ThreadId),
     /// The text of a running answer changed, or there is none any more.
     Live(ThreadId),
-    /// The other computer asks to stop the answer that runs here.
+    /// The other computer asks to stop the answer that runs here (legacy v1 without turn id or receipt number).
     StopAsked(ThreadId),
+    /// The other computer asks to stop a specific turn with a durable receipt number (C9).
+    DoStop { number: u64, thread: ThreadId, turn: TurnId },
+    /// The other computer asks for the recorded outcome of a numbered command after reconnect (C9).
+    HowAsked { number: u64 },
+    /// Outcome of a numbered command sent from this computer (C9).
+    CommandDone { number: u64, thread: Option<ThreadId>, how: Outcome },
     /// The other computer continues the thread: here it can only be read from now on.
     Given(ThreadId),
     /// The other computer has the thread now and said so.
@@ -129,6 +135,8 @@ struct Link {
     told: Option<Offers>,
     /// How many events of each thread it asked for went out.
     sent: HashMap<ThreadId, u64>,
+    /// Order in which the peer sent `Want` (sender begins with the first asked for, C6).
+    sent_order: VecDeque<ThreadId>,
     restart: BTreeSet<ThreadId>,
     giving: BTreeMap<ThreadId, (Lease, Mark)>,
     live_sent: HashMap<ThreadId, (TurnId, String)>,
@@ -140,6 +148,8 @@ struct Link {
     /// `theirs` is of this connection; before that it is what was offered the last time.
     heard: bool,
     wanted: HashSet<ThreadId>,
+    /// Thread currently open in the UI for this peer: asked for first (C6).
+    preferred: Option<ThreadId>,
     /// Branches that came before their thread.
     waiting: HashSet<ThreadId>,
     bad: HashSet<ThreadId>,
@@ -147,6 +157,12 @@ struct Link {
     live: HashMap<ThreadId, (TurnId, String)>,
     /// Which [`Connected::words`] this connection has.
     words_told: Option<u64>,
+    /// Peer advertised `commands` on `karya-link-2` (C9).
+    commands: bool,
+    /// Numbered `Do` commands awaiting `Done`; queried with `How` after reconnect, never re-sent as `Do`.
+    pending_commands: BTreeMap<u64, ThreadId>,
+    /// Whether `How` messages for `pending_commands` still need to be queued on this connection.
+    need_how: bool,
 }
 
 /// All paired computers.
@@ -187,9 +203,9 @@ impl Connected {
         let replica = Replica::open(&self.folder, own, peer)?;
         self.links.insert(peer, Link {
             shared, replica, connected: false, stamp: None, offers: Offers::default(), offered: HashSet::new(), told: None, sent: HashMap::new(),
-            restart: BTreeSet::new(), giving: BTreeMap::new(), live_sent: HashMap::new(), out: VecDeque::new(), parts: Default::default(), theirs: None, heard: false,
-            wanted: HashSet::new(), waiting: HashSet::new(), bad: HashSet::new(), asked: BTreeMap::new(), live: HashMap::new(),
-            words_told: None,
+            sent_order: VecDeque::new(), restart: BTreeSet::new(), giving: BTreeMap::new(), live_sent: HashMap::new(), out: VecDeque::new(), parts: Default::default(), theirs: None, heard: false,
+            wanted: HashSet::new(), preferred: None, waiting: HashSet::new(), bad: HashSet::new(), asked: BTreeMap::new(), live: HashMap::new(),
+            words_told: None, commands: false, pending_commands: BTreeMap::new(), need_how: false,
         });
         Ok(())
     }
@@ -307,6 +323,21 @@ impl Connected {
                 if link.offered.contains(&thread) && own.holds(&thread)? && book.get(&thread).is_some_and(|l| !l.is_quiet()) {
                     out.push(Notice::StopAsked(thread));
                 }
+            }
+            Message::Do { number, what: Command::Stop { thread, turn } } => {
+                let thread = id_of(&thread);
+                if link.offered.contains(&thread) && own.holds(&thread)? {
+                    out.push(Notice::DoStop { number, thread, turn: TurnId(turn.as_str().into()) });
+                } else {
+                    link.out.push_back(Message::Done { number, how: Outcome::NotFound });
+                }
+            }
+            Message::How { number } => {
+                out.push(Notice::HowAsked { number });
+            }
+            Message::Done { number, how } => {
+                let thread = link.pending_commands.remove(&number);
+                out.push(Notice::CommandDone { number, thread, how });
             }
             Message::Ask { thread, number, known } => {
                 let name = id_of(&thread);
@@ -459,6 +490,7 @@ impl Connected {
     }
 
     /// Asks the computer that has the thread to stop its answer.
+    /// Uses legacy `Message::Stop` (for peers without `commands` or when no turn id is known).
     pub fn stop(&mut self, peer: Bytes32, thread: &ThreadId) -> Result<()> {
         let id = wire_id(thread.as_str())?;
         let link = self.link(peer)?;
@@ -466,6 +498,64 @@ impl Connected {
             link.out.push_back(Message::Stop { thread: id });
         }
         Ok(())
+    }
+
+    /// Asks the computer that has the thread to stop its running turn with a durable receipt number (C9).
+    /// Falls back to legacy `Message::Stop` when the peer did not advertise `commands` or no turn id is known.
+    pub fn stop_numbered(&mut self, peer: Bytes32, thread: &ThreadId, number: u64) -> Result<()> {
+        let id = wire_id(thread.as_str())?;
+        let link = self.link(peer)?;
+        if !link.connected || !link.is_offered_there(thread) {
+            return Ok(());
+        }
+        let turn = link
+            .live
+            .get(thread)
+            .map(|(t, _)| t.clone())
+            .or_else(|| link.replica.book.get(thread).and_then(|l| l.open_turn().cloned()));
+        if link.commands
+            && let Some(turn) = turn
+            && let Ok(turn_id) = wire_id(turn.as_str())
+        {
+            if link.pending_commands.len() < 128 {
+                link.pending_commands.insert(number, thread.clone());
+            }
+            link.out.push_back(Message::Do { number, what: Command::Stop { thread: id, turn: turn_id } });
+        } else {
+            link.out.push_back(Message::Stop { thread: id });
+        }
+        Ok(())
+    }
+
+    /// Records whether `peer` advertised `commands` on `karya-link-2`.
+    /// When enabled with pending commands from an earlier connection, queues `Message::How` to ask their outcomes.
+    pub fn set_peer_commands(&mut self, peer: Bytes32, commands: bool) -> Result<()> {
+        let link = self.link(peer)?;
+        link.commands = commands;
+        if commands && link.need_how && !link.pending_commands.is_empty() {
+            link.need_how = false;
+            let pending: Vec<u64> = link.pending_commands.keys().copied().collect();
+            for number in pending {
+                link.out.push_back(Message::How { number });
+            }
+        }
+        Ok(())
+    }
+
+    /// Replies to a peer's `Do` or `How` with the recorded receipt outcome.
+    pub fn answer_done(&mut self, peer: Bytes32, number: u64, how: Outcome) -> Result<()> {
+        let link = self.link(peer)?;
+        if link.connected {
+            link.out.push_back(Message::Done { number, how });
+        }
+        Ok(())
+    }
+
+    /// Marks the thread open in the UI so it is requested ahead of other threads on this peer (C6).
+    pub fn prefer_thread(&mut self, peer: Bytes32, thread: Option<ThreadId>) {
+        if let Some(link) = self.links.get_mut(&peer) {
+            link.preferred = thread;
+        }
     }
 
     /// The text of the answer that runs here and that no event has yet; none when no answer runs any more.
@@ -517,13 +607,14 @@ fn asks_with(offered: &Offered, me: Bytes32, peer: Bytes32) -> Option<u64> {
     }
 }
 
-/// What makes a new offer necessary: everything of it but the number of events.
+/// What makes a new offer necessary: everything of it except the number of events and the sort order (C6).
 fn without_ends(offers: &Offers) -> Offers {
     let mut offers = offers.clone();
     offers.unfit.clear();
     for t in &mut offers.threads {
         t.end = Mark::START;
     }
+    offers.threads.sort_by(|a, b| a.thread.cmp(&b.thread));
     offers
 }
 
@@ -532,6 +623,7 @@ impl Link {
         self.connected = false;
         self.told = None;
         self.sent.clear();
+        self.sent_order.clear();
         self.restart.clear();
         self.giving.clear();
         self.live_sent.clear();
@@ -543,6 +635,8 @@ impl Link {
         self.bad.clear();
         self.live.clear();
         self.words_told = None;
+        self.commands = false;
+        self.need_how = !self.pending_commands.is_empty();
         // What it offered is still shown, but nothing is asked for before it offers again.
         for asked in self.asked.values_mut() {
             (asked.number, asked.given, asked.since) = (None, None, None);
@@ -585,6 +679,7 @@ impl Link {
         }
         let offered = &self.offered;
         self.sent.retain(|t, _| offered.contains(t));
+        self.sent_order.retain(|t| offered.contains(t));
         self.restart.retain(|t| offered.contains(t));
         self.giving.retain(|t, _| offered.contains(t));
         self.live_sent.retain(|t, _| offered.contains(t));
@@ -602,8 +697,12 @@ impl Link {
         }
         if book.get(thread).is_some_and(|l| l.mark_at(known.count) == Some(known)) {
             self.sent.insert(thread.clone(), known.count);
+            if !self.sent_order.iter().any(|t| t == thread) {
+                self.sent_order.push_back(thread.clone());
+            }
         } else {
             self.sent.remove(thread);
+            self.sent_order.retain(|t| t != thread);
             self.restart.insert(thread.clone());
         }
     }
@@ -803,8 +902,16 @@ impl Link {
         while let Some(thread) = self.restart.pop_first() {
             out.push(Message::Restart { thread: wire_id(thread.as_str())? });
         }
+        // Send in the order the peer asked for first, then any remaining offered threads (C6).
+        let mut order: Vec<ThreadId> = self.sent_order.iter().cloned().collect();
         for offered in &self.offers.threads {
             let id = id_of(&offered.thread);
+            if !order.iter().any(|t| t == &id) {
+                order.push(id);
+            }
+        }
+        for id in order {
+            let Some(offered) = self.offers.threads.iter().find(|o| id_of(&o.thread) == id) else { continue };
             let Some(line) = book.get(&id) else { continue };
             while used < room
                 && let Some(sent) = self.sent.get_mut(&id).filter(|sent| **sent < line.count())
@@ -853,9 +960,22 @@ impl Link {
     }
 
     /// Asks once for each thread and all that follows in it, a branch after the thread it comes from.
+    /// Requests the currently preferred (open) thread and its ancestors first (C6).
     fn wants(&mut self, out: &mut Vec<Message>) {
         let Some(theirs) = self.theirs.as_ref().filter(|_| self.heard) else { return };
-        for offered in &theirs.threads {
+        let mut order: Vec<usize> = Vec::with_capacity(theirs.threads.len());
+        if let Some(pref) = &self.preferred
+            && let Some(&idx) = theirs.by_id.get(pref)
+        {
+            order.push(idx);
+        }
+        for idx in 0..theirs.threads.len() {
+            if !order.contains(&idx) {
+                order.push(idx);
+            }
+        }
+        for idx in order {
+            let offered = &theirs.threads[idx];
             let id = id_of(&offered.thread);
             let ready = offered.origin.as_ref().is_none_or(|o| self.replica.book.seq_of(o).is_some());
             if ready && !self.bad.contains(&id) && self.wanted.insert(id.clone()) {

@@ -275,6 +275,26 @@ pub enum Refusal {
     Busy,
 }
 
+/// A remote command with a receipt number (C9, page 75). Only `Stop` exists today; future remote commands
+/// share the same durable receipt book.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Command {
+    /// Stops `turn` in `thread`, so a late request never stops a later answer.
+    Stop { thread: Id, turn: Id },
+}
+
+/// Result recorded for a [`Command`] in the receipt book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Outcome {
+    Done,
+    NotFound,
+    Running,
+    /// Started before a crash or lost connection, with no recorded outcome. Never re-run automatically.
+    Unknown,
+}
+
 /// What two apps say to each other over a connection whose both ends are known. The program carries it and
 /// looks only at its form and size. In JSON `say` comes first: so the rest is read as what it has to be, and
 /// nothing is kept that a large message has in it and may not.
@@ -295,8 +315,14 @@ pub enum Message {
     Live { thread: Id, turn: Id, from: u64, text: String },
     /// No answer runs in the thread any more.
     Quiet { thread: Id },
-    /// Asks the holder to stop the running answer.
+    /// Asks the holder to stop the running answer (kept for 1.8.0 peers without `commands`).
     Stop { thread: Id },
+    /// Runs a numbered remote command once (only sent when the peer advertised `commands`).
+    Do { number: u64, what: Command },
+    /// Asks how an earlier numbered command ended after a reconnect. Never runs it again.
+    How { number: u64 },
+    /// Answer for a numbered command from the durable receipt book.
+    Done { number: u64, how: Outcome },
     /// "Continue here". `known` is what the asker has; `number` is the lease it saw. Without an answer it is
     /// asked again after a while, on the same connection too.
     Ask { thread: Id, number: u64, known: Mark },
@@ -328,6 +354,9 @@ enum Word {
     Live,
     Quiet,
     Stop,
+    Do,
+    How,
+    Done,
     Ask,
     Given,
     Taken,
@@ -422,6 +451,13 @@ impl<'de> Deserialize<'de> for Message {
                     Word::Live => body!(Live { thread: Id, turn: Id, from: u64, text: String }),
                     Word::Quiet => body!(Quiet { thread: Id }),
                     Word::Stop => body!(Stop { thread: Id }),
+                    Word::Do => body!(Do { number: u64, what: Command }),
+                    Word::How => body!(How { number: u64 }),
+                    Word::Done => body!(Done {
+                        number: u64,
+                        #[serde(deserialize_with = "word")]
+                        how: Outcome
+                    }),
                     Word::Ask => body!(Ask { thread: Id, number: u64, known: Mark }),
                     Word::Given => body!(Given { thread: Id, lease: Lease, end: Mark }),
                     Word::Taken => body!(Taken { thread: Id, number: u64 }),
@@ -569,12 +605,21 @@ pub enum ToProgram {
     /// At once, without the other one: its connection ends, a pairing with it that runs ends too, and it does
     /// not get in again. A [`FromProgram::Paired`] with this key that was on its way before is void.
     Revoke { key: Bytes32 },
+    /// Local host names (e.g. `my-mac.local`) and whether Tailscale addresses (`100.64.0.0/10` and
+    /// `fd7a:115c:a1e0::/48`) are allowed. Only sent to helpers that answered [`FromProgram::Talks`].
+    Here { names: Vec<String>, tailscale: bool },
+    /// Known addresses for a paired computer (last good first). Only sent to helpers that answered `Talks`.
+    Addresses { key: Bytes32, at: Vec<String> },
+    /// App came to the front or network may have changed: reset reconnect backoff and drop dead links.
+    Nudge,
 }
 
 /// What the program says to the app, one JSON text a line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "is", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum FromProgram {
+    /// Sent first only when the app started the program with `--app=2`.
+    Talks { version: u32 },
     /// `new_key`: to be kept before anything is paired. `listens`: where, when it does.
     Ready {
         key: Bytes32,
@@ -598,6 +643,10 @@ pub enum FromProgram {
     /// that it knows the PIN, so anybody at that address may have said it.
     PairingFailed { why: PairingTrouble, open: bool, claimed: bool },
     Connected { key: Bytes32, name: String },
+    /// Capabilities negotiated for this peer on `karya-link-2`. Only sent when `--app=2`.
+    Peer { key: Bytes32, commands: bool },
+    /// Updated address list for a paired computer (last good first). Only sent when `--app=2`.
+    Addresses { key: Bytes32, at: Vec<String> },
     /// The program tries again by itself when it is the one that connects.
     Disconnected { key: Bytes32, why: Trouble },
     Got { from: Bytes32, message: Message },
@@ -629,6 +678,9 @@ pub enum PairingTrouble {
     NotReached,
     /// The address is not in a private network.
     NotPrivate,
+    /// A Tailscale address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`) while the Tailscale switch is off or
+    /// this computer has no Tailscale address itself.
+    TailscaleOff,
     OtherVersion,
     /// The other side did something that is not allowed.
     Broken,
@@ -638,6 +690,8 @@ pub enum PairingTrouble {
 #[serde(rename_all = "kebab-case")]
 pub enum Trouble {
     NotReached,
+    /// A Tailscale address while the Tailscale switch is off or this computer has no Tailscale address itself.
+    TailscaleOff,
     /// The computer there has another key than the one that was paired.
     OtherKey,
     /// It does not know this computer, or not its token. Not the last word: just after a pairing it is also
@@ -656,6 +710,8 @@ pub enum Trouble {
     /// The private key cannot be read, or the app said something that makes no sense.
     BadStart,
 }
+
+pub mod receipts;
 
 #[cfg(test)]
 mod tests;

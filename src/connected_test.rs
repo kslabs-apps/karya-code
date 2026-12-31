@@ -46,6 +46,7 @@ fn what_the_person_asks_becomes_what_the_program_is_told() {
     assert_eq!(to_program(&ConnectedAsk::Revoke(Bytes32([2; 32]))), Some(ToProgram::Revoke { key: Bytes32([2; 32]) }));
     assert_eq!(to_program(&ConnectedAsk::Share { key: Bytes32([2; 32]), project: "p".into(), on: true }), None, "only the app shares");
     assert_eq!(to_program(&ConnectedAsk::TurnOn(true)), None);
+    assert_eq!(to_program(&ConnectedAsk::Tailscale(true)), None);
     for (typed, wanted) in [
         ("192.168.1.5", format!("192.168.1.5:{PORT}")),
         ("192.168.1.5:9000", "192.168.1.5:9000".into()),
@@ -218,7 +219,7 @@ impl Trial {
 }
 
 fn turned_on() -> Settings {
-    Settings { connected: crate::settings::ConnectedSwitch { on: true }, ..Settings::default() }
+    Settings { connected: crate::settings::ConnectedSwitch { on: true, tailscale: false }, ..Settings::default() }
 }
 
 // issue: CD-143
@@ -434,4 +435,43 @@ fn two_programs_pair_with_the_pin_sync_a_thread_and_words_and_revoke() {
         drop(process);
         ended.recv_timeout(Duration::from_secs(5)).unwrap();
     }
+}
+
+#[test]
+fn saved_addresses_are_sealed_with_their_own_purpose_and_never_overwritten() {
+    let folder = Folder::new("addresses");
+    let ledger = Ledger::in_memory().unwrap();
+    let other = Ledger::in_memory().unwrap();
+    let mut map = HashMap::new();
+    map.insert(Bytes32([5; 32]), vec!["192.168.1.9:47531".into(), "mac.local:47531".into()]);
+    keep_addresses(&ledger, &folder.0, &map).unwrap();
+    assert_eq!(read_addresses(&ledger, &folder.0).unwrap(), map);
+    let raw = std::fs::read(addresses_file(&folder.0)).unwrap();
+    assert!(!raw.windows(11).any(|w| w == b"192.168.1.9"));
+    assert!(ledger.open_computers(&raw).is_none(), "different seal domain than computers");
+    assert!(read_addresses(&other, &folder.0).is_err());
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(addresses_file(&folder.0)).unwrap().permissions()) & 0o777, 0o600);
+}
+
+#[test]
+fn tailscale_disconnect_reports_plain_message_and_switch_toggles_helper() {
+    let folder = Folder::new("ts-ui");
+    let mut ledger = Ledger::in_memory().unwrap();
+    let mut page = ConnectedPage::default();
+    let mut runner = Runner::new(&folder.0, Kept { computers: vec![office()], ..Kept::default() }, None);
+    let voice = Voice::default();
+    runner.heard(&mut ledger, &mut page, voice, FromProgram::Talks { version: 2 });
+    assert!(runner.helper_v2);
+    let out = runner.take_out();
+    assert!(matches!(out.as_slice(), [ToProgram::Here { tailscale: false, .. }]), "{out:?}");
+
+    runner.heard(&mut ledger, &mut page, voice, FromProgram::Ready { key: Bytes32([9; 32]), new_key: None, listens: None });
+    runner.heard(&mut ledger, &mut page, voice, FromProgram::Disconnected { key: office().key, why: Why::TailscaleOff });
+    assert_eq!(runner.problem, Some(Problem::TailscaleOff(office().key)));
+
+    runner.ask(&mut ledger, &ConnectedAsk::Tailscale(true));
+    assert!(runner.tailscale);
+    let out = runner.take_out();
+    assert!(matches!(out.as_slice(), [ToProgram::Here { tailscale: true, .. }]), "{out:?}");
 }

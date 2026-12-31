@@ -176,9 +176,47 @@ fn a_small_message_is_all_there_is_before_the_link() {
 fn only_addresses_of_ones_own_networks() {
     for (address, private) in [
         ("127.0.0.1", true), ("10.1.2.3", true), ("172.16.0.1", true), ("172.32.0.1", false), ("192.168.1.9", true), ("169.254.3.4", true),
-        ("100.64.0.1", false), ("8.8.8.8", false), ("0.0.0.0", false), ("255.255.255.255", false), ("::1", true), ("fe80::1", true), ("fd00::1", true),
+        ("100.64.0.1", false), ("100.127.255.255", false), ("::ffff:100.64.0.1", false),
+        ("8.8.8.8", false), ("0.0.0.0", false), ("255.255.255.255", false), ("::1", true), ("fe80::1", true), ("fd00::1", true),
+        ("fd7a:115c:a1df:ffff:ffff:ffff:ffff:ffff", true), ("fd7a:115c:a1e1::", true),
+        ("fd7a:115c:a1e0::", false), ("fd7a:115c:a1e0::1", false), ("fd7a:115c:a1e0:ffff:ffff:ffff:ffff:ffff", false),
         ("2001:4860::1", false), ("::ffff:8.8.8.8", false), ("::ffff:192.168.1.9", true), ("::", false),
     ] {
         assert_eq!(is_private(address.parse().unwrap()), private, "{address}");
     }
+}
+
+#[test]
+fn alpn_negotiates_link2_and_falls_back_to_v1_link() {
+    let (a, b) = (own(), own());
+    // New client + new server => Link2.
+    let (inside, outside) = sockets();
+    let config = a.listening(only(b.key));
+    let (one, two) = thread::scope(|s| {
+        let one = s.spawn(|| Session::accept(inside, config, TIME));
+        let two = Session::connect(outside, &b, Purpose::Link2, only(a.key), TIME);
+        (one.join().unwrap().unwrap(), two.unwrap())
+    });
+    assert_eq!((one.purpose, two.purpose), (Purpose::Link2, Purpose::Link2));
+
+    // Old client (Link only) + new server => Link.
+    let (inside, outside) = sockets();
+    let config = a.listening(only(b.key));
+    let (one, two) = thread::scope(|s| {
+        let one = s.spawn(|| Session::accept(inside, config, TIME));
+        let two = Session::connect(outside, &b, Purpose::Link, only(a.key), TIME);
+        (one.join().unwrap().unwrap(), two.unwrap())
+    });
+    assert_eq!((one.purpose, two.purpose), (Purpose::Link, Purpose::Link));
+
+    // New client + old server (only FOR_LINK) => Link.
+    let (inside, outside) = sockets();
+    let mut old_cfg = Arc::unwrap_or_clone(a.listening(only(b.key)));
+    old_cfg.alpn_protocols = vec![FOR_LINK.into(), FOR_PAIRING.into()];
+    let (one, two) = thread::scope(|s| {
+        let one = s.spawn(|| Session::accept(inside, Arc::new(old_cfg), TIME));
+        let two = Session::connect(outside, &b, Purpose::Link2, only(a.key), TIME);
+        (one.join().unwrap().unwrap(), two.unwrap())
+    });
+    assert_eq!((one.purpose, two.purpose), (Purpose::Link, Purpose::Link));
 }

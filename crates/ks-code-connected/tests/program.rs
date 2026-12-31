@@ -50,3 +50,13 @@ fn check_says_its_name_and_reads_nothing() {
     assert!(said.status.success());
     assert_eq!(String::from_utf8(said.stdout).unwrap(), format!("karya-connected {}\n", env!("CARGO_PKG_VERSION")));
 }
+
+/// With `--app=2`, the program speaks `talks { version: 2 }` before `ready`.
+#[test]
+fn app_v2_flag_emits_talks_before_ready() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_karya-connected")).arg("--app=2").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(format!("{START}\n").as_bytes()).unwrap();
+    let said: Vec<serde_json::Value> = BufReader::new(child.stdout.take().unwrap()).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
+    assert!(child.wait().unwrap().success());
+    assert!(said.len() == 2 && said[0]["is"] == "talks" && said[0]["version"] == 2 && said[1]["is"] == "ready", "{said:?}");
+}
