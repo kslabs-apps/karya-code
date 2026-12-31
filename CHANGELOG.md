@@ -4,6 +4,27 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-31
+
+### Added
+- **Connected Computers with an optional Tailscale switch:** connects faster by keeping the first working route without waiting on slower ones. Tailscale addresses (IPv4 and IPv6) are off by default and only connect when you turn on **Allow Tailscale addresses** and Tailscale is connected on this computer; ordinary home-network addresses and the pinned key stay required. If you connected over Tailscale in 1.8.0, turn that switch on to reconnect.
+- **Agents view & live status next to the clock:** see each agent's running tool, token count, context usage, helpers, and a **Permissions in this answer** summary showing what was auto-allowed, approved by you, denied, or waiting. An optional live status pill in the menu bar or tray shows how many agents are running or waiting for you.
+- **Full-text conversation search (`Cmd+Shift+F` / `Ctrl+Shift+F`):** search across conversation titles, messages, thinking, tool calls, and tool outputs with clear result tags.
+- **Paused queue bar when stopping an agent:** when you stop a run with queued messages waiting, they pause in a dedicated bar so you can review, resume, or clear them without sending anything by mistake.
+- **Auxiliary fast model & session spend cap:** pick a fast cloud or local model for quick background tasks in Settings, along with an optional per-session spend cap shown as a pill.
+- **Skill Shield safety warnings:** checks local skill folders for scripts, privileged settings, and risky shell instructions, marking clean skills as verified and showing warning badges when something needs attention. Auto-execution is always disabled.
+- **Quick utilities palette (`Cmd+K` / `Ctrl+K`):** type a port like `:3000` to inspect what is listening and stop non-protected processes, or open **Paste Deck** to bundle clipboard clips into Markdown while skipping concealed and password-manager clips automatically.
+
+### Changed
+- **Smaller, faster conversation store:** conversations are compressed before encryption, large tool inputs and outputs are loaded only when needed, and older stores compact in the background while keeping your chats encrypted.
+- **Faster project search:** searches read files in parallel across four threads before splitting them into lines.
+- **Clearer stop feedback for connected computers:** when it is unclear whether a stop finished on another computer, Karya says so and asks you to check before trying again.
+
+### Fixed
+- **Live terminal stays responsive:** joining a running conversation from a terminal no longer stalls input handling.
+- **Concurrent Windows connections:** temporary busy-pipe errors retry automatically instead of failing right away.
+- **Screen-reader labels:** added accessible labels for permission counts in the Agents view.
+
 ## [1.8.0] - 2026-12-29
 
 ### Added
