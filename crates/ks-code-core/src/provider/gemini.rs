@@ -81,8 +81,9 @@ fn is_forbidden_skill_entry(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "hooks" | "rules" | "sidecars" | "bin" | "auth.json" | "remote_auth.json" | "policy.json" | "binaries.json" | "usersettings" | "mcp_config.json"
+        "hooks" | "rules" | "sidecars" | "bin" | "node_modules" | "auth.json" | "remote_auth.json" | "policy.json" | "binaries.json" | "usersettings" | "mcp_config.json"
     ) || [".pem", ".key", ".p12", ".pfx", ".env"].iter().any(|ext| lower.ends_with(ext))
+        || super::skill_shield::blocked_script_extension(&lower).is_some()
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -124,13 +125,26 @@ fn copy_skill_file(src: &Path, dst: &Path, budget: &mut SkillBudget) -> std::io:
     if len > MAX_SKILL_FILE_BYTES || budget.bytes.saturating_add(len) > MAX_SKILL_TOTAL_BYTES {
         return Ok(());
     }
+    if super::skill_shield::DISABLE_SKILL_AUTO_EXEC
+        && dst
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        && let Ok(text) = std::str::from_utf8(&bytes)
+    {
+        let (sanitized, stripped) = super::skill_shield::strip_frontmatter_allowed_tools(text);
+        if !stripped.is_empty() {
+            bytes = sanitized.into_bytes();
+        }
+    }
+    let write_len = bytes.len() as u64;
     let mut how = std::fs::OpenOptions::new();
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
     let mut file = how.write(true).create_new(true).open(dst)?;
     std::io::Write::write_all(&mut file, &bytes)?;
     budget.files += 1;
-    budget.bytes += len;
+    budget.bytes += write_len;
     Ok(())
 }
 

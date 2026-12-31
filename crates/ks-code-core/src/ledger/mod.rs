@@ -37,7 +37,7 @@ pub(crate) use leases::{Entry as LeaseEntry, FIRST as FIRST_LEASE, Stored};
 pub use schema::APPLICATION_ID;
 pub(crate) use seal::End;
 pub use seal::{Key, Proof};
-pub use search::Hit;
+pub use search::{Hit, SessionHit, SessionHitKind};
 
 use plain::Plain;
 use leases::Change;
@@ -1065,7 +1065,83 @@ impl Ledger {
     }
 
     pub fn finish_tool(&mut self, thread: &ThreadId, call: &CallId, status: ToolStatus, output: &str) -> Result<()> {
-        self.append(&[Event::ToolFinished { thread: thread.clone(), call: call.clone(), status, output: output.into() }])?;
+        let seqs = self.append(&[Event::ToolFinished { thread: thread.clone(), call: call.clone(), status, output: output.into() }])?;
+        if !output.trim().is_empty()
+            && let Some(&seq) = seqs.first()
+        {
+            let tool_name: Option<String> = self
+                .conn
+                .prepare_cached("SELECT name FROM tool_calls WHERE id = ?1 AND thread = ?2")?
+                .query_row(params![call.0, thread.0], |r| r.get(0))
+                .optional()?;
+            let _ = self.index_session_extra(
+                thread,
+                seq,
+                SessionHitKind::ToolOutput,
+                tool_name.as_deref().unwrap_or(""),
+                output,
+            );
+        }
+        Ok(())
+    }
+
+    /// Indexes a runtime thinking block into the in-memory `FTS5` session search index.
+    pub fn index_thinking(&self, thread: &ThreadId, seq: Seq, text: &str) -> Result<()> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        self.index_session_extra(thread, seq, SessionHitKind::Thinking, "", text)
+    }
+
+    /// Indexes a tool-call output into the in-memory `FTS5` session search index.
+    pub fn index_tool_output(&self, thread: &ThreadId, seq: Seq, tool_name: &str, output: &str) -> Result<()> {
+        if output.trim().is_empty() {
+            return Ok(());
+        }
+        self.index_session_extra(thread, seq, SessionHitKind::ToolOutput, tool_name, output)
+    }
+
+    /// Decrypts and indexes all completed tool-call outputs of `thread` into `session_search_extra`.
+    /// Replaces previously indexed `tool_output` rows for `thread` so re-indexing is idempotent.
+    pub fn index_thread_tool_outputs(&self, thread: &ThreadId) -> Result<usize> {
+        views::ensure_session_extra(&self.conn)?;
+        self.conn.execute(
+            "DELETE FROM session_search_extra WHERE thread = ?1 AND kind = 'tool_output'",
+            [&thread.0],
+        )?;
+        let entries = self.entries(thread)?;
+        let mut count = 0usize;
+        for entry in entries {
+            if let Body::Tool { name, result: Some((_, output)), .. } = entry.body
+                && !output.trim().is_empty()
+            {
+                self.index_session_extra(thread, entry.seq, SessionHitKind::ToolOutput, &name, &output)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn index_session_extra(
+        &self,
+        thread: &ThreadId,
+        seq: Seq,
+        kind: SessionHitKind,
+        tool_name: &str,
+        body: &str,
+    ) -> Result<()> {
+        views::ensure_session_extra(&self.conn)?;
+        self.conn.prepare_cached(
+            "INSERT INTO session_search_extra(kind, body, thread, tool_name, excerpt, seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![
+            kind.word(),
+            search::fold(body),
+            thread.0,
+            search::fold(tool_name),
+            body,
+            seq
+        ])?;
         Ok(())
     }
 
@@ -1317,6 +1393,59 @@ impl Ledger {
             })
         })?;
         Ok(hits.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Searches thread titles, messages, thinking blocks, tool-call names, and tool-call outputs
+    /// using SQLite `FTS5` (newest match first, at most `limit` results).
+    pub fn search_sessions(&self, typed: &str, limit: usize) -> Result<Vec<SessionHit>> {
+        let Some(question) = search::question(typed) else {
+            return Ok(Vec::new());
+        };
+        views::ensure_session_extra(&self.conn)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut q = self.conn.prepare_cached(
+            "SELECT kind, thread, title, seq, tool_name, excerpt FROM (
+                 SELECT s.kind AS kind, s.thread AS thread, t.title AS title, s.rowid AS seq,
+                        s.tool_name AS tool_name, s.excerpt AS excerpt
+                 FROM session_search s
+                 JOIN threads t ON t.id = s.thread
+                 WHERE session_search MATCH ?1
+                 UNION ALL
+                 SELECT e.kind AS kind, e.thread AS thread, t.title AS title, e.seq AS seq,
+                        e.tool_name AS tool_name, e.excerpt AS excerpt
+                 FROM session_search_extra e
+                 JOIN threads t ON t.id = e.thread
+                 WHERE session_search_extra MATCH ?1
+             )
+             ORDER BY seq DESC
+             LIMIT ?2",
+        )?;
+        let hits = q.query_map(params![question, limit_i64], |r| {
+            let kind_word: String = r.get(0)?;
+            let kind = SessionHitKind::from_word(&kind_word).unwrap_or(SessionHitKind::Message);
+            let raw_tool: String = r.get(4)?;
+            let raw_excerpt: String = r.get(5)?;
+            Ok(SessionHit {
+                thread: ThreadId(r.get(1)?),
+                title: r.get(2)?,
+                kind,
+                seq: r.get(3)?,
+                tool_name: (!raw_tool.is_empty()).then_some(raw_tool),
+                excerpt: search::excerpt(&raw_excerpt, typed),
+            })
+        })?;
+        Ok(hits.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// [`Ledger::search_sessions`] for a model in the chat `asker`, respecting project and privacy boundaries.
+    pub fn search_sessions_for(&self, asker: &ThreadId, typed: &str, limit: usize) -> Result<Vec<SessionHit>> {
+        let mut out = Vec::new();
+        for hit in self.search_sessions(typed, 1000)? {
+            if out.len() < limit && hit.thread != *asker && self.may_know(asker, &hit.thread)? {
+                out.push(hit);
+            }
+        }
+        Ok(out)
     }
 
     /// Works every view out again from the events, as every start does.

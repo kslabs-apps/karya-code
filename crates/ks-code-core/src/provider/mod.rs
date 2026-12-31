@@ -11,6 +11,7 @@ mod fake;
 #[cfg_attr(not(feature = "gemini"), allow(dead_code))]
 mod gemini;
 mod program;
+pub mod skill_shield;
 mod web;
 mod web_list;
 mod web_servers;

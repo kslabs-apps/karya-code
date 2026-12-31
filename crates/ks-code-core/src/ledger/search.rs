@@ -16,6 +16,50 @@ pub struct Hit {
     pub excerpt: String,
 }
 
+/// What kind of entry matched a full-text session search (`Spec 84 §3.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionHitKind {
+    Title,
+    Message,
+    Thinking,
+    ToolCall,
+    ToolOutput,
+}
+
+impl SessionHitKind {
+    pub fn word(self) -> &'static str {
+        match self {
+            SessionHitKind::Title => "title",
+            SessionHitKind::Message => "message",
+            SessionHitKind::Thinking => "thinking",
+            SessionHitKind::ToolCall => "tool_call",
+            SessionHitKind::ToolOutput => "tool_output",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "title" => Some(SessionHitKind::Title),
+            "message" => Some(SessionHitKind::Message),
+            "thinking" => Some(SessionHitKind::Thinking),
+            "tool_call" => Some(SessionHitKind::ToolCall),
+            "tool_output" => Some(SessionHitKind::ToolOutput),
+            _ => None,
+        }
+    }
+}
+
+/// One match across titles, messages, thinking blocks, tool names, or tool outputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHit {
+    pub thread: ThreadId,
+    pub title: String,
+    pub kind: SessionHitKind,
+    pub seq: Seq,
+    pub tool_name: Option<String>,
+    pub excerpt: String,
+}
+
 /// The form of a text that is compared: फ़ाइल, फ़ाइल (precomposed) and फाइल are one word, so are हाँ
 /// and हां. Letter case and Latin accents are SQLite's part (`unicode61`).
 pub(super) fn fold(text: &str) -> String {
