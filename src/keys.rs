@@ -258,12 +258,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Windows gives a session over SSH no Credential Manager (error 1312). Only there a test may leave out what needs
+    /// it, and it says so past the test's own output, which is not shown when a test passes.
+    #[cfg(windows)]
+    fn no_store_over_ssh(store: &impl ks_code_cli::credentials::Store) -> bool {
+        let none = std::env::var_os("SSH_CONNECTION").is_some() && store.read("com.ks.code.dev/nothing").is_err_and(|e| e.contains("(os error 1312)"));
+        if none {
+            use std::io::Write;
+            let test = std::thread::current().name().unwrap_or_default().to_owned();
+            let _ = writeln!(std::io::stderr(), "NOT RUN: {test}: no Credential Manager over SSH, start it in a window on the computer");
+        }
+        none
+    }
+
     /// The command (`ks-code-cli`, which declares the Credential Manager's calls by hand) and the window (gpui)
     /// meet in one entry: the same name, user and bytes, whichever of them writes first. With a throw-away name.
     #[cfg(windows)]
     #[test]
     fn the_command_and_the_window_see_one_entry() {
         use ks_code_cli::credentials::{Store, System, delete};
+        if no_store_over_ssh(&System) {
+            return;
+        }
         let (name, secret) = (name(&format!("throw-away-{}", std::process::id())), [9u8; 32]);
         let outcome = std::rc::Rc::new(std::cell::RefCell::new(Err("it did not run".to_owned())));
         let told = outcome.clone();

@@ -24,7 +24,7 @@ One record per event, with its whole content: message text, titles, project name
 
 **Nothing else that could be read is written.** The views and the search index live in memory only and are worked out from the events at every start. So there is no plain index, and SQLite's WAL holds only encrypted records. SQLite's temporary data is kept in memory too.
 
-**Still readable in the file:** how many events there are, their order, the time each was written, the size of each, the format version, a random id of the ledger and the id of its key. From sizes and times one can guess when someone worked, and how long messages are. `model-keys.json` shows how many models have a key, their random ids and the length of each key. `settings.toml` is not encrypted: the person's own models with their addresses, language, theme, window place, the last model, and the id of the last thread.
+**Still readable in the file:** how many events there are, their order, the time each was written, the size of each, the format version, a random id of the ledger and the id of its key. From sizes and times one can guess when someone worked, and how long messages are. Since 1.9.0 the size is that of the compressed text, so it also says a little about how much a text repeats itself. That would help only somebody who can put text of their choice beside a secret in one event, again and again, and see each size. `model-keys.json` shows how many models have a key, their random ids and the length of each key. `settings.toml` is not encrypted: the person's own models with their addresses, language, theme, window place, the last model, and the id of the last thread.
 
 ## Records
 

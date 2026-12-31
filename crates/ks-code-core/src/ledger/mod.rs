@@ -8,6 +8,7 @@
 
 pub(crate) mod crash;
 mod event;
+mod frame;
 mod leases;
 mod plain;
 mod rewrite;
@@ -16,6 +17,8 @@ mod seal;
 mod search;
 mod views;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -26,7 +29,10 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavio
 
 pub use event::{CallId, EVENT_VERSION, Event, MessageId, Mode, ModelRef, NoteId, ProjectId, Role, Seq, ThreadId, ToolStatus, TurnId, TurnOutcome};
 pub use leases::BEFORE_FIRST;
-pub use rewrite::{RewriteReport, cleanup_deleted_thread_files, recover_rewrite_files};
+pub use rewrite::{
+    ChainVerifier, CompactPlan, RewriteReport, StagedCompact, cleanup_deleted_thread_files,
+    free_disk_bytes, recover_rewrite_files, required_free_bytes, stage_compact_to_v2,
+};
 pub(crate) use leases::{Entry as LeaseEntry, FIRST as FIRST_LEASE, Stored};
 pub use schema::APPLICATION_ID;
 pub(crate) use seal::End;
@@ -197,9 +203,9 @@ pub struct Ledger {
     /// This app's number while it is the owner.
     number: Option<i64>,
     /// Let go of after `conn`, so the next owner finds a closed file.
-    lock: Option<File>,
+    lock: Option<Held>,
     /// The lock of `number`, see [`pen`].
-    pen: Option<File>,
+    pen: Option<Held>,
     folder: Option<PathBuf>,
     /// `data_version` of the file at the last look: it changes when another app writes.
     seen: i64,
@@ -208,7 +214,19 @@ pub struct Ledger {
     recovered: usize,
     /// Another computer's threads ([`Ledger::open_replica`]).
     replica: bool,
+    /// The tool calls that [`Ledger::entries`] read last, by their places: the window reads the open conversation again
+    /// after every write.
+    texts: RefCell<HashMap<Seq, Stored>>,
+    /// Highest `user_version` currently persisted in `disk`. Stays `2` on existing 1.8.0 stores until
+    /// the first version 2 event is committed (`schema::set_user_version`).
+    file_version: i64,
+    /// Whether new events may be written as version 2 (deflate/framed). Stays `false` until the
+    /// window has drawn and startup is confirmed (or the file is already at `user_version >= 3`).
+    allow_v2: bool,
 }
+
+/// How much text [`Ledger::texts`] may hold.
+const MOST_TEXTS: usize = 32 << 20;
 
 fn system_clock() -> i64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -250,7 +268,7 @@ enum When {
 
 /// The lock that the owner with this number holds as long as it runs; none when it is held. The one before
 /// may still hold its own, so there are a few that take turns.
-fn pen(folder: Option<&Path>, number: i64) -> Result<Option<File>> {
+fn pen(folder: Option<&Path>, number: i64) -> Result<Option<Held>> {
     match folder {
         Some(folder) => lock(&folder.join(format!("owner-{}.lock", number % 4))),
         None => Ok(None),
@@ -258,24 +276,34 @@ fn pen(folder: Option<&Path>, number: i64) -> Result<Option<File>> {
 }
 
 /// The right to show the window: one process at a time has it, until it ends. None: another one has it.
-pub fn only_window(folder: &Path) -> Result<Option<File>> {
+pub fn only_window(folder: &Path) -> Result<Option<Held>> {
     lock(&folder.join("window.lock"))
 }
 
 /// The owner's lock, or none when a running app has it.
-fn take_lock(folder: &Path) -> Result<Option<File>> {
+fn take_lock(folder: &Path) -> Result<Option<Held>> {
     lock(&folder.join(LOCK))
 }
 
+/// A file that is held. It is given back by a call and not only by being closed: a program that is started in the same
+/// moment has a copy of every open file until it runs, and would keep the lock for that long.
+pub struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock(); // it is closed next, which gives it back too
+    }
+}
+
 /// Holds a file as long as the result lives; none when another app does.
-pub(crate) fn lock(path: &Path) -> Result<Option<File>> {
+pub(crate) fn lock(path: &Path) -> Result<Option<Held>> {
     let mut options = File::options();
     options.create(true).truncate(false).write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options.open(path).map_err(LedgerError::File)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(Held(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(LedgerError::File(e)),
     }
@@ -284,25 +312,26 @@ pub(crate) fn lock(path: &Path) -> Result<Option<File>> {
 /// A ledger that is not open yet: its key has to come from the system's key store first.
 pub struct Locked {
     conn: Connection,
-    lock: Option<File>,
+    lock: Option<Held>,
     key: Option<String>,
     folder: PathBuf,
     plain: Option<Plain>,
     plain_there: bool,
     clock: fn() -> i64,
     steps: &'static [schema::Step],
+    newest: i64,
 }
 
 impl Locked {
     /// The ledger in the app's folder, or a new one.
     pub fn open(folder: &Path) -> Result<Locked> {
-        Self::open_with(folder, system_clock, schema::STEPS)
+        Self::open_with(folder, system_clock, schema::STEPS, schema::NEWEST)
     }
 
-    fn open_with(folder: &Path, clock: fn() -> i64, steps: &'static [schema::Step]) -> Result<Locked> {
+    fn open_with(folder: &Path, clock: fn() -> i64, steps: &'static [schema::Step], newest: i64) -> Result<Locked> {
         rewrite::recover_rewrite_files(folder)?;
         let conn = attach(&folder.join(FILE))?;
-        schema::check(&conn, steps.len())?;
+        schema::check(&conn, newest)?;
         let lock = take_lock(folder)?;
         // Looked at under the lock: without it, another app may have made the ledger just now.
         let (key, current) = (schema::key_id(&conn)?, schema::is_current(&conn, steps.len())?);
@@ -317,7 +346,7 @@ impl Locked {
             plain => plain?,
         };
         let plain_there = folder.join(plain::PLAIN_FILE).exists();
-        Ok(Locked { conn, lock, key, folder: folder.into(), plain, plain_there, clock, steps })
+        Ok(Locked { conn, lock, key, folder: folder.into(), plain, plain_there, clock, steps, newest })
     }
 
     fn prepare(conn: &Connection) -> Result<()> {
@@ -362,19 +391,42 @@ impl Locked {
             self.conn = attach(&self.folder.join(FILE))?;
             Self::prepare(&self.conn)?;
         }
-        let (seal, _) = schema::unseal(&mut self.conn, self.steps, key)?;
-        let seen = schema::pragma(&self.conn, "data_version")?;
-        let end = views::rebuild(&mut self.conn, &seal)?;
+        let (mut seal, _) = schema::unseal(&mut self.conn, self.steps, key)?;
+        let mut seen = schema::pragma(&self.conn, "data_version")?;
+        let in_memory = self.folder.as_os_str().is_empty();
+        let end = match views::rebuild(&mut self.conn, &seal) {
+            Ok(end) => {
+                // Full key-authenticated chain verification passed: safe to remove any leftover `.old`.
+                if !in_memory {
+                    rewrite::remove_old_after_verified(&self.folder)?;
+                }
+                end
+            }
+            Err(e) if !in_memory && !matches!(e, LedgerError::WrongKey) && rewrite::has_valid_old(&self.folder) => {
+                // The new file failed full chain verification (e.g. tampered event): restore `.old`.
+                let _ = self.conn.close();
+                rewrite::restore_old_db(&self.folder)?;
+                self.conn = attach(&self.folder.join(FILE))?;
+                schema::check(&self.conn, self.newest)?;
+                Self::prepare(&self.conn)?;
+                let (old_seal, _) = schema::unseal(&mut self.conn, self.steps, key)?;
+                seal = old_seal;
+                seen = schema::pragma(&self.conn, "data_version")?;
+                views::rebuild(&mut self.conn, &seal)?
+            }
+            Err(e) => return Err(e),
+        };
         let plain_left = match self.plain {
             // The encrypted one is open: now, and only if everything is in it, the plain one goes.
             Some(plain) if plain.is_in(&self.conn, &seal)? => plain.remove().is_err(),
             _ => self.plain_there,
         };
-        let in_memory = self.folder.as_os_str().is_empty();
+        let file_version = schema::pragma(&self.conn, "user_version")?;
+        let allow_v2 = in_memory || file_version >= schema::NEWEST;
         let first = in_memory || self.lock.is_some();
         let mut ledger = Ledger {
             conn: self.conn, seal: Arc::new(seal), end, number: None, lock: self.lock, pen: None, folder: (!in_memory).then_some(self.folder),
-            seen, plain_left, clock: self.clock, recovered: 0, replica,
+            seen, plain_left, clock: self.clock, recovered: 0, replica, texts: RefCell::default(), file_version, allow_v2,
         };
         // The first lock may be free while the owner runs: it took over, and the one before has just let go.
         if first && !ledger.own(When::NoAnswerRuns)? {
@@ -418,8 +470,35 @@ impl Ledger {
     /// A ledger that is gone when it is closed, for tests.
     pub fn in_memory() -> Result<Ledger> {
         let conn = attach(Path::new(MEMORY))?;
-        let locked = Locked { conn, lock: None, key: None, folder: PathBuf::new(), plain: None, plain_there: false, clock: system_clock, steps: schema::STEPS };
+        let locked = Locked { conn, lock: None, key: None, folder: PathBuf::new(), plain: None, plain_there: false, clock: system_clock, steps: schema::STEPS, newest: schema::NEWEST };
         locked.unlock(&Key::generate()?)
+    }
+
+    /// Allows writing version 2 events (and lazily bumping `user_version` to 3 in the same
+    /// transaction as the first version 2 event). Called only after the window is up and startup
+    /// has been confirmed so a failed update can still roll back cleanly to 1.8.0.
+    pub fn enable_v2_events(&mut self) {
+        self.allow_v2 = true;
+    }
+
+    /// Whether new events are currently written as version 2.
+    pub fn allows_v2_events(&self) -> bool {
+        self.allow_v2
+    }
+
+    /// Current SQLite `PRAGMA disk.user_version`.
+    pub fn user_version(&self) -> Result<i64> {
+        Ok(schema::pragma(&self.conn, "user_version")?)
+    }
+
+    /// Whether any version 1 (uncompressed TOML) events remain in `disk.events`.
+    pub fn has_v1_events(&self) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM disk.events WHERE version = 1)", [], |r| r.get(0))?)
+    }
+
+    /// Whether any thread currently has an open (unfinished) turn.
+    pub fn has_open_turn(&self) -> Result<bool> {
+        self.open_turn()
     }
 
     /// Encrypts a model's key with this ledger's own one. It opens again only for the same model and address.
@@ -691,6 +770,10 @@ impl Ledger {
             (self.number, self.lock, self.pen) = (None, None, None);
         }
         let new = end != self.end;
+        self.file_version = schema::pragma(&self.conn, "user_version")?;
+        if self.file_version >= schema::NEWEST {
+            self.allow_v2 = true;
+        }
         (self.end, self.seen) = (end, seen);
         Ok(new || lost)
     }
@@ -746,11 +829,13 @@ impl Ledger {
             return Err(LedgerError::NotOwner);
         }
         change.check(&tx, &self.seal, events)?;
+        let write_version = if self.allow_v2 { EVENT_VERSION } else { 1 };
+        let mut bumped_v3 = false;
         let mut places = Vec::with_capacity(events.len());
         let mut end = self.end;
         for (at_ms, event) in events {
-            let payload = event.encode().map_err(|reason| LedgerError::BadEvent { seq: 0, reason })?;
-            let place = Place { seq: end.seq + 1, at_ms: *at_ms, version: EVENT_VERSION };
+            let payload = event.encode_for(write_version).map_err(|reason| LedgerError::BadEvent { seq: 0, reason })?;
+            let place = Place { seq: end.seq + 1, at_ms: *at_ms, version: write_version };
             let (record, next) = self.seal.close_event(&place, &end, &payload)?;
             leases::insert(&tx, &place, &record)?;
             views::apply(&tx, place.seq, event)?;
@@ -758,10 +843,17 @@ impl Ledger {
             end = next;
         }
         if !events.is_empty() {
+            if write_version == EVENT_VERSION && self.file_version < schema::NEWEST {
+                schema::set_user_version(&tx, schema::NEWEST)?;
+                bumped_v3 = true;
+            }
             schema::set_head(&tx, &self.seal, &end)?;
         }
         crash::point()?;
         tx.commit()?;
+        if bumped_v3 {
+            self.file_version = schema::NEWEST;
+        }
         self.end = end;
         crash::point()?;
         Ok(places)
@@ -1097,6 +1189,16 @@ impl Ledger {
     /// The whole conversation of a thread, what it shares with the threads it was branched from
     /// included, in order.
     pub fn entries(&self, thread: &ThreadId) -> Result<Vec<Entry>> {
+        self.conversation(thread, true)
+    }
+
+    /// The same for whoever wants the messages, or the names and ends of the tool calls: what tools were given and what
+    /// they answered is left empty. That is much faster, since those texts have to be read from the file.
+    pub fn entries_without_tool_texts(&self, thread: &ThreadId) -> Result<Vec<Entry>> {
+        self.conversation(thread, false)
+    }
+
+    fn conversation(&self, thread: &ThreadId, texts: bool) -> Result<Vec<Entry>> {
         let mut out: Vec<Entry> = Vec::new();
         let parts = views::lineage(&self.conn, thread)?;
         // A result that came after the branch is not part of it, also when it is in a shared thread.
@@ -1124,16 +1226,6 @@ impl Ledger {
                 },
             )?;
             push(
-                "SELECT t.seq, t.id, t.name, t.input, e.at_ms,
-                        iif(t.finished_seq <= ?2, t.status, NULL) AS status, t.output
-                 FROM tool_calls t JOIN disk.events e USING (seq) WHERE t.thread = ?1 AND t.seq <= ?2",
-                &|r| {
-                    let ended = r.get::<_, Option<String>>("status")?.is_some();
-                    let result = if ended { Some((word(r, "status", ToolStatus::from_word)?, r.get("output")?)) } else { None };
-                    Ok(Body::Tool { id: CallId(r.get("id")?), name: r.get("name")?, input: r.get("input")?, result })
-                },
-            )?;
-            push(
                 "SELECT s.*, e.at_ms FROM model_switches s JOIN disk.events e USING (seq) WHERE s.thread = ?1 AND s.seq <= ?2",
                 &|r| Ok(Body::ModelSwitched { to: ModelRef { provider: r.get("provider")?, model: r.get("model")? } }),
             )?;
@@ -1144,9 +1236,65 @@ impl Ledger {
                  WHERE t.thread = ?1 AND t.ended_seq <= ?2 AND t.outcome <> 'done'",
                 &|r| Ok(Body::TurnEnded { outcome: word(r, "outcome", TurnOutcome::from_word)?, detail: r.get("detail")? }),
             )?;
+            if !texts {
+                push(
+                    "SELECT t.seq, t.id, t.name, iif(t.finished_seq <= ?2, t.status, NULL) AS status, e.at_ms
+                     FROM tool_calls t JOIN disk.events e USING (seq) WHERE t.thread = ?1 AND t.seq <= ?2",
+                    &|r| {
+                        let ended = r.get::<_, Option<String>>("status")?.is_some();
+                        let result = if ended { Some((word(r, "status", ToolStatus::from_word)?, String::new())) } else { None };
+                        Ok(Body::Tool { id: CallId(r.get("id")?), name: r.get("name")?, input: String::new(), result })
+                    },
+                )?;
+            }
+        }
+        if texts {
+            self.tools(thread, &parts, &mut out)?;
         }
         out.sort_by_key(|e| e.seq);
         Ok(out)
+    }
+
+    /// Adds the tool calls of a conversation. What they were given and what they answered is only in the
+    /// events, so it is read and decrypted here.
+    fn tools(&self, thread: &ThreadId, parts: &[views::Part], out: &mut Vec<Entry>) -> Result<()> {
+        // Each place with the number of its call: the call itself, and its end when that is part of the conversation.
+        let mut places: Vec<(Seq, usize)> = Vec::new();
+        let (mut calls, mut inherited): (Vec<Option<Entry>>, Vec<bool>) = Default::default();
+        for views::Part { thread: id, until } in parts {
+            let mut q = self.conn.prepare_cached("SELECT seq, iif(finished_seq <= ?2, finished_seq, NULL) FROM tool_calls WHERE thread = ?1 AND seq <= ?2")?;
+            let mut rows = q.query(params![id.0, until])?;
+            while let Some(r) = rows.next()? {
+                places.push((r.get(0)?, calls.len()));
+                places.extend(r.get::<_, Option<Seq>>(1)?.map(|end| (end, calls.len())));
+                calls.push(None);
+                inherited.push(id != thread);
+            }
+        }
+        places.sort_unstable();
+        let mut events = leases::Reader::new(&self.conn, &self.seal);
+        let mut before = self.texts.take();
+        let (mut kept, mut size) = (HashMap::new(), 0);
+        for (seq, n) in places {
+            let stored = before.remove(&seq).map_or_else(|| events.event(seq), Ok)?;
+            size += if let Event::ToolCalled { input: text, .. } | Event::ToolFinished { output: text, .. } = &stored.event { text.len() } else { 0 };
+            if size <= MOST_TEXTS {
+                kept.insert(seq, stored.clone());
+            }
+            let Stored { at_ms, event, .. } = stored;
+            match (event, &mut calls[n]) {
+                (Event::ToolCalled { call: id, name, input, .. }, call @ None) => {
+                    *call = Some(Entry { seq, at_ms, inherited: inherited[n], body: Body::Tool { id, name, input, result: None } });
+                }
+                (Event::ToolFinished { call: ended, status, output, .. }, Some(Entry { body: Body::Tool { id, result, .. }, .. })) if ended == *id => {
+                    *result = Some((status, output));
+                }
+                _ => return Err(LedgerError::BadEvent { seq, reason: "it is not the tool call that it was".into() }),
+            }
+        }
+        out.extend(calls.into_iter().flatten());
+        self.texts.replace(kept);
+        Ok(())
     }
 
     /// The threads whose title or messages have all the words that were typed, each as a beginning;

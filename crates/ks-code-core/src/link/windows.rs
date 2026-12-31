@@ -294,6 +294,7 @@ impl Write for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::io::AsHandle;
 
     /// A program that began after the connection has only the number of the one that made it. This test is both ends:
     /// it starts itself once more as the caller.
@@ -334,7 +335,10 @@ mod tests {
         let name = std::thread::current().name().unwrap().to_owned();
         if let Some(at) = std::env::var_os(AT) {
             if at == "app" {
-                std::thread::sleep(Duration::from_secs(5));
+                // The end it was given is its input: one byte says that it runs and has it, then it stays until the other end goes.
+                let mut end = File::from(std::io::stdin().as_handle().try_clone_to_owned().unwrap());
+                end.write_all(b"!").unwrap();
+                let _ = end.read(&mut [0]);
                 return;
             }
             let to = Stream::to(&at.into_string().unwrap()).unwrap().unwrap();
@@ -348,14 +352,19 @@ mod tests {
         std::fs::copy(&here, &app).unwrap();
         let (listener, at) = Listener::open(Path::new("")).unwrap();
         let mut child = std::process::Command::new(&here).args(["--exact", &name]).env(AT, &at).env(APP, &app).stdout(std::process::Stdio::null()).spawn().unwrap();
-        let met = listener.accept().unwrap();
-        std::thread::sleep(Duration::from_secs(1)); // the app runs, and has the end
+        let mut met = listener.accept().unwrap();
+        // A new program file can take seconds to start: Windows looks through it first.
+        assert_eq!(met.read_within(&mut [0], Duration::from_secs(60)).unwrap(), 1, "the app runs, and has the end");
         assert!(!met.is(&app, false) && met.is(&here, false));
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!met.is(&app, false) && !met.is(&here, false), "now the app alone has it");
         assert!(calls::there(&met.0).is_ok(), "and it is open");
-        std::thread::sleep(Duration::from_secs(5));
-        std::fs::remove_file(&app).unwrap();
+        drop(met); // the app ends, and its file is free
+        let until = Instant::now() + Duration::from_secs(20);
+        while let Err(e) = std::fs::remove_file(&app) {
+            assert!(Instant::now() < until, "{e}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }

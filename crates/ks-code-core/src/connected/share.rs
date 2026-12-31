@@ -7,7 +7,7 @@ use ks_code_connected_wire::{Bytes32, EVENT_COSTS, Id, LARGEST_MESSAGE, LONGEST_
 use ks_utility::sha256::Sha256;
 use serde::{Deserialize, Serialize};
 
-use crate::ledger::{EVENT_VERSION, End, Event, FIRST_LEASE, LeaseEntry, Ledger, ModelRef, NoteId, ProjectId, Result, Seq, Stored, Thread, ThreadId, TurnId};
+use crate::ledger::{End, Event, FIRST_LEASE, LeaseEntry, Ledger, ModelRef, NoteId, ProjectId, Result, Seq, Stored, Thread, ThreadId, TurnId};
 
 /// What a message needs beside the text of its events.
 const FRAME: usize = 4096;
@@ -52,6 +52,10 @@ fn to_payload(event: &Event, origin: Option<&Origin>) -> Option<String> {
     }
 }
 
+/// The version of an event as it goes to another computer: JSON, and the marks are worked out from it ([`step`]). It is
+/// not the version in the file (`EVENT_VERSION`), which no other computer sees. Karya Code 1.8.0 knows only this one.
+const SENT_VERSION: i64 = 1;
+
 /// An event that came from the other computer, read and checked by itself. The project and the `seq` of a
 /// branch have to be put in: they are empty.
 pub(super) struct Came {
@@ -62,7 +66,7 @@ pub(super) struct Came {
 
 /// Reads an event for the place `number` (from 1) of `thread`.
 pub(super) fn read(sent: &ThreadEvent, thread: &ThreadId, number: u64) -> std::result::Result<Came, &'static str> {
-    if sent.version != EVENT_VERSION {
+    if sent.version != SENT_VERSION {
         return Err("an event has a version that is not known");
     }
     let nonsense = "an event makes no sense";
@@ -249,7 +253,7 @@ impl Book {
     /// An event as it is sent.
     pub fn sent(&self, thread: &ThreadId, stored: &Stored) -> Option<ThreadEvent> {
         let payload = to_payload(&stored.event, self.get(thread)?.origin.as_ref())?;
-        Some(ThreadEvent { at_ms: stored.at_ms, version: EVENT_VERSION, payload })
+        Some(ThreadEvent { at_ms: stored.at_ms, version: SENT_VERSION, payload })
     }
 
     /// The thread and the number in it of the event `at`, which a branch of `from` starts after.

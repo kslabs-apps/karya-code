@@ -4937,6 +4937,7 @@ fn point4_take_and_settle_applies_real_branch_and_keeps_row_on_conflict(cx: &mut
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
     git(&["init", "-b", "main"]);
+    git(&["config", "core.autocrlf", "false"]); // Git for Windows would write \r\n
     git(&["config", "user.name", "Test"]);
     git(&["config", "user.email", "t@example.com"]);
     std::fs::write(repo.join("a.txt"), "base\n").unwrap();
@@ -5668,6 +5669,7 @@ fn beside_pane_allow_once_deny_and_take_settle_use_real_attention_choices(cx: &m
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
     git(&["init", "-b", "main"]);
+    git(&["config", "core.autocrlf", "false"]); // Git for Windows would write \r\n
     git(&["config", "user.name", "Test"]);
     git(&["config", "user.email", "t@example.com"]);
     std::fs::write(repo.join("a.txt"), "base\n").unwrap();
@@ -6194,7 +6196,7 @@ fn b27_typed_own_commands_run_locally_and_never_send_to_model(cx: &mut gpui::Tes
         s.error = None;
         s.composer.update(cx, |f, cx| f.focus_handle(cx).focus(window, cx));
     });
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(main_key!("v"));
     shell.update_in(cx, |s, window, cx| {
         assert!(!s.composer.read(cx).is_strictly_typed());
         s.send(window, cx);

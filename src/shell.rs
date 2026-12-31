@@ -245,6 +245,8 @@ enum DeleteConfirm {
 
 pub struct Shell {
     ledger: Ledger,
+    ledger_compact_cancel: Arc<std::sync::atomic::AtomicBool>,
+    ledger_compact_started: bool,
     providers: Providers,
     settings: Settings,
     settings_path: Option<PathBuf>,
@@ -698,6 +700,8 @@ impl Shell {
         }));
         let mut shell = Shell {
             ledger,
+            ledger_compact_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ledger_compact_started: false,
             providers,
             settings,
             settings_path,
@@ -1288,7 +1292,7 @@ impl Shell {
                 DoorCmd::Snapshot { thread_id, reply } => {
                     let recent: Vec<String> = self
                         .ledger
-                        .entries(&thread_id)
+                        .entries_without_tool_texts(&thread_id)
                         .map(|entries| {
                             entries
                                 .into_iter()
@@ -2166,7 +2170,7 @@ impl Shell {
     fn new_thread_in(&mut self, project: &ProjectId, window: &mut Window, cx: &mut Context<Self>) {
         // A thread nobody wrote in yet is used again instead of a second empty one.
         let empty = self.projects.iter().find(|(p, _)| p.id == *project).and_then(|(_, threads)| {
-            threads.iter().find(|t| t.title.is_empty() && t.branch.is_none() && self.ledger.entries(&t.id).is_ok_and(|e| !e.iter().any(|e| matches!(e.body, Body::Message { .. }))))
+            threads.iter().find(|t| t.title.is_empty() && t.branch.is_none() && self.ledger.entries_without_tool_texts(&t.id).is_ok_and(|e| !e.iter().any(|e| matches!(e.body, Body::Message { .. }))))
         });
         let id = match empty.map(|thread| thread.id.clone()) {
             Some(id) => Some(id),
@@ -2850,7 +2854,7 @@ impl Shell {
             .map(|t| {
                 let last_answer = self
                     .ledger
-                    .entries(&t.id)
+                    .entries_without_tool_texts(&t.id)
                     .ok()
                     .and_then(|es| {
                         es.into_iter().rev().find_map(|e| match e.body {
@@ -3695,7 +3699,7 @@ impl Shell {
     }
 
     fn beside_messages_of(&self, thread_id: &ThreadId) -> Vec<crate::beside_view::BesideMessage> {
-        let Ok(entries) = self.ledger.entries(thread_id) else {
+        let Ok(entries) = self.ledger.entries_without_tool_texts(thread_id) else {
             return Vec::new();
         };
         entries
@@ -4333,7 +4337,7 @@ impl Shell {
             && let Some(data) = self.data_folder()
             && let Some(pid) = self.ledger.thread(thread).ok().flatten().map(|t| t.project)
             && let Some(folder) = self.project_folder_of(&pid)
-            && let Some(turn_seq) = self.ledger.entries(thread).ok().and_then(|es| {
+            && let Some(turn_seq) = self.ledger.entries_without_tool_texts(thread).ok().and_then(|es| {
                 es.into_iter().rev().find_map(|e| match e.body {
                     Body::Message { role: Writer::User, .. } => Some(e.seq),
                     _ => None,
@@ -4671,7 +4675,7 @@ impl Shell {
     }
 
     fn turn_changed_files_heuristic(&self, thread: &ThreadId) -> bool {
-        let Ok(entries) = self.ledger.entries(thread) else { return false };
+        let Ok(entries) = self.ledger.entries_without_tool_texts(thread) else { return false };
         for e in entries.iter().rev() {
             match &e.body {
                 Body::Message { role: Writer::User, .. } => break,
@@ -4684,7 +4688,7 @@ impl Shell {
 
     fn last_assistant_text(&self, thread: &ThreadId) -> String {
         self.ledger
-            .entries(thread)
+            .entries_without_tool_texts(thread)
             .ok()
             .and_then(|es| {
                 es.into_iter().rev().find_map(|e| match e.body {
@@ -4696,7 +4700,7 @@ impl Shell {
     }
 
     fn mark_last_user_karya_started(&mut self, thread: &ThreadId) {
-        if let Some(seq) = self.ledger.entries(thread).ok().and_then(|es| {
+        if let Some(seq) = self.ledger.entries_without_tool_texts(thread).ok().and_then(|es| {
             es.into_iter().rev().find_map(|e| match e.body {
                 Body::Message { role: Writer::User, .. } => Some(e.seq),
                 _ => None,
@@ -5740,7 +5744,7 @@ impl Shell {
             let retry_after = self.running.get(thread.as_str()).and_then(|r| {
                 let model = r.turn.model.clone();
                 let mode = r.turn.mode;
-                let last_q = self.ledger.entries(thread).ok()?.into_iter().rev().find_map(|e| match e.body {
+                let last_q = self.ledger.entries_without_tool_texts(thread).ok()?.into_iter().rev().find_map(|e| match e.body {
                     Body::Message { role: Writer::User, text, .. } => Some(text),
                     _ => None,
                 })?;
@@ -5885,12 +5889,57 @@ impl Shell {
         let busy = self.busy_for_quit();
         if !self.works() {
             self.quit_prompt = None;
+            self.ledger_compact_cancel.store(true, std::sync::atomic::Ordering::Release);
             self.end();
             return true;
         }
         self.quit_prompt = Some(busy);
         cx.notify();
         false
+    }
+
+    /// Called once the window has drawn its first picture and the updater has confirmed a good
+    /// start (`confirm::confirm_startup`). Enables version 2 events (so `user_version = 3` is
+    /// written lazily on the first v2 event) and kicks off a single background streaming rewrite
+    /// if the store still holds version 1 events and free disk space is at least 110% of its size.
+    pub(crate) fn on_startup_confirmed(&mut self, cx: &mut Context<Self>) {
+        self.ledger.enable_v2_events();
+        if self.ledger_compact_started || self.ended || !self.ledger.is_owner() {
+            return;
+        }
+        if self.ledger.has_open_turn().unwrap_or(true) || !self.ledger.has_v1_events().unwrap_or(false) {
+            return;
+        }
+        let Some(folder) = self.ledger.data_folder().map(Path::to_path_buf) else {
+            return;
+        };
+        let Ok(plan) = self.ledger.prepare_background_compact() else {
+            return;
+        };
+        self.ledger_compact_started = true;
+        let cancel = Arc::clone(&self.ledger_compact_cancel);
+        let stage_task = cx.background_executor().spawn(async move {
+            ks_code_core::ledger::stage_compact_to_v2(&plan, &cancel)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(staged) = stage_task.await else {
+                return;
+            };
+            let finish = this.update(cx, |this, _| {
+                if this.ended {
+                    return None;
+                }
+                this.ledger.finish_background_compact(staged).ok()
+            });
+            if let Ok(Some(verifier)) = finish {
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = verifier.verify_and_remove_old(&folder);
+                    })
+                    .detach();
+            }
+        })
+        .detach();
     }
 
     /// Recomputes and updates the OS Dock/taskbar "needs you" badge across ALL projects (`Spec 24 §2`).
@@ -6447,6 +6496,7 @@ impl Shell {
         if std::mem::replace(&mut self.ended, true) {
             return;
         }
+        self.ledger_compact_cancel.store(true, std::sync::atomic::Ordering::Release);
         self.awake = None;
         self.stop_codesweep();
         for (_, cancel) in self.running_own_command.values() {

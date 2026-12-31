@@ -676,7 +676,7 @@ impl DoorServer {
             v.close();
         }
         #[cfg(windows)]
-        let _ = connect_stream(&self.data_dir);
+        let _ = try_connect_stream(&self.data_dir);
         if let Some(h) = self.accept_thread.take() {
             let deadline = std::time::Instant::now() + Duration::from_secs(1);
             while !h.is_finished() && std::time::Instant::now() < deadline {
@@ -1159,18 +1159,50 @@ impl DoorClient {
     }
 }
 
-fn connect_stream(data_dir: &Path) -> io::Result<Stream> {
+const DOOR_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+const DOOR_BUSY_INITIAL_WAIT: Duration = Duration::from_millis(1);
+const DOOR_BUSY_MAX_WAIT: Duration = Duration::from_millis(25);
+
+fn try_connect_stream(data_dir: &Path) -> io::Result<Option<Stream>> {
     #[cfg(unix)]
     {
         let sock = socket_path(data_dir);
         let at = sock.to_str().ok_or_else(|| io::Error::other("socket path is not UTF-8"))?;
-        Stream::to(at)?.ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "door busy"))
+        Stream::to(at)
     }
     #[cfg(windows)]
     {
-        Stream::to_with_prefix(&pipe_name(data_dir), PIPE_PREFIX)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "door busy"))
+        Stream::to_with_prefix(&pipe_name(data_dir), PIPE_PREFIX)
     }
+}
+
+/// Connects using `try_connect`, retrying transient busy states (`Ok(None)` on Windows
+/// `ERROR_PIPE_BUSY`, or `WouldBlock`) with bounded exponential backoff up to `max_wait`.
+/// All other errors are returned immediately.
+fn connect_with_retry<T>(
+    max_wait: Duration,
+    mut try_connect: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<T> {
+    let deadline = std::time::Instant::now() + max_wait;
+    let mut wait = DOOR_BUSY_INITIAL_WAIT;
+    loop {
+        match try_connect() {
+            Ok(Some(stream)) => return Ok(stream),
+            Ok(None) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "door busy"));
+        }
+        std::thread::sleep(wait.min(remaining));
+        wait = wait.saturating_mul(2).min(DOOR_BUSY_MAX_WAIT);
+    }
+}
+
+fn connect_stream(data_dir: &Path) -> io::Result<Stream> {
+    connect_with_retry(DOOR_BUSY_TIMEOUT, || try_connect_stream(data_dir))
 }
 
 /// Result of installing the user-local `karya` symlink on macOS (no password needed).
@@ -1638,6 +1670,71 @@ mod tests {
         let elapsed_after = started_after.elapsed();
         assert!(elapsed_after < Duration::from_secs(2), "post-viewer shutdown took {elapsed_after:?}");
         let _ = std::fs::remove_dir_all(&dir_after);
+    }
+
+    #[test]
+    fn connect_with_retry_handles_busy_pipes_and_stops_on_fatal_errors() {
+        // 1. Transient Ok(None) (Windows ERROR_PIPE_BUSY) and WouldBlock retry and succeed.
+        let mut attempts = 0usize;
+        let connected = connect_with_retry(Duration::from_millis(500), || {
+            attempts += 1;
+            match attempts {
+                1 | 2 => Ok(None),
+                3 => Err(io::Error::new(io::ErrorKind::WouldBlock, "busy")),
+                _ => Ok(Some("ok")),
+            }
+        })
+        .unwrap();
+        assert_eq!(connected, "ok");
+        assert_eq!(attempts, 4);
+
+        // 2. Persistent busy times out with WouldBlock ("door busy").
+        let mut busy_attempts = 0usize;
+        let err = connect_with_retry::<()>(Duration::from_millis(30), || {
+            busy_attempts += 1;
+            Ok(None)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(err.to_string(), "door busy");
+        assert!(busy_attempts >= 2, "expected multiple retry attempts, got {busy_attempts}");
+
+        // 3. Fatal errors return immediately without retrying.
+        let mut fatal_attempts = 0usize;
+        let err = connect_with_retry::<()>(Duration::from_secs(2), || {
+            fatal_attempts += 1;
+            Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fatal_attempts, 1);
+
+        // 4. Concurrent callers sharing a single-slot listener all connect once busy clears.
+        let single_slot = Arc::new(AtomicBool::new(false));
+        let handles: Vec<_> = (0..4)
+            .map(|id| {
+                let slot = Arc::clone(&single_slot);
+                let mut tries = 0usize;
+                std::thread::spawn(move || {
+                    connect_with_retry(Duration::from_millis(500), || {
+                        tries += 1;
+                        if tries == 1
+                            || slot
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                        {
+                            return Ok(None);
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                        slot.store(false, Ordering::Release);
+                        Ok(Some(id))
+                    })
+                })
+            })
+            .collect();
+        let mut got: Vec<_> = handles.into_iter().map(|h| h.join().unwrap().unwrap()).collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![0, 1, 2, 3]);
     }
 
     #[test]

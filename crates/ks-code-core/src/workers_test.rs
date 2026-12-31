@@ -845,7 +845,7 @@ fn ledger_remains_1_3_1_compatible_and_corrupt_helpers_file_survives() {
     drop(w);
     place.clean();
 
-    // Check conversations.db stayed strictly at user_version == 2 and max(version) == 1.
+    // Check conversations.db has only the version that every ledger has: helpers put nothing of their own in it.
     drop(ledger);
     let raw = rusqlite::Connection::open(data.join(crate::ledger::FILE)).unwrap();
     let user_version: i64 = raw.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();

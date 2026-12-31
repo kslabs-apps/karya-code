@@ -2884,6 +2884,7 @@ name = "ks-code-core"
 version = "0.0.0"
 dependencies = [
  "chacha20poly1305",
+ "flate2",
  "ks-code-connected-wire",
  "ks-utility",
  "rusqlite",
