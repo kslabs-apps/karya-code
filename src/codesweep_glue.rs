@@ -1282,7 +1282,7 @@ impl Shell {
         self.agni_check_in_flight = true;
         let bg = cx.background_executor().spawn(async move {
             let platform = ks_utility::app_update::Platform::current()?;
-            let net = crate::updates::Curl;
+            let net = crate::updates::Curl::new();
             let rel = crate::agni_popup_view::find_latest_agni_release(&net, platform).ok()?;
             crate::agni_popup_view::agni_release_supports_command(&rel).then_some(rel)
         });

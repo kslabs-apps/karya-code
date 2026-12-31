@@ -35,18 +35,26 @@ impl Shelf {
 }
 
 impl Net for Shelf {
-    fn page(&self, url: &str, _: &[(&str, String)], most: usize) -> io::Result<Page> {
+    fn page(&self, url: &str, _: &[(&str, &str)], most: usize, _: &Progress) -> Result<Page, updates::NetError> {
         self.asked.lock().unwrap().push(url.into());
-        let body = self.pages.lock().unwrap().get(url).cloned().ok_or_else(|| io::Error::other("(22) The requested URL returned error: 404"))?;
+        let body = self
+            .pages
+            .lock()
+            .unwrap()
+            .get(url)
+            .cloned()
+            .ok_or_else(|| updates::NetError::Http { status: 404, retry_after: None, detail: "not found".into() })?;
         assert!(body.len() <= most);
-        Ok(Page { body, ..Page::default() })
+        Ok(Page::ok(body))
     }
 
     /// Goes on where a file ends, as curl does.
-    fn download(&self, url: &str, to: &Path, most: u64, _: &Progress) -> io::Result<()> {
-        let body = self.get(url, &[], most as usize)?;
+    fn download(&self, url: &str, to: &Path, _resume_from: u64, most: u64, progress: &Progress) -> Result<updates::DownloadResult, updates::NetError> {
+        let body = updates::get_page(self, url, &[], most as usize, progress)?;
         let there = std::fs::read(to).unwrap_or_default();
-        std::fs::write(to, [&there[..], &body[there.len()..]].concat())
+        let combined = [&there[..], &body[there.len()..]].concat();
+        std::fs::write(to, &combined).map_err(|e| updates::NetError::Io(e.to_string()))?;
+        Ok(updates::DownloadResult { bytes: combined.len() as u64, resumed: !there.is_empty(), restarted: false })
     }
 }
 

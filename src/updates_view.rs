@@ -26,7 +26,7 @@ impl Updater {
     pub fn of_this_build(data: &std::path::Path) -> Updater {
         // A DEV image gets a release's version while it is being made; it is still no production app.
         let version = if cfg!(feature = "dev") { "0.0.0" } else { updates::VERSION };
-        Updater { net: Arc::new(updates::Curl), version, platform: Platform::current(), trust: updates::trust(), folder: data.join("updates"), install: updates::install, quit: |cx| cx.quit() }
+        Updater { net: Arc::new(updates::Curl::new()), version, platform: Platform::current(), trust: updates::trust(), folder: data.join("updates"), install: updates::install, quit: |cx| cx.quit() }
     }
 }
 

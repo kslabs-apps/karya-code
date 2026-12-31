@@ -11,6 +11,10 @@ edition = "2024"
 authors = ["Kumar Sumit"]
 license = "MIT"
 
+[workspace.dependencies]
+# First-party shared helpers (KS-Suite), pinned to a tag: crates opt into app-update features as needed.
+ks-utility = { git = "https://github.com/kslabs-apps/ks-core", tag = "v0.41.1", default-features = false }
+
 [package]
 name = "ks-code"
 # Placeholder. Release builds take the version from the git tag.
@@ -51,8 +55,9 @@ ks-code-connected-wire = { path = "crates/ks-code-connected-wire" }
 # Only what the app and the dictation say to each other, the models and the dictionary. The engine and the microphone
 # are in a program of its own (ks-code-voice), which the app does not depend on.
 ks-code-voice-wire = { path = "crates/ks-code-voice-wire" }
-# First-party shared helpers (KS-Suite), pinned to a tag: atomic file writing and the theme choice.
-ks-utility = { git = "https://github.com/kslabs-apps/ks-utility", tag = "v0.40.0", features = ["signed-update"] }
+# First-party shared helpers (KS-Suite), pinned in [workspace.dependencies].
+# Note: ks-core v0.41.1 curl-transport uses http_date/content_range without declaring the `http` feature.
+ks-utility = { workspace = true, features = ["app-update", "http", "signed-update", "curl-transport"] }
 serde = { version = "1", features = ["derive"] }
 # Wipes the ledger's key from memory.
 zeroize = "1.9"

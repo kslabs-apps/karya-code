@@ -7,9 +7,8 @@
 //! All user-facing strings live in `lang/en.json` and `lang/hi.json` (`agni.*`).
 
 use std::fmt;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::SystemTime;
 
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement,
@@ -17,9 +16,10 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use ks_code_core::door::{AGNI_FORGE_MIN_CMD_VERSION, available_terminals, version_at_least};
+use ks_utility::app_update::engine::{self, CheckOutcome, UpdateConfig};
+use ks_utility::app_update::install::open_companion_installer;
 use ks_utility::app_update::manifest::{Offer, safe_segment};
-use ks_utility::app_update::signature::{self, Check};
-use ks_utility::app_update::{self, MAX_RESPONSE_BYTES, Platform, Repo};
+use ks_utility::app_update::{Platform, Repo};
 
 use crate::settings::APP_NAME;
 pub use crate::settings::AgniTerminalChoice;
@@ -29,10 +29,11 @@ use crate::updates::{self, Curl, Net, Progress};
 
 /// GitHub repository hosting signed `ks-forge` Agni Forge releases.
 pub const AGNI_FORGE_REPO: &str = "kslabs-apps/agni-forge";
+/// App identifier in `updates.json` for Agni Forge.
+pub const AGNI_FORGE_APP: &str = "agni-forge";
 /// Release asset prefix for Agni Forge installers.
 pub const AGNI_FORGE_PREFIX: &str = "ks-forge-";
 
-const MAX_SUMS_BYTES: usize = 64 * 1024;
 const MAX_AGNI_INSTALLER_BYTES: u64 = 200 << 20;
 
 /// Exact prompt headline required by Spec 30 §6.
@@ -486,36 +487,45 @@ fn agni_repo() -> Repo {
     Repo::parse(AGNI_FORGE_REPO).expect("valid constant repo")
 }
 
-/// Fetches the GitHub releases list for `kslabs-apps/agni-forge` and selects the newest
-/// `ks-forge-*` installer asset for `platform`.
+fn agni_config() -> UpdateConfig {
+    UpdateConfig {
+        max_installer_bytes: MAX_AGNI_INSTALLER_BYTES,
+        ..UpdateConfig::new(AGNI_FORGE_APP, "app", APP_NAME, agni_repo())
+    }
+}
+
+/// Checks `MANIFEST_URL` (`updates.json` for `"agni-forge"`) first, falling back to
+/// `kslabs-apps/agni-forge`'s releases API only when the manifest has no usable answer.
+/// Selects the newest `ks-forge-*` installer asset for `platform`.
 pub fn find_latest_agni_release(
     net: &dyn Net,
     platform: Platform,
 ) -> Result<AgniRelease, AgniInstallError> {
-    let repo = agni_repo();
-    let body = net
-        .get(&repo.releases_api_url(), &repo.request_headers(), MAX_RESPONSE_BYTES)
-        .map_err(|e| AgniInstallError::Download(e.to_string()))?;
-    let text = String::from_utf8(body).map_err(|e| AgniInstallError::Download(e.to_string()))?;
-    let newest = app_update::parse_releases(&text, &repo, platform)
-        .ok_or(AgniInstallError::NoReleaseFound)?;
-    let forge_assets: Vec<_> = newest
-        .release
-        .assets
-        .into_iter()
-        .filter(|a| a.name.starts_with(AGNI_FORGE_PREFIX))
-        .collect();
-    let asset = app_update::pick_asset(&forge_assets, platform, &repo)
-        .ok_or(AgniInstallError::NoReleaseFound)?;
-    if !safe_segment(&newest.tag) || !safe_segment(&asset.name) {
-        return Err(AgniInstallError::NotVerified);
+    let result = engine::check(
+        &agni_config(),
+        net,
+        platform,
+        "0.0.1",
+        None,
+        None,
+        true,
+        SystemTime::now(),
+    );
+    match result.outcome {
+        CheckOutcome::Available(offer) if offer.asset.starts_with(AGNI_FORGE_PREFIX) => {
+            if !safe_segment(&offer.tag) || !safe_segment(&offer.asset) {
+                return Err(AgniInstallError::NotVerified);
+            }
+            let sha256 = offer.sha256.ok_or(AgniInstallError::NoReleaseFound)?;
+            Ok(AgniRelease {
+                version: offer.version,
+                tag: offer.tag,
+                asset: offer.asset,
+                sha256,
+            })
+        }
+        _ => Err(AgniInstallError::NoReleaseFound),
     }
-    Ok(AgniRelease {
-        version: newest.release.version,
-        tag: newest.tag,
-        asset: asset.name.clone(),
-        sha256: asset.sha256.clone(),
-    })
 }
 
 /// Downloads `SHA256SUMS`, verifies `SHA256SUMS.sig` against `public_keys`, fetches the
@@ -527,7 +537,6 @@ pub fn download_and_verify_agni_installer(
     public_keys: &[String],
     progress: &Progress,
 ) -> Result<PathBuf, AgniInstallError> {
-    let repo = agni_repo();
     let offer = Offer {
         version: release.version.clone(),
         tag: release.tag.clone(),
@@ -535,99 +544,22 @@ pub fn download_and_verify_agni_installer(
         sha256: Some(release.sha256.clone()),
         summary: Vec::new(),
     };
-    let map_io = |e: io::Error| {
-        if progress.is_stopped() {
-            AgniInstallError::Stopped
-        } else {
-            AgniInstallError::Download(e.to_string())
-        }
-    };
-    let _ = std::fs::remove_dir_all(dest_dir);
-    std::fs::create_dir_all(dest_dir).map_err(map_io)?;
-
-    let headers = [("User-Agent", repo.name().to_owned())];
-    let sums = net
-        .get(&offer.sums_url(&repo), &headers, MAX_SUMS_BYTES)
-        .map_err(map_io)?;
-    let sig = String::from_utf8(
-        net.get(&offer.sums_sig_url(&repo), &headers, MAX_SUMS_BYTES)
-            .map_err(map_io)?,
-    )
-    .unwrap_or_default();
     let keys: Vec<&str> = public_keys.iter().map(String::as_str).collect();
-    if signature::check(&sums, &sig, &keys) != Check::Valid {
-        return Err(AgniInstallError::NotVerified);
-    }
-    let expected =
-        signature::checksum(&sums, &offer.asset).ok_or(AgniInstallError::NotVerified)?;
-    if expected != release.sha256 {
-        return Err(AgniInstallError::NotVerified);
-    }
-
-    let file = dest_dir.join(&offer.asset);
-    if let Err(err) = updates::fetch(
-        net,
-        &offer.asset_url(&repo),
-        &file,
-        MAX_AGNI_INSTALLER_BYTES,
-        &expected,
-        progress,
-    ) {
-        let _ = std::fs::remove_file(&file);
-        return Err(err.into());
-    }
-    Ok(file)
+    let verified = engine::download(&agni_config(), net, &offer, dest_dir, &keys, progress)?;
+    Ok(verified.file)
 }
 
 /// Opens the verified installer using the OS handler. Never copies anything into `/Applications`.
 pub fn open_agni_installer(installer_path: &Path) -> Result<(), AgniInstallError> {
-    let ext = installer_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    {
-        if ext != "dmg" {
-            return Err(AgniInstallError::Open("expected a .dmg installer".into()));
-        }
-        let qval = format!("0081;00000000;{APP_NAME};");
-        let _ = Command::new("/usr/bin/xattr")
-            .args(["-w", "com.apple.quarantine", &qval])
-            .arg(installer_path)
-            .status();
-        let status = Command::new("/usr/bin/open")
-            .arg(installer_path)
-            .status()
-            .map_err(|e| AgniInstallError::Open(e.to_string()))?;
-        if !status.success() {
-            return Err(AgniInstallError::Open(format!("open exited with {status}")));
-        }
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        let _ = APP_NAME;
-        if ext != "exe" && ext != "msi" {
-            return Err(AgniInstallError::Open("expected an .exe or .msi installer".into()));
-        }
-        ks_utility::app_update::install::mark_from_internet(installer_path);
-        let mut cmd = if ext == "msi" {
-            let mut c = Command::new("msiexec");
-            c.arg("/i").arg(installer_path);
-            c
-        } else {
-            Command::new(installer_path)
-        };
-        cmd.spawn()
-            .map(|_| ())
-            .map_err(|e| AgniInstallError::Open(e.to_string()))
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = (installer_path, ext, APP_NAME);
-        Err(AgniInstallError::UnsupportedPlatform)
-    }
+    open_companion_installer(installer_path, APP_NAME)
+        .map(|_| ())
+        .map_err(|e| {
+            if !cfg!(any(target_os = "macos", windows)) {
+                AgniInstallError::UnsupportedPlatform
+            } else {
+                AgniInstallError::Open(e.to_string())
+            }
+        })
 }
 
 /// Fetches the newest signed `ks-forge` release from `kslabs-apps/agni-forge`, verifies
@@ -635,7 +567,7 @@ pub fn open_agni_installer(installer_path: &Path) -> Result<(), AgniInstallError
 /// the installer with the OS handler. Never copies anything into `/Applications`.
 pub fn fetch_and_open_agni_installer(progress: &Progress) -> Result<PathBuf, AgniInstallError> {
     let platform = Platform::current().ok_or(AgniInstallError::UnsupportedPlatform)?;
-    let net = Curl;
+    let net = Curl::new();
     let release = find_latest_agni_release(&net, platform)?;
     let dest_dir = std::env::temp_dir().join(format!("karya-agni-forge-{}", release.version));
     let public_keys = updates::trust().public_keys;
@@ -690,5 +622,40 @@ mod tests {
         assert_eq!(default_terminal_label(true, true), "Terminal");
         assert_eq!(default_terminal_label(false, true), "Windows Terminal");
         assert_eq!(default_terminal_label(false, false), "PowerShell");
+    }
+
+    #[test]
+    fn find_latest_agni_release_prefers_manifest_and_falls_back_to_releases_api() {
+        use ks_utility::app_update::manifest::MANIFEST_URL;
+        use crate::updates::tests::Answers;
+
+        let sha = "a".repeat(64);
+        let mac_asset = "ks-forge-v0.9.0-macos-arm64.dmg";
+        let manifest = format!(
+            r#"{{"schema":1,"generated":"2026-12-31T00:00:00Z","apps":{{"agni-forge":{{"app":{{"macos":{{"version":"0.9.0","tag":"v0.9.0","asset":"{mac_asset}","sha256":"{sha}"}}}}}}}}}}"#
+        );
+        let net = Answers::default();
+        net.put(MANIFEST_URL, manifest);
+        let rel = find_latest_agni_release(&net, Platform::MacosArm64).unwrap();
+        assert_eq!(rel.version, "0.9.0");
+        assert_eq!(rel.tag, "v0.9.0");
+        assert_eq!(rel.asset, mac_asset);
+        assert_eq!(rel.sha256, sha);
+        assert_eq!(net.asked(), vec![MANIFEST_URL.to_owned()], "must not hit releases API when manifest answers");
+
+        let api_url = agni_repo().releases_api_url();
+        let fallback_asset = "ks-forge-v0.8.0-macos-arm64.dmg";
+        let fallback_sha = "b".repeat(64);
+        let api_body = format!(
+            r#"[{{"tag_name":"v0.8.0","assets":[{{"name":"{fallback_asset}","size":10,"browser_download_url":"https://github.com/kslabs-apps/agni-forge/releases/download/v0.8.0/{fallback_asset}","digest":"sha256:{fallback_sha}"}}]}}]"#
+        );
+        let fallback = Answers::default();
+        fallback.put(&api_url, api_body);
+        let rel = find_latest_agni_release(&fallback, Platform::MacosArm64).unwrap();
+        assert_eq!(rel.version, "0.8.0");
+        assert_eq!(rel.asset, fallback_asset);
+        assert_eq!(fallback.asked(), vec![MANIFEST_URL.to_owned(), api_url]);
+
+        assert!(open_agni_installer(Path::new("/tmp/not-an-installer.zip")).is_err());
     }
 }

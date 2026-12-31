@@ -817,7 +817,7 @@ impl Origin {
         }
         // A release of one system has that in its tag; which of the two this app came from it does not know.
         let one = if cfg!(windows) { "windows-v" } else { "mac-v" };
-        let failed = |e: &io::Error| if progress.is_stopped() { updates::Trouble::Stopped } else { updates::Trouble::Download(e.to_string()) };
+        let failed = |e: &updates::NetError| if progress.is_stopped() { updates::Trouble::Stopped } else { updates::Trouble::Download(e.to_string()) };
         for before in ["v", one] {
             let found = Found { version: self.version.into(), tag: format!("{before}{}", self.version), asset: name("", self.version), ..Found::default() };
             let offer = found.offer();
@@ -836,8 +836,8 @@ impl Origin {
 }
 
 /// What curl says of a page that is not there.
-fn is_missing(e: &io::Error) -> bool {
-    e.to_string().trim_end().ends_with("404")
+fn is_missing(e: &updates::NetError) -> bool {
+    matches!(e, updates::NetError::Http { status: 404, .. }) || e.to_string().trim_end().ends_with("404")
 }
 
 // ---- Looking at a new program ----
