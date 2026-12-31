@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use std::time::Duration;
+use ks_utility::app_update::manifest::MANIFEST_URL;
+
 use super::*;
 
 // A key made for this test; its private half was thrown away.
@@ -31,22 +34,29 @@ impl Answers {
 }
 
 impl Net for Answers {
-    fn page(&self, url: &str, headers: &[(&str, String)], max: usize) -> io::Result<Page> {
+    fn page(&self, url: &str, headers: &[(&str, &str)], max: usize, _progress: &Progress) -> Result<Page, NetError> {
         self.asked.lock().unwrap().push(url.into());
-        let body = self.bodies.lock().unwrap().get(url).cloned().ok_or_else(|| io::Error::other("no answer"))?;
+        let body = self
+            .bodies
+            .lock()
+            .unwrap()
+            .get(url)
+            .cloned()
+            .ok_or_else(|| NetError::Io("no answer".into()))?;
         assert!(body.len() <= max);
         let etag = self.etag.lock().unwrap().clone();
-        let named = headers.iter().find(|(name, _)| *name == "If-None-Match").map(|(_, value)| value);
-        if named.is_some() && named == etag.as_ref() {
-            return Ok(Page { unchanged: true, etag, ..Page::default() });
+        let named = headers.iter().find(|(name, _)| *name == "If-None-Match").map(|(_, value)| *value);
+        if named.is_some() && named == etag.as_deref() {
+            return Ok(Page::not_modified(etag));
         }
-        Ok(Page { body, etag, unchanged: false })
+        Ok(Page { status: 200, body, etag, retry_after: None, unchanged: false })
     }
 
-    fn download(&self, url: &str, to: &Path, most: u64, progress: &Progress) -> io::Result<()> {
-        let body = self.get(url, &[], most as usize)?;
-        progress.percent.store(100, Ordering::Relaxed);
-        std::fs::write(to, body)
+    fn download(&self, url: &str, to: &Path, _resume_from: u64, most: u64, progress: &Progress) -> Result<DownloadResult, NetError> {
+        let body = get_page(self, url, &[], most as usize, progress)?;
+        progress.set_percent(100);
+        std::fs::write(to, &body).map_err(|e| NetError::Io(e.to_string()))?;
+        Ok(DownloadResult { bytes: body.len() as u64, resumed: false, restarted: false })
     }
 }
 
@@ -152,41 +162,53 @@ fn a_person_who_asks_gets_githubs_list_when_the_site_has_no_answer() {
 
 #[test]
 fn only_the_file_of_a_signed_list_stays() {
-    let dir = std::env::temp_dir().join(format!("ks-code-updates-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("ks-code-updates-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
     let found = learned(&release_two(), "1.0.0", true, 0).0.found.unwrap();
-    let get = |net: &Answers, progress: &Progress| download(net, &found, &dir, &[KEY.to_owned()], progress);
-    let files = || std::fs::read_dir(&dir).unwrap().count();
+    let files = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
 
-    let update = get(&release_two(), &Progress::default()).unwrap();
+    let ok_dir = base.join("ok");
+    let net = release_two();
+    let update = download(&net, &found, &ok_dir, &[KEY.to_owned()], &Progress::default()).unwrap();
     assert_eq!(std::fs::read(&update.file).unwrap(), FILE);
+    // Reusing a verified cached download makes zero network requests.
+    let _ = net.asked();
+    let cached = download(&net, &found, &ok_dir, &[KEY.to_owned()], &Progress::default()).unwrap();
+    assert_eq!(cached.file, update.file);
+    assert!(net.asked().is_empty(), "cached verified installer should not refetch");
     // The suite's own keys did not sign it.
-    assert_eq!(download(&release_two(), &found, &dir, &trust().public_keys, &Progress::default()).unwrap_err(), Trouble::NotVerified);
-    assert_eq!(files(), 0, "the old one is gone and no new one was fetched");
+    let wrong_key_dir = base.join("wrong-key");
+    assert_eq!(download(&release_two(), &found, &wrong_key_dir, &trust().public_keys, &Progress::default()).unwrap_err(), Trouble::NotVerified);
+    assert_eq!(files(&wrong_key_dir), 0, "no file fetched when signature is invalid");
 
+    let damaged_dir = base.join("damaged");
     let net = release_two();
     net.put(&format!("{BASE}ks-code-v2.0.0-macos-arm64.dmg"), "something else");
-    assert_eq!((get(&net, &Progress::default()).unwrap_err(), files()), (Trouble::Damaged, 0));
-    net.put(&format!("{BASE}SHA256SUMS"), SUMS.replace('7', "8"));
-    assert_eq!(get(&net, &Progress::default()).unwrap_err(), Trouble::NotVerified);
-    assert!(matches!(get(&Answers::default(), &Progress::default()), Err(Trouble::Download(_))));
+    assert_eq!(download(&net, &found, &damaged_dir, &[KEY.to_owned()], &Progress::default()).unwrap_err(), Trouble::Damaged);
+    assert_eq!(files(&damaged_dir), 0, "damaged download and sidecar are deleted");
 
+    let bad_sums_dir = base.join("bad-sums");
+    let net = release_two();
+    net.put(&format!("{BASE}SHA256SUMS"), SUMS.replace('7', "8"));
+    assert_eq!(download(&net, &found, &bad_sums_dir, &[KEY.to_owned()], &Progress::default()).unwrap_err(), Trouble::NotVerified);
+    assert_eq!(files(&bad_sums_dir), 0);
+
+    let missing_dir = base.join("missing");
+    assert!(matches!(download(&Answers::default(), &found, &missing_dir, &[KEY.to_owned()], &Progress::default()), Err(Trouble::Download(_))));
+
+    let stopped_dir = base.join("stopped");
     let stopped = Progress::default();
     stopped.stop();
-    assert_eq!((get(&release_two(), &stopped).unwrap_err(), files()), (Trouble::Stopped, 0));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn the_size_is_the_one_of_the_last_answer() {
-    assert_eq!(content_length("HTTP/2 302\r\ncontent-length: 0\r\n\r\nHTTP/2 200\r\nContent-Length: 1234\r\n\r\n"), Some(1234));
-    assert_eq!(content_length("HTTP/2 302\r\ncontent-length: 0\r\n\r\n"), None);
+    assert_eq!(download(&release_two(), &found, &stopped_dir, &[KEY.to_owned()], &stopped).unwrap_err(), Trouble::Stopped);
+    assert!(!stopped_dir.exists() || files(&stopped_dir) == 0);
+    std::fs::remove_dir_all(&base).unwrap();
 }
 
 /// Nothing is asked: a refused address ends before any connection.
 #[test]
 fn curl_is_there_and_takes_https_only() {
-    let refused = Curl.get("http://127.0.0.1:9/", &[], 10).unwrap_err().to_string();
-    assert!(refused.contains("rotocol"), "{refused}");
+    let refused = get_page(&Curl::new(), "http://127.0.0.1:9/", &[], 10, &Progress::new()).unwrap_err().to_string();
+    assert!(refused.contains("refused URL scheme"), "{refused}");
 }
 
 /// The real network, by hand: `cargo test -- --ignored the_real`.
@@ -195,25 +217,27 @@ fn curl_is_there_and_takes_https_only() {
 fn the_real_network_answers() {
     let dir = std::env::temp_dir().join(format!("ks-code-net-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let curl = Curl::new();
+    let progress = Progress::default();
     let base = "https://github.com/kslabs-apps/jaiplayer/releases/latest/download/";
-    let sums = Curl.get(&format!("{base}SHA256SUMS"), &[], MAX_SUMS_BYTES).unwrap();
-    let signature = String::from_utf8(Curl.get(&format!("{base}SHA256SUMS.sig"), &[], MAX_SUMS_BYTES).unwrap()).unwrap();
+    let sums = get_page(&curl, &format!("{base}SHA256SUMS"), &[], MAX_SUMS_BYTES, &progress).unwrap();
+    let signature = String::from_utf8(get_page(&curl, &format!("{base}SHA256SUMS.sig"), &[], MAX_SUMS_BYTES, &progress).unwrap()).unwrap();
     let keys = trust().public_keys;
     assert_eq!(signature::check(&sums, &signature, &keys.iter().map(String::as_str).collect::<Vec<_>>()), Check::Valid);
     // The site's pages have an ETag, and a request that names it gets a 304 without the page.
     let site = "https://kslabs-apps.github.io/apps.json";
-    let page = Curl.page(site, &[], 1 << 20).unwrap();
+    let page = curl.page(site, &[], 1 << 20, &progress).unwrap();
     let seen = Seen { etag: page.etag.unwrap(), by: String::new() };
     assert!(seen.is_good() && !page.unchanged && !page.body.is_empty(), "{seen:?}");
-    let again = Curl.page(site, &[("If-None-Match", seen.etag)], 1 << 20).unwrap();
+    let again = curl.page(site, &[("If-None-Match", seen.etag.as_str())], 1 << 20, &progress).unwrap();
     assert!(again.unchanged && again.body.is_empty());
     // A small page of ours stands for the installer.
-    let (file, progress) = (dir.join("page.html"), Progress::default());
-    Curl.download("https://kslabs-apps.github.io/", &file, 1 << 20, &progress).unwrap();
+    let file = dir.join("page.html");
+    curl.download("https://kslabs-apps.github.io/", &file, 0, 1 << 20, &progress).unwrap();
     assert!(std::fs::read_to_string(&file).unwrap().contains("KS Labs"));
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the headers are gone");
-    assert!(Curl.get(&format!("{base}SHA256SUMS"), &[], 10).is_err());
-    assert!(Curl.get(&format!("{base}nothing-here"), &[], 10).unwrap_err().to_string().contains("404"));
+    assert!(get_page(&curl, &format!("{base}SHA256SUMS"), &[], 10, &progress).is_err());
+    assert!(get_page(&curl, &format!("{base}nothing-here"), &[], 10, &progress).unwrap_err().to_string().contains("404"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

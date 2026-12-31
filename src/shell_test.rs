@@ -639,7 +639,7 @@ fn the_app_quits_by_itself_when_the_update_is_ready(cx: &mut TestAppContext) {
     let wait = Duration::from_millis(1_500);
     cx.run_until_parked();
     shell.update_in(cx, |s, window, cx| {
-        s.updating.updater.install = |_, _, _| Ok(crate::updates::Handed { said: "common.appUpdate.installing", quit_after: Duration::from_millis(1_500) });
+        s.updating.updater.install = |_, _, _| Ok(crate::updates::Handed { said: "common.appUpdate.installing", why: None, quit_after: Duration::from_millis(1_500) });
         s.updating.updater.quit = |cx| cx.set_global(HasQuit);
         s.install_update(false, window, cx);
     });

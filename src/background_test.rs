@@ -11,7 +11,7 @@ fn open(cx: &mut TestAppContext) -> Opened<'_> {
     let net = Arc::new(release_two());
     let (shell, cx) = open_at(cx, "1.0.0", net, Ledger::in_memory().unwrap(), fake(), automatic(false), None);
     shell.update_in(cx, |s, window, cx| {
-        s.updating.updater.install = |_, _, _| Ok(crate::updates::Handed { said: "common.appUpdate.installing", quit_after: Duration::ZERO });
+        s.updating.updater.install = |_, _, _| Ok(crate::updates::Handed { said: "common.appUpdate.installing", why: None, quit_after: Duration::ZERO });
         s.updating.updater.quit = |cx| cx.set_global(HasQuit);
         window.activate_window();
         cx.notify();
