@@ -1,5 +1,6 @@
 //! The views: tables worked out from the events, for reading fast. They are only ever in memory, since
-//! they hold everything in plain text. `apply` is the only code that writes them, both when an event is
+//! they hold everything in plain text; only what a tool was given and what it answered stays in its event
+//! until somebody looks at the thread (`Ledger::entries`). `apply` is the only code that writes them, both when an event is
 //! added and when all of them are worked out at the start, so the two can never disagree. It also refuses an event that makes no sense, which undoes the whole transaction.
 
 use std::collections::HashMap;
@@ -30,7 +31,7 @@ CREATE TABLE messages (
 ) STRICT;
 CREATE TABLE tool_calls (
     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, thread TEXT NOT NULL REFERENCES threads(id),
-    name TEXT NOT NULL, input TEXT NOT NULL, status TEXT, output TEXT, finished_seq INTEGER
+    name TEXT NOT NULL, status TEXT, finished_seq INTEGER
 ) STRICT;
 CREATE TABLE model_switches (
     seq INTEGER PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id),
@@ -181,7 +182,7 @@ fn replay_with(tx: &Transaction<'_>, seal: &Seal, from: End, mut bulk: Option<&m
     while let Some(row) = rows.next()? {
         let place = Place { seq: row.get(0)?, at_ms: row.get(1)?, version: row.get(2)? };
         let (payload, next) = seal.open_event(&place, &end, row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?)?;
-        let event = Event::decode(place.version, &payload).map_err(|reason| LedgerError::BadEvent { seq: place.seq, reason })?;
+        let event = Event::decode_head(place.version, &payload).map_err(|reason| LedgerError::BadEvent { seq: place.seq, reason })?;
         apply_with(tx, place.seq, &event, bulk.as_deref_mut())?;
         end = next;
     }
@@ -355,20 +356,20 @@ fn apply_with(tx: &Transaction<'_>, seq: Seq, event: &Event, bulk: Option<&mut B
             }
             Ok(())
         }
-        Event::ToolCalled { thread, call, name, input } => {
+        Event::ToolCalled { thread, call, name, .. } => {
             touch_or_defer(tx, seq, thread, bulk)?;
             insert(
                 tx,
-                "INSERT INTO tool_calls VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL)",
-                params![seq, call.0, thread.0, name, input],
+                "INSERT INTO tool_calls VALUES (?1, ?2, ?3, ?4, NULL, NULL)",
+                params![seq, call.0, thread.0, name],
             )
         }
-        Event::ToolFinished { thread, call, status, output } => {
+        Event::ToolFinished { thread, call, status, .. } => {
             touch_or_defer(tx, seq, thread, bulk)?;
             one(
                 tx,
-                "UPDATE tool_calls SET status = ?1, output = ?2, finished_seq = ?3 WHERE id = ?4 AND thread = ?5 AND status IS NULL",
-                params![status.word(), output, seq, call.0, thread.0],
+                "UPDATE tool_calls SET status = ?1, finished_seq = ?2 WHERE id = ?3 AND thread = ?4 AND status IS NULL",
+                params![status.word(), seq, call.0, thread.0],
                 "no such open tool call",
             )
         }

@@ -4,7 +4,6 @@
 //! takes its changes over or hands it to another model.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -17,7 +16,7 @@ use crate::context::{Message, Part, Request};
 use crate::fallback::{FallbackCaller, FallbackDecision, FallbackEntry, FallbackState};
 use crate::git::{Change, Copy as WorkCopy, Repository};
 use crate::helpers_store::{HelperRecord, HelperRecordState, HelperStore};
-use crate::ledger::{ModelRef, Role, lock};
+use crate::ledger::{Held, ModelRef, Role, lock};
 use crate::lookup;
 use crate::provider::{Adapter, Ask, AskKind, Delta, LimitScope, Model, Problem, ProviderError, Providers, Replier, Reply, Stopper, Tier, Usage, plainly};
 use crate::rules::{self, RuleDoc};
@@ -282,7 +281,7 @@ pub struct Workers {
     shared: Shared,
     store: Arc<Mutex<HelperStore>>,
     /// This turn's own place in the helpers' folder, and the sign that it is in use.
-    room: Option<(PathBuf, File)>,
+    room: Option<(PathBuf, Held)>,
     name: String,
     /// Effective fallback cap list applied to helpers spawned from this pool.
     fallback_list: Vec<FallbackEntry>,

@@ -28,7 +28,8 @@ use crate::frame::{Joiner, frames};
 
 /// What stands before the 32 bytes of an Ed25519 key in its `SubjectPublicKeyInfo` (RFC 8410).
 const BEFORE_KEY: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
-/// What a connection is for (ALPN). One of the two, or there is no connection.
+/// What a connection is for (ALPN). One of these, or there is no connection.
+const FOR_LINK_2: &[u8] = b"karya-link-2";
 const FOR_LINK: &[u8] = b"karya-link";
 const FOR_PAIRING: &[u8] = b"karya-pair";
 /// What somebody who is not known yet may send, TLS included.
@@ -70,6 +71,7 @@ pub fn random<const N: usize>() -> Zeroizing<[u8; N]> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
     Link,
+    Link2,
     Pairing,
 }
 
@@ -107,7 +109,7 @@ impl Own {
             .expect("ring has TLS 1.3")
             .with_client_cert_verifier(Arc::new(Keys(door)))
             .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(self.certified.clone())));
-        config.alpn_protocols = vec![FOR_LINK.into(), FOR_PAIRING.into()];
+        config.alpn_protocols = vec![FOR_LINK_2.into(), FOR_LINK.into(), FOR_PAIRING.into()];
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
         config.max_early_data_size = 0;
@@ -122,7 +124,11 @@ impl Own {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Keys(door)))
             .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(self.certified.clone())));
-        config.alpn_protocols = vec![if purpose == Purpose::Link { FOR_LINK } else { FOR_PAIRING }.into()];
+        config.alpn_protocols = match purpose {
+            Purpose::Link2 => vec![FOR_LINK_2.into(), FOR_LINK.into()],
+            Purpose::Link => vec![FOR_LINK.into()],
+            Purpose::Pairing => vec![FOR_PAIRING.into()],
+        };
         config.resumption = Resumption::disabled();
         config.enable_early_data = false;
         config.enable_sni = false;
@@ -208,13 +214,10 @@ impl ClientCertVerifier for Keys {
     }
 }
 
-/// Addresses of networks of one's own. The keys protect; this only keeps a mistyped address, or a port that
-/// a router let through, from reaching further.
+/// Addresses of networks of one's own (excluding Tailscale ranges, which are gated by their own switch).
+/// The keys protect; this only keeps a mistyped address, or a port that a router let through, from reaching further.
 pub fn is_private(address: IpAddr) -> bool {
-    match address.to_canonical() {
-        IpAddr::V4(a) => a.is_private() || a.is_link_local() || a.is_loopback(),
-        IpAddr::V6(a) => a.is_loopback() || a.is_unique_local() || a.is_unicast_link_local(),
-    }
+    crate::ways::is_private_non_tailscale(address)
 }
 
 /// A connection that has an end in time and in bytes, however slowly the other side sends.
@@ -345,6 +348,7 @@ impl Session {
         let strange = || io::Error::new(io::ErrorKind::InvalidData, "no key or no purpose");
         let other = connection.peer_certificates().and_then(|c| key_of(c.first()?)).ok_or_else(strange)?;
         let purpose = match connection.alpn_protocol() {
+            Some(FOR_LINK_2) => Purpose::Link2,
             Some(FOR_LINK) => Purpose::Link,
             Some(FOR_PAIRING) => Purpose::Pairing,
             _ => return Err(strange()),

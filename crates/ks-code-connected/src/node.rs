@@ -1,8 +1,10 @@
-//! Everything the program does for its app: who may come in, the running links, pairing, connecting again.
+//! Everything the program does for its app: who may come in, the running links, pairing, connecting again,
+//! racing addresses, watching for sleep/address changes, and enforcing the Tailscale switch.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -12,9 +14,11 @@ use ks_code_connected_wire::{Bytes32, Computer, FromProgram, MOST_COMPUTERS, Mes
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 
+use crate::around::{self, Around, AroundEvent, Detector, SystemAround};
 use crate::link::{Beat, Hears, Link, Ready};
 use crate::pairing::{self, AGREE, Desk, Ended, Guard, token_hash};
-use crate::tls::{KeyTrouble, Own, Purpose, Session, Stopper, is_private, key_trouble, random, read};
+use crate::tls::{KeyTrouble, Own, Purpose, Session, Stopper, key_trouble, random, read};
+use crate::ways::{self, AddressRule};
 
 /// Wrong PINs before it is gone.
 const TRIES: u32 = 3;
@@ -24,6 +28,10 @@ const MOST_WRONG: usize = 10;
 const HOUR: Duration = Duration::from_secs(3600);
 /// Connections that nobody is known to be behind.
 const MOST_UNKNOWN: usize = 4;
+
+/// Capabilities advertised on `karya-link-2`.
+const CAN_PACK: &str = "pack";
+const CAN_COMMANDS: &str = "commands";
 
 /// All times, so that tests need not wait.
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +45,10 @@ pub struct Pace {
     /// Before connecting again; it doubles up to the second.
     pub again: Duration,
     pub again_most: Duration,
+    /// Delay before trying the next address alongside an earlier attempt.
+    pub race_delay: Duration,
+    /// How often sleep/address changes are checked.
+    pub watch: Duration,
 }
 
 impl Default for Pace {
@@ -48,6 +60,8 @@ impl Default for Pace {
             agree: AGREE,
             again: Duration::from_secs(1),
             again_most: Duration::from_secs(60),
+            race_delay: ways::RACE_DELAY,
+            watch: around::WATCH_EVERY,
         }
     }
 }
@@ -55,6 +69,7 @@ impl Default for Pace {
 pub type Say = Box<dyn Fn(FromProgram) + Send + Sync>;
 
 /// The first message of both sides on a link.
+/// On `karya-link` (v1), `can` and `at` are never sent and refused if received.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "say", rename_all = "kebab-case", deny_unknown_fields)]
 enum Greeting {
@@ -64,11 +79,23 @@ enum Greeting {
         /// Only from the side that connects.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<Secret>,
+        /// Capabilities on `karya-link-2` only. Unknown words are ignored.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        can: Vec<String>,
+        /// Reachable addresses of the sender on `karya-link-2` only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        at: Vec<String>,
     },
     No {
         #[serde(deserialize_with = "word")]
         why: Trouble,
     },
+}
+
+struct HelloMeta {
+    name: String,
+    can: Vec<String>,
+    at: Vec<String>,
 }
 
 struct Live {
@@ -119,6 +146,16 @@ struct State {
     question: Option<Question>,
     unknown: usize,
     over: bool,
+    /// Tailscale switch (`100.64.0.0/10` and `fd7a:115c:a1e0::/48`). Off by default.
+    tailscale: bool,
+    /// Own normalized `.local` names from `ToProgram::Here`.
+    own_names: Vec<String>,
+    /// Known addresses per paired computer, last good first.
+    addresses: HashMap<Bytes32, Vec<String>>,
+    /// Last address that connected cleanly per paired computer.
+    last_good: HashMap<Bytes32, String>,
+    /// Whether the sleep/address watcher thread is currently running.
+    watching: bool,
 }
 
 impl State {
@@ -160,9 +197,14 @@ struct Inner {
     name: String,
     say: Say,
     pace: Pace,
+    app_v2: bool,
+    around: Arc<dyn Around>,
     listens: Option<SocketAddr>,
+    listens_v6: Option<SocketAddr>,
     state: Mutex<State>,
     changed: Condvar,
+    /// Bumped on sleep wake, own-address change, or app `Nudge`: resets retry waits and cancels stale races.
+    epoch: AtomicU64,
     /// Held while a link takes the place of another, so that the app hears of both in their order.
     order: Mutex<()>,
 }
@@ -172,8 +214,18 @@ struct Inner {
 pub struct Node(Arc<Inner>);
 
 impl Node {
-    /// The first line of the app. Everything from then on goes to [`Node::hear`].
+    /// The first line of the app, in v1 mode (compatible with 1.8.0 apps).
     pub fn start(first: ToProgram, pace: Pace, say: Say) -> Result<Node, Trouble> {
+        Node::start_app_with_around(first, pace, false, Arc::new(SystemAround), say)
+    }
+
+    /// The first line of the app, with `app_v2` enabling `Peer`, `Addresses` and `TailscaleOff` messages.
+    pub fn start_app(first: ToProgram, pace: Pace, app_v2: bool, say: Say) -> Result<Node, Trouble> {
+        Node::start_app_with_around(first, pace, app_v2, Arc::new(SystemAround), say)
+    }
+
+    /// Like [`Node::start_app`], with a caller-supplied [`Around`] for deterministic sleep/address tests.
+    pub fn start_app_with_around(first: ToProgram, pace: Pace, app_v2: bool, around: Arc<dyn Around>, say: Say) -> Result<Node, Trouble> {
         let ToProgram::Start { protocol, name, key, listen, computers } = first else { return Err(Trouble::BadStart) };
         if protocol != PROTOCOL {
             return Err(Trouble::OtherVersion);
@@ -185,15 +237,45 @@ impl Node {
         let own = key.as_ref().or(new_key.as_ref()).and_then(Own::read).ok_or(Trouble::BadStart)?;
         let listener = listen.map(TcpListener::bind).transpose().map_err(|_| Trouble::CannotListen)?;
         let listens = listener.as_ref().map(TcpListener::local_addr).transpose().map_err(|_| Trouble::CannotListen)?;
+        // When listening on 0.0.0.0:<fixed port>, also try binding [::]:<port> best-effort so IPv6 home-LAN
+        // ULAs and Tailscale IPv6 peers can connect too.
+        let listener_v6 = listens.and_then(|addr| {
+            if addr.ip().is_unspecified() && addr.is_ipv4() && addr.port() != 0 {
+                TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), addr.port())).ok()
+            } else {
+                None
+            }
+        });
+        let listens_v6 = listener_v6.as_ref().and_then(|l| l.local_addr().ok());
         let key = own.key;
         let state = State { computers: computers.into_iter().map(|c| (c.key, c)).collect(), ..State::default() };
-        let node = Node(Arc::new(Inner { own, name, say, pace, listens, state: Mutex::new(state), changed: Condvar::new(), order: Mutex::new(()) }));
+        let node = Node(Arc::new(Inner {
+            own,
+            name,
+            say,
+            pace,
+            app_v2,
+            around,
+            listens,
+            listens_v6,
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            epoch: AtomicU64::new(0),
+            order: Mutex::new(()),
+        }));
         (node.0.say)(FromProgram::Ready { key, new_key, listens });
         if let Some(listener) = listener {
             let inner = node.0.clone();
             thread::spawn(move || inner.accept_all(&listener));
         }
+        if let Some(listener_v6) = listener_v6 {
+            let inner = node.0.clone();
+            thread::spawn(move || inner.accept_all(&listener_v6));
+        }
         let all: Vec<Computer> = node.0.state().computers.values().cloned().collect();
+        if !all.is_empty() {
+            node.0.clone().ensure_watcher();
+        }
         for computer in all {
             node.0.clone().keep_connected(computer);
         }
@@ -247,6 +329,8 @@ impl Node {
                 let link = {
                     let mut state = inner.state();
                     state.computers.remove(&key);
+                    state.addresses.remove(&key);
+                    state.last_good.remove(&key);
                     // It must not come back by a pairing that runs.
                     let with = |talk: &mut Talk| talk.with.as_ref().is_some_and(|(k, _)| *k == key);
                     let (coming, going) = (state.coming.take_if(with), state.going.take_if(with));
@@ -259,6 +343,43 @@ impl Node {
                     link.end(Trouble::Revoked);
                 }
             }
+            ToProgram::Here { names, tailscale } => {
+                let clean: Vec<String> = names.into_iter().filter_map(|n| ways::clean_own_name(&n)).collect();
+                let (changed_ts, turned_off) = {
+                    let mut state = inner.state();
+                    state.own_names = clean;
+                    let before = std::mem::replace(&mut state.tailscale, tailscale);
+                    (before != tailscale, before && !tailscale)
+                };
+                if turned_off {
+                    // Drop any active links when Tailscale is turned off so connections re-verify under the new rule.
+                    let links: Vec<Link> = inner.state().live.values().map(|l| l.link.clone()).collect();
+                    for link in links {
+                        link.end(Trouble::Lost);
+                    }
+                }
+                if changed_ts {
+                    inner.epoch.fetch_add(1, Ordering::SeqCst);
+                    inner.changed.notify_all();
+                }
+            }
+            ToProgram::Addresses { key, at } => {
+                let mut state = inner.state();
+                if let Some(computer) = state.computers.get(&key) {
+                    let typed = match &computer.way {
+                        Way::Connects { address, .. } => address.clone(),
+                        Way::Waits { .. } => String::new(),
+                    };
+                    let last = state.last_good.get(&key).cloned();
+                    let cleaned: Vec<String> = at.into_iter().filter_map(|a| ways::clean_peer_address(&a, true, state.tailscale)).collect();
+                    let merged = ways::merge_addresses(last.as_deref(), &cleaned, &typed);
+                    state.addresses.insert(key, merged);
+                }
+            }
+            ToProgram::Nudge => {
+                inner.epoch.fetch_add(1, Ordering::SeqCst);
+                inner.changed.notify_all();
+            }
         }
         Ok(())
     }
@@ -269,12 +390,13 @@ impl Node {
             state.over = true;
             state.live.values().map(|l| l.link.clone()).collect()
         };
+        self.0.epoch.fetch_add(1, Ordering::SeqCst);
         for link in links {
             link.end(Trouble::Lost);
         }
         self.0.changed.notify_all();
-        // Wakes the thread that waits for somebody to come.
-        if let Some(at) = self.0.listens {
+        // Wakes the thread(s) waiting for somebody to come.
+        for at in [self.0.listens, self.0.listens_v6].into_iter().flatten() {
             let _ = TcpStream::connect_timeout(&at, Duration::from_millis(200));
         }
     }
@@ -286,7 +408,134 @@ impl Inner {
     }
 
     fn failed(&self, Ended { why, open, claimed }: Ended) {
+        let why = if !self.app_v2 && why == PairingTrouble::TailscaleOff { PairingTrouble::NotPrivate } else { why };
         (self.say)(FromProgram::PairingFailed { why, open, claimed });
+    }
+
+    fn map_trouble(&self, why: Trouble) -> Trouble {
+        if !self.app_v2 && why == Trouble::TailscaleOff { Trouble::NotReached } else { why }
+    }
+
+    fn can_words(&self) -> Vec<String> {
+        let mut can = vec![CAN_PACK.to_owned()];
+        if self.app_v2 {
+            can.push(CAN_COMMANDS.to_owned());
+        }
+        can
+    }
+
+    /// Addresses this computer may announce in a `karya-link-2` greeting toward `peer_ip`.
+    fn own_addresses(&self, peer_ip: IpAddr) -> Vec<String> {
+        let Some(port) = self.listens.map(|a| a.port()).filter(|&p| p >= ways::MIN_PORT) else { return Vec::new() };
+        let (tailscale, names) = {
+            let state = self.state();
+            (state.tailscale, state.own_names.clone())
+        };
+        let mut out = Vec::new();
+        let push = |list: &mut Vec<String>, s: String| {
+            if !list.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+                list.push(s);
+            }
+        };
+        if let Some(local) = ways::local_ip_for(peer_ip.to_canonical()) {
+            let allow_loopback = peer_ip.to_canonical().is_loopback();
+            if (!local.is_loopback() || allow_loopback) && ways::is_allowed(local, tailscale, tailscale) {
+                push(&mut out, SocketAddr::new(local, port).to_string());
+            }
+        }
+        for name in names {
+            push(&mut out, format!("{name}:{port}"));
+        }
+        if tailscale && let Some(ts) = ways::own_tailscale_ip() {
+            push(&mut out, SocketAddr::new(ts, port).to_string());
+        }
+        out.truncate(ways::MOST_ADDRESSES);
+        out
+    }
+
+    /// Records peer-announced addresses (sanitized) and notifies `--app=2` when the list changed.
+    fn record_addresses(&self, key: Bytes32, peer_ip: IpAddr, good: Option<&str>, announced: &[String]) {
+        let updated = {
+            let mut state = self.state();
+            let Some(computer) = state.computers.get(&key) else { return };
+            let typed = match &computer.way {
+                Way::Connects { address, .. } => address.clone(),
+                Way::Waits { .. } => String::new(),
+            };
+            let peer_loopback = peer_ip.to_canonical().is_loopback();
+            let cleaned: Vec<String> = announced.iter().filter_map(|a| ways::clean_peer_address(a, peer_loopback, state.tailscale)).collect();
+            let existing = state.addresses.get(&key).cloned().unwrap_or_default();
+            if let Some(g) = good {
+                state.last_good.insert(key, g.to_owned());
+            }
+            let last = state.last_good.get(&key).cloned();
+            let mut merged_in = cleaned;
+            merged_in.extend(existing.iter().cloned());
+            let next = ways::merge_addresses(last.as_deref(), &merged_in, &typed);
+            if next == existing {
+                None
+            } else {
+                state.addresses.insert(key, next.clone());
+                Some(next)
+            }
+        };
+        if self.app_v2 && let Some(at) = updated {
+            (self.say)(FromProgram::Addresses { key, at });
+        }
+    }
+
+    fn ensure_watcher(self: Arc<Self>) {
+        {
+            let mut state = self.state();
+            if state.over || state.watching || state.computers.is_empty() {
+                return;
+            }
+            state.watching = true;
+        }
+        thread::spawn(move || {
+            let mut detector = Detector::new(&*self.around);
+            loop {
+                let targets = {
+                    let mut state = self.state();
+                    if state.over || state.computers.is_empty() {
+                        state.watching = false;
+                        return;
+                    }
+                    let (mut state, _) = self.changed.wait_timeout(state, self.pace.watch).unwrap();
+                    if state.over || state.computers.is_empty() {
+                        state.watching = false;
+                        return;
+                    }
+                    let mut targets = Vec::new();
+                    for c in state.computers.values() {
+                        if let Way::Connects { address, .. } = &c.way
+                            && let Ok(addr) = address.parse::<SocketAddr>()
+                        {
+                            targets.push(addr);
+                        }
+                    }
+                    if targets.is_empty() {
+                        targets.push("10.255.255.255:9".parse().unwrap());
+                    }
+                    targets
+                };
+                match detector.check(&*self.around, &targets) {
+                    AroundEvent::None => {}
+                    AroundEvent::WakeShort => {
+                        self.epoch.fetch_add(1, Ordering::SeqCst);
+                        self.changed.notify_all();
+                    }
+                    AroundEvent::WakeLong | AroundEvent::AddressChanged => {
+                        self.epoch.fetch_add(1, Ordering::SeqCst);
+                        let links: Vec<Link> = self.state().live.values().map(|l| l.link.clone()).collect();
+                        for link in links {
+                            link.end(Trouble::Lost);
+                        }
+                        self.changed.notify_all();
+                    }
+                }
+            }
+        });
     }
 
     // ---- Coming in ----
@@ -311,7 +560,8 @@ impl Inner {
                 if state.over {
                     return;
                 }
-                if !is_private(from.ip()) || state.unknown >= MOST_UNKNOWN {
+                let local_is_tailscale = stream.local_addr().ok().is_some_and(|a| ways::is_tailscale(a.ip()));
+                if ways::check_ip(from.ip(), state.tailscale, local_is_tailscale) != AddressRule::Allowed || state.unknown >= MOST_UNKNOWN {
                     continue;
                 }
                 state.unknown += 1;
@@ -322,8 +572,9 @@ impl Inner {
     }
 
     fn came_in(self: Arc<Self>, stream: TcpStream, config: Arc<ServerConfig>) {
+        let peer_ip = stream.peer_addr().ok().map(|a| a.ip().to_canonical());
         let known = match Session::accept(stream, config, self.pace.greeting) {
-            Ok(session) if session.purpose == Purpose::Link => self.greet(session),
+            Ok(session) if matches!(session.purpose, Purpose::Link | Purpose::Link2) => self.greet(session, peer_ip),
             Ok(session) => {
                 self.pair(session);
                 None
@@ -331,30 +582,46 @@ impl Inner {
             Err(_) => None, // whoever it was
         };
         self.state().unknown -= 1;
-        if let Some((session, name)) = known {
-            self.run(session, name);
+        if let Some((session, meta)) = known {
+            self.run(session, meta, peer_ip);
         }
     }
 
     /// Looks at the token, and greets back.
-    fn greet(&self, mut session: Session) -> Option<(Session, String)> {
+    fn greet(&self, mut session: Session, peer_ip: Option<IpAddr>) -> Option<(Session, HelloMeta)> {
         /// The number first: another version may say hello in another way.
         #[derive(Deserialize)]
         struct Version {
             protocol: Option<u32>,
         }
+        let is_v2 = session.purpose == Purpose::Link2;
         let hello = session.receive_bytes().ok()?;
         let why = if !matches!(read(&hello), Ok(Version { protocol: Some(PROTOCOL) })) {
             Trouble::OtherVersion
         } else {
             match read(&hello) {
-                Ok(Greeting::Hello { name, token: Some(token), .. }) if is_computer_name(&name) => {
-                    let hash = token_hash(&token);
-                    let known = matches!(self.state().computers.get(&session.other), Some(Computer { way: Way::Waits { token_hash }, .. }) if *token_hash == hash);
-                    if known && session.send(&Greeting::Hello { protocol: PROTOCOL, name: self.name.clone(), token: None }).is_ok() {
-                        return Some((session, name));
+                Ok(Greeting::Hello { name, token: Some(token), can, at, .. }) if is_computer_name(&name) => {
+                    if !is_v2 && (!can.is_empty() || !at.is_empty()) {
+                        Trouble::Broken
+                    } else {
+                        let hash = token_hash(&token);
+                        let known = matches!(self.state().computers.get(&session.other), Some(Computer { way: Way::Waits { token_hash }, .. }) if *token_hash == hash);
+                        let reply = if is_v2 {
+                            Greeting::Hello {
+                                protocol: PROTOCOL,
+                                name: self.name.clone(),
+                                token: None,
+                                can: self.can_words(),
+                                at: peer_ip.map_or_else(Vec::new, |ip| self.own_addresses(ip)),
+                            }
+                        } else {
+                            Greeting::Hello { protocol: PROTOCOL, name: self.name.clone(), token: None, can: Vec::new(), at: Vec::new() }
+                        };
+                        if known && session.send(&reply).is_ok() {
+                            return Some((session, HelloMeta { name, can, at }));
+                        }
+                        Trouble::Revoked
                     }
-                    Trouble::Revoked
                 }
                 _ => Trouble::Broken,
             }
@@ -371,21 +638,31 @@ impl Inner {
         thread::spawn(move || {
             let (mut wait, mut told) = (self.pace.again, None);
             loop {
+                let epoch = self.epoch.load(Ordering::SeqCst);
                 let begun = Instant::now();
-                match self.connect(&computer.key, &address, &token) {
-                    Ok((session, name)) => {
+                let candidates = {
+                    let state = self.state();
+                    let last = state.last_good.get(&computer.key).map(String::as_str);
+                    let stored = state.addresses.get(&computer.key).map(Vec::as_slice).unwrap_or(&[]);
+                    ways::merge_addresses(last, stored, &address)
+                };
+                match self.race_connect(&computer.key, &candidates, &token, epoch) {
+                    Ok((session, meta, winning_addr, peer_ip)) => {
                         told = None;
-                        self.run(session, name);
+                        self.record_addresses(computer.key, peer_ip, Some(&winning_addr), &meta.at);
+                        self.run(session, meta, Some(peer_ip));
                         // One that ends at once is no reason to hurry.
                         if begun.elapsed() > self.pace.beat.every {
                             wait = self.pace.again;
                         }
                     }
-                    Err(why) if told != Some(why) && self.still(&computer) => {
-                        told = Some(why);
-                        (self.say)(FromProgram::Disconnected { key: computer.key, why });
+                    Err(why) => {
+                        let shown = self.map_trouble(why);
+                        if told != Some(shown) && self.still(&computer) && self.epoch.load(Ordering::SeqCst) == epoch {
+                            told = Some(shown);
+                            (self.say)(FromProgram::Disconnected { key: computer.key, why: shown });
+                        }
                     }
-                    Err(_) => {}
                 }
                 // Between once and one and a half times, so that two do not meet again and again.
                 let part = f64::from(u16::from_be_bytes(*random())) / f64::from(u16::MAX) / 2.0;
@@ -395,6 +672,10 @@ impl Inner {
                 loop {
                     if state.over || state.computers.get(&computer.key) != Some(&computer) {
                         return;
+                    }
+                    if self.epoch.load(Ordering::SeqCst) != epoch {
+                        wait = self.pace.again;
+                        break;
                     }
                     let Some(rest) = until.checked_duration_since(Instant::now()) else { break };
                     state = self.changed.wait_timeout(state, rest).unwrap().0;
@@ -407,42 +688,169 @@ impl Inner {
         self.state().computers.get(&computer.key) == Some(computer)
     }
 
-    fn connect(&self, key: &Bytes32, address: &str, token: &Secret) -> Result<(Session, String), Trouble> {
-        let stream = self.reach(address).map_err(|_| Trouble::NotReached)?;
+    /// Races candidate addresses: starts the first immediately, and the next after `race_delay` or immediately
+    /// when an earlier attempt fails. Uses ordinary spawned threads (`Arc<Self>`) instead of `thread::scope`
+    /// so the winner returns immediately without waiting for dead/slow losers (up to `pace.greeting`), and
+    /// `epoch` changes cancel promptly. Only the first attempt to complete TLS with the pinned key sends `Hello`.
+    fn race_connect(self: &Arc<Self>, key: &Bytes32, candidates: &[String], token: &Secret, epoch: u64) -> Result<(Session, HelloMeta, String, IpAddr), Trouble> {
+        if candidates.is_empty() {
+            return Err(Trouble::NotReached);
+        }
+        let won = Arc::new(AtomicBool::new(false));
+        let done_pair: Arc<(Mutex<RaceState>, Condvar)> = Arc::new((Mutex::new(RaceState::default()), Condvar::new()));
+        let mut started = 0usize;
+        let mut best_err: Option<Trouble> = None;
+
+        loop {
+            if self.epoch.load(Ordering::SeqCst) != epoch {
+                won.store(true, Ordering::SeqCst);
+                return Err(Trouble::Lost);
+            }
+            if started < candidates.len() {
+                let addr = candidates[started].clone();
+                let (inner, won, done_pair, key) = (self.clone(), won.clone(), done_pair.clone(), *key);
+                started += 1;
+                thread::spawn(move || {
+                    let outcome = inner.try_tls(&key, &addr, &won, epoch);
+                    let mut st = done_pair.0.lock().unwrap();
+                    match outcome {
+                        Ok((session, peer_ip)) => {
+                            if !won.swap(true, Ordering::SeqCst) {
+                                st.winner = Some((session, addr, peer_ip));
+                            }
+                            // Otherwise drop `session` immediately without sending Hello.
+                        }
+                        Err(why) => {
+                            st.failures += 1;
+                            st.errors.push(why);
+                        }
+                    }
+                    done_pair.1.notify_all();
+                });
+            }
+
+            let deadline = Instant::now() + self.pace.race_delay;
+            let mut st = done_pair.0.lock().unwrap();
+            loop {
+                if let Some((mut session, addr, peer_ip)) = st.winner.take() {
+                    drop(st);
+                    return self.finish_hello(&mut session, token, peer_ip).map(|meta| (session, meta, addr, peer_ip));
+                }
+                for err in st.errors.drain(..) {
+                    best_err = Some(prefer_trouble(best_err, err));
+                }
+                if st.failures >= candidates.len() {
+                    return Err(best_err.unwrap_or(Trouble::NotReached));
+                }
+                if started < candidates.len() && st.failures >= started {
+                    break; // previous attempt(s) failed: launch next immediately
+                }
+                let rest = if started < candidates.len() {
+                    let Some(r) = deadline.checked_duration_since(Instant::now()) else { break };
+                    r
+                } else {
+                    Duration::from_millis(200)
+                };
+                if self.epoch.load(Ordering::SeqCst) != epoch {
+                    won.store(true, Ordering::SeqCst);
+                    return Err(Trouble::Lost);
+                }
+                st = done_pair.1.wait_timeout(st, rest).unwrap().0;
+            }
+        }
+    }
+
+    fn try_tls(&self, key: &Bytes32, address: &str, won: &AtomicBool, epoch: u64) -> Result<(Session, IpAddr), Trouble> {
+        if won.load(Ordering::SeqCst) || self.epoch.load(Ordering::SeqCst) != epoch {
+            return Err(Trouble::Lost);
+        }
+        let (stream, peer_ip) = self.reach(address).map_err(|why| match why {
+            PairingTrouble::TailscaleOff => Trouble::TailscaleOff,
+            _ => Trouble::NotReached,
+        })?;
+        if won.load(Ordering::SeqCst) || self.epoch.load(Ordering::SeqCst) != epoch {
+            return Err(Trouble::Lost);
+        }
         let key = *key;
-        let trouble = |e: io::Error| match (key_trouble(&e), e.kind()) {
-            (Some(KeyTrouble::Other), _) => Trouble::OtherKey,
-            (Some(KeyTrouble::NotTaken), _) => Trouble::Revoked,
-            (_, io::ErrorKind::InvalidData) => Trouble::Broken,
-            _ => Trouble::Lost,
+        let session = Session::connect(stream, &self.own, Purpose::Link2, Arc::new(move |k| *k == key), self.pace.greeting).map_err(map_io_trouble)?;
+        Ok((session, peer_ip))
+    }
+
+    fn finish_hello(&self, session: &mut Session, token: &Secret, peer_ip: IpAddr) -> Result<HelloMeta, Trouble> {
+        let is_v2 = session.purpose == Purpose::Link2;
+        let hello = Greeting::Hello {
+            protocol: PROTOCOL,
+            name: self.name.clone(),
+            token: Some(token.clone()),
+            can: if is_v2 { self.can_words() } else { Vec::new() },
+            at: if is_v2 { self.own_addresses(peer_ip) } else { Vec::new() },
         };
-        let mut session = Session::connect(stream, &self.own, Purpose::Link, Arc::new(move |k| *k == key), self.pace.greeting).map_err(trouble)?;
-        let hello = Greeting::Hello { protocol: PROTOCOL, name: self.name.clone(), token: Some(token.clone()) };
         // When this fails, the other side may have said why.
         let sent = session.send(&hello);
-        let answer = session.receive::<serde_json::Value>().map_err(|e| trouble(match sent { Err(first) if key_trouble(&e).is_none() => first, _ => e }))?;
+        let answer = session.receive::<serde_json::Value>().map_err(|e| map_io_trouble(match sent { Err(first) if key_trouble(&e).is_none() => first, _ => e }))?;
         match serde_json::from_value(answer) {
-            Ok(Greeting::Hello { protocol: PROTOCOL, name, token: None }) if is_computer_name(&name) => Ok((session, name)),
+            Ok(Greeting::Hello { protocol: PROTOCOL, name, token: None, can, at }) if is_computer_name(&name) => {
+                if !is_v2 && (!can.is_empty() || !at.is_empty()) {
+                    Err(Trouble::Broken)
+                } else {
+                    Ok(HelloMeta { name, can, at })
+                }
+            }
             Ok(Greeting::Hello { .. }) => Err(Trouble::OtherVersion),
             Ok(Greeting::No { why }) => Err(why),
             Err(_) => Err(Trouble::Broken),
         }
     }
 
-    fn reach(&self, address: &str) -> Result<TcpStream, PairingTrouble> {
+    fn reach(&self, address: &str) -> Result<(TcpStream, IpAddr), PairingTrouble> {
+        let tailscale_on = self.state().tailscale;
         let found: Vec<SocketAddr> = address.to_socket_addrs().map_err(|_| PairingTrouble::NotReached)?.collect();
-        let private: Vec<SocketAddr> = found.iter().copied().filter(|a| is_private(a.ip())).collect();
-        if private.is_empty() && !found.is_empty() {
-            return Err(PairingTrouble::NotPrivate);
+        let mut allowed = Vec::new();
+        let mut saw_tailscale_off = false;
+        let mut saw_not_private = false;
+        for addr in found {
+            let ip = addr.ip().to_canonical();
+            let local_ts = if ways::is_tailscale(ip) { ways::local_has_tailscale_for(ip) } else { false };
+            match ways::check_ip(ip, tailscale_on, local_ts) {
+                AddressRule::Allowed => allowed.push(addr),
+                AddressRule::TailscaleOff => saw_tailscale_off = true,
+                AddressRule::NotPrivate => saw_not_private = true,
+            }
         }
-        private.iter().find_map(|a| TcpStream::connect_timeout(a, self.pace.greeting).ok()).ok_or(PairingTrouble::NotReached)
+        if allowed.is_empty() {
+            if saw_tailscale_off {
+                return Err(PairingTrouble::TailscaleOff);
+            }
+            if saw_not_private {
+                return Err(PairingTrouble::NotPrivate);
+            }
+            return Err(PairingTrouble::NotReached);
+        }
+        let mut saw_toctou_ts = false;
+        let connected = allowed.into_iter().find_map(|a| {
+            let stream = TcpStream::connect_timeout(&a, self.pace.greeting).ok()?;
+            let ip = a.ip().to_canonical();
+            // Defense-in-depth against route changes between route lookup and connect().
+            if ways::is_tailscale(ip) && !stream.local_addr().ok().is_some_and(|l| ways::is_tailscale(l.ip())) {
+                saw_toctou_ts = true;
+                return None;
+            }
+            Some((stream, ip))
+        });
+        connected.ok_or(if saw_toctou_ts { PairingTrouble::TailscaleOff } else { PairingTrouble::NotReached })
     }
 
     // ---- A running link ----
 
-    fn run(&self, session: Session, name: String) {
+    fn run(&self, session: Session, meta: HelloMeta, peer_ip: Option<IpAddr>) {
         let key = session.other;
-        let Ok(ready) = Ready::new(session) else { return };
+        let is_v2 = session.purpose == Purpose::Link2;
+        let pack = is_v2 && meta.can.iter().any(|c| c == CAN_PACK);
+        let commands = is_v2 && meta.can.iter().any(|c| c == CAN_COMMANDS);
+        if is_v2 && let Some(ip) = peer_ip {
+            self.record_addresses(key, ip, None, &meta.at);
+        }
+        let Ok(ready) = Ready::with_pack(session, pack) else { return };
         let number = {
             let _order = self.order.lock().unwrap();
             let link = ready.link();
@@ -460,7 +868,10 @@ impl Inner {
                 before.link.end(Trouble::Lost);
                 (self.say)(FromProgram::Disconnected { key, why: Trouble::Lost });
             }
-            (self.say)(FromProgram::Connected { key, name });
+            (self.say)(FromProgram::Connected { key, name: meta.name });
+            if self.app_v2 {
+                (self.say)(FromProgram::Peer { key, commands });
+            }
             number
         };
         ready.run(self.pace.beat, &Heard { inner: self, key }, |why| {
@@ -555,6 +966,7 @@ impl Inner {
         match joined {
             Ok(computer) => {
                 (self.say)(FromProgram::Paired { computer: computer.clone() });
+                self.clone().ensure_watcher();
                 self.keep_connected(computer);
             }
             Err(ended) => self.failed(ended),
@@ -572,7 +984,7 @@ impl Inner {
                 return Err(PairingTrouble::TooManyComputers.into());
             }
         }
-        let stream = self.reach(&address)?;
+        let (stream, _) = self.reach(&address)?;
         // Any key: which one is the right one, the PIN shows.
         let session = Session::connect(stream, &self.own, Purpose::Pairing, Arc::new(|_| true), self.pace.greeting);
         let mut session = session.map_err(|_| PairingTrouble::NotReached)?;
@@ -626,6 +1038,32 @@ impl Inner {
     }
 }
 
+#[derive(Default)]
+struct RaceState {
+    winner: Option<(Session, String, IpAddr)>,
+    failures: usize,
+    errors: Vec<Trouble>,
+}
+
+fn map_io_trouble(e: io::Error) -> Trouble {
+    match (key_trouble(&e), e.kind()) {
+        (Some(KeyTrouble::Other), _) => Trouble::OtherKey,
+        (Some(KeyTrouble::NotTaken), _) => Trouble::Revoked,
+        (_, io::ErrorKind::InvalidData) => Trouble::Broken,
+        _ => Trouble::Lost,
+    }
+}
+
+fn prefer_trouble(current: Option<Trouble>, next: Trouble) -> Trouble {
+    match (current, next) {
+        (Some(Trouble::TailscaleOff), _) | (_, Trouble::TailscaleOff) => Trouble::TailscaleOff,
+        (Some(Trouble::OtherKey), _) | (_, Trouble::OtherKey) => Trouble::OtherKey,
+        (Some(Trouble::Revoked), _) | (_, Trouble::Revoked) => Trouble::Revoked,
+        (Some(Trouble::OtherVersion), _) | (_, Trouble::OtherVersion) => Trouble::OtherVersion,
+        (_, n) => n,
+    }
+}
+
 struct Heard<'a> {
     inner: &'a Inner,
     key: Bytes32,
@@ -676,7 +1114,7 @@ struct Spent {
 
 /// The listening side's PIN and its tries.
 struct Counter<'a> {
-    inner: &'a Inner,
+    inner: &'a Arc<Inner>,
     talk: u64,
     with: Mutex<Option<(Bytes32, Stopper)>>,
     spent: Mutex<Spent>,
@@ -737,11 +1175,16 @@ impl Guard for Counter<'_> {
         let computer = Computer { key, name: name.into(), way: Way::Waits { token_hash } };
         // So that the app hears of no link before this.
         let _order = self.inner.order.lock().unwrap();
-        {
+        let had_none = {
             let mut state = self.inner.state();
             self.may_keep(&state, key)?;
+            let had_none = state.computers.is_empty();
             state.coming = None;
             state.computers.insert(key, computer.clone());
+            had_none
+        };
+        if had_none {
+            self.inner.clone().ensure_watcher();
         }
         (self.inner.say)(FromProgram::Paired { computer });
         Ok(())

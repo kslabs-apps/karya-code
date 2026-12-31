@@ -55,6 +55,8 @@ fn a_thread_arrives_as_it_is_and_says_nothing_of_the_project() {
     let text: String = said.iter().map(|m| String::from_utf8(m.write().unwrap()).unwrap()).collect();
     assert!(!text.contains("secret") && !text.contains("agreed"), "no folder and no permission");
     assert!(w.b.copied(&t) == w.a.log(&t) && w.a.log(&t).len() >= 9);
+    // Whatever the version in the file is, Karya Code 1.8.0 gets what it knows: version 1, and that is JSON.
+    assert!(w.a.log(&t).iter().all(|e| e.version == 1 && e.payload.starts_with("{\"event\":\"")));
     let (a, b) = (w.a.own().thread(&t).unwrap().unwrap(), w.b.con().copy_of(A).unwrap().thread(&t).unwrap().unwrap());
     assert_eq!(a, b);
     let copy = w.b.con().copy_of(A).unwrap();
@@ -539,4 +541,58 @@ fn a_running_answer_is_seen_and_can_be_stopped() {
     let (own, con) = w.a.on.as_mut().unwrap();
     con.live(own, B, &t, Some((&turn, "hidden"))).unwrap();
     assert!(!w.run().iter().any(|m| matches!(m, Message::Live { .. })));
+}
+
+#[test]
+fn offers_list_newest_first_with_parent_before_branch_and_order_alone_does_not_reoffer() {
+    let (mut w, on_a, _) = two("order");
+    let old_t = w.a.own().start_thread(&on_a, Some(model())).unwrap();
+    w.a.ask(&old_t, "old", "ok");
+    let new_t = w.a.own().start_thread(&on_a, Some(model())).unwrap();
+    w.a.ask(&new_t, "new", "ok");
+    let at = w.a.own().entries(&old_t).unwrap()[0].seq;
+    let branch_of_old = w.a.own().branch(&old_t, at).unwrap();
+    w.a.ask(&branch_of_old, "branch", "ok");
+    let said = w.meet();
+    let offered: Vec<ThreadId> = said
+        .iter()
+        .find_map(|m| if let Message::Offer { threads, .. } = m { Some(threads.iter().map(|o| id_of(&o.thread)).collect()) } else { None })
+        .unwrap();
+    let pos = |t: &ThreadId| offered.iter().position(|x| x == t).unwrap();
+    assert!(pos(&old_t) < pos(&branch_of_old), "parent before branch: {offered:?}");
+    assert!(pos(&branch_of_old) < pos(&new_t), "most recently active group first: {offered:?}");
+
+    // New message in `new_t` changes order only -> must NOT send another Offer!
+    w.a.ask(&new_t, "newer", "ok");
+    let after = w.run();
+    assert!(!after.iter().any(|m| matches!(m, Message::Offer { .. })), "order alone must not re-offer: {after:?}");
+}
+
+#[test]
+fn numbered_stop_uses_do_how_done_and_never_resends_do_on_reconnect() {
+    let (mut w, on_a, _) = two("receipts");
+    let t = w.a.own().start_thread(&on_a, Some(model())).unwrap();
+    let turn = w.a.own().begin_turn(&t, "q", &model(), Mode::Quick).unwrap();
+    w.meet();
+    w.b.con().set_peer_commands(A, true).unwrap();
+    w.b.con().stop_numbered(A, &t, 77).unwrap();
+    let sent = w.b.poll(ROOM).unwrap();
+    assert!(matches!(sent.as_slice(), [Message::Do { number: 77, what: Command::Stop { .. } }]), "{sent:?}");
+    w.a.got(sent[0].clone()).unwrap();
+    assert!(w.a.notices.contains(&Notice::DoStop { number: 77, thread: t.clone(), turn: turn.clone() }));
+
+    // Reconnect before Done arrived: B sends `How { 77 }`, NEVER `Do { 77 }`.
+    w.connect();
+    w.b.con().set_peer_commands(A, true).unwrap();
+    let after = w.b.poll(ROOM).unwrap();
+    assert!(after.iter().any(|m| matches!(m, Message::How { number: 77 })), "{after:?}");
+    assert!(!after.iter().any(|m| matches!(m, Message::Do { .. })), "must never re-send Do on reconnect: {after:?}");
+    w.a.got(Message::How { number: 77 }).unwrap();
+    assert!(w.a.notices.contains(&Notice::HowAsked { number: 77 }));
+    w.a.con().answer_done(B, 77, Outcome::Done).unwrap();
+    let done = w.a.poll(ROOM).unwrap();
+    for m in done {
+        w.b.got(m).unwrap();
+    }
+    assert!(w.b.notices.contains(&Notice::CommandDone { number: 77, thread: Some(t), how: Outcome::Done }));
 }

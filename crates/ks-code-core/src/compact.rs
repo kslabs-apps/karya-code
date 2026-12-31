@@ -1452,7 +1452,7 @@ mod tests {
         assert_eq!(read_for_branch(&ledger, &dir.0, &thread, Some(9)), None);
         assert_eq!(read_for_branch(&ledger, &dir.0, &thread, Some(10)), Some(rec.clone()));
         assert_eq!(read_for_branch(&ledger, &dir.0, &thread, None), Some(rec));
-        assert_eq!(EVENT_VERSION, 1);
+        assert_eq!(EVENT_VERSION, 2);
     }
 
     #[test]
@@ -1480,7 +1480,7 @@ mod tests {
 
         let ev = child_branch_event(&child, &parent, 15, "Child task");
         assert!(matches!(ev, Event::ThreadBranched { at: 15, .. }));
-        assert_eq!(EVENT_VERSION, 1);
+        assert_eq!(EVENT_VERSION, 2);
 
         let parent_rec = record(15, &"x".repeat(20_000));
         let seed = prepare_child_compact(&parent_rec, Some("Keep exact spec line"), 15);

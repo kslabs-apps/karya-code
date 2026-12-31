@@ -10,9 +10,12 @@
 #[cfg(all(target_arch = "x86_64", not(curve25519_dalek_backend = "serial")))]
 compile_error!("curve25519-dalek 4.1.3 needs its serial backend here (RUSTSEC-2026-0620): add --cfg curve25519_dalek_backend=\"serial\" to RUSTFLAGS, or to the rustflags of this target in .cargo/config.toml");
 
+pub mod around;
 pub mod frame;
 pub mod jpake;
 pub mod link;
 pub mod node;
 pub mod pairing;
+pub use ks_code_connected_wire::receipts;
 pub mod tls;
+pub mod ways;

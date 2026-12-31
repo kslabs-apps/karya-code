@@ -7,7 +7,7 @@ use ks_code_connected_wire::{Bytes32, EVENT_COSTS, Id, LARGEST_MESSAGE, LONGEST_
 use ks_utility::sha256::Sha256;
 use serde::{Deserialize, Serialize};
 
-use crate::ledger::{EVENT_VERSION, End, Event, FIRST_LEASE, LeaseEntry, Ledger, ModelRef, NoteId, ProjectId, Result, Seq, Stored, Thread, ThreadId};
+use crate::ledger::{End, Event, FIRST_LEASE, LeaseEntry, Ledger, ModelRef, NoteId, ProjectId, Result, Seq, Stored, Thread, ThreadId, TurnId};
 
 /// What a message needs beside the text of its events.
 const FRAME: usize = 4096;
@@ -52,6 +52,10 @@ fn to_payload(event: &Event, origin: Option<&Origin>) -> Option<String> {
     }
 }
 
+/// The version of an event as it goes to another computer: JSON, and the marks are worked out from it ([`step`]). It is
+/// not the version in the file (`EVENT_VERSION`), which no other computer sees. Karya Code 1.8.0 knows only this one.
+const SENT_VERSION: i64 = 1;
+
 /// An event that came from the other computer, read and checked by itself. The project and the `seq` of a
 /// branch have to be put in: they are empty.
 pub(super) struct Came {
@@ -62,7 +66,7 @@ pub(super) struct Came {
 
 /// Reads an event for the place `number` (from 1) of `thread`.
 pub(super) fn read(sent: &ThreadEvent, thread: &ThreadId, number: u64) -> std::result::Result<Came, &'static str> {
-    if sent.version != EVENT_VERSION {
+    if sent.version != SENT_VERSION {
         return Err("an event has a version that is not known");
     }
     let nonsense = "an event makes no sense";
@@ -134,8 +138,8 @@ pub(super) struct Line {
     pub origin: Option<Origin>,
     /// Where each event lies in the ledger, and the hash behind it.
     places: Vec<(Seq, [u8; 32])>,
-    /// A turn is open.
-    open: bool,
+    /// A turn is open, with its id so a late `Stop` never stops the next answer (C9).
+    open: Option<TurnId>,
     /// The most events from the beginning after which no turn is open.
     quiet: u64,
     /// Why it cannot be sent.
@@ -163,7 +167,11 @@ impl Line {
     }
 
     pub fn is_quiet(&self) -> bool {
-        !self.open
+        self.open.is_none()
+    }
+
+    pub fn open_turn(&self) -> Option<&TurnId> {
+        self.open.as_ref()
     }
 
     pub fn quiet(&self) -> u64 {
@@ -245,7 +253,7 @@ impl Book {
     /// An event as it is sent.
     pub fn sent(&self, thread: &ThreadId, stored: &Stored) -> Option<ThreadEvent> {
         let payload = to_payload(&stored.event, self.get(thread)?.origin.as_ref())?;
-        Some(ThreadEvent { at_ms: stored.at_ms, version: EVENT_VERSION, payload })
+        Some(ThreadEvent { at_ms: stored.at_ms, version: SENT_VERSION, payload })
     }
 
     /// The thread and the number in it of the event `at`, which a branch of `from` starts after.
@@ -258,7 +266,7 @@ impl Book {
 
     fn add(&mut self, stored: &Stored) {
         let event = &stored.event;
-        let new = |project, from, origin| Line { project, from, origin, places: Vec::new(), open: false, quiet: 0, unfit: None };
+        let new = |project, from, origin| Line { project, from, origin, places: Vec::new(), open: None, quiet: 0, unfit: None };
         match event {
             Event::ThreadStarted { thread, project, .. } => {
                 self.threads.insert(thread.clone(), new(project.clone(), None, None));
@@ -296,11 +304,11 @@ impl Book {
         };
         line.places.push((stored.seq, mark.hash.0));
         match event {
-            Event::TurnStarted { .. } => line.open = true,
-            Event::TurnEnded { .. } => line.open = false,
+            Event::TurnStarted { turn, .. } => line.open = Some(turn.clone()),
+            Event::TurnEnded { .. } => line.open = None,
             _ => {}
         }
-        if !line.open {
+        if line.open.is_none() {
             line.quiet = line.count();
         }
     }
@@ -326,11 +334,19 @@ pub(super) fn lease(entry: Option<LeaseEntry>, me: Bytes32) -> Lease {
 }
 
 /// Everything in the shared projects that is not private and does not come from a private thread. `book` has
-/// to be up to date.
+/// to be up to date. Lists the newest chats first while keeping every parent strictly before its branches (C6).
 pub(super) fn offers(ledger: &Ledger, book: &Book, shared: &BTreeSet<ProjectId>, me: Bytes32) -> Result<Offers> {
     let mut out = Offers::default();
     let leases = ledger.leases()?;
-    let mut found: Vec<(Seq, Offered)> = Vec::new();
+    let last_times = ledger.thread_last_times()?;
+    struct Item {
+        root: ThreadId,
+        depth: usize,
+        last_ms: i64,
+        first_seq: Seq,
+        offered: Offered,
+    }
+    let mut found: Vec<Item> = Vec::new();
     for project in ledger.projects()? {
         let Some(id) = shared.contains(&project.id).then(|| Id::try_from(project.id.0.clone()).ok()).flatten() else { continue };
         out.projects.push(Project { id: id.clone(), name: project.name.chars().take(LONGEST_NAME).collect() });
@@ -348,12 +364,31 @@ pub(super) fn offers(ledger: &Ledger, book: &Book, shared: &BTreeSet<ProjectId>,
                 continue;
             }
             let (Some(line), Ok(name)) = (book.get(&thread.id), Id::try_from(thread.id.0.clone())) else { continue };
+            let root = lineage[0].clone();
+            let depth = lineage.len() - 1;
+            let last_ms = last_times.get(&thread.id.0).copied().unwrap_or(0);
             let offered = Offered { thread: name, project: id.clone(), origin: line.origin.clone(), end: line.mark(), lease: lease(leases.get(&thread.id), me) };
-            found.push((line.seq(1).unwrap_or(0), offered));
+            found.push(Item { root, depth, last_ms, first_seq: line.seq(1).unwrap_or(0), offered });
         }
     }
-    found.sort_by_key(|(seq, _)| *seq);
-    out.threads = found.into_iter().map(|(_, offered)| offered).collect();
+    // Group by lineage root ordered by most recent activity in the group, then parent before branch inside each group.
+    let mut group_key: HashMap<ThreadId, (i64, Seq)> = HashMap::new();
+    for item in &found {
+        let entry = group_key.entry(item.root.clone()).or_insert((item.last_ms, item.first_seq));
+        if (item.last_ms, item.first_seq) > *entry {
+            *entry = (item.last_ms, item.first_seq);
+        }
+    }
+    found.sort_by(|a, b| {
+        let ga = group_key[&a.root];
+        let gb = group_key[&b.root];
+        gb.cmp(&ga)
+            .then_with(|| b.root.cmp(&a.root))
+            .then_with(|| a.depth.cmp(&b.depth))
+            .then_with(|| b.last_ms.cmp(&a.last_ms))
+            .then_with(|| b.first_seq.cmp(&a.first_seq))
+    });
+    out.threads = found.into_iter().map(|i| i.offered).collect();
     out.projects.sort_by(|a, b| a.id.cmp(&b.id));
     out.unfit.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)

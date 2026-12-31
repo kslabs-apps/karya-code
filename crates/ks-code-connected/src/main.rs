@@ -35,10 +35,13 @@ fn line(input: &mut impl BufRead) -> Result<Option<ToProgram>, Trouble> {
     said
 }
 
-fn run() -> Result<(), Trouble> {
+fn run(app_v2: bool) -> Result<(), Trouble> {
+    if app_v2 {
+        say(FromProgram::Talks { version: 2 });
+    }
     let mut input = stdin().lock();
     let Some(first) = line(&mut input)? else { return Ok(()) };
-    let node = Node::start(first, Pace::default(), Box::new(say))?;
+    let node = Node::start_app(first, Pace::default(), app_v2, Box::new(say))?;
     while let Some(said) = line(&mut input)? {
         node.hear(said)?;
     }
@@ -47,12 +50,14 @@ fn run() -> Result<(), Trouble> {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
     // The app's look at a program it has just installed (src/extensions.rs): its name and version, and nothing else.
-    if std::env::args_os().nth(1).is_some_and(|a| a == "--check") {
+    if args.first().is_some_and(|a| a == "--check") {
         println!("karya-connected {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    match run() {
+    let app_v2 = args.iter().any(|a| a == "--app=2");
+    match run(app_v2) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             say(FromProgram::Failed { why });

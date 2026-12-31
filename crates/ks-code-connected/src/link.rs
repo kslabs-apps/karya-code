@@ -15,7 +15,7 @@ use std::time::Instant;
 use ks_code_connected_wire::{LARGEST_MESSAGE, MOST_WAITING, Message, Trouble};
 use rustls::Connection;
 
-use crate::frame::frames;
+use crate::frame::frames_packed;
 use crate::tls::Session;
 
 enum Item {
@@ -85,13 +85,18 @@ pub struct Ready {
     session: Session,
     queue: Receiver<Item>,
     link: Link,
+    pack: bool,
 }
 
 impl Ready {
     pub fn new(session: Session) -> io::Result<Ready> {
+        Ready::with_pack(session, false)
+    }
+
+    pub fn with_pack(session: Session, pack: bool) -> io::Result<Ready> {
         let (send, queue) = channel();
         let end = Arc::new(End { socket: session.socket()?, over: AtomicBool::new(false), why: OnceLock::new() });
-        Ok(Ready { session, queue, link: Link { queue: send, waiting: Arc::default(), end } })
+        Ok(Ready { session, queue, link: Link { queue: send, waiting: Arc::default(), end }, pack })
     }
 
     pub fn link(&self) -> Link {
@@ -101,7 +106,7 @@ impl Ready {
     /// Runs until the connection ends. The queue ends when the last [`Link`] of it is let go of, so `done` has
     /// to let go of the known one; what then still waits was not sent.
     pub fn run(self, beat: Beat, hears: &dyn Hears, done: impl FnOnce(Trouble)) {
-        let Ready { session, queue, link } = self;
+        let Ready { session, queue, link, pack } = self;
         let (connection, socket, mut joiner) = session.into_parts();
         let Link { queue: flush, waiting, end } = link;
         let connection = Mutex::new(connection);
@@ -110,7 +115,7 @@ impl Ready {
             let out = socket.try_clone();
             scope.spawn(move || {
                 let trouble = match out {
-                    Ok(out) => write_all(connection, out, &queue, beat, waiting, end, hears),
+                    Ok(out) => write_all(connection, out, &queue, beat, waiting, end, hears, pack),
                     Err(_) => Trouble::Lost,
                 };
                 end.end(trouble);
@@ -120,7 +125,7 @@ impl Ready {
                     }
                 }
             });
-            let why = read_all(connection, socket, &mut joiner, beat, &flush, end, hears);
+            let why = read_all(connection, socket, &mut joiner, beat, &flush, end, hears, pack);
             end.end(why);
             drop(flush);
             done(*end.why.get().unwrap_or(&why));
@@ -150,7 +155,8 @@ fn write_interruptible(socket: &mut TcpStream, mut bytes: &[u8], limit: Duration
     Ok(())
 }
 
-fn write_all(connection: &Mutex<Connection>, mut socket: TcpStream, queue: &Receiver<Item>, beat: Beat, waiting: &AtomicUsize, end: &End, hears: &dyn Hears) -> Trouble {
+#[allow(clippy::too_many_arguments)]
+fn write_all(connection: &Mutex<Connection>, mut socket: TcpStream, queue: &Receiver<Item>, beat: Beat, waiting: &AtomicUsize, end: &End, hears: &dyn Hears, pack: bool) -> Trouble {
     #[cfg(not(windows))]
     if socket.set_write_timeout(Some(beat.gone)).is_err() {
         return Trouble::Lost;
@@ -180,13 +186,13 @@ fn write_all(connection: &Mutex<Connection>, mut socket: TcpStream, queue: &Rece
         }
         let out = match next {
             Ok(Item::Message { number, json }) => {
-                let out = frames(&json).try_for_each(|frame| put(&frame));
+                let out = frames_packed(&json, pack).try_for_each(|frame| put(&frame));
                 waiting.fetch_sub(json.len(), Ordering::SeqCst);
                 hears.sent(number, out.is_ok());
                 out
             }
             Ok(Item::Flush) => put(&[]),
-            Err(RecvTimeoutError::Timeout) => frames(&[]).try_for_each(|frame| put(&frame)),
+            Err(RecvTimeoutError::Timeout) => frames_packed(&[], false).try_for_each(|frame| put(&frame)),
             Err(RecvTimeoutError::Disconnected) => return Trouble::Lost,
         };
         if out.is_err() {
@@ -195,7 +201,8 @@ fn write_all(connection: &Mutex<Connection>, mut socket: TcpStream, queue: &Rece
     }
 }
 
-fn read_all(connection: &Mutex<Connection>, mut socket: TcpStream, joiner: &mut crate::frame::Joiner, beat: Beat, flush: &Sender<Item>, end: &End, hears: &dyn Hears) -> Trouble {
+#[allow(clippy::too_many_arguments)]
+fn read_all(connection: &Mutex<Connection>, mut socket: TcpStream, joiner: &mut crate::frame::Joiner, beat: Beat, flush: &Sender<Item>, end: &End, hears: &dyn Hears, pack: bool) -> Trouble {
     #[cfg(windows)]
     let (slice, mut deadline) = (Duration::from_millis(100).min(beat.gone), Instant::now() + beat.gone);
     #[cfg(windows)]
@@ -239,7 +246,7 @@ fn read_all(connection: &Mutex<Connection>, mut socket: TcpStream, joiner: &mut 
             }
         }
         loop {
-            match joiner.next(LARGEST_MESSAGE) {
+            match joiner.next_packed(LARGEST_MESSAGE, pack) {
                 Ok(None) => break,
                 Ok(Some(json)) => match Message::read(&json) {
                     Ok(_) if end.over.load(Ordering::SeqCst) => return Trouble::Lost,

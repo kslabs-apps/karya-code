@@ -15,7 +15,7 @@ use super::connectors::settings_of;
 use super::program::{self, Running, Stopper};
 use super::{Adapter, Answer, Ask, AskKind, Delta, Problem, Provider, ProviderError, Replier, Reply, Said, ServerCall, as_text, plainly};
 use crate::context::Request;
-use crate::ledger::lock;
+use crate::ledger::{Held, lock};
 use crate::lookup;
 use crate::mcp::{self, Server};
 
@@ -230,7 +230,7 @@ fn copy_skills(home: &Path, profile: &Path) -> std::io::Result<()> {
 
 /// The profile of one answer. It holds the rules for it, and what the program writes down of the conversation:
 /// so it goes when the answer is over. The lock says that it is in use, also to another window and to `karya`.
-struct Profile(PathBuf, Option<File>);
+struct Profile(PathBuf, Option<Held>);
 
 /// In each profile; the system frees it when the app is gone, however it ended.
 const IN_USE: &str = "in-use.lock";

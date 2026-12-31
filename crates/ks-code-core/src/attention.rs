@@ -6,8 +6,7 @@
 //! receives `"already answered on <place>"`.
 //!
 //! Stored in `<data>/attention.sealed`, sealed with the ledger's key (`AttentionSeal`), so
-//! `conversations.db` and `EVENT_VERSION` (`1`) stay untouched and Karya Code 1.5.0 still opens
-//! the data folder cleanly.
+//! `conversations.db` and `EVENT_VERSION` stay untouched by it.
 
 use std::collections::HashMap;
 use std::io;

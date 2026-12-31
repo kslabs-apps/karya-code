@@ -175,9 +175,46 @@ pub(crate) struct Stored {
     pub event: Event,
 }
 
-pub(super) fn read_event(place: Place, payload: &str) -> Result<Stored> {
+pub(super) fn read_event(place: Place, payload: &[u8]) -> Result<Stored> {
     let event = Event::decode(place.version, payload).map_err(|reason| LedgerError::BadEvent { seq: place.seq, reason })?;
     Ok(Stored { seq: place.seq, at_ms: place.at_ms, event })
+}
+
+/// Reads single events by their places, each checked against the record before it.
+pub(super) struct Reader<'a> {
+    conn: &'a Connection,
+    seal: &'a Seal,
+    /// The one read last: whoever reads in order mostly needs no other look at the one before.
+    last: End,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(conn: &'a Connection, seal: &'a Seal) -> Reader<'a> {
+        Reader { conn, seal, last: End::default() }
+    }
+
+    /// The end that the event `seq` was bound to. After "delete for good" there are gaps, so the one before is
+    /// looked for.
+    fn before(&self, seq: Seq) -> Result<Option<End>> {
+        if seq == self.last.seq + 1 {
+            return Ok(Some(self.last));
+        }
+        let mut q = self.conn.prepare_cached("SELECT seq, substr(sealed, -16) FROM disk.events WHERE seq < ?1 ORDER BY seq DESC LIMIT 1")?;
+        let before: Option<(Seq, Vec<u8>)> = q.query_row([seq], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(before.map_or(Some(End::default()), |(seq, tag)| End::of(seq, &tag)))
+    }
+
+    pub fn event(&mut self, seq: Seq) -> Result<Stored> {
+        let missing = || LedgerError::BadEvent { seq, reason: "it is not there".into() };
+        let before = self.before(seq)?.ok_or_else(missing)?;
+        let mut q = self.conn.prepare_cached("SELECT at_ms, version, sealed FROM disk.events WHERE seq = ?1")?;
+        let mut rows = q.query([seq])?;
+        let row = rows.next()?.ok_or_else(missing)?;
+        let place = Place { seq, at_ms: row.get(0)?, version: row.get(1)? };
+        let (payload, end) = self.seal.open_event(&place, &before, row.get_ref(2)?.as_blob().map_err(rusqlite::Error::from)?)?;
+        self.last = end;
+        read_event(place, &payload)
+    }
 }
 
 impl Ledger {
@@ -231,27 +268,9 @@ impl Ledger {
         Ok(end)
     }
 
-    /// One event by its place. Walks back to the nearest earlier event so gaps left by
-    /// delete-for-good ledger rewrites still open cleanly.
+    /// One event by its place.
     pub(crate) fn event_at(&self, seq: Seq) -> Result<Stored> {
-        let missing = || LedgerError::BadEvent { seq, reason: "it is not there".into() };
-        let prev: Option<(Seq, Vec<u8>)> = self
-            .conn
-            .prepare_cached("SELECT seq, sealed FROM disk.events WHERE seq < ?1 ORDER BY seq DESC LIMIT 1")?
-            .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let before = match prev {
-            None => End::default(),
-            Some((prev_seq, prev_sealed)) => End::of(prev_seq, &prev_sealed).ok_or_else(missing)?,
-        };
-        let (at_ms, version, sealed): (i64, i64, Vec<u8>) = self
-            .conn
-            .prepare_cached("SELECT at_ms, version, sealed FROM disk.events WHERE seq = ?1")?
-            .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?
-            .ok_or_else(missing)?;
-        let place = Place { seq, at_ms, version };
-        read_event(place, &self.seal.open_event(&place, &before, &sealed)?.0)
+        Reader::new(&self.conn, &self.seal).event(seq)
     }
 
     /// Adds events with their own times to a replica.
@@ -369,7 +388,7 @@ impl Ledger {
             return Ok(None);
         }
         let conn = attach(&file)?;
-        schema::check(&conn, schema::STEPS.len())?;
+        schema::check(&conn, schema::NEWEST)?;
         schema::key_id(&conn)
     }
 
@@ -389,7 +408,7 @@ fn private_file(path: &Path) -> Result<()> {
 }
 
 pub(super) fn insert(tx: &Connection, place: &Place, record: &[u8]) -> Result<()> {
-    debug_assert_eq!(place.version, EVENT_VERSION);
+    debug_assert!(matches!(place.version, 1 | EVENT_VERSION));
     tx.prepare_cached("INSERT INTO disk.events VALUES (?1, ?2, ?3, ?4)")?.execute(params![place.seq, place.at_ms, place.version, record])?;
     Ok(())
 }
