@@ -222,6 +222,135 @@ pub fn restore_to_composer(items: &[QueuedMessage], existing: &str) -> String {
     parts.join("\n\n")
 }
 
+/// Renders a compact 1-row paused queue bar above the composer after `Stop` (`Esc`):
+/// `[▶ Resume (N)] [✎ Edit] [× Clear]`.
+pub fn render_paused_queue_bar<FR, FE, FC>(
+    count: usize,
+    l: Language,
+    c: Colors,
+    on_resume: FR,
+    on_edit: FE,
+    on_clear: FC,
+) -> Option<gpui::Stateful<gpui::Div>>
+where
+    FR: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+    FE: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+    FC: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+{
+    if count == 0 {
+        return None;
+    }
+    let resume_label = l.with("queue.resume", "count", &count.to_string());
+    let edit_label = l.t("queue.edit");
+    let clear_label = l.t("queue.clear");
+    let bar_label = l.with("queue.paused_bar", "count", &count.to_string());
+    Some(
+        div()
+            .id("queue-paused-bar")
+            .role(Role::Region)
+            .aria_label(bar_label)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c.warning)
+            .bg(c.surface)
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .line_height(gpui::relative(crate::theme::COMPACT_LINE))
+                    .text_color(c.subtle)
+                    .child(l.with("queue.paused", "count", &count.to_string())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("queue-resume")
+                            .role(Role::Button)
+                            .aria_label(resume_label.clone())
+                            .focusable()
+                            .tab_stop(true)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(5.))
+                            .bg(c.accent)
+                            .text_size(px(12.))
+                            .line_height(gpui::relative(crate::theme::COMPACT_LINE))
+                            .text_color(c.on_accent)
+                            .cursor_pointer()
+                            .focus_visible(|s| s.shadow(crate::icons::focus_ring(c.accent)))
+                            .on_click(move |_, window, cx| on_resume(window, cx))
+                            .child(crate::icons::icon(crate::icons::Icon::Play, 12.0, c.on_accent))
+                            .child(resume_label),
+                    )
+                    .child(
+                        div()
+                            .id("queue-paused-edit")
+                            .role(Role::Button)
+                            .aria_label(edit_label.clone())
+                            .focusable()
+                            .tab_stop(true)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(c.border)
+                            .text_size(px(12.))
+                            .line_height(gpui::relative(crate::theme::COMPACT_LINE))
+                            .text_color(c.text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c.raised))
+                            .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                            .on_click(move |_, window, cx| on_edit(window, cx))
+                            .child(crate::icons::icon(crate::icons::Icon::Pencil, 12.0, c.subtle))
+                            .child(edit_label),
+                    )
+                    .child(
+                        div()
+                            .id("queue-paused-clear")
+                            .role(Role::Button)
+                            .aria_label(clear_label.clone())
+                            .focusable()
+                            .tab_stop(true)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(c.border)
+                            .text_size(px(12.))
+                            .line_height(gpui::relative(crate::theme::COMPACT_LINE))
+                            .text_color(c.subtle)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c.removed_bg).border_color(c.removed).text_color(c.removed))
+                            .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                            .on_click(move |_, window, cx| on_clear(window, cx))
+                            .child(crate::icons::icon(crate::icons::Icon::X, 12.0, c.subtle))
+                            .child(clear_label),
+                    ),
+            ),
+    )
+}
+
 /// Renders waiting messages above the composer box with `"Edit"` and `"Remove"` actions.
 pub fn render_queue_bar<FE, FR>(
     items: &[QueuedMessage],

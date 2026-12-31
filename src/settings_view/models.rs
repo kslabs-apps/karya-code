@@ -7,10 +7,42 @@ impl Shell {
         div()
             .child(section_heading(Section::Models, l))
             .child(self.own_section(l, c, cx))
+            .child(self.aux_model_section(l, c, cx))
             .child(self.fallback_section(l, c, cx))
             .child(self.helpers_section(l, c, cx))
             .child(self.peer_reviewer_section(l, c, cx))
             .children(self.profile_section(l, c))
+    }
+
+    /// Auxiliary Fast Model slot (fast cloud or local Ollama) and per-session spend cap (`Spec 84`).
+    fn aux_model_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let aux_label: SharedString = match &self.settings.aux_fast_model {
+            None => l.t("aux.model.none"),
+            Some(target) => {
+                let name = self.model_name(target);
+                let kind = if self.settings.is_paid_api(target) {
+                    l.t("aux.model.cloud")
+                } else {
+                    l.t("aux.model.local")
+                };
+                format!("{name} · {kind}").into()
+            }
+        };
+        let cap_label: SharedString = match self.settings.session_spend_cap_cents {
+            None => l.t("aux.cap.off"),
+            Some(cents) => crate::settings::format_spend_cap_usd(cents).into(),
+        };
+        let aux_dropdown = self.drop_down(Popup::AuxFastModel, aux_label, cx);
+        let cap_dropdown = self.drop_down(Popup::SessionSpendCap, cap_label, cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_6()
+            .child(heading("aux-model-title", l.t("aux.title")))
+            .child(div().text_size(px(13.)).line_height(relative(COMPACT_LINE)).text_color(c.subtle).child(text!(l.t("aux.about"))))
+            .child(setting_line(l.t("aux.model.label"), aux_dropdown))
+            .child(setting_line(l.t("aux.cap.label"), cap_dropdown))
     }
 
     /// Opt-in ordered fallback list (off by default). Paid-by-use API models require a token limit.
