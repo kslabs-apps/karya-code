@@ -44,3 +44,4 @@ pub mod turn;
 pub mod undo_store;
 pub mod utilities;
 pub mod workers;
+pub mod workspaces;

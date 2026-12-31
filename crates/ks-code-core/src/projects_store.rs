@@ -17,9 +17,10 @@ use ks_utility::atomic::write_atomic;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::files::WritePolicy;
+use crate::files::{WritePolicy, normalize_path, same_folder};
 use crate::ledger::{Ledger, ModelRef, ProjectSeal};
 use crate::provider::plainly;
+use crate::workspaces::{WorkspaceError, WorkspaceRoots, canonicalize_root};
 
 const DIR: &str = "projects";
 
@@ -83,6 +84,10 @@ pub struct ProjectContext {
     /// Named conversation groups (Spec 29 §3). Omitted when empty so 1.5.0 files stay clean.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<ConversationGroup>,
+    /// Currently active workspace folder path for multi-folder projects (Spec 84 Batch 3).
+    /// Omitted when `None` so older project files stay clean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_folder: Option<String>,
 }
 
 impl Default for ProjectContext {
@@ -96,6 +101,7 @@ impl Default for ProjectContext {
             second_look: true,
             always_allowed: Vec::new(),
             groups: Vec::new(),
+            active_folder: None,
         }
     }
 }
@@ -194,6 +200,93 @@ impl ProjectContext {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Validates, canonicalizes, deduplicates, and attaches a workspace folder to `items`.
+    pub fn add_folder(&mut self, path: &Path, writable: bool) -> Result<String, WorkspaceError> {
+        let canon = canonicalize_root(path)?;
+        let canon_str = canon.to_string_lossy().into_owned();
+        let duplicate = self.items.iter().any(|item| match item {
+            ContextItem::Folder { path: existing, .. } => {
+                let norm = normalize_path(&expand_home(existing));
+                same_folder(&norm.to_string_lossy(), &canon_str)
+                    || canonicalize_root(Path::new(existing))
+                        .is_ok_and(|c| same_folder(&c.to_string_lossy(), &canon_str))
+            }
+            _ => false,
+        });
+        if duplicate {
+            return Err(WorkspaceError::DuplicateRoot);
+        }
+        self.items.push(ContextItem::Folder { path: canon_str.clone(), writable });
+        Ok(canon_str)
+    }
+
+    /// Removes a workspace folder from `items` by path or derived label.
+    /// Clears `active_folder` if it pointed to the removed folder.
+    pub fn remove_folder(&mut self, path_or_label: &str) -> bool {
+        let target_path = self
+            .workspace_roots(None)
+            .roots()
+            .iter()
+            .find(|r| {
+                r.label == path_or_label
+                    || same_folder(&r.path.to_string_lossy(), path_or_label)
+                    || canonicalize_root(Path::new(path_or_label))
+                        .is_ok_and(|c| same_folder(&r.path.to_string_lossy(), &c.to_string_lossy()))
+            })
+            .map(|r| r.path.clone());
+        let before = self.items.len();
+        self.items.retain(|item| match item {
+            ContextItem::Folder { path, .. } => {
+                if same_folder(path, path_or_label) {
+                    return false;
+                }
+                if let Some(ref target) = target_path {
+                    let item_norm = normalize_path(&expand_home(path));
+                    if same_folder(&item_norm.to_string_lossy(), &target.to_string_lossy()) {
+                        return false;
+                    }
+                    if let Ok(canon) = canonicalize_root(Path::new(path))
+                        && same_folder(&canon.to_string_lossy(), &target.to_string_lossy())
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => true,
+        });
+        let removed = self.items.len() != before;
+        if removed && let Some(ref active) = self.active_folder {
+            let matches_removed = same_folder(active, path_or_label)
+                || target_path.as_ref().is_some_and(|t| {
+                    same_folder(active, &t.to_string_lossy())
+                        || canonicalize_root(Path::new(active))
+                            .is_ok_and(|c| same_folder(&c.to_string_lossy(), &t.to_string_lossy()))
+                });
+            if matches_removed {
+                self.active_folder = None;
+            }
+        }
+        removed
+    }
+
+    /// Persists the active workspace folder (`None` resets to primary/first).
+    pub fn set_active_folder(&mut self, path_or_label: Option<&str>) -> Result<(), WorkspaceError> {
+        let Some(spec) = path_or_label else {
+            self.active_folder = None;
+            return Ok(());
+        };
+        let mut ws = self.workspace_roots(None);
+        let root = ws.set_active(spec)?;
+        self.active_folder = Some(root.path.to_string_lossy().into_owned());
+        Ok(())
+    }
+
+    /// Returns the validated [`WorkspaceRoots`] for this project.
+    pub fn workspace_roots(&self, primary: Option<&Path>) -> WorkspaceRoots {
+        WorkspaceRoots::from_project(primary, self)
     }
 
     /// Exact match check for `"Always allow this command"` (`D102`).
@@ -882,6 +975,65 @@ mod tests {
         assert_eq!(reloaded.context.groups[0].name, "Specs");
         assert!(reloaded.context.groups[0].collapsed);
         assert_eq!(reloaded.group_of_thread("thread-a").map(|g| g.id.as_str()), Some(sg.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multifolder_workspace_persistence_dedup_and_compat() {
+        // Older JSON without `active_folder` deserializes cleanly and omits it on re-serialize.
+        let old_json = r#"{"context":{"goal":"Compat","items":[]}}"#;
+        let file: ProjectFile = serde_json::from_str(old_json).unwrap();
+        assert_eq!(file.context.active_folder, None);
+        assert!(!serde_json::to_string(&file).unwrap().contains("\"active_folder\""));
+
+        let dir = temp_dir("multifolder-roundtrip");
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let key = Key::generate().unwrap();
+        let ledger = Ledger::open(&dir, &key).unwrap();
+        let mut store = ProjectStore::open(dir.clone(), "pm".into(), ledger.project_seal("pm"));
+
+        let canon_a = store.file.context.add_folder(&repo_a, true).unwrap();
+        assert_eq!(store.file.context.add_folder(&repo_a, true), Err(WorkspaceError::DuplicateRoot));
+        let canon_b = store.file.context.add_folder(&repo_b, false).unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link-a");
+            std::os::unix::fs::symlink(&repo_a, &link).unwrap();
+            assert_eq!(store.file.context.add_folder(&link, true), Err(WorkspaceError::SymlinkRefused));
+        }
+
+        // Switch active folder to repo-b and persist sealed.
+        assert!(store.file.context.set_active_folder(Some("repo-b")).is_ok());
+        assert_eq!(store.file.context.set_active_folder(Some("missing")), Err(WorkspaceError::RootNotFound));
+        store.persist().unwrap();
+
+        let reloaded = load(&ledger, &dir, "pm").unwrap();
+        assert_eq!(reloaded.context.active_folder.as_deref(), Some(canon_b.as_str()));
+        let ws = reloaded.context.workspace_roots(Some(&repo_a));
+        assert_eq!(ws.len(), 2);
+        assert!(ws.is_multi());
+        assert_eq!(ws.primary().unwrap().path, PathBuf::from(&canon_a));
+        assert_eq!(ws.active().unwrap().label, "repo-b");
+        assert!(!ws.active().unwrap().writable);
+
+        // Removing the active folder clears active_folder back to None.
+        let mut store2 = ProjectStore::open(dir.clone(), "pm".into(), ledger.project_seal("pm"));
+        assert!(store2.file.context.remove_folder("repo-b"));
+        assert!(!store2.file.context.remove_folder("repo-b"));
+        assert_eq!(store2.file.context.active_folder, None);
+        store2.persist().unwrap();
+
+        let reloaded2 = load(&ledger, &dir, "pm").unwrap();
+        let ws2 = reloaded2.context.workspace_roots(Some(&repo_a));
+        assert_eq!(ws2.len(), 1);
+        assert!(!ws2.is_multi());
+        assert_eq!(ws2.active().unwrap().label, "repo-a");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

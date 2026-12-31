@@ -8265,6 +8265,17 @@ impl Shell {
             let existing_notes = existing.as_ref().map(|f| f.area_notes.clone()).unwrap_or_default();
             if let Some(prev) = existing {
                 pctx.groups = prev.context.groups;
+                if pctx.active_folder.is_none()
+                    && let Some(prev_active) = prev.context.active_folder
+                    && pctx.items.iter().any(|it| match it {
+                        ks_code_core::projects_store::ContextItem::Folder { path, .. } => {
+                            ks_code_core::files::same_folder(path, &prev_active)
+                        }
+                        _ => false,
+                    })
+                {
+                    pctx.active_folder = Some(prev_active);
+                }
             }
             let file = ks_code_core::projects_store::ProjectFile { context: pctx, area_notes: existing_notes };
             if let Err(e) = ks_code_core::projects_store::save(&self.ledger, &data_dir, project_id, &file) {

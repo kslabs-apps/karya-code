@@ -317,6 +317,68 @@ fn the_search_by_blocks_says_exactly_what_the_one_by_lines_said() {
     std::fs::remove_dir_all(here).unwrap();
 }
 
+#[test]
+fn multi_folder_lookup_scopes_reads_searches_and_refuses_escapes() {
+    let base = std::env::temp_dir().join(format!("ks-code-multi-lookup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let app = base.join("app");
+    let lib = base.join("lib");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::create_dir_all(lib.join("src")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    std::fs::write(app.join("README.md"), "# App\n\nUses shared token.\n").unwrap();
+    std::fs::write(app.join("src/main.rs"), "pub fn entry() { let x = \"NEEDLE_MULTI\"; }\n").unwrap();
+    std::fs::write(app.join(".env"), "SECRET_APP=nope\n").unwrap();
+    std::fs::write(lib.join("src/util.rs"), "pub fn helper() { let y = \"NEEDLE_MULTI\"; }\n").unwrap();
+    std::fs::write(outside.join("secret.txt"), "OUTSIDE_SECRET").unwrap();
+
+    let mut ws = crate::workspaces::WorkspaceRoots::single(&app);
+    ws.add_root(&lib, Some("lib"), false).unwrap();
+
+    // Multi-root index & repo_map list both roots cleanly.
+    let (ok_idx, idx_out) = of_workspaces(&ws, "read_index", &json!({}));
+    assert!(ok_idx, "{idx_out}");
+    assert!(idx_out.contains("app/ (can edit): README.md"), "{idx_out}");
+    assert!(idx_out.contains("lib/ (Only read): no index"), "{idx_out}");
+
+    let (ok_map, map_out) = of_workspaces(&ws, "repo_map", &json!({}));
+    assert!(ok_map, "{map_out}");
+    assert!(map_out.contains("app/ "), "{map_out}");
+    assert!(map_out.contains("lib/ ") && map_out.contains("(Only read)"), "{map_out}");
+
+    // Cross-root search prefixes hits with root labels.
+    let (ok_all, all_hits) = of_workspaces(&ws, "search_code", &json!({ "text": "NEEDLE_MULTI" }));
+    assert!(ok_all, "{all_hits}");
+    assert!(all_hits.contains("app/src/main.rs:1:"), "{all_hits}");
+    assert!(all_hits.contains("lib/src/util.rs:1:"), "{all_hits}");
+
+    // Scoped search only returns hits from the named root.
+    let (ok_lib, lib_hits) = of_workspaces(&ws, "search_code", &json!({ "text": "NEEDLE_MULTI", "folder": "lib" }));
+    assert!(ok_lib, "{lib_hits}");
+    assert!(lib_hits.contains("lib/src/util.rs:1:"), "{lib_hits}");
+    assert!(!lib_hits.contains("app/"), "{lib_hits}");
+
+    // Scoped read_lines works with and without leading `@`.
+    let (ok_read, read_out) = of_workspaces(&ws, "read_lines", &json!({ "path": "lib/src/util.rs" }));
+    assert!(ok_read && read_out.contains("NEEDLE_MULTI"), "{read_out}");
+    let (ok_mention, mention_out) = of_workspaces(&ws, "read_lines", &json!({ "path": "@lib/src/util.rs" }));
+    assert!(ok_mention && mention_out.contains("NEEDLE_MULTI"), "{mention_out}");
+
+    // Secret files and traversal escapes remain strictly refused.
+    assert!(!of_workspaces(&ws, "read_lines", &json!({ "path": "app/.env" })).0);
+    assert!(!of_workspaces(&ws, "read_lines", &json!({ "path": "lib/../outside/secret.txt" })).0);
+    assert!(!of_workspaces(&ws, "search_code", &json!({ "text": "OUTSIDE", "folder": "../outside" })).0);
+
+    // Single-folder mode delegates unchanged (no [label] prefix).
+    let single = crate::workspaces::WorkspaceRoots::single(&app);
+    let (ok_s, s_out) = of_workspaces(&single, "read_lines", &json!({ "path": "src/main.rs" }));
+    assert!(ok_s && s_out.starts_with("src/main.rs, lines 1 to 1"), "{s_out}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The look through the whole file must never say no where a line would say yes: only two letters outside of ASCII
 /// have a small one in ASCII. If a later Unicode adds a third, this fails.
 #[test]
