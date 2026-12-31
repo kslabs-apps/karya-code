@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::agent_gate::{Gate, GateLog};
 use crate::context::{Message, Part, Request};
 use crate::fallback::{FallbackCaller, FallbackDecision, FallbackEntry, FallbackState};
 use crate::git::{Change, Copy as WorkCopy, Repository};
@@ -89,6 +90,10 @@ pub struct Helper {
     pub applied: bool,
     pub steps: Vec<(String, bool)>,
     pub usage: Option<Usage>,
+    /// The tool that its provider's program runs now. None when it says of none.
+    pub tool: Option<String>,
+    /// What its last request held and what its model can hold, only when the provider says the first.
+    pub context: Option<(u64, u64)>,
     pub current_action: String,
     pub started_at_ms: u64,
     pub ended_at_ms: Option<u64>,
@@ -123,6 +128,8 @@ impl Helper {
             applied: r.applied,
             steps: r.steps.iter().map(|s| (s.clone(), false)).collect(),
             usage: None,
+            tool: None,
+            context: None,
             current_action: String::new(),
             started_at_ms: 0,
             ended_at_ms: None,
@@ -284,6 +291,8 @@ pub struct Workers {
     rules: Vec<RuleDoc>,
     /// Optional `"Only read"` / fail-closed write policy applied to every spawned helper.
     write_policy: Option<crate::files::WritePolicy>,
+    /// Where the answers to its helpers' questions are written down.
+    gates: GateLog,
 }
 
 /// What a call of one of the tools needs next.
@@ -370,7 +379,14 @@ impl Workers {
             swarm: None,
             rules: Vec::new(),
             write_policy: None,
+            gates: GateLog::default(),
         }
+    }
+
+    /// Writes its helpers' decisions into the log of the turn.
+    pub fn with_gates(mut self, gates: GateLog) -> Workers {
+        self.gates = gates;
+        self
     }
 
     /// Sets approved project/parent rules to pass to spawned helpers as untrusted text.
@@ -938,7 +954,7 @@ impl Workers {
         reuse_folder: Option<PathBuf>,
         providers: &Providers,
     ) -> Result<String, String> {
-        let (adapter, _) = providers.find(&model).ok_or("There is no model for a helper.")?;
+        let (adapter, description) = providers.find(&model).ok_or("There is no model for a helper.")?;
         let repository = if changes {
             let found = Repository::of(&self.folder).map_err(|e| format!("A helper can change files only in a git repository with a commit: {e}"))?;
             Some((found, self.room().map_err(|e| format!("There is no place for a copy of the project: {e}"))?))
@@ -983,6 +999,8 @@ impl Workers {
                 applied: false,
                 steps: steps.iter().map(|s| (s.clone(), false)).collect(),
                 usage: None,
+                tool: None,
+                context: None,
                 current_action: String::new(),
                 started_at_ms: now_ms(),
                 ended_at_ms: None,
@@ -1047,6 +1065,8 @@ impl Workers {
             stopped_flag,
             is_swarm,
             swarm_at_once,
+            gates: self.gates.clone(),
+            context_window: description.context_window,
         };
         std::thread::spawn(move || job.run());
         Ok(id)
@@ -1570,6 +1590,8 @@ struct Job {
     stopped_flag: Arc<AtomicBool>,
     is_swarm: bool,
     swarm_at_once: usize,
+    gates: GateLog,
+    context_window: u32,
 }
 
 impl Job {
@@ -1765,6 +1787,7 @@ impl Job {
             worker.helper.state = state;
             worker.helper.reset_at = reset_at;
             worker.helper.ended_at_ms = Some(now_ms());
+            worker.helper.tool = None;
             if let Some(c) = &change {
                 worker.helper.base = Some(c.base.clone());
                 worker.helper.branch = Some(c.branch.clone());
@@ -1878,6 +1901,8 @@ impl Job {
         // Tracks app-allowed Change tool calls by call `id` -> ask `id`.
         let mut in_flight_changes: HashMap<String, String> = HashMap::new();
         let mut last_billed: u64 = 0;
+        // The call that runs now, to know when its end is the one of `Helper::tool`.
+        let mut running_call = String::new();
         let record_usage_delta = |usage: Option<Usage>, last: &mut u64| -> Option<(u64, u64)> {
             let billed = usage.map_or(0, |u| u.billable_tokens());
             if billed > *last {
@@ -1905,6 +1930,11 @@ impl Job {
             if let Some(u) = answer.usage() {
                 look(&self.shared).workers[self.at].helper.usage = Some(u);
             }
+            if let Some(used) = answer.context_tokens()
+                && self.context_window > 0
+            {
+                look(&self.shared).workers[self.at].helper.context = Some((used, u64::from(self.context_window)));
+            }
             if self.is_stopped() {
                 let _ = record_usage_delta(answer.usage(), &mut last_billed);
                 return Err(stopped_err());
@@ -1924,8 +1954,10 @@ impl Job {
                         }
                     }
                 }
-                Ok(Some(Delta::ToolStarted { name, .. })) => {
+                Ok(Some(Delta::ToolStarted { id, name, .. })) => {
                     text.clear();
+                    running_call = id;
+                    look(&self.shared).workers[self.at].helper.tool = Some(plainly(&name));
                     if self.is_swarm {
                         look(&self.shared).workers[self.at].helper.current_action = plainly(&name);
                     }
@@ -1935,6 +1967,7 @@ impl Job {
                     if allowed && ask.kind == AskKind::Change && !ask.call.is_empty() {
                         in_flight_changes.insert(ask.call.clone(), ask.id.clone());
                     }
+                    self.gates.decided(&self.id, &ask.id, &ask.what, if allowed { Gate::AutoAllowed } else { Gate::Denied });
                     if let Some(replier) = &replier {
                         replier.reply(&ask, if allowed { Reply::Allow } else { Reply::Deny });
                     }
@@ -1943,6 +1976,9 @@ impl Job {
                     in_flight_changes.retain(|_, a| a != &ask_id);
                 }
                 Ok(Some(Delta::ToolEnded { id, good, .. })) => {
+                    if id == running_call {
+                        look(&self.shared).workers[self.at].helper.tool = None;
+                    }
                     let was_change = in_flight_changes.remove(&id).is_some();
                     if was_change
                         && good

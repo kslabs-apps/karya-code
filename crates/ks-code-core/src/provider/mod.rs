@@ -469,6 +469,11 @@ pub trait Answer: Send {
     fn usage(&self) -> Option<Usage> {
         None
     }
+    /// How many tokens the latest request held, when the provider says it for that one request. Never a sum
+    /// over several requests, and never an estimate.
+    fn context_tokens(&self) -> Option<u64> {
+        None
+    }
     /// Tells the answer not to start any tool or send any further round after the current paid
     /// round finishes delivering its remaining text. Returns `true` when the adapter honors it.
     fn stop_next_round(&self) -> bool {

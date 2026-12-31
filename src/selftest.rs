@@ -45,6 +45,9 @@ const PARTS: [(&str, &[&str]); 6] = [
 /// Not one of [`PARTS`]: started by hand with a folder of its own, it shows a real window in front, closes it in
 /// the middle of a long answer and says each second how much was written, until the app ends by itself.
 const AWAY_LIVE: &str = "away-live";
+/// Not one of [`PARTS`] either: started by hand, it opens the agents pane, stays idle for 30 s and then has one
+/// answer run for 20 s. Processor time is measured from outside between the lines it prints.
+const PANE_LIVE: &str = "pane-live";
 /// The step at which the app is killed.
 const CUT: &str = "crash-cut";
 /// The part that is started without the key.
@@ -747,6 +750,9 @@ impl Drive {
         if part == AWAY_LIVE {
             return self.away_live().await;
         }
+        if part == PANE_LIVE {
+            return self.pane_live().await;
+        }
         match part {
             "first" => self.first().await,
             "second" => self.second().await,
@@ -905,6 +911,8 @@ impl Drive {
                 applied: false,
                 steps: Vec::new(),
                 usage: None,
+                tool: None,
+                context: None,
                 current_action: String::new(),
                 started_at_ms: 0,
                 ended_at_ms: None,
@@ -1105,6 +1113,25 @@ impl Drive {
             println!("{second:3} s, really {:6.2} s: +{:4} letters, runs {runs}, away {away}, awake {awake}, in front {active}", start.elapsed().as_secs_f32(), all.saturating_sub(written));
             (written, busy) = (all, runs > 0);
         }
+        Ok(())
+    }
+
+    async fn pane_live(&mut self) -> Step {
+        self.at = PANE_LIVE;
+        let project = self.folder.join("demo project");
+        std::fs::create_dir_all(&project).map_err(|e| e.to_string())?;
+        self.shell(|s, window, cx| {
+            s.add_folder(project, window, cx);
+            s.open_agents_pane(cx);
+        })?;
+        self.cx.background_executor().timer(Duration::from_secs(5)).await;
+        println!("idle");
+        self.cx.background_executor().timer(Duration::from_secs(30)).await;
+        self.shell(|s, window, cx| s.begin("/long", &ModelRef::new("fake", "wide"), Mode::Quick, window, cx))?;
+        println!("running");
+        self.cx.background_executor().timer(Duration::from_secs(20)).await;
+        let runs = self.shell(|s, _, _| s.running.len())?;
+        println!("done, runs {runs}");
         Ok(())
     }
 

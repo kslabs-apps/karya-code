@@ -1041,3 +1041,12 @@ fn messages_of_preserves_anthropic_tool_blocks_and_retry_flattens_openai_tools()
     assert_eq!(flat[1]["role"], "assistant");
     assert_eq!(flat[2]["role"], "user");
 }
+
+#[test]
+fn what_a_request_held_counts_the_cached_part_once() {
+    let usage = crate::provider::Usage { input_tokens: Some(10), cache_creation_input_tokens: Some(2), cache_read_input_tokens: Some(7), output_tokens: Some(99) };
+    assert_eq!(request_tokens(Kind::Anthropic, usage), Some(19));
+    assert_eq!(request_tokens(Kind::OpenAi, usage), Some(10));
+    assert_eq!(request_tokens(Kind::Google, usage), Some(10));
+    assert_eq!(request_tokens(Kind::OpenAi, crate::provider::Usage::default()), None);
+}

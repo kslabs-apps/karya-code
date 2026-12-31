@@ -4,6 +4,7 @@
 //! has `unsafe`, for OS peer-verification and named-pipe calls that `std` does not offer.
 #![deny(unsafe_code)]
 
+pub mod agent_gate;
 pub mod attention;
 pub mod chain;
 pub mod compact;

@@ -53,6 +53,34 @@ impl Shell {
                         cx.notify();
                     })),
             );
+        let live_pill = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .py_2()
+            .border_b_1()
+            .border_color(c.hairline)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().min_w_0().child(l.t("pill.setting.title")))
+                    .child(div().min_w_0().text_size(px(12.)).text_color(c.subtle).child(text!(l.t("pill.setting.text")))),
+            )
+            .child(
+                switch("live-pill", l.t("pill.setting.title"), !self.settings.live_pill_off, c)
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.live_pill_off = !this.settings.live_pill_off;
+                        this.save_settings();
+                        this.sync_pill();
+                        cx.notify();
+                    })),
+            );
         let wait_sound = div()
             .flex()
             .items_center()
@@ -111,6 +139,7 @@ impl Shell {
             .child(setting("settings.language", language))
             .child(setting("settings.theme", theme))
             .child(notices)
+            .child(live_pill)
             .child(wait_sound)
             .child(suggest)
             .child(self.command_section(l, c, cx))
