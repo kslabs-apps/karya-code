@@ -55,6 +55,8 @@ fn a_thread_arrives_as_it_is_and_says_nothing_of_the_project() {
     let text: String = said.iter().map(|m| String::from_utf8(m.write().unwrap()).unwrap()).collect();
     assert!(!text.contains("secret") && !text.contains("agreed"), "no folder and no permission");
     assert!(w.b.copied(&t) == w.a.log(&t) && w.a.log(&t).len() >= 9);
+    // Whatever the version in the file is, Karya Code 1.8.0 gets what it knows: version 1, and that is JSON.
+    assert!(w.a.log(&t).iter().all(|e| e.version == 1 && e.payload.starts_with("{\"event\":\"")));
     let (a, b) = (w.a.own().thread(&t).unwrap().unwrap(), w.b.con().copy_of(A).unwrap().thread(&t).unwrap().unwrap());
     assert_eq!(a, b);
     let copy = w.b.con().copy_of(A).unwrap();

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -261,8 +262,75 @@ fn has(line: &str, text: &str, whole: bool) -> bool {
     line.match_indices(text).any(|(at, found)| !whole || (!line[..at].chars().next_back().is_some_and(word) && !line[at + found.len()..].chars().next().is_some_and(word)))
 }
 
+/// How many threads look at files, and at how many files together before the answer is looked at again.
+const THREADS: usize = 4;
+const BLOCK: usize = 256;
+
+/// What is looked for, in lower case.
+struct Wanted {
+    text: String,
+    whole: bool,
+}
+
+impl Wanted {
+    /// Whether a line of `content` can have it. Never no when [`has`] says yes to one of the lines. Most files end
+    /// here, without being cut into lines.
+    fn may_be_in(&self, content: &str) -> bool {
+        if !self.text.is_ascii() {
+            return content.to_lowercase().contains(&self.text);
+        }
+        // Outside of ASCII only these two have a small letter in ASCII: the sign of Kelvin and the dotted capital I.
+        content.to_ascii_lowercase().contains(&self.text) || content.contains('\u{212A}') || content.contains('\u{130}')
+    }
+
+    /// The lines of a file that have it, as they are shown, and no more than one answer may have.
+    fn in_file(&self, file: &str, path: &Path, limit: &Limits) -> Vec<String> {
+        let content = std::fs::read(path).ok().filter(|b| !b.contains(&0)).and_then(|b| String::from_utf8(b).ok());
+        let Some(content) = content.filter(|c| self.may_be_in(c)) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (n, line) in content.lines().enumerate() {
+            if has(&line.to_lowercase(), &self.text, self.whole) {
+                let shown = line.trim();
+                out.push(format!("{file}:{}: {}\n", n + 1, &shown[..shown.floor_char_boundary(limit.line)]));
+                if out.len() >= limit.matches {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// The same for some files, by a few threads; the answers are in the order of the files. None: the time was up
+    /// before it was this file's turn.
+    fn in_block(&self, block: &[(&str, PathBuf, u64)], limit: &Limits, start: Instant) -> Vec<Option<Vec<String>>> {
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::new();
+            loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                let Some((file, path, _)) = block.get(n).filter(|_| start.elapsed() <= limit.time) else { return done };
+                done.push((n, self.in_file(file, path, limit)));
+            }
+        };
+        let mut out = vec![None; block.len()];
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (1..THREADS.min(block.len())).map(|_| scope.spawn(work)).collect();
+            let mine = work();
+            let theirs = others.into_iter().flat_map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+            for (n, lines) in mine.into_iter().chain(theirs) {
+                out[n] = Some(lines);
+            }
+        });
+        out
+    }
+}
+
 /// Text in the project's files, in the order of their paths. Files git ignores, files that may hold a password
 /// or key, links, large files and files that are no text are passed by. It says when it stopped early.
+///
+/// The files are read by a few threads, in blocks that are first small, since most answers are full soon. Every limit
+/// is applied where the blocks are joined, file by file in the order of the paths: the answer is the one that a single
+/// thread gives.
 fn search(folder: &Path, text: &str, whole: bool, within: &str, limit: &Limits) -> io::Result<String> {
     if text.is_empty() {
         return Err(io::Error::other("Say what to look for."));
@@ -274,46 +342,56 @@ fn search(folder: &Path, text: &str, whole: bool, within: &str, limit: &Limits) 
     };
     let mut all: Vec<String> = files(&root).into_iter().filter(|f| f.starts_with(&prefix)).collect();
     all.sort_unstable();
-    let (wanted, mut out, mut found, mut looked, mut read) = (text.to_lowercase(), String::new(), 0, 0, 0);
-    let mut stopped = None;
-    for file in &all {
+    let wanted = Wanted { text: text.to_lowercase(), whole };
+    let mut fit = all.iter().filter_map(|file| {
         let path = root.join(file);
-        let name = file.rsplit('/').next().unwrap_or(file);
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if !meta.is_file() || meta.len() > LARGEST_FILE || file.split('/').any(may_be_secret) || name.is_empty() {
-            continue;
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        let fits = meta.is_file() && meta.len() <= LARGEST_FILE && !file.split('/').any(may_be_secret) && !file.ends_with('/');
+        fits.then_some((file.as_str(), path, meta.len()))
+    });
+    let (mut out, mut found, mut looked, mut read) = (String::new(), 0, 0, 0);
+    let (mut stopped, mut size) = (None, THREADS);
+    while stopped.is_none() {
+        // The files that these two limits allow. What stops at the next one is known here, and said when it is its turn.
+        let (mut block, mut end) = (Vec::with_capacity(size), None);
+        let (mut files, mut bytes) = (looked, read);
+        while block.len() < size && end.is_none() {
+            let Some(file) = fit.next() else { break };
+            if files >= limit.files {
+                end = Some("it looked at as many files as it may");
+            } else if bytes + file.2 > limit.bytes {
+                end = Some("it read as much as it may");
+            } else {
+                files += 1;
+                bytes += file.2;
+                block.push(file);
+            }
         }
-        stopped = if looked >= limit.files {
-            Some("it looked at as many files as it may")
-        } else if read + meta.len() > limit.bytes {
-            Some("it read as much as it may")
-        } else if start.elapsed() > limit.time {
-            Some("it took as long as it may")
-        } else {
-            None
-        };
-        if stopped.is_some() {
+        if block.is_empty() {
+            stopped = end;
             break;
         }
-        looked += 1;
-        read += meta.len();
-        let Ok(content) = std::fs::read(&path).map_err(drop).and_then(|b| if b.contains(&0) { Err(()) } else { String::from_utf8(b).map_err(drop) }) else { continue };
-        for (n, line) in content.lines().enumerate() {
-            if !has(&line.to_lowercase(), &wanted, whole) {
-                continue;
+        for (lines, (_, _, length)) in wanted.in_block(&block, limit, start).into_iter().zip(&block) {
+            let Some(lines) = lines else {
+                stopped = Some("it took as long as it may");
+                break;
+            };
+            looked += 1;
+            read += length;
+            for line in lines {
+                out.push_str(&line);
+                found += 1;
+                if found >= limit.matches || out.len() > LONGEST - 400 {
+                    stopped = Some("it found as many matches as it shows");
+                    break;
+                }
             }
-            let shown = line.trim();
-            let shown = &shown[..shown.floor_char_boundary(limit.line)];
-            out.push_str(&format!("{file}:{}: {shown}\n", n + 1));
-            found += 1;
-            if found >= limit.matches || out.len() > LONGEST - 400 {
-                stopped = Some("it found as many matches as it shows");
+            if stopped.is_some() {
                 break;
             }
         }
-        if stopped.is_some() {
-            break;
-        }
+        stopped = stopped.or(end);
+        size = (size * 4).min(BLOCK);
     }
     let (searched, cut) = (format!("{looked} of {} files", all.len()), stopped.map(|why| format!("[Cut: {why}; narrow it with folder or other words.]")));
     Ok(match (found, cut) {

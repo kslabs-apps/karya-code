@@ -281,7 +281,7 @@ impl Shell {
             drop(whole_snapshot);
             return;
         }
-        let entries = self.ledger.entries(thread).unwrap_or_default();
+        let entries = self.ledger.entries_without_tool_texts(thread).unwrap_or_default();
         let answer_count = entries
             .iter()
             .filter(|e| matches!(&e.body, Body::Message { role: Writer::Assistant, text, .. } if !text.trim().is_empty()))

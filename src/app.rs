@@ -254,6 +254,13 @@ fn open_window<V: Render>(at: Option<&place::Place>, folder: Option<PathBuf>, sh
         let Err(mut reason) = opened else { 
             // Its first picture is drawn: an update that was just installed is a good one.
             confirm::confirm_startup();
+            cx.update(|cx| {
+                for handle in cx.windows() {
+                    if let Some(win) = handle.downcast::<crate::shell::Shell>() {
+                        let _ = win.update(cx, |s, _, cx| s.on_startup_confirmed(cx));
+                    }
+                }
+            });
             for window in earlier {
                 let _ = window.update(cx, |_, window, _| window.remove_window());
             }
