@@ -43,4 +43,5 @@ pub mod theme;
 pub mod undo_view;
 mod unpack;
 pub mod updates;
+pub mod utilities_palette;
 pub mod wide_view;

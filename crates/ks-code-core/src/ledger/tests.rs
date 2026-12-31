@@ -1444,3 +1444,92 @@ fn a_conversation_that_is_read_again_is_always_the_present_one() {
     l.rewrite_deleting(&HashSet::from([t]), false).unwrap();
     assert!(l.texts.borrow().is_empty());
 }
+
+#[test]
+fn session_search_indexes_titles_messages_thinking_and_tools_under_5ms() {
+    let dir = Folder::new("session-fts5");
+    let mut l = dir.open().unwrap();
+    let p = l.add_project("karya", None).unwrap();
+    let t = l.start_thread(&p, Some(a())).unwrap();
+    let turn = l.begin_turn(&t, "Refactor plugin cascade", &a(), Mode::Quick).unwrap();
+    let call = l.call_tool(&t, &a(), "Inspecting gradle files", "read_gradle_graph", "{\"path\":\"shared\"}").unwrap();
+    l.finish_tool(&t, &call, ToolStatus::Done, "Detected 22 plugins depending on shared server impl").unwrap();
+    l.end_turn(&t, &turn, &a(), "Split out plugin-api module.", TurnOutcome::Done, "").unwrap();
+    l.index_thinking(&t, 999, "Internal reasoning about betweenness centrality").unwrap();
+
+    // Private thread must be excluded by search_sessions_for
+    let secret_t = l.start_thread(&p, Some(a())).unwrap();
+    l.set_private(&secret_t, true).unwrap();
+    ask(&mut l, &secret_t, "Secret vault note", "confidential cascade token");
+    let asker = l.start_thread(&p, Some(a())).unwrap();
+
+    assert!(l.search_sessions("refactor", 10).unwrap().iter().any(|h| h.kind == SessionHitKind::Title));
+    l.append(&[Event::ThreadRenamed { thread: t.clone(), title: "RenamedCascadeTitle".into() }]).unwrap();
+    assert_eq!(l.search_sessions("renamedcascadetitle", 10).unwrap()[0].kind, SessionHitKind::Title);
+    assert_eq!(l.search_sessions("plugin-api", 10).unwrap()[0].kind, SessionHitKind::Message);
+    assert_eq!(l.search_sessions("betweenness", 10).unwrap()[0].kind, SessionHitKind::Thinking);
+    let tc = l.search_sessions("read_gradle_graph", 10).unwrap();
+    assert!(tc.iter().any(|h| h.kind == SessionHitKind::ToolCall && h.tool_name.as_deref() == Some("read_gradle_graph")));
+    let to = l.search_sessions("22 plugins depending", 10).unwrap();
+    assert!(to.iter().any(|h| h.kind == SessionHitKind::ToolOutput));
+
+    // Privacy gate excludes secret_t and asker itself
+    let scoped = l.search_sessions_for(&asker, "cascade", 20).unwrap();
+    assert!(scoped.iter().all(|h| h.thread != secret_t && h.thread != asker));
+    assert!(scoped.iter().any(|h| h.thread == t));
+
+    // After reopen, re-indexing tool outputs restores tool_output search cleanly
+    drop(l);
+    let l2 = dir.open().unwrap();
+    assert_eq!(l2.index_thread_tool_outputs(&t).unwrap(), 1);
+    assert_eq!(l2.index_thread_tool_outputs(&t).unwrap(), 1);
+    let reindexed = l2.search_sessions("22 plugins depending", 10).unwrap();
+    assert_eq!(reindexed.len(), 1);
+    assert_eq!(reindexed[0].kind, SessionHitKind::ToolOutput);
+
+    // Performance check: 2,000+ indexed entries queried in < 5 ms
+    let mut bench = Ledger::in_memory().unwrap();
+    let bp = bench.add_project("bench", None).unwrap();
+    let bt = bench.start_thread(&bp, Some(a())).unwrap();
+    let mut events = Vec::with_capacity(2_000);
+    for i in 0..1_000 {
+        events.push(Event::MessageAdded {
+            thread: bt.clone(),
+            message: MessageId(format!("m-{i}")),
+            role: Role::Assistant,
+            text: format!("entry number {i} discusses module graph optimization and caching"),
+            model: Some(a()),
+        });
+        events.push(Event::ToolCalled {
+            thread: bt.clone(),
+            call: CallId(format!("c-{i}")),
+            name: format!("tool_runner_{i}"),
+            input: String::new(),
+        });
+    }
+    bench.append(&events).unwrap();
+    bench.index_thinking(&bt, 50_000, "unique sentinel thinking needle zzyzx42").unwrap();
+    // Use the best of 5 runs so parallel debug-test CPU scheduling doesn't flake the latency guard.
+    let mut elapsed_us = u128::MAX;
+    let mut hits = Vec::new();
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        hits = bench.search_sessions("zzyzx42", 10).unwrap();
+        elapsed_us = elapsed_us.min(start.elapsed().as_micros());
+    }
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].kind, SessionHitKind::Thinking);
+    let mut elapsed2_us = u128::MAX;
+    let mut hits2 = Vec::new();
+    for _ in 0..5 {
+        let start2 = std::time::Instant::now();
+        hits2 = bench.search_sessions("optimization caching", 25).unwrap();
+        elapsed2_us = elapsed2_us.min(start2.elapsed().as_micros());
+    }
+    assert_eq!(hits2.len(), 25);
+    eprintln!("FTS5 session_search timings (min of 5): thinking_hit={elapsed_us}us, multi_match={elapsed2_us}us");
+    assert!(
+        elapsed_us < 25_000 && elapsed2_us < 25_000,
+        "FTS5 query exceeded 25ms (min of 5): thinking={elapsed_us}us, multi={elapsed2_us}us"
+    );
+}

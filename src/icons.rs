@@ -43,6 +43,7 @@ pub enum Icon {
     Back,
     Mic,
     Send,
+    Play,
     Stop,
     Shield,
     Copy,
@@ -63,7 +64,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Icon; 43] = [
+    pub const ALL: [Icon; 44] = [
         Icon::Search,
         Icon::Trash,
         Icon::Folder,
@@ -90,6 +91,7 @@ impl Icon {
         Icon::Back,
         Icon::Mic,
         Icon::Send,
+        Icon::Play,
         Icon::Stop,
         Icon::Shield,
         Icon::Copy,
@@ -401,6 +403,9 @@ fn paint_icon(bounds: Bounds<Pixels>, icon: Icon, color: Hsla, window: &mut Wind
             pen.line(8.0, 12.5, 8.0, 3.5);
             pen.polyline(&[(4.4, 7.0), (8.0, 3.4), (11.6, 7.0)], false);
         }
+        Icon::Play => {
+            pen.polyline(&[(5.0, 3.6), (12.4, 8.0), (5.0, 12.4)], true);
+        }
         Icon::Stop => {
             pen.fill_rounded_rect(4.6, 4.6, 6.8, 6.8, 1.2);
         }
@@ -666,7 +671,7 @@ mod tests {
 
     #[gpui::test]
     fn all_icons_render_cleanly_light_and_dark(cx: &mut TestAppContext) {
-        assert_eq!(Icon::ALL.len(), 43);
+        assert_eq!(Icon::ALL.len(), 44);
         for dark in [false, true] {
             let (_, cx) = cx.add_window_view(|_, _| IconGallery { dark });
             cx.run_until_parked();

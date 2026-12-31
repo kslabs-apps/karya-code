@@ -14,7 +14,7 @@ use gpui::{
 };
 use ks_code_core::attention::{AnswerFrom, AnswerOutcome, AnswerReply, AttentionHub, Reason, Waiting};
 use ks_code_core::fallback::{self, FallbackDecision, FallbackEntry, FallbackState};
-use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, SpecChange, Standing, Thread, ThreadId, TurnOutcome};
+use ks_code_core::ledger::{Body, Entry, Hit, Ledger, Mode, ModelRef, Project, ProjectId, Role as Writer, Seq, SessionHit, SessionHitKind, SpecChange, Standing, Thread, ThreadId, TurnOutcome};
 use ks_code_core::provider::{Approver, Ask, AskKind, Connectors, Delta, PRESETS, ProviderError, Providers, Reply, Stopper};
 use ks_code_core::swarm::{self, AT_ONCE_CHOICES, BudgetPreset};
 use ks_code_core::tool_summary::{self, ToolSummary};
@@ -41,7 +41,18 @@ use crate::settings::{APP_NAME, Settings};
 use crate::strings::{Language, LanguageChoice, Texts};
 use crate::theme::{BODY_LINE, COMPACT_LINE, Colors, code_font, ui_font};
 
-actions!(shell, [NewThread, OpenFolder, Find, NextThread, PreviousThread, ToggleFiles, ShowSettings, ReportProblem, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose, Dictate, CopyChatSelection, SelectAllChat]);
+/// Maps a [`SessionHitKind`] to its localized sidebar tag key (`Spec 84 §3.4`).
+pub(crate) fn session_hit_tag_key(kind: SessionHitKind) -> &'static str {
+    match kind {
+        SessionHitKind::Title => "search.tag.title",
+        SessionHitKind::Message => "search.tag.message",
+        SessionHitKind::Thinking => "search.tag.thinking",
+        SessionHitKind::ToolCall => "search.tag.tool_call",
+        SessionHitKind::ToolOutput => "search.tag.tool_output",
+    }
+}
+
+actions!(shell, [NewThread, OpenFolder, Find, FindSessions, TogglePalette, NextThread, PreviousThread, ToggleFiles, ShowSettings, ReportProblem, Stop, FocusNext, FocusPrevious, Dismiss, MenuUp, MenuDown, MenuChoose, Dictate, CopyChatSelection, SelectAllChat]);
 
 pub fn bind_keys(cx: &mut App) {
     let shell = Some("Shell");
@@ -50,6 +61,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(main_key!("n"), NewThread, shell),
         KeyBinding::new(main_key!("o"), OpenFolder, shell),
         KeyBinding::new(main_key!("f"), Find, shell),
+        KeyBinding::new(main_key!("shift-f"), FindSessions, shell),
+        KeyBinding::new(main_key!("k"), TogglePalette, shell),
         KeyBinding::new(main_key!("shift-e"), ToggleFiles, shell),
         KeyBinding::new(main_key!(","), ShowSettings, shell),
         KeyBinding::new(main_key!("."), Stop, shell),
@@ -115,6 +128,8 @@ enum Popup {
     Trust,
     Model,
     PeerReviewer,
+    AuxFastModel,
+    SessionSpendCap,
     HandOver,
     FallbackModel,
     Language,
@@ -295,6 +310,10 @@ pub struct Shell {
     composer: Entity<Field>,
     search: Entity<Field>,
     hits: Option<Vec<Hit>>,
+    session_hits: Option<Vec<SessionHit>>,
+    fts_session_mode: bool,
+    palette: crate::utilities_palette::PaletteState,
+    palette_input: Entity<Field>,
     settings_shown: bool,
     /// The section of Settings chosen last. Not stored.
     settings_at: Section,
@@ -469,6 +488,8 @@ pub struct Shell {
     message_queue: crate::queue_view::QueueStore,
     /// Threads that still have pre-restart queued messages in `message_queue` waiting to be restored on open.
     unrestored_queue_threads: HashSet<String>,
+    /// Threads whose queued follow-ups are paused after `Stop` (`Esc`) waiting on Resume/Edit/Clear (`Spec 84`).
+    paused_queue_threads: HashSet<String>,
     /// Mid-turn `tell` messages not yet followed by any provider delta (restored if the turn ends before reading them).
     in_flight_tells: HashMap<String, Vec<String>>,
     /// Monotonic counter for mid-turn `MessageAdded` ids (no new ledger event).
@@ -524,6 +545,7 @@ impl Shell {
         let agents_view = cx.new(|cx| swarm_view::AgentsPaneView::new(&shell_entity, cx));
         let composer = cx.new(|cx| Field::new("composer", 10, cx).borderless());
         let search = cx.new(|cx| Field::new("search", 1, cx).with_start_room(px(20.)));
+        let palette_input = cx.new(|cx| Field::new("palette-input", 1, cx));
         let logs_filter = cx.new(|cx| Field::new("logs-filter", 1, cx));
         let logs_place = cx.new(|cx| Field::new("logs-place", 1, cx));
         let voice_words = cx.new(|cx| Field::new("voice-words", 4, cx));
@@ -605,16 +627,44 @@ impl Shell {
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => this.find(cx),
                 FieldEvent::Submit => {
-                    if let Some(thread) = this.hits.iter().flatten().next().map(|h| h.thread.clone()) {
+                    if let Some(thread) = this
+                        .session_hits
+                        .iter()
+                        .flatten()
+                        .next()
+                        .map(|h| h.thread.clone())
+                        .or_else(|| this.hits.iter().flatten().next().map(|h| h.thread.clone()))
+                    {
                         this.show(&thread, window, cx);
                     }
                 }
                 FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
                 FieldEvent::Cancel => {
-                    this.search.update(cx, |f, cx| f.set("", cx));
+                    this.fts_session_mode = false;
+                    let l = this.language();
+                    this.search.update(cx, |f, cx| {
+                        f.set("", cx);
+                        f.set_words(l.t("sidebar.search"), l.t("sidebar.search"), cx);
+                    });
                     this.find(cx);
                     this.focus_main(window, cx);
                 }
+            }),
+            cx.subscribe_in(&palette_input, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed => {
+                    let q = this.palette_input.read(cx).text().to_owned();
+                    if let Some(port) = this.palette.set_query(q) {
+                        this.probe_palette_port(port, cx);
+                    }
+                    cx.notify();
+                }
+                FieldEvent::Submit => {
+                    if let Some(port) = crate::utilities_palette::parse_port_query(&this.palette.query) {
+                        this.probe_palette_port(port, cx);
+                    }
+                }
+                FieldEvent::Cancel => this.close_palette(window, cx),
+                FieldEvent::AltSubmit | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
             }),
             cx.subscribe_in(&logs_filter, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed => cx.notify(),
@@ -739,6 +789,10 @@ impl Shell {
             composer,
             search,
             hits: None,
+            session_hits: None,
+            fts_session_mode: false,
+            palette: crate::utilities_palette::PaletteState::default(),
+            palette_input,
             settings_shown: false,
             settings_at: Section::default(),
             extension_at: None,
@@ -858,6 +912,7 @@ impl Shell {
             queued_late_answers: Vec::new(),
             message_queue,
             unrestored_queue_threads,
+            paused_queue_threads: HashSet::new(),
             in_flight_tells: HashMap::new(),
             next_tell_id: 0,
             pending_created_project: None,
@@ -990,6 +1045,7 @@ impl Shell {
         self.own.set_words(l, cx);
         self.composer.update(cx, |f, cx| f.set_words(l.t("composer.label"), l.t("composer.placeholder"), cx));
         self.search.update(cx, |f, cx| f.set_words(l.t("sidebar.search"), l.t("sidebar.search"), cx));
+        self.palette_input.update(cx, |f, cx| f.set_words(l.t("palette.placeholder"), l.t("palette.placeholder"), cx));
         self.logs_filter.update(cx, |f, cx| f.set_words(l.t("logs.filter"), l.t("logs.filter"), cx));
         self.logs_place.update(cx, |f, cx| f.set_words(l.t("logs.add"), l.t("logs.add.example"), cx));
         self.voice_words.update(cx, |f, cx| f.set_words(l.t("extensions.voice.words"), l.t("extensions.voice.words_example"), cx));
@@ -2461,13 +2517,201 @@ impl Shell {
 
     fn find(&mut self, cx: &mut Context<Self>) {
         let typed = self.search.read(cx).text().trim().to_owned();
-        self.hits = if typed.is_empty() {
-            None
+        if typed.is_empty() {
+            self.hits = None;
+            self.session_hits = None;
         } else {
             let found = self.ledger.search(&typed, 50);
-            Some(self.ok(found).unwrap_or_default())
-        };
+            self.hits = Some(self.ok(found).unwrap_or_default());
+            let session_found = self.ledger.search_sessions(&typed, 50);
+            self.session_hits = Some(self.ok(session_found).unwrap_or_default());
+        }
         cx.notify();
+    }
+
+    fn open_session_search(&mut self, _: &FindSessions, window: &mut Window, cx: &mut Context<Self>) {
+        self.fts_session_mode = true;
+        let l = self.language();
+        self.search.update(cx, |f, cx| f.set_words(l.t("sidebar.search_sessions"), l.t("sidebar.search_sessions"), cx));
+        window.focus(&self.search.focus_handle(cx), cx);
+        self.find(cx);
+        cx.notify();
+    }
+
+    fn toggle_palette(&mut self, _: &TogglePalette, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.open {
+            self.close_palette(window, cx);
+        } else {
+            self.palette.open = true;
+            window.focus(&self.palette_input.focus_handle(cx), cx);
+            cx.notify();
+        }
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette.open = false;
+        self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    fn probe_palette_port(&mut self, port: u16, cx: &mut Context<Self>) {
+        self.palette.port_query = Some(port);
+        self.palette.reset_port_results();
+        self.palette.probing = true;
+        let work = cx.background_executor().spawn(async move {
+            ks_code_core::utilities::probe_listening_port(port)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.palette.port_query != Some(port) {
+                    return;
+                }
+                this.palette.probing = false;
+                match res {
+                    Ok(procs) => this.palette.port_processes = procs,
+                    Err(e) => this.palette.port_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn handle_palette_action(
+        &mut self,
+        action: crate::utilities_palette::PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::utilities_palette::PaletteAction;
+        match action {
+            PaletteAction::Close => self.close_palette(window, cx),
+            PaletteAction::RefreshPort(port) => self.probe_palette_port(port, cx),
+            PaletteAction::StopProcess(proc) => {
+                let port = proc.port;
+                let pid = proc.pid;
+                let cmd = proc.command.clone();
+                let res = crate::utilities_palette::safe_stop_port_process(&proc, std::process::id());
+                match res {
+                    Ok(()) => {
+                        self.palette.port_status = Some(
+                            self.language()
+                                .t("palette.port.stopped")
+                                .replace("{command}", if cmd.is_empty() { "process" } else { &cmd })
+                                .replace("{pid}", &pid.to_string())
+                                .to_string(),
+                        );
+                        self.probe_palette_port(port, cx);
+                    }
+                    Err(err) => {
+                        self.palette.port_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            }
+            PaletteAction::AddClipboardClip => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let clip = ks_code_core::utilities::ClipboardClip::plain(text);
+                    self.palette.add_clip(clip);
+                }
+                cx.notify();
+            }
+            PaletteAction::ClearClips => {
+                self.palette.clear_clips();
+                cx.notify();
+            }
+            PaletteAction::BundlePasteDeck => {
+                self.palette.build_bundle();
+                cx.notify();
+            }
+            PaletteAction::InsertPasteDeck => {
+                if let Some(bundle) = self.palette.bundle.clone()
+                    && !bundle.markdown.is_empty()
+                {
+                    let existing = self.composer.read(cx).text().to_owned();
+                    let next = if existing.trim().is_empty() {
+                        bundle.markdown
+                    } else {
+                        format!("{}\n\n{}", existing.trim_end(), bundle.markdown)
+                    };
+                    self.composer.update(cx, |f, cx| f.set(&next, cx));
+                    self.close_palette(window, cx);
+                }
+            }
+        }
+    }
+
+    fn aux_status_pills(&self, l: Language, c: Colors, cx: &Context<Self>) -> Vec<AnyElement> {
+        let mut pills: Vec<AnyElement> = Vec::new();
+        if let Some(aux) = &self.settings.aux_fast_model {
+            let label: SharedString = self.model_name(aux);
+            let aria = l.with("aux.model.pill_aria", "model", &label);
+            pills.push(
+                div()
+                    .id("aux-model-pill")
+                    .role(Role::Button)
+                    .aria_label(aria.clone())
+                    .tooltip(crate::icons::tooltip(aria, c))
+                    .focusable()
+                    .tab_stop(true)
+                    .flex_none()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.surface)
+                    .text_size(px(11.))
+                    .line_height(relative(COMPACT_LINE))
+                    .text_color(c.subtle)
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .hover(|s| s.bg(c.raised).text_color(c.text))
+                    .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.settings_at = Section::Models;
+                        this.show_settings(&ShowSettings, window, cx);
+                    }))
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+        if let Some(cents) = self.settings.session_spend_cap_cents {
+            let usd = crate::settings::format_spend_cap_usd(cents);
+            let text = l.with("aux.cap.pill", "amount", &usd);
+            pills.push(
+                div()
+                    .id("spend-cap-pill")
+                    .role(Role::Button)
+                    .aria_label(text.clone())
+                    .tooltip(crate::icons::tooltip(text.clone(), c))
+                    .focusable()
+                    .tab_stop(true)
+                    .flex_none()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.surface)
+                    .text_size(px(11.))
+                    .line_height(relative(COMPACT_LINE))
+                    .text_color(c.subtle)
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .hover(|s| s.bg(c.raised).text_color(c.text))
+                    .focus_visible(|s| s.border_color(c.accent).shadow(crate::icons::focus_ring(c.accent)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.settings_at = Section::Models;
+                        this.show_settings(&ShowSettings, window, cx);
+                    }))
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
+        pills
     }
 
     // ---- Asking ----
@@ -2600,9 +2844,79 @@ impl Shell {
         }
     }
 
-    fn queue_bar(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<impl IntoElement> {
+    fn resume_paused_queue(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        if self.running.contains_key(thread.as_str()) {
+            return;
+        }
+        let items = self.message_queue.for_thread(thread.as_str());
+        let Some(first) = items
+            .iter()
+            .find(|m| m.kind == crate::queue_view::QueueKind::AfterAnswer)
+            .or_else(|| items.first())
+            .cloned()
+        else {
+            self.paused_queue_threads.remove(thread.as_str());
+            return;
+        };
+        let Some(model) = self
+            .ledger
+            .thread(thread)
+            .ok()
+            .flatten()
+            .and_then(|t| t.model)
+            .or_else(|| self.default_model())
+        else {
+            return;
+        };
+        let mode = self.modes.get(thread.as_str()).copied().unwrap_or_default();
+        if self.begin_on(thread, &first.text, &model, mode, cx) {
+            let _ = self.message_queue.remove(first.id);
+            self.paused_queue_threads.remove(thread.as_str());
+            cx.notify();
+        }
+    }
+
+    fn edit_paused_queue(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        self.paused_queue_threads.remove(thread.as_str());
+        self.drain_queue_to_composer(thread, cx);
+        cx.notify();
+    }
+
+    fn clear_paused_queue(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        self.paused_queue_threads.remove(thread.as_str());
+        let _ = self.message_queue.drain_thread(thread.as_str());
+        cx.notify();
+    }
+
+    fn queue_bar(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<AnyElement> {
         let thread = self.open.as_ref()?.id.clone();
         let items = self.message_queue.for_thread(thread.as_str());
+        if items.is_empty() {
+            return None;
+        }
+        if self.paused_queue_threads.contains(thread.as_str()) {
+            let this_resume = cx.entity().clone();
+            let this_edit = cx.entity().clone();
+            let this_clear = cx.entity().clone();
+            let tid_resume = thread.clone();
+            let tid_edit = thread.clone();
+            let tid_clear = thread;
+            return crate::queue_view::render_paused_queue_bar(
+                items.len(),
+                l,
+                c,
+                move |_, cx| {
+                    this_resume.update(cx, |this, cx| this.resume_paused_queue(&tid_resume, cx));
+                },
+                move |_, cx| {
+                    this_edit.update(cx, |this, cx| this.edit_paused_queue(&tid_edit, cx));
+                },
+                move |_, cx| {
+                    this_clear.update(cx, |this, cx| this.clear_paused_queue(&tid_clear, cx));
+                },
+            )
+            .map(IntoElement::into_any_element);
+        }
         let this_edit = cx.entity().clone();
         let this_remove = cx.entity().clone();
         crate::queue_view::render_queue_bar(
@@ -2626,6 +2940,7 @@ impl Shell {
                 });
             },
         )
+        .map(IntoElement::into_any_element)
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5593,6 +5908,7 @@ impl Shell {
                 Some(thread.clone()),
             );
             let has_queued_human = !self.unrestored_queue_threads.contains(thread.as_str())
+                && !self.paused_queue_threads.contains(thread.as_str())
                 && !self.message_queue.for_thread(thread.as_str()).is_empty();
             let mut started_queued = false;
             if cap_hit.is_some() {
@@ -5833,9 +6149,11 @@ impl Shell {
             // 07:59 small point: pressing Stop removes that conversation's waiting questions
             // instead of marking them "the agent stopped waiting".
             let _ = self.attention.remove_for_thread(thread);
-            // Feature A: Stop puts queued messages back into the box in order; nothing auto-sends.
+            // Spec 84: Stop pauses queued follow-ups instead of discarding them, showing Resume/Edit/Clear above composer.
             self.restore_unread_tells(thread, cx);
-            self.drain_queue_to_composer(thread, cx);
+            if !self.message_queue.for_thread(thread.as_str()).is_empty() {
+                self.paused_queue_threads.insert(thread.0.clone());
+            }
             self.invalidate_agents_pane();
             self.door_broadcast(
                 ks_code_core::door::DoorDeltaKind::TurnEnded {
@@ -6597,6 +6915,8 @@ impl Shell {
             cx.notify();
         } else if self.updating.popup {
             self.not_now(window, cx);
+        } else if self.palette.open {
+            self.close_palette(window, cx);
         } else if self.btw_view.is_some() {
             self.close_btw(window, cx);
         } else if self.compact_ui.handle_escape() {
@@ -6694,6 +7014,31 @@ impl Shell {
                         .into_iter()
                         .map(|(m, d)| (SharedString::from(d.name.clone()), self.settings.peer_reviewer.as_ref() == Some(&m))),
                 );
+                list
+            }
+            Popup::AuxFastModel => {
+                let mut list = vec![(l.t("aux.model.none"), self.settings.aux_fast_model.is_none())];
+                list.extend(self.ordered_models().into_iter().map(|(m, d)| {
+                    let kind = if self.settings.is_paid_api(&m) {
+                        l.t("aux.model.cloud")
+                    } else {
+                        l.t("aux.model.local")
+                    };
+                    (
+                        SharedString::from(format!("{} · {kind}", d.name)),
+                        self.settings.aux_fast_model.as_ref() == Some(&m),
+                    )
+                }));
+                list
+            }
+            Popup::SessionSpendCap => {
+                let mut list = vec![(l.t("aux.cap.off"), self.settings.session_spend_cap_cents.is_none())];
+                list.extend(crate::settings::SPEND_CAP_PRESETS.iter().map(|&cents| {
+                    (
+                        SharedString::from(crate::settings::format_spend_cap_usd(cents)),
+                        self.settings.session_spend_cap_cents == Some(cents),
+                    )
+                }));
                 list
             }
             Popup::HandOver => {
@@ -6839,6 +7184,20 @@ impl Shell {
                 } else {
                     self.set_peer_reviewer(chosen);
                 }
+            }
+            Popup::AuxFastModel => {
+                self.settings.aux_fast_model = if at == 0 {
+                    None
+                } else {
+                    self.ordered_models().into_iter().nth(at - 1).map(|(m, _)| m)
+                };
+            }
+            Popup::SessionSpendCap => {
+                self.settings.session_spend_cap_cents = if at == 0 {
+                    None
+                } else {
+                    crate::settings::SPEND_CAP_PRESETS.get(at - 1).copied()
+                };
             }
             Popup::HandOver => {
                 let model = self.ordered_models().into_iter().nth(at).map(|(m, _)| m);
@@ -6992,6 +7351,8 @@ impl Shell {
             Popup::Trust => ("trust", l.t("composer.trust"), true),
             Popup::Model => ("model", l.t("composer.model"), true),
             Popup::PeerReviewer => ("peer-reviewer", l.t("swarm.bar.reviewer"), true),
+            Popup::AuxFastModel => ("aux-fast-model", l.t("aux.model.label"), false),
+            Popup::SessionSpendCap => ("session-spend-cap", l.t("aux.cap.label"), false),
             Popup::HandOver => ("handover", l.t("handover.go_on"), true),
             Popup::FallbackModel => ("fallback-add", l.t("fallback.add"), false),
             Popup::Language => ("language", l.t("settings.language"), false),
@@ -7025,7 +7386,55 @@ impl Shell {
     fn sidebar(&self, l: Language, c: Colors, cx: &Context<Self>) -> impl IntoElement {
         let mut rows: Vec<AnyElement> = Vec::new();
         let open = self.open.as_ref().map(|t| &t.id).or(self.connected.viewing.as_ref().map(|v| &v.thread.id));
-        if let Some(hits) = &self.hits {
+        if let Some(session_hits) = &self.session_hits {
+            if session_hits.is_empty() {
+                rows.push(div().px_3().py_2().text_color(c.muted).child(text!(l.t("sidebar.no_results"))).into_any_element());
+            }
+            for (n, hit) in session_hits.iter().enumerate() {
+                let (title, thread) = (self.title_of(&hit.title), hit.thread.clone());
+                let tag_label = l.t(session_hit_tag_key(hit.kind));
+                let tag_text: SharedString = match &hit.tool_name {
+                    Some(name) if matches!(hit.kind, SessionHitKind::ToolCall | SessionHitKind::ToolOutput) => {
+                        format!("{tag_label} · {name}").into()
+                    }
+                    _ => tag_label,
+                };
+                let (tag_fg, tag_border) = match hit.kind {
+                    SessionHitKind::Title => (c.accent, c.accent),
+                    SessionHitKind::Thinking => (c.syn_kw, c.syn_kw),
+                    SessionHitKind::ToolCall | SessionHitKind::ToolOutput => (c.syn_num, c.syn_num),
+                    SessionHitKind::Message => (c.subtle, c.border),
+                };
+                let snippet = SharedString::from(hit.excerpt.replace('\n', " "));
+                rows.push(
+                    row(("hit", n), format!("{title}. {tag_text}. {snippet}").into(), open == Some(&hit.thread), c)
+                        .on_click(cx.listener(move |this, _, window, cx| this.show(&thread, window, cx)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .child(div().flex_1().min_w_0().truncate().line_height(relative(COMPACT_LINE)).child(title))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px_1p5()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(tag_border)
+                                        .text_size(px(10.5))
+                                        .line_height(relative(COMPACT_LINE))
+                                        .text_color(tag_fg)
+                                        .whitespace_nowrap()
+                                        .child(tag_text),
+                                ),
+                        )
+                        .child(div().truncate().text_size(px(12.)).line_height(relative(COMPACT_LINE)).text_color(c.subtle).child(snippet))
+                        .into_any_element(),
+                );
+            }
+        } else if let Some(hits) = &self.hits {
             if hits.is_empty() {
                 rows.push(div().px_3().py_2().text_color(c.muted).child(text!(l.t("sidebar.no_results"))).into_any_element());
             }
@@ -10081,6 +10490,7 @@ impl Shell {
                                     .items_center()
                                     .gap_2()
                                     .child(self.drop_down_meta(Popup::Model, name, None, false, cx))
+                                    .children(self.aux_status_pills(l, c, cx))
                                     .children(reviewer_label)
                                     .children(review_button)
                                     .child(ctx_pill),
@@ -10725,6 +11135,8 @@ impl Render for Shell {
             .on_action(cx.listener(Self::stop))
             .on_action(cx.listener(Self::dictate))
             .on_action(cx.listener(|this, _: &Find, window, cx| window.focus(&this.search.focus_handle(cx), cx)))
+            .on_action(cx.listener(Self::open_session_search))
+            .on_action(cx.listener(Self::toggle_palette))
             .on_action(cx.listener(|this, _: &NextThread, window, cx| this.step_thread(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousThread, window, cx| this.step_thread(-1, window, cx)))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
@@ -10848,6 +11260,34 @@ impl Render for Shell {
             })
             .children(self.update_popup(l, c, cx).map(|p| deferred(p).with_priority(2)))
             .children(self.agni_popup.as_ref().map(|p| deferred(p.clone()).with_priority(4)))
+            .children({
+                let weak = cx.entity().downgrade();
+                crate::utilities_palette::render_utilities_palette(
+                    &self.palette,
+                    &self.palette_input,
+                    l,
+                    c,
+                    move |action, window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.handle_palette_action(action, window, cx));
+                    },
+                )
+                .map(|p| {
+                    deferred(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_start()
+                            .justify_center()
+                            .pt(px(80.))
+                            .px_4()
+                            .bg(gpui::black().opacity(0.45))
+                            .occlude()
+                            .child(p),
+                    )
+                    .with_priority(5)
+                })
+            })
             .children(self.journal_card.clone().map(|card| {
                 deferred(
                     div()

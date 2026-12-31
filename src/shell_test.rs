@@ -5438,11 +5438,19 @@ fn feature_a_queue_waits_restores_on_stop_and_survives_restart(cx: &mut TestAppC
         // Waiting permission must remain untouched.
         assert!(s.open_turn().and_then(Turn::asked).is_some() || !s.attention.pending().is_empty());
 
-        // Stop puts BOTH queued messages back into the composer box IN ORDER and sends nothing.
+        // Spec 84: Stop pauses queued follow-ups instead of discarding them into the composer.
         s.stop_thread(&t, cx);
+        assert!(s.paused_queue_threads.contains(t.as_str()), "Stop must pause the queue");
+        assert_eq!(s.composer.read(cx).text(), "", "Stop must not discard queue into composer");
+        assert_eq!(s.message_queue.for_thread(t.as_str()).len(), 2);
+        assert!(s.open_turn().is_none(), "Stop must not auto-send paused messages");
+
+        // Edit restores BOTH queued messages back into the composer box IN ORDER and unpauses.
+        s.edit_paused_queue(&t, cx);
+        assert!(!s.paused_queue_threads.contains(t.as_str()));
         assert_eq!(s.composer.read(cx).text(), "first queued\n\nsecond queued");
         assert!(s.message_queue.for_thread(t.as_str()).is_empty());
-        assert!(s.open_turn().is_none(), "Stop must not auto-send restored messages");
+        assert!(s.open_turn().is_none());
 
         // Re-queue and persist for simulated restart.
         s.message_queue.push(t.as_str(), "after restart 1".into(), crate::queue_view::QueueKind::AfterAnswer, false).unwrap();
@@ -6799,5 +6807,127 @@ fn notification_click_delegate_installs_at_startup_and_opens_waiting_chat(cx: &m
         s.drain_clicked_thread(Some(t2.0.clone()), window, cx);
         assert!(!s.settings_shown, "clicking a notice closes Settings");
         assert_eq!(s.open.as_ref().map(|t| t.id.clone()), Some(t2.clone()));
+    });
+}
+
+#[gpui::test]
+fn spec84_fts5_session_search_binds_tags_and_snippets(cx: &mut TestAppContext) {
+    let mut ledger = Ledger::in_memory().unwrap();
+    let proj = ledger.add_project("fts-proj", Some("/work/fts")).unwrap();
+    let t = ledger.start_thread(&proj, None).unwrap();
+    let seqs = ledger
+        .append(&[
+            ks_code_core::ledger::Event::ThreadRenamed {
+                thread: t.clone(),
+                title: "Refactor router alpha".into(),
+            },
+            ks_code_core::ledger::Event::MessageAdded {
+                thread: t.clone(),
+                message: ks_code_core::ledger::MessageId("m-fts-1".into()),
+                role: Writer::User,
+                text: "Please inspect router alpha".into(),
+                model: None,
+            },
+        ])
+        .unwrap();
+    let seq = *seqs.last().unwrap();
+    ledger
+        .index_thinking(&t, seq + 10, "Hypothesis: cache invalidation race in beta")
+        .unwrap();
+    ledger
+        .index_tool_output(&t, seq + 20, "grep", "matched symbol gamma_token here")
+        .unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), None);
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        s.open_session_search(&FindSessions, window, cx);
+        assert!(s.fts_session_mode);
+
+        // Search title
+        s.search.update(cx, |f, cx| f.set("Refactor", cx));
+        s.find(cx);
+        let title_hits = s.session_hits.as_ref().unwrap();
+        assert!(title_hits.iter().any(|h| h.kind == SessionHitKind::Title && h.thread == t));
+
+        // Search thinking block
+        s.search.update(cx, |f, cx| f.set("invalidation", cx));
+        s.find(cx);
+        let think_hits = s.session_hits.as_ref().unwrap();
+        assert!(think_hits.iter().any(|h| h.kind == SessionHitKind::Thinking && h.excerpt.contains("invalidation")));
+
+        // Search tool output
+        s.search.update(cx, |f, cx| f.set("gamma_token", cx));
+        s.find(cx);
+        let tool_hits = s.session_hits.as_ref().unwrap();
+        assert!(tool_hits.iter().any(|h| {
+            h.kind == SessionHitKind::ToolOutput
+                && h.tool_name.as_deref() == Some("grep")
+                && h.excerpt.contains("gamma_token")
+        }));
+
+        assert_eq!(session_hit_tag_key(SessionHitKind::Title), "search.tag.title");
+        assert_eq!(session_hit_tag_key(SessionHitKind::Thinking), "search.tag.thinking");
+        assert_eq!(session_hit_tag_key(SessionHitKind::ToolCall), "search.tag.tool_call");
+        assert_eq!(session_hit_tag_key(SessionHitKind::ToolOutput), "search.tag.tool_output");
+    });
+}
+
+#[gpui::test]
+fn spec84_paused_queue_resume_and_clear_and_palette_paste_deck(cx: &mut TestAppContext) {
+    let mut ledger = Ledger::in_memory().unwrap();
+    let proj = ledger.add_project("s84-proj", Some("/work/s84")).unwrap();
+    let t = ledger.start_thread(&proj, None).unwrap();
+    let aux = ModelRef::new("fake", "narrow");
+    let settings = Settings {
+        aux_fast_model: Some(aux.clone()),
+        session_spend_cap_cents: Some(200),
+        ..Settings::default()
+    };
+    let (shell, cx) = open_with(cx, ledger, fake(), settings, None);
+
+    shell.update_in(cx, |s, window, cx| {
+        s.reload_sidebar();
+        assert!(s.open_thread(&t, cx));
+
+        // Aux model and spend cap dropdown choices reflect current settings.
+        let aux_choices = s.choices(Popup::AuxFastModel);
+        assert!(aux_choices.iter().any(|(_, chosen)| *chosen));
+        let cap_choices = s.choices(Popup::SessionSpendCap);
+        assert!(cap_choices.iter().any(|(label, chosen)| label.as_ref() == "$2.00" && *chosen));
+
+        // Paused queue Clear removes items and unpauses.
+        s.message_queue.push(t.as_str(), "one".into(), crate::queue_view::QueueKind::AfterAnswer, false).unwrap();
+        s.message_queue.push(t.as_str(), "two".into(), crate::queue_view::QueueKind::AfterAnswer, false).unwrap();
+        s.paused_queue_threads.insert(t.0.clone());
+        s.clear_paused_queue(&t, cx);
+        assert!(!s.paused_queue_threads.contains(t.as_str()));
+        assert!(s.message_queue.for_thread(t.as_str()).is_empty());
+
+        // Paused queue Resume unpauses and starts the first queued message.
+        s.message_queue.push(t.as_str(), "resumed prompt".into(), crate::queue_view::QueueKind::AfterAnswer, false).unwrap();
+        s.paused_queue_threads.insert(t.0.clone());
+        s.resume_paused_queue(&t, cx);
+        assert!(!s.paused_queue_threads.contains(t.as_str()));
+        assert!(s.message_queue.for_thread(t.as_str()).is_empty());
+        assert!(s.open_turn().is_some());
+        s.stop_thread(&t, cx);
+
+        // Palette Paste Deck inserts only non-concealed clips into composer.
+        s.palette.open = true;
+        s.palette.add_clip(ks_code_core::utilities::ClipboardClip::plain("safe snippet"));
+        s.palette.add_clip(ks_code_core::utilities::ClipboardClip {
+            text: "secret-key".into(),
+            label: None,
+            source_app: Some("1Password".into()),
+            format_tags: vec![],
+            is_concealed_flag: false,
+        });
+        s.handle_palette_action(crate::utilities_palette::PaletteAction::BundlePasteDeck, window, cx);
+        s.handle_palette_action(crate::utilities_palette::PaletteAction::InsertPasteDeck, window, cx);
+        assert!(!s.palette.open);
+        let composed = s.composer.read(cx).text().to_owned();
+        assert!(composed.contains("safe snippet"));
+        assert!(!composed.contains("secret-key"));
     });
 }

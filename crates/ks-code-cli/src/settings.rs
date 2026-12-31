@@ -44,6 +44,10 @@ struct File {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_reviewer: Option<ModelRef>,
     peer_partner: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aux_fast_model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_spend_cap_cents: Option<u32>,
     logs: Extension,
     voice: Voice,
     #[serde(skip_serializing_if = "ConnectedSwitch::is_off")]
@@ -119,6 +123,10 @@ pub struct Settings {
     pub peer_reviewer: Option<ModelRef>,
     /// Main model paired with `peer_reviewer` so two chats can review each other symmetrically.
     pub peer_partner: Option<ModelRef>,
+    /// Optional auxiliary fast model (cloud or local Ollama) for quick tasks and summaries.
+    pub aux_fast_model: Option<ModelRef>,
+    /// Optional per-session spend cap stored in integer USD cents (e.g. `200` = `$2.00`).
+    pub session_spend_cap_cents: Option<u32>,
     /// The log helper.
     pub logs: Extension,
     /// Dictation.
@@ -222,6 +230,8 @@ impl Settings {
                 helper_model: f.helper_model,
                 peer_reviewer: f.peer_reviewer,
                 peer_partner: f.peer_partner,
+                aux_fast_model: f.aux_fast_model,
+                session_spend_cap_cents: f.session_spend_cap_cents,
                 logs: f.logs,
                 voice: f.voice,
                 connected: f.connected,
@@ -265,6 +275,8 @@ impl Settings {
             helper_model: self.helper_model.clone(),
             peer_reviewer: self.peer_reviewer.clone(),
             peer_partner: self.peer_partner.clone(),
+            aux_fast_model: self.aux_fast_model.clone(),
+            session_spend_cap_cents: self.session_spend_cap_cents,
             logs: self.logs,
             voice: self.voice,
             connected: self.connected,
@@ -329,6 +341,14 @@ impl Settings {
     pub fn set_compact_threshold(&mut self, threshold: CompactThreshold) {
         self.compact_threshold = Some(format_compact_threshold(threshold).to_owned());
     }
+}
+
+/// Presets for the per-session spend cap dropdown (in USD cents).
+pub const SPEND_CAP_PRESETS: &[u32] = &[50, 100, 200, 500, 1000];
+
+/// Formats a spend cap stored in integer USD cents as `"$X.XX"`.
+pub fn format_spend_cap_usd(cents: u32) -> String {
+    format!("${}.{:02}", cents / 100, cents % 100)
 }
 
 /// Canonical stored word for a [`CompactThreshold`] in `settings.toml`.
@@ -413,6 +433,8 @@ mod tests {
             helper_model: Some(ModelRef::new("own-1", "model")),
             peer_reviewer: Some(ModelRef::new("claude", "sonnet")),
             peer_partner: Some(ModelRef::new("gemini", "pro")),
+            aux_fast_model: Some(ModelRef::new("ollama", "qwen2.5-coder:7b")),
+            session_spend_cap_cents: Some(500),
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true, tailscale: false },
@@ -546,6 +568,8 @@ mod tests {
             helper_model: Some(ModelRef::new("own-1", "model")),
             peer_reviewer: None,
             peer_partner: None,
+            aux_fast_model: None,
+            session_spend_cap_cents: None,
             logs: Extension::Off,
             voice: Voice { installed: true, language: ks_code_voice_wire::protocol::Language::Hinglish, model: ks_code_voice_wire::model::Model::Small, ..Default::default() },
             connected: ConnectedSwitch { on: true, tailscale: false },
@@ -675,6 +699,38 @@ mod tests {
         let raw_set = std::fs::read_to_string(&path).unwrap();
         assert!(raw_set.contains("[peer_reviewer]"), "{raw_set}");
         assert_eq!(Settings::load(&path).peer_reviewer, Some(target));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn aux_fast_model_and_spend_cap_round_trip_and_format() {
+        let dir = std::env::temp_dir().join(format!("ks-settings-aux-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+
+        let default = Settings::default();
+        assert_eq!(default.aux_fast_model, None);
+        assert_eq!(default.session_spend_cap_cents, None);
+        default.save(&path).unwrap();
+        let raw_default = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw_default.contains("aux_fast_model"));
+        assert!(!raw_default.contains("session_spend_cap_cents"));
+
+        let aux = ModelRef::new("ollama", "qwen2.5-coder:7b");
+        let set = Settings {
+            aux_fast_model: Some(aux.clone()),
+            session_spend_cap_cents: Some(250),
+            ..Settings::default()
+        };
+        set.save(&path).unwrap();
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.aux_fast_model, Some(aux));
+        assert_eq!(loaded.session_spend_cap_cents, Some(250));
+        assert_eq!(format_spend_cap_usd(50), "$0.50");
+        assert_eq!(format_spend_cap_usd(250), "$2.50");
+        assert_eq!(format_spend_cap_usd(1000), "$10.00");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

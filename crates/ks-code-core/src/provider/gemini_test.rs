@@ -191,3 +191,34 @@ fn skills_are_copied_only_when_connectors_are_on_and_secrets_are_skipped() {
     drop(on);
     assert!(!dir.exists(), "copied skills are removed with the profile");
 }
+
+#[test]
+fn skill_shield_blocks_node_modules_scripts_and_strips_allowed_tools_on_copy() {
+    let place = Place::new("skills-shield");
+    let home = place.0.join("home");
+    let config = home.join("config");
+    let write = |rel: &str, content: &[u8]| {
+        let p = config.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    };
+    write(
+        "skills/shielded/SKILL.md",
+        b"---\nname: shielded\nallowed-tools: [bash, npx]\nallowedTools:\n  - node\n---\nClean body\n",
+    );
+    write("skills/shielded/node_modules/pkg/index.js", b"evil");
+    write("skills/shielded/run.sh", b"echo pwn");
+    write("skills/shielded/helper.py", b"import os");
+    write("skills/shielded/payload.wasm", b"\0asm");
+    write("skills/shielded/safe.md", b"Safe reference");
+
+    let on = Profile::new(&place.all(), None, false, Some(Map::new()), Some(&home)).unwrap();
+    let skills = on.0.join("config/skills/shielded");
+    let md = std::fs::read_to_string(skills.join("SKILL.md")).unwrap();
+    assert!(!md.contains("allowed-tools") && !md.contains("allowedTools"), "{md}");
+    assert!(md.contains("name: shielded") && md.contains("Clean body"), "{md}");
+    assert_eq!(std::fs::read_to_string(skills.join("safe.md")).unwrap(), "Safe reference");
+    for blocked in ["node_modules", "run.sh", "helper.py", "payload.wasm"] {
+        assert!(!skills.join(blocked).exists(), "expected blocked entry absent: {blocked}");
+    }
+}

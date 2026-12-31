@@ -11,7 +11,7 @@ use super::event::*;
 use super::seal::{End, Place, Seal};
 use super::{LedgerError, schema, search};
 
-const TABLES: &[&str] = &["search", "agreed", "notes", "specs", "turns", "model_switches", "tool_calls", "messages", "threads", "projects"];
+const TABLES: &[&str] = &["session_search", "search", "agreed", "notes", "specs", "turns", "model_switches", "tool_calls", "messages", "threads", "projects"];
 
 const CREATE_TABLES: &str = "
 CREATE TABLE projects (
@@ -59,7 +59,23 @@ CREATE UNIQUE INDEX one_open_turn ON turns(thread) WHERE outcome IS NULL;
 CREATE INDEX specs_by_thread ON specs(thread, seq);
 CREATE VIRTUAL TABLE search USING fts5(
     body, thread UNINDEXED, tokenize = \"unicode61 categories 'L* N* Co Mn Mc'\"
+);
+CREATE VIRTUAL TABLE session_search USING fts5(
+    kind UNINDEXED, body, thread UNINDEXED, tool_name, excerpt UNINDEXED,
+    tokenize = \"unicode61 categories 'L* N* Co Mn Mc'\"
 );";
+
+/// Creates the optional runtime FTS5 table holding encrypted-at-rest texts indexed on demand
+/// (thinking blocks and tool-call outputs). Kept outside `TABLES` so `views::dump` compares only
+/// deterministic event-head views.
+pub(super) fn ensure_session_extra(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS session_search_extra USING fts5(
+             kind UNINDEXED, body, thread UNINDEXED, tool_name, excerpt UNINDEXED, seq UNINDEXED,
+             tokenize = \"unicode61 categories 'L* N* Co Mn Mc'\"
+         );",
+    )
+}
 
 /// Deferred activity timestamps and thread->project mapping collected during full rebuild so
 /// `last_seq` updates happen once per thread/project instead of twice per event.
@@ -113,6 +129,9 @@ impl Bulk {
 
 fn populate_search(tx: &Transaction<'_>) -> Result<(), LedgerError> {
     let mut insert_search = tx.prepare_cached("INSERT INTO search(rowid, body, thread) VALUES (?1, ?2, ?3)")?;
+    let mut insert_session = tx.prepare_cached(
+        "INSERT INTO session_search(rowid, kind, body, thread, tool_name, excerpt) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
     {
         let mut threads = tx.prepare_cached("SELECT created_seq, title, id FROM threads")?;
         let mut rows = threads.query([])?;
@@ -120,7 +139,9 @@ fn populate_search(tx: &Transaction<'_>) -> Result<(), LedgerError> {
             let seq: Seq = row.get(0)?;
             let title: String = row.get(1)?;
             let id: String = row.get(2)?;
-            insert_search.execute(params![seq, search::fold(&title), id])?;
+            let folded = search::fold(&title);
+            insert_search.execute(params![seq, &folded, &id])?;
+            insert_session.execute(params![seq, "title", &folded, &id, "", &title])?;
         }
     }
     {
@@ -130,7 +151,20 @@ fn populate_search(tx: &Transaction<'_>) -> Result<(), LedgerError> {
             let seq: Seq = row.get(0)?;
             let text: String = row.get(1)?;
             let thread: String = row.get(2)?;
-            insert_search.execute(params![seq, search::fold(&text), thread])?;
+            let folded = search::fold(&text);
+            insert_search.execute(params![seq, &folded, &thread])?;
+            insert_session.execute(params![seq, "message", &folded, &thread, "", &text])?;
+        }
+    }
+    {
+        let mut tools = tx.prepare_cached("SELECT seq, name, thread FROM tool_calls")?;
+        let mut rows = tools.query([])?;
+        while let Some(row) = rows.next()? {
+            let seq: Seq = row.get(0)?;
+            let name: String = row.get(1)?;
+            let thread: String = row.get(2)?;
+            let folded = search::fold(&name);
+            insert_session.execute(params![seq, "tool_call", &folded, &thread, &folded, &name])?;
         }
     }
     Ok(())
@@ -157,6 +191,7 @@ pub(super) fn rebuild(conn: &mut Connection, seal: &Seal) -> Result<End, LedgerE
         };
     }
     populate_search(&tx)?;
+    ensure_session_extra(&tx)?;
     tx.commit()?;
     Ok(end)
 }
@@ -222,8 +257,24 @@ fn touch(tx: &Transaction<'_>, seq: Seq, thread: &ThreadId) -> Result<(), Ledger
 }
 
 fn index(tx: &Transaction<'_>, row: Seq, thread: &ThreadId, body: &str) -> Result<(), LedgerError> {
+    let folded = search::fold(body);
     tx.prepare_cached("INSERT INTO search(rowid, body, thread) VALUES (?1, ?2, ?3)")?
-        .execute(params![row, search::fold(body), thread.0])?;
+        .execute(params![row, &folded, thread.0])?;
+    Ok(())
+}
+
+fn index_session(
+    tx: &Transaction<'_>,
+    row: Seq,
+    kind: &str,
+    thread: &ThreadId,
+    tool_name: &str,
+    body: &str,
+) -> Result<(), LedgerError> {
+    tx.prepare_cached(
+        "INSERT INTO session_search(rowid, kind, body, thread, tool_name, excerpt) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![row, kind, search::fold(body), thread.0, search::fold(tool_name), body])?;
     Ok(())
 }
 
@@ -274,7 +325,8 @@ fn apply_with(tx: &Transaction<'_>, seq: Seq, event: &Event, bulk: Option<&mut B
                         "INSERT INTO threads VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, 0, ?6, ?6, ?4, ?5, 0)",
                         params![thread.0, project.0, title, provider, model, seq],
                     )?;
-                    index(tx, seq, thread, title)
+                    index(tx, seq, thread, title)?;
+                    index_session(tx, seq, "title", thread, "", title)
                 }
             }
         }
@@ -299,7 +351,8 @@ fn apply_with(tx: &Transaction<'_>, seq: Seq, event: &Event, bulk: Option<&mut B
                 }
                 None => {
                     touch(tx, seq, thread)?;
-                    index(tx, seq, thread, title)
+                    index(tx, seq, thread, title)?;
+                    index_session(tx, seq, "title", thread, "", title)
                 }
             }
         }
@@ -307,9 +360,14 @@ fn apply_with(tx: &Transaction<'_>, seq: Seq, event: &Event, bulk: Option<&mut B
         Event::ThreadRenamed { thread, title } => {
             one(tx, "UPDATE threads SET title = ?1 WHERE id = ?2", params![title, thread.0], "no such thread")?;
             if bulk.is_none() {
+                let folded = search::fold(title);
                 tx.execute(
                     "UPDATE search SET body = ?1 WHERE rowid = (SELECT created_seq FROM threads WHERE id = ?2)",
-                    params![search::fold(title), thread.0],
+                    params![&folded, thread.0],
+                )?;
+                tx.execute(
+                    "UPDATE session_search SET body = ?1, excerpt = ?2 WHERE rowid = (SELECT created_seq FROM threads WHERE id = ?3)",
+                    params![&folded, title, thread.0],
                 )?;
             }
             Ok(())
@@ -353,16 +411,22 @@ fn apply_with(tx: &Transaction<'_>, seq: Seq, event: &Event, bulk: Option<&mut B
             )?;
             if !is_bulk {
                 index(tx, seq, thread, text)?;
+                index_session(tx, seq, "message", thread, "", text)?;
             }
             Ok(())
         }
         Event::ToolCalled { thread, call, name, .. } => {
+            let is_bulk = bulk.is_some();
             touch_or_defer(tx, seq, thread, bulk)?;
             insert(
                 tx,
                 "INSERT INTO tool_calls VALUES (?1, ?2, ?3, ?4, NULL, NULL)",
                 params![seq, call.0, thread.0, name],
-            )
+            )?;
+            if !is_bulk {
+                index_session(tx, seq, "tool_call", thread, name, name)?;
+            }
+            Ok(())
         }
         Event::ToolFinished { thread, call, status, .. } => {
             touch_or_defer(tx, seq, thread, bulk)?;

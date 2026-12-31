@@ -4,7 +4,7 @@
 use super::*;
 use crate::extensions::{Kind, State};
 use crate::logs::Extension;
-use crate::shell::extensions_view::{InstallAction, extension_name, installable_items};
+use crate::shell::extensions_view::{InstallAction, extension_name, installable_items, render_skill_shield_badge, SkillShieldBadge};
 
 /// The width of a card; two stand side by side in the section, one in a narrow window.
 const CARD_WIDTH: f32 = 250.;
@@ -35,6 +35,58 @@ impl Shell {
             .children(progress_bar)
             .children(picker)
             .child(div().id("extensions-grid").role(Role::List).aria_label(l.t("settings.section.extensions")).flex().flex_wrap().gap_3().children(cards))
+            .child(self.skill_shield_section(l, c))
+    }
+
+    fn skill_shield_section(&self, l: Language, c: Colors) -> Stateful<Div> {
+        let mut body = div()
+            .id("skill-shield-section")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_4()
+            .border_t_1()
+            .border_color(c.hairline)
+            .child(heading("skill-shield-title", l.t("skill_shield.title")))
+            .child(hint(l.t("skill_shield.about"), c));
+
+        if self.extensions.skill_shields.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(render_skill_shield_badge(
+                        &SkillShieldBadge::Verified { file_count: 0 },
+                        "skill-shield-empty-badge",
+                        l,
+                        c,
+                    ))
+                    .child(div().text_size(px(12.5)).line_height(relative(COMPACT_LINE)).text_color(c.subtle).child(l.t("skill_shield.empty"))),
+            );
+        } else {
+            for (idx, (name, badge)) in self.extensions.skill_shields.iter().enumerate() {
+                body = body.child(
+                    div()
+                        .id(ElementId::Name(format!("skill-shield-row-{idx}").into()))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c.hairline)
+                        .bg(c.surface)
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).line_height(relative(COMPACT_LINE)).text_color(c.text).child(SharedString::from(name.clone())))
+                        .child(render_skill_shield_badge(badge, ElementId::Name(format!("skill-shield-badge-{idx}").into()), l, c)),
+                );
+            }
+        }
+        body
     }
 
     fn install_all_progress_bar(&self, l: Language, c: Colors, cx: &Context<Self>) -> Option<Stateful<Div>> {
