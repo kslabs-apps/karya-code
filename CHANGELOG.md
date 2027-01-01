@@ -4,6 +4,42 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [Windows 1.9.1] - 2027-01-01
+
+### Added
+- **Connected Computers with an optional Tailscale switch:** connects faster by keeping the first working route without waiting on slower ones. Tailscale addresses (IPv4 and IPv6) are off by default and only connect when you turn on **Allow Tailscale addresses** and Tailscale is connected on this computer.
+- **Agents view & live status in the tray:** see each agent's running tool, token count, context usage, helpers, and a **Permissions in this answer** summary. An optional live status pill in the tray shows how many agents are running or waiting for you.
+- **Full-text conversation search (`Ctrl+Shift+F`):** search across conversation titles, messages, thinking, tool calls, and tool outputs with clear result tags.
+- **Paused queue bar when stopping an agent:** queued messages pause in a dedicated bar so you can review, resume, or clear them without sending anything by mistake.
+- **Auxiliary fast model & session spend cap:** pick a fast cloud or local model for quick background tasks in Settings, along with an optional per-session spend cap shown as a pill.
+- **Skill Shield safety warnings:** checks local skill folders for scripts, privileged settings, and risky shell instructions, with auto-execution always disabled.
+- **Quick utilities palette (`Ctrl+K`):** type a port like `:3000` to inspect what is listening and stop non-protected processes, or open **Paste Deck** to bundle clipboard clips into Markdown safely.
+
+### Changed
+- **Smaller, faster conversation store & faster search:** conversations are compressed before encryption, large tool outputs load on demand, and project search reads files in parallel across four threads.
+- **Clearer stop feedback for connected computers** and **updated `ks-core v0.42.1` release pin** (replaces failed `windows-v1.9.0` tag).
+
+### Fixed
+- **Live terminal stays responsive**, **concurrent Windows named-pipe connections retry cleanly**, **Windows tray icon uses `ptr::without_provenance(1)` cleanly on Rust 1.100**, and **screen-reader labels** added in the Agents view.
+
+## [macOS 1.9.1] - 2027-01-01
+
+### Added
+- **Connected Computers with an optional Tailscale switch:** connects faster by keeping the first working route without waiting on slower ones. Tailscale addresses (IPv4 and IPv6) are off by default and only connect when you turn on **Allow Tailscale addresses** and Tailscale is connected on this computer.
+- **Agents view & live status in the menu bar:** see each agent's running tool, token count, context usage, helpers, and a **Permissions in this answer** summary. An optional live status pill in the menu bar shows how many agents are running or waiting for you.
+- **Full-text conversation search (`Cmd+Shift+F`):** search across conversation titles, messages, thinking, tool calls, and tool outputs with clear result tags.
+- **Paused queue bar when stopping an agent:** queued messages pause in a dedicated bar so you can review, resume, or clear them without sending anything by mistake.
+- **Auxiliary fast model & session spend cap:** pick a fast cloud or local model for quick background tasks in Settings, along with an optional per-session spend cap shown as a pill.
+- **Skill Shield safety warnings:** checks local skill folders for scripts, privileged settings, and risky shell instructions, with auto-execution always disabled.
+- **Quick utilities palette (`Cmd+K`):** type a port like `:3000` to inspect what is listening and stop non-protected processes, or open **Paste Deck** to bundle clipboard clips into Markdown safely.
+
+### Changed
+- **Smaller, faster conversation store & faster search:** conversations are compressed before encryption, large tool outputs load on demand, and project search reads files in parallel across four threads.
+- **Clearer stop feedback for connected computers** and **updated `ks-core v0.42.1` release pin**.
+
+### Fixed
+- **Live terminal stays responsive**, **concurrent connections retry cleanly**, and **screen-reader labels** added in the Agents view.
+
 ## [1.9.0] - 2026-12-31
 
 ### Added
