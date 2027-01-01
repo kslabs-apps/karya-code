@@ -176,7 +176,7 @@ fn split_for_root<'a>(roots: &'a WorkspaceRoots, raw: &str) -> io::Result<(&'a c
     let (root, canonical) = roots
         .resolve_scoped(cleaned)
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let canon_root = root.path.canonicalize()?;
+    let canon_root = crate::files::normalize_path(&root.path.canonicalize()?);
     let rel = canonical
         .strip_prefix(&canon_root)
         .map_err(|_| io::Error::other("This is not in the project."))?

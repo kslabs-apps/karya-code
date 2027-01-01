@@ -706,9 +706,15 @@ impl Turn {
         ) {
             let extra = if self.rules_allowed
                 && let Some(p) = lookup_file_path(&call.name, &call.input)
+                    .map(|raw| raw.trim().strip_prefix('@').unwrap_or_else(|| raw.trim()))
                 && let Ok((root, resolved)) = roots.resolve_scoped(p)
                 && root.primary
-                && let Ok(rel) = resolved.strip_prefix(&root.path)
+                && let Ok(rel) = resolved.strip_prefix(
+                    root.path
+                        .canonicalize()
+                        .map(|c| crate::files::normalize_path(&c))
+                        .unwrap_or_else(|_| crate::files::normalize_path(&root.path)),
+                )
             {
                 self.note_file_read(rel);
                 if self.pending_subfolder_rules.is_empty() {
