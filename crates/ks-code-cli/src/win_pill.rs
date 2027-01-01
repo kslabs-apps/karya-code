@@ -129,7 +129,8 @@ fn icon_data(window: Handle, title: &str) -> IconData {
     data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.message = FROM_TRAY;
     // SAFETY: the icon group 1 of this program (`build.rs`); shared, never to be destroyed.
-    data.icon = unsafe { LoadIconW(GetModuleHandleW(std::ptr::null()), 1 as *const u16) };
+    // MAKEINTRESOURCEW(1): Win32 integer resource ID, not a dereferenced pointer.
+    data.icon = unsafe { LoadIconW(GetModuleHandleW(std::ptr::null()), std::ptr::without_provenance::<u16>(1)) };
     let tip = wide(&format!("Karya Code · {title}"));
     let n = tip.len().min(data.tip.len() - 1);
     data.tip[..n].copy_from_slice(&tip[..n]);
