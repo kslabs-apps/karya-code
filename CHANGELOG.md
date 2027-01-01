@@ -4,6 +4,24 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.10.0] - 2027-01-01
+
+### Added
+- **Multi-folder workspaces:** open and work across multiple project folders in a single workspace with unified file, search, and agent context.
+- **Local `MLX` / `llama-server` `tok/s` presets:** built-in speed and context presets for local inference servers with live tokens-per-second visibility.
+- **Read-only Live Pill AI Quota card:** view remaining AI quota right from the live status pill without leaving your work or changing settings.
+- **Skill / MCP Supply-Chain Shield:** inspects local skills and MCP configurations for risky scripts, privileged settings, and supply-chain anomalies before they are used.
+- **6-Edit Circuit Breaker:** automatically pauses runaway edit loops after six repeated edits to the same target so you can review before continuing.
+- **HTML→Markdown stripper:** cleans fetched web pages into compact Markdown to reduce noise and token usage.
+- **`<=400ms` UI-settle detector:** waits cleanly for UI state transitions to settle during automated checks and verification.
+
+### Changed
+- **Smaller Mac download (`-format ULMO`):** macOS disk images now use ULMO (LZMA) compression for smaller downloads.
+- **Fast stress-test suite:** streamlined stress-test coverage for faster, more reliable pre-release verification.
+
+### Fixed
+- **Windows `02a` fix:** resolved the Windows `02a` failure uncovered by the stress-test suite.
+
 ## [Windows 1.9.1] - 2027-01-01
 
 ### Added
