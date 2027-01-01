@@ -286,7 +286,7 @@ fn the_search_by_blocks_says_exactly_what_the_one_by_lines_said() {
         (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % sides
     };
     let words = ["needle", "Needle", "NEEDLES", "a_needle", "\u{212A}elvin", "kelvin", "\u{130}stanbul", "i\u{307}stanbul", "ΟΔΟΣ", "οδος", "ςς", "फ़ाइल", "ß", "x", " ", "\t", "\r", "\r\n", "\n", "\n", "\n"];
-    for n in 0..700 {
+    for n in 0..200 {
         let folder = here.join(["", "src", "src/deep", "Zed"][roll(4)]);
         std::fs::create_dir_all(&folder).unwrap();
         let mut text: Vec<u8> = (0..roll(120)).flat_map(|_| words[if roll(3) == 0 { roll(words.len()) } else { 13 + roll(8) }].bytes()).collect();

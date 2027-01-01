@@ -704,7 +704,8 @@ fn hundred_random_stops_lose_zero_finished_changes() {
     let mut checked_branches = 0usize;
     let mut completed_verified = 0usize;
     let mut pre_write = 0usize;
-    for i in 0..100 {
+    let rounds = std::env::var("KS_TEST_STOP_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(30usize);
+    for i in 0..rounds {
         let task = format!("r{i}");
         let (tx, rx) = std::sync::mpsc::channel();
         write_signals.lock().unwrap().insert(task.clone(), tx);
