@@ -610,7 +610,7 @@ mod tests {
         std::fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
         std::fs::write(secret.join("token.txt"), "TOPSECRET").unwrap();
 
-        let mut ws = WorkspaceRoots::single(&repo);
+        let ws = WorkspaceRoots::single(&repo);
         assert_eq!(ws.resolve_scoped("../secret/token.txt"), Err(WorkspaceError::BoundaryViolation));
         assert_eq!(ws.resolve_scoped("repo/../secret/token.txt"), Err(WorkspaceError::BoundaryViolation));
         assert_eq!(ws.resolve_scoped("/etc/passwd"), Err(WorkspaceError::BoundaryViolation));
@@ -623,6 +623,7 @@ mod tests {
 
         #[cfg(unix)]
         {
+            let mut ws = ws;
             let link_root = base.join("repo-link");
             std::os::unix::fs::symlink(&secret, &link_root).unwrap();
             assert_eq!(ws.add_root(&link_root, None, true), Err(WorkspaceError::SymlinkRefused));
