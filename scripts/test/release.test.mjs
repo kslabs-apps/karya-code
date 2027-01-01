@@ -50,6 +50,24 @@ test("the notes are the tag's section and only its files", () => {
   assert.ok(all.startsWith("- first\n") && all.includes("ks-code-v1.0.0-macos-arm64.dmg") && all.includes("ks-code-v1.0.0-windows-x64.msi"));
   assert.throws(() => notes(log, "windows-v1.1.0"), /no section for Windows 1\.1\.0/);
 
+  // Platform tags fall back cleanly to unified ## [X.Y.Z] when platform-specific heading is absent
+  const macFallback = notes(log, "mac-v1.0.0");
+  assert.ok(macFallback.startsWith("- first\n\n### Install\n") && macFallback.includes("ks-code-v1.0.0-macos-arm64.dmg") && !macFallback.includes(".msi"));
+  const winFallback = notes(log, "windows-v1.0.0");
+  assert.ok(winFallback.startsWith("- first\n\n### Install\n") && winFallback.includes("ks-code-v1.0.0-windows-x64.msi") && !winFallback.includes(".dmg"));
+  const winFallbackOwn = notes(log, "windows-v1.0.0", {
+    buildPlace: "own",
+    ksUtility: "v0.42.0",
+    signing: "Windows: not signed.",
+  });
+  assert.ok(winFallbackOwn.startsWith("- first\n") && winFallbackOwn.includes("ks-code-v1.0.0-windows-x64.msi") && !winFallbackOwn.includes(".dmg"));
+  assert.match(winFallbackOwn, /Built on ks-utility v0\.42\.0\./);
+
+  // Platform-specific heading wins over unified heading when both exist
+  const bothLog = "# Changelog\n\n## [Windows 1.2.0] - 2027-01-03\n- win only\n\n## [1.2.0] - 2027-01-03\n- shared\n";
+  assert.ok(notes(bothLog, "windows-v1.2.0").startsWith("- win only\n"));
+  assert.ok(notes(bothLog, "mac-v1.2.0").startsWith("- shared\n"));
+
   // Corrections 2 & 3 (06:54): own-way notes omit GitHub attestation, include ks-utility version & signing lines
   const own = notes(log, "v1.0.0", {
     buildPlace: "own",
