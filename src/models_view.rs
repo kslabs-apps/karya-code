@@ -483,12 +483,33 @@ impl Shell {
                 let id = source.id.clone();
                 let remove = l.with("models.remove", "model", &alone.title());
                 let place = if alone.is_here() { l.t("models.here").to_string() } else { alone.host() };
+                let speed_badge = alone
+                    .is_here()
+                    .then(|| self.model_speeds.get(&alone.id).copied())
+                    .flatten()
+                    .and_then(|rate| (rate.is_finite() && rate > 0.0).then(|| format!("{rate:.1}")))
+                    .map(|rate| {
+                        let label = l.with("models.local_speed", "rate", &rate);
+                        div()
+                            .id(SharedString::from(format!("own-speed-{at}-{n}")))
+                            .flex_none()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(c.added)
+                            .bg(c.added_bg)
+                            .text_size(px(12.))
+                            .text_color(c.added)
+                            .child(text!(label))
+                    });
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_4()
                     .child(div().flex_1().min_w_0().child(div().truncate().child(alone.title())).child(small(SharedString::from(format!("own-place-{at}-{n}")).into(), format!("{} · {place}", alone.model).into())))
+                    .children(speed_badge)
                     .child(button(SharedString::from(format!("own-remove-{at}-{n}")), l.t("models.remove.short"), c).aria_label(remove).border_color(c.border).on_click(cx.listener(move |this, _, _, cx| this.remove_own_model(&id, &model, cx))))
             });
             let more = button(("own-more", at), l.t("models.more"), c).aria_label(l.with("models.more_of", "place", &source.host())).border_color(c.border);

@@ -382,6 +382,8 @@ pub struct Shell {
     gate_logs: HashMap<String, ks_code_core::agent_gate::GateLog>,
     /// What the live pill shows now.
     pill: Option<ks_code_cli::pill::View>,
+    /// Latest measured output generation speed (`tok/s`) per provider id (in-memory only, zero network).
+    model_speeds: std::collections::BTreeMap<String, f64>,
     /// Unread answers finished while the window was unfocused (cleared on activation).
     unread_done: usize,
     /// Last badge count sent to the OS Dock/taskbar (avoids redundant updates).
@@ -839,6 +841,7 @@ impl Shell {
             window_focused: true,
             gate_logs: HashMap::new(),
             pill: None,
+            model_speeds: std::collections::BTreeMap::new(),
             unread_done: 0,
             last_badge: 0,
             last_titled_badge: 0,
@@ -5451,6 +5454,7 @@ impl Shell {
                     answer = same;
                     let cur_usage = answer.usage();
                     let cur_context = answer.context_tokens();
+                    let cur_tok_s = answer.tokens_per_second();
                     let cur_billed = cur_usage.map_or(0, |u| u.billable_tokens());
                     let billed_delta = cur_billed.saturating_sub(last_billed);
                     if cur_billed > last_billed {
@@ -5461,9 +5465,16 @@ impl Shell {
                     } else {
                         (None, None)
                     };
+                    let speed_provider = ask_model.provider.clone();
                     let _ = this.update(cx, |this, _| {
                         if let Some(running) = this.running.get_mut(thread.as_str()) {
                             running.turn.note_live(cur_usage, cur_context);
+                        }
+                        if let Some(rate) = cur_tok_s
+                            && rate.is_finite()
+                            && rate > 0.0
+                        {
+                            this.model_speeds.insert(speed_provider, rate);
                         }
                     });
                     let after = this.update(cx, |this, cx| match piece {

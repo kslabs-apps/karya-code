@@ -32,8 +32,28 @@ pub(in crate::shell) fn running_agents<'a>(
     ids.len() + usize::from(leader == Some(false))
 }
 
+/// Compact read-only AI quota, reset, and local speed card rendered inside the native Live Pill.
+/// Built strictly from in-memory state — never makes a network request.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(in crate::shell) struct QuotaCard {
+    pub session_cap_cents: Option<u32>,
+    pub limit_resets: Vec<(String, Option<String>)>,
+    pub local_speed: Option<(String, f64)>,
+}
+
+impl QuotaCard {
+    pub(in crate::shell) fn is_empty(&self) -> bool {
+        self.session_cap_cents.is_none() && self.limit_resets.is_empty() && self.local_speed.is_none()
+    }
+}
+
 /// What the pill shows, or nothing when there is no reason for it.
-pub(in crate::shell) fn pill_view(chats: &[ChatState], background: bool, l: Language) -> Option<View> {
+pub(in crate::shell) fn pill_view(
+    chats: &[ChatState],
+    background: bool,
+    quota: Option<&QuotaCard>,
+    l: Language,
+) -> Option<View> {
     let running: usize = chats.iter().map(|c| c.running).sum();
     let waiting: usize = chats.iter().map(|c| c.waiting).sum();
     let mut parts = Vec::new();
@@ -72,14 +92,91 @@ pub(in crate::shell) fn pill_view(chats: &[ChatState], background: bool, l: Lang
             PillEntry::Chat { thread: c.thread.clone(), label }
         }));
     }
+
+    let mut quota_summary = Vec::new();
+    if let Some(q) = quota.filter(|q| !q.is_empty()) {
+        if !entries.is_empty() {
+            entries.push(PillEntry::Line);
+        }
+        entries.push(PillEntry::Heading(l.t("pill.head.quota").to_string()));
+        if let Some(cents) = q.session_cap_cents {
+            let amount = crate::settings::format_spend_cap_usd(cents);
+            let line = l.with("pill.quota.cap", "amount", &amount).to_string();
+            quota_summary.push(line.clone());
+            entries.push(PillEntry::Status(line));
+        }
+        for (provider, reset) in q.limit_resets.iter().take(3) {
+            let clean_name: String = plainly(provider).chars().take(24).collect();
+            let line = match reset.as_deref().filter(|r| !r.is_empty()) {
+                Some(when) => {
+                    let clean_when: String = plainly(when).chars().take(32).collect();
+                    l.with("pill.quota.reset", "name", &clean_name)
+                        .replace("{time}", &clean_when)
+                }
+                None => l.with("pill.quota.reset_unknown", "name", &clean_name).to_string(),
+            };
+            quota_summary.push(line.clone());
+            entries.push(PillEntry::Status(line));
+        }
+        if let Some((local_name, rate)) = &q.local_speed
+            && rate.is_finite()
+            && *rate > 0.0
+        {
+            let clean_name: String = plainly(local_name).chars().take(24).collect();
+            let rate_str = format!("{rate:.1}");
+            let line = l
+                .with("pill.quota.speed", "name", &clean_name)
+                .replace("{rate}", &rate_str);
+            quota_summary.push(line.clone());
+            entries.push(PillEntry::Status(line));
+        }
+        entries.push(PillEntry::Status(l.t("pill.quota.readonly").to_string()));
+    }
+
     if !entries.is_empty() {
         entries.push(PillEntry::Line);
     }
     entries.push(PillEntry::Chat { thread: String::new(), label: l.t("pill.open").to_string() });
-    Some(View { title: parts.join(" · "), front, entries })
+    let quota_text = (!quota_summary.is_empty()).then(|| quota_summary.join(" · "));
+    Some(View { title: parts.join(" · "), quota: quota_text, front, entries })
 }
 
 impl Shell {
+    /// Builds the read-only in-memory quota/speed snapshot for the Live Pill (zero network).
+    pub(in crate::shell) fn quota_card(&self) -> Option<QuotaCard> {
+        let mut limit_resets: Vec<(String, Option<String>)> = self
+            .limit_resets
+            .iter()
+            .map(|(thread_id, reset)| {
+                let title = self
+                    .ledger
+                    .thread(&ThreadId(thread_id.clone()))
+                    .ok()
+                    .flatten()
+                    .map(|t| t.title)
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| thread_id.chars().take(12).collect());
+                (title, reset.clone())
+            })
+            .collect();
+        limit_resets.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let local_speed = self.settings.own.iter().find_map(|source| {
+            if !source.is_here() {
+                return None;
+            }
+            let rate = *self.model_speeds.get(&source.id)?;
+            (rate.is_finite() && rate > 0.0).then(|| (source.title(), rate))
+        });
+
+        let card = QuotaCard {
+            session_cap_cents: self.settings.session_spend_cap_cents,
+            limit_resets,
+            local_speed,
+        };
+        (!card.is_empty()).then_some(card)
+    }
+
     /// Every chat in which an agent works or a question waits.
     pub(in crate::shell) fn chat_states(&self) -> Vec<ChatState> {
         let mut chats: std::collections::BTreeMap<String, ChatState> = Default::default();
@@ -131,7 +228,12 @@ impl Shell {
             && self.standalone_workers.is_empty()
             && self.background.is_none()
             && self.waiting_questions() == 0;
-        let view = if off || quiet { None } else { pill_view(&self.chat_states(), self.background.is_some(), self.language()) };
+        let view = if off || quiet {
+            None
+        } else {
+            let quota = self.quota_card();
+            pill_view(&self.chat_states(), self.background.is_some(), quota.as_ref(), self.language())
+        };
         if view != self.pill {
             // A test never puts anything into the system's bar.
             if !cfg!(test) && std::env::var_os("KS_CODE_NO_OS_NOTICES").is_none() {

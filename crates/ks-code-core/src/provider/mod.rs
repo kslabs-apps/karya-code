@@ -38,6 +38,39 @@ pub use gemini::Gemini;
 pub use web::{Kind, More, PRESETS, Secret, Source, Web, Wrong, address};
 pub use web_list::{Offered, offered};
 pub use web_work::{USER_COMMAND_MAX_BYTES, UserCommandResult, run_user_command};
+
+/// Local/remote token generation speed telemetry measured strictly from the active response stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TokenSpeed {
+    pub output_tokens: u64,
+    pub elapsed_ms: u64,
+    /// Server-reported generation rate (e.g. `llama-server` `timings.predicted_per_second`).
+    pub reported_tok_per_sec: Option<f64>,
+}
+
+impl TokenSpeed {
+    /// Returns the measured tokens per second, preferring a finite positive server timing.
+    pub fn tokens_per_second(&self) -> Option<f64> {
+        if let Some(rate) = self.reported_tok_per_sec
+            && rate.is_finite()
+            && rate > 0.0
+        {
+            return Some(rate);
+        }
+        if self.output_tokens > 0 && self.elapsed_ms >= 50 {
+            let rate = self.output_tokens as f64 / (self.elapsed_ms as f64 / 1000.0);
+            if rate.is_finite() && rate > 0.0 {
+                return Some(rate);
+            }
+        }
+        None
+    }
+}
+
+/// Formats a finite positive `tok/s` measurement as a compact badge string (e.g. `"62.4 tok/s"`).
+pub fn format_tok_per_sec(rate: f64) -> Option<String> {
+    (rate.is_finite() && rate > 0.0).then(|| format!("{rate:.1} tok/s"))
+}
 pub use program::{Stopper, share_terminal};
 pub(crate) use program::{find, no_window};
 #[cfg(any(test, feature = "fake-provider"))]
@@ -473,6 +506,10 @@ pub trait Answer: Send {
     /// How many tokens the latest request held, when the provider says it for that one request. Never a sum
     /// over several requests, and never an estimate.
     fn context_tokens(&self) -> Option<u64> {
+        None
+    }
+    /// Measured output generation speed (`tok/s`) from the latest response stream, when known.
+    fn tokens_per_second(&self) -> Option<f64> {
         None
     }
     /// Tells the answer not to start any tool or send any further round after the current paid

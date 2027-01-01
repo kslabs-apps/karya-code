@@ -166,7 +166,11 @@ pub fn show(view: Option<&View>) {
         }
         match view {
             Some(view) => {
-                let data = icon_data(window, &view.title);
+                let tip = match view.quota.as_deref().filter(|q| !q.is_empty()) {
+                    Some(q) => format!("{} · {q}", view.title),
+                    None => view.title.clone(),
+                };
+                let data = icon_data(window, &tip);
                 // SAFETY: `data` is complete and lives until the call returns.
                 let done = state.shown && unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0;
                 // SAFETY: as above.
@@ -219,7 +223,9 @@ fn menu(window: Handle) {
         }
         for entry in &view.entries {
             match entry {
-                Entry::Heading(label) => AppendMenuW(list, MF_GRAYED, 0, wide(label).as_ptr()),
+                Entry::Heading(label) | Entry::Status(label) => {
+                    AppendMenuW(list, MF_GRAYED, 0, wide(&label.replace('&', "&&")).as_ptr())
+                }
                 Entry::Chat { thread, label } => {
                     threads.push(thread.clone());
                     // `&` would underline the next letter.
