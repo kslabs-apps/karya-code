@@ -13,7 +13,7 @@ license = "MIT"
 
 [workspace.dependencies]
 # First-party shared helpers (KS-Suite), pinned to a tag: crates opt into app-update features as needed.
-ks-utility = { git = "https://github.com/kslabs-apps/ks-core", tag = "v0.42.0", default-features = false }
+ks-utility = { git = "https://github.com/kslabs-apps/ks-core", tag = "v0.42.1", default-features = false }
 
 [package]
 name = "ks-code"
