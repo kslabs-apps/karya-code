@@ -14,6 +14,7 @@ use crate::git::git;
 use crate::ledger::{Body, Ledger, Result, Role, ThreadId};
 use crate::provider::plainly;
 use crate::tools::{Tool, Use};
+use crate::workspaces::WorkspaceRoots;
 
 /// The longest answer, in bytes: about 5,000 tokens.
 const LONGEST: usize = 20_000;
@@ -126,6 +127,154 @@ pub(crate) fn of_files(folder: &Path, name: &str, input: &Value) -> Said {
     match done {
         Ok(text) => (true, cut(&text)),
         Err(e) => (false, e.to_string()),
+    }
+}
+
+/// Answers from one or more workspace roots (Spec 84 Batch 3).
+///
+/// Single-folder projects delegate directly to [`of_files`] for 100% backwards compatibility.
+/// Multi-folder projects support scoped `label/path` (or `@label/path`) paths and prefix
+/// cross-root search results with `<label>/`.
+pub(crate) fn of_workspaces(roots: &WorkspaceRoots, name: &str, input: &Value) -> Said {
+    if roots.is_empty() {
+        return (false, "No workspace folder is attached.".into());
+    }
+    if !roots.is_multi() {
+        let only = roots.active().or_else(|| roots.primary()).expect("non-empty roots");
+        return of_files(&only.path, name, input);
+    }
+    let word = |key: &str| input[key].as_str().unwrap_or_default().trim().to_owned();
+    let done = match name {
+        "read_index" => {
+            let raw = word("path");
+            if raw.is_empty() {
+                multi_index(roots)
+            } else {
+                split_for_root(roots, &raw).and_then(|(root, rel)| {
+                    index(&root.path, &rel).map(|out| format!("[{}] {out}", root.label))
+                })
+            }
+        }
+        "read_section" => split_for_root(roots, &word("path")).and_then(|(root, rel)| {
+            section(&root.path, &rel, &word("heading")).map(|out| format!("[{}] {out}", root.label))
+        }),
+        "read_lines" => split_for_root(roots, &word("path")).and_then(|(root, rel)| {
+            let from = input["from"].as_u64().unwrap_or(1);
+            lines(&root.path, &rel, from).map(|out| format!("[{}] {out}", root.label))
+        }),
+        "search_code" => multi_search(roots, &word("text"), input["word"].as_bool().unwrap_or(false), &word("folder"), &Limits::USUAL),
+        _ => multi_map(roots, &word("folder")),
+    };
+    match done {
+        Ok(text) => (true, cut(&text)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+fn split_for_root<'a>(roots: &'a WorkspaceRoots, raw: &str) -> io::Result<(&'a crate::workspaces::WorkspaceRoot, String)> {
+    let cleaned = raw.trim().strip_prefix('@').unwrap_or_else(|| raw.trim());
+    let (root, canonical) = roots
+        .resolve_scoped(cleaned)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let canon_root = crate::files::normalize_path(&root.path.canonicalize()?);
+    let rel = canonical
+        .strip_prefix(&canon_root)
+        .map_err(|_| io::Error::other("This is not in the project."))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok((root, rel))
+}
+
+fn multi_index(roots: &WorkspaceRoots) -> io::Result<String> {
+    const USUAL: [&str; 4] = ["specs/index.md", "docs/index.md", "README.md", "readme.md"];
+    let mut lines = Vec::new();
+    for root in roots.roots() {
+        let access = if root.writable { "can edit" } else { "Only read" };
+        let found = USUAL.into_iter().find(|p| root.path.join(p).is_file());
+        match found {
+            Some(p) => lines.push(format!("{}/ ({access}): {p}", root.label)),
+            None => lines.push(format!("{}/ ({access}): no index", root.label)),
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+fn multi_map(roots: &WorkspaceRoots, within: &str) -> io::Result<String> {
+    match roots.resolve_optional_root(within).map_err(|e| io::Error::other(e.to_string()))? {
+        Some((root, sub)) => {
+            let body = map(&root.path, &sub)?;
+            Ok(format!("[{}/]\n{body}", root.label))
+        }
+        None => {
+            let mut out = Vec::new();
+            for root in roots.roots() {
+                let count = files(&root.path).len();
+                let access = if root.writable { "" } else { " (Only read)" };
+                out.push(format!("{}/ {count} files{access}", root.label));
+            }
+            Ok(out.join("\n"))
+        }
+    }
+}
+
+fn prefix_search_output(label: &str, raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        if line.starts_with('[') || line.starts_with("Nothing found") {
+            out.push_str(line);
+        } else {
+            out.push_str(label);
+            out.push('/');
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_owned()
+}
+
+fn multi_search(roots: &WorkspaceRoots, text: &str, whole: bool, within: &str, limit: &Limits) -> io::Result<String> {
+    if text.is_empty() {
+        return Err(io::Error::other("Say what to look for."));
+    }
+    match roots.resolve_optional_root(within).map_err(|e| io::Error::other(e.to_string()))? {
+        Some((root, sub)) => {
+            let raw = search(&root.path, text, whole, &sub, limit)?;
+            Ok(prefix_search_output(&root.label, &raw))
+        }
+        None => {
+            let mut sections = Vec::new();
+            let mut remaining = limit.matches;
+            let start = Instant::now();
+            for root in roots.roots() {
+                if remaining == 0 || start.elapsed() >= limit.time {
+                    sections.push("[Cut: reached multi-folder search limit; narrow it with folder.]".to_owned());
+                    break;
+                }
+                let root_limit = Limits {
+                    files: limit.files,
+                    bytes: limit.bytes,
+                    matches: remaining,
+                    line: limit.line,
+                    time: limit.time.saturating_sub(start.elapsed()),
+                };
+                let raw = search(&root.path, text, whole, "", &root_limit)?;
+                let mut hits = 0usize;
+                for line in raw.lines() {
+                    if !line.starts_with('[') && !line.starts_with("Nothing found") {
+                        hits += 1;
+                    }
+                }
+                if hits > 0 {
+                    remaining = remaining.saturating_sub(hits);
+                    sections.push(prefix_search_output(&root.label, &raw));
+                }
+            }
+            if sections.is_empty() {
+                Ok("Nothing found in any workspace folder.".into())
+            } else {
+                Ok(sections.join("\n"))
+            }
+        }
     }
 }
 

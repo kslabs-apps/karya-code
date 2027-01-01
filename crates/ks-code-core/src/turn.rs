@@ -66,6 +66,8 @@ pub struct Turn {
     called: bool,
     /// Where a provider's own program works.
     folder: Option<PathBuf>,
+    /// Validated primary + secondary workspace roots for scoped file/search tools (Spec 84 Batch 3).
+    workspaces: Option<crate::workspaces::WorkspaceRoots>,
     /// What every model is told at the start, as it was when the turn began.
     memory: String,
     /// Approved project/parent rules (placed immediately after `memory`).
@@ -231,7 +233,7 @@ impl Turn {
             None => None,
         };
         let folder = ledger.projects()?.into_iter().find(|p| Some(&p.id) == project.as_ref()).and_then(|p| p.folder);
-        let (project_context_prompt, write_policy) = match (ledger.data_folder(), project.as_ref()) {
+        let (project_context_prompt, write_policy, workspaces) = match (ledger.data_folder(), project.as_ref()) {
             (Some(data), Some(proj_id)) => match crate::projects_store::load(ledger, data, proj_id.as_str()) {
                 Ok(file) => {
                     let mut parts = Vec::new();
@@ -244,12 +246,14 @@ impl Turn {
                         parts.push(notes_text);
                     }
                     let policy = (!file.context.readonly_roots().is_empty()).then(|| file.context.write_policy());
-                    (parts.join("\n\n"), policy)
+                    let ws = file.context.workspace_roots(folder.as_deref().map(Path::new));
+                    let ws = (!ws.is_empty()).then_some(ws);
+                    (parts.join("\n\n"), policy, ws)
                 }
                 // Fail closed: an unreadable or corrupt project file blocks all writes in this project.
-                Err(_) => (String::new(), Some(crate::files::WritePolicy::deny_all())),
+                Err(_) => (String::new(), Some(crate::files::WritePolicy::deny_all()), folder.as_deref().map(Path::new).map(crate::workspaces::WorkspaceRoots::single)),
             },
-            _ => (String::new(), None),
+            _ => (String::new(), None, folder.as_deref().map(Path::new).map(crate::workspaces::WorkspaceRoots::single)),
         };
         let agreed = project.as_ref().map_or(Ok(Vec::new()), |p| ledger.agreed(p))?;
         let memory = providers.memory().snapshot(ledger, thread)?;
@@ -266,6 +270,7 @@ impl Turn {
             rounds: 0,
             called: false,
             folder: folder.map(PathBuf::from),
+            workspaces,
             memory,
             rules: approved_rules.clone(),
             rules_allowed,
@@ -458,7 +463,7 @@ impl Turn {
         if !self.adapter.takes_tools() {
             return Vec::new();
         }
-        let files = if self.folder.is_some() { &lookup::FILES[..] } else { &[] };
+        let files = if self.folder.is_some() || self.workspaces.as_ref().is_some_and(|w| !w.is_empty()) { &lookup::FILES[..] } else { &[] };
         let helpers: &[&Tool] = if self.workers.is_some() { &[&workers::SPAWN, &workers::WAIT, &workers::APPLY] } else { &[] };
         // `08:31` point 9: offer `ask_person` whenever the adapter takes our tools, even without helpers.
         // `Spec 34 §8`: offer `add_to_journal` (opens a review card only; saves nothing).
@@ -694,12 +699,24 @@ impl Turn {
             self.after(call, Wants::Said(good, text));
             return Ok(());
         }
-        if let (true, Some(folder), Some(replier)) = (lookup::is_of_files(&call.name), self.folder.clone(), self.replier.clone()) {
+        if let (true, Some(roots), Some(replier)) = (
+            lookup::is_of_files(&call.name),
+            self.workspaces.clone().or_else(|| self.folder.as_deref().map(crate::workspaces::WorkspaceRoots::single)),
+            self.replier.clone(),
+        ) {
             let extra = if self.rules_allowed
                 && let Some(p) = lookup_file_path(&call.name, &call.input)
-                && lookup::inside(&folder, p).is_ok()
+                    .map(|raw| raw.trim().strip_prefix('@').unwrap_or_else(|| raw.trim()))
+                && let Ok((root, resolved)) = roots.resolve_scoped(p)
+                && root.primary
+                && let Ok(rel) = resolved.strip_prefix(
+                    root.path
+                        .canonicalize()
+                        .map(|c| crate::files::normalize_path(&c))
+                        .unwrap_or_else(|_| crate::files::normalize_path(&root.path)),
+                )
             {
-                self.note_file_read(Path::new(p));
+                self.note_file_read(rel);
                 if self.pending_subfolder_rules.is_empty() {
                     String::new()
                 } else {
@@ -709,7 +726,7 @@ impl Turn {
                 String::new()
             };
             std::thread::spawn(move || {
-                let (good, mut text) = lookup::of_files(&folder, &call.name, &call.input);
+                let (good, mut text) = lookup::of_workspaces(&roots, &call.name, &call.input);
                 if good && !extra.is_empty() {
                     text.push_str("\n\n");
                     text.push_str(&extra);

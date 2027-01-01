@@ -146,6 +146,8 @@ pub struct ProjectFormDraft {
     pub always_allowed: Vec<String>,
     /// Full `(folder, command)` entries retained in Edit mode so removal preserves folder scoping.
     pub always_allowed_entries: Vec<AlwaysAllowedCommand>,
+    /// Currently active workspace folder for multi-folder projects (Spec 84 Batch 3).
+    pub active_folder: Option<String>,
 }
 
 impl ProjectFormDraft {
@@ -166,6 +168,7 @@ impl ProjectFormDraft {
             second_look: true,
             always_allowed: Vec::new(),
             always_allowed_entries: Vec::new(),
+            active_folder: None,
         }
     }
 
@@ -211,6 +214,7 @@ impl ProjectFormDraft {
             second_look: pctx.second_look,
             always_allowed: pctx.always_allowed.iter().map(|e| e.command.clone()).collect(),
             always_allowed_entries: pctx.always_allowed.clone(),
+            active_folder: pctx.active_folder.clone(),
         }
     }
 
@@ -223,6 +227,7 @@ impl ProjectFormDraft {
             at_once: Some(self.at_once),
             second_look: self.second_look,
             always_allowed: self.always_allowed_entries.clone(),
+            active_folder: self.active_folder.clone(),
             ..Default::default()
         };
         pctx.set_goal(self.goal.clone())?;
@@ -248,6 +253,27 @@ impl ProjectFormDraft {
 
     pub fn has_folder(&self) -> bool {
         self.items.iter().any(|i| i.kind == FormItemKind::Folder)
+    }
+
+    pub fn folder_count(&self) -> usize {
+        self.items.iter().filter(|i| i.kind == FormItemKind::Folder).count()
+    }
+
+    pub fn is_active_folder(&self, path: &str) -> bool {
+        self.active_folder
+            .as_deref()
+            .is_some_and(|a| ks_code_core::files::same_folder(a, path))
+    }
+
+    pub fn set_active_folder(&mut self, index: usize) -> bool {
+        let Some(item) = self.items.get(index) else {
+            return false;
+        };
+        if item.kind != FormItemKind::Folder {
+            return false;
+        }
+        self.active_folder = Some(ks_code_core::files::strip_verbatim_prefix(&item.value));
+        true
     }
 
     /// Adds `raw` using auto-classification with `self.add_kind` as fallback for plain text.
@@ -289,20 +315,23 @@ impl ProjectFormDraft {
     }
 
     pub fn add_folder_path(&mut self, path: &str, lang: Language) -> Result<FormItem, &'static str> {
-        let trimmed = path.trim();
+        let trimmed = ks_code_core::files::strip_verbatim_prefix(path.trim());
         if trimmed.is_empty() {
             let key = "project_form.error.empty_item";
             self.item_error = Some(lang.t(key).to_string());
             return Err(key);
         }
-        if self.items.iter().any(|i| i.value == trimmed) {
+        if self.items.iter().any(|i| {
+            i.kind == FormItemKind::Folder
+                && ks_code_core::files::same_folder(&i.value, &trimmed)
+        }) {
             let key = "project_form.error.duplicate_item";
             self.item_error = Some(lang.t(key).to_string());
             return Err(key);
         }
         let item = FormItem {
             kind: FormItemKind::Folder,
-            value: trimmed.to_string(),
+            value: trimmed,
             writable: !self.has_folder(),
         };
         self.item_error = None;
@@ -339,7 +368,11 @@ impl ProjectFormDraft {
     pub fn remove_item(&mut self, index: usize) -> Option<FormItem> {
         if index < self.items.len() {
             self.item_error = None;
-            Some(self.items.remove(index))
+            let removed = self.items.remove(index);
+            if removed.kind == FormItemKind::Folder && self.is_active_folder(&removed.value) {
+                self.active_folder = None;
+            }
+            Some(removed)
         } else {
             None
         }
@@ -954,6 +987,9 @@ impl ProjectFormView {
                     .child(lang.t("project_form.items.empty")),
             );
         } else {
+            let multi_folders = self.draft.folder_count() >= 2;
+            let active_label = lang.t("project_form.workspace.active");
+            let set_active_label = lang.t("project_form.workspace.set_active");
             let mut list = div().flex().flex_col().pt_2();
             for (idx, item) in self.draft.items.iter().enumerate() {
                 let value_label: SharedString = item.value.clone().into();
@@ -995,6 +1031,51 @@ impl ProjectFormView {
                             .child(value_label),
                     );
                 if item.kind == FormItemKind::Folder {
+                    if multi_folders {
+                        let is_active = self.draft.is_active_folder(&item.value)
+                            || (self.draft.active_folder.is_none()
+                                && self.draft.items.iter().position(|i| i.kind == FormItemKind::Folder) == Some(idx));
+                        let btn_text = if is_active {
+                            active_label.clone()
+                        } else {
+                            set_active_label.clone()
+                        };
+                        let active_aria: SharedString = lang
+                            .text("project_form.workspace.active_aria")
+                            .replace("{path}", &item.value)
+                            .into();
+                        row = row.child(
+                            div()
+                                .id(("form-item-active", idx))
+                                .role(Role::Button)
+                                .aria_label(active_aria)
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if is_active { c.accent } else { c.hairline })
+                                .bg(if is_active {
+                                    c.accent.opacity(0.14)
+                                } else {
+                                    c.bg
+                                })
+                                .text_size(px(12.5))
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .line_height(relative(COMPACT_LINE))
+                                .text_color(if is_active { c.accent } else { c.subtle })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c.raised))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.draft.set_active_folder(idx);
+                                    cx.notify();
+                                }))
+                                .child(btn_text),
+                        );
+                    }
                     let perm_text = lang.t(item.permission_key());
                     let perm_aria: SharedString = lang
                         .text("project_form.perm.aria")
@@ -1057,6 +1138,17 @@ impl ProjectFormView {
                         .child(remove_label.clone()),
                 );
                 list = list.child(row);
+            }
+            if multi_folders {
+                list = list.child(
+                    div()
+                        .pt_1()
+                        .px_2()
+                        .text_size(px(12.0))
+                        .line_height(relative(COMPACT_LINE))
+                        .text_color(c.subtle)
+                        .child(lang.t("project_form.workspace.multi_hint")),
+                );
             }
             container = container.child(list);
         }
@@ -1756,6 +1848,19 @@ mod tests {
         pctx.set_goal("Ship 1.6.0").unwrap();
 
         let mut draft = ProjectFormDraft::from_context("Karya", &pctx);
+        assert_eq!(draft.folder_count(), 2);
+        assert!(draft.set_active_folder(1));
+        assert!(draft.is_active_folder("/work/docs"));
+        assert_eq!(draft.to_context().unwrap().active_folder.as_deref(), Some("/work/docs"));
+        // Verbatim prefix deduplication for added folders.
+        assert_eq!(draft.add_folder_path(r"\\?\C:\repo", Language::English).unwrap().value, r"C:\repo");
+        assert_eq!(draft.add_folder_path(r"C:\repo", Language::English), Err("project_form.error.duplicate_item"));
+        let _ = draft.remove_item(draft.items.len() - 1);
+        // Removing active folder clears active_folder.
+        let mut draft_rm = draft.clone();
+        let _ = draft_rm.remove_item(1);
+        assert_eq!(draft_rm.active_folder, None);
+        draft.active_folder = None;
         assert_eq!(draft.name, "Karya");
         assert_eq!(draft.goal, "Ship 1.6.0");
         assert_eq!(draft.lead_model, "anthropic::opus-4");
