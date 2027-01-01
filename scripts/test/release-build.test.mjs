@@ -39,6 +39,7 @@ import {
   pruneTargetCacheDirs,
   recordDeviceRoundStatus,
   RELEASE_FILES_CONTEXT,
+  resolveKeychainPath,
   resolveKeychainSigningIdentity,
   runDryRunSelfCheck,
   runPreflight,
@@ -487,6 +488,19 @@ test("Correction 2 (07:09): preflightMacSigningCert warns on locked-keychain tru
       /mismatch/,
     );
   });
+});
+
+test("resolveKeychainPath accepts POSIX and Windows paths without prepending Library/Keychains", () => {
+  const winPath = "C:\\Users\\test\\AppData\\Local\\Temp\\ks-release.keychain-db";
+  const resolvedWin = resolveKeychainPath(winPath);
+  assert.ok(!resolvedWin.includes("Library/Keychains") && !resolvedWin.includes("Library\\Keychains"), resolvedWin);
+  assert.ok(resolvedWin.endsWith("ks-release.keychain-db"), resolvedWin);
+  const posixPath = "/tmp/ks-release.keychain-db";
+  const resolvedPosix = resolveKeychainPath(posixPath);
+  assert.ok(!resolvedPosix.includes("Library/Keychains") && !resolvedPosix.includes("Library\\Keychains"), resolvedPosix);
+  assert.ok(resolvedPosix.endsWith("ks-release.keychain-db"), resolvedPosix);
+  const bare = resolveKeychainPath("ks-release");
+  assert.equal(bare, join(homedir(), "Library/Keychains", "ks-release.keychain-db"));
 });
 
 test("Point 7: assertDedicatedReleaseCargoHome refuses ~/.cargo and verifyCargoCrateCache checks Cargo.lock SHA-256", () => {

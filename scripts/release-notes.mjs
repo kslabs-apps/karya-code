@@ -13,8 +13,13 @@ export function notes(changelog, tag, opts = {}) {
   const version = versionOf(tag);
   const heading = `${tag.startsWith("mac-") ? "macOS " : tag.startsWith("windows-") ? "Windows " : ""}${version}`;
   const lines = changelog.replaceAll("\r", "").split("\n");
-  const start = lines.findIndex((l) => l.startsWith(`## [${heading}]`));
-  if (start < 0) throw new Error(`CHANGELOG.md has no section for ${heading}`);
+  let start = lines.findIndex((l) => l.startsWith(`## [${heading}]`));
+  if (start < 0 && heading !== version) {
+    start = lines.findIndex((l) => l.startsWith(`## [${version}]`));
+  }
+  if (start < 0) {
+    throw new Error(`CHANGELOG.md has no section for ${heading}${heading !== version ? ` or ${version}` : ""}`);
+  }
   const length = lines.slice(start + 1).findIndex((l) => l.startsWith("## "));
   const section = lines.slice(start + 1, length < 0 ? undefined : start + 1 + length).join("\n").trim();
   const install = [];

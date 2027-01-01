@@ -39,7 +39,7 @@ try {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $out = & node 'node_modules\ks-utility\typescript\tools\run-selftest.mjs' $exe '--app' 'ks-code' '--required' 'selftest-required.json' 2>&1
+        $out = & node 'node_modules\ks-utility\typescript\tools\run-selftest.mjs' $exe '--app' 'ks-code' '--required' 'selftest-required.json' '--timeout' '40' 2>&1
         $rc = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prev

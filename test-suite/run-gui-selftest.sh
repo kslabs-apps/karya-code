@@ -40,7 +40,16 @@ if [ "$DEVICE" = "mac" ]; then
     echo "FAIL: missing SHA256SUMS at $META_SUMS" >&2
     exit 1
   fi
-  GOT_SHA="$(shasum -a 256 "$DEV_DMG" | awk '{print $1}' | tr 'A-F' 'a-f')"
+  sha256_file() {
+    if command -v shasum >/dev/null 2>&1; then
+      shasum -a 256 "$1" | awk '{print $1}' | tr 'A-F' 'a-f'
+    elif command -v sha256sum >/dev/null 2>&1; then
+      sha256sum "$1" | awk '{print $1}' | tr 'A-F' 'a-f'
+    else
+      node -e 'const fs=require("node:fs"),c=require("node:crypto");const h=c.createHash("sha256");fs.createReadStream(process.argv[1]).on("data",d=>h.update(d)).on("end",()=>console.log(h.digest("hex"))).on("error",e=>{console.error(e.message);process.exit(1)})' "$1"
+    fi
+  }
+  GOT_SHA="$(sha256_file "$DEV_DMG")"
   node -e '
     const fs = require("node:fs");
     const [sumsPath, targetName, gotSha] = process.argv.slice(1);
@@ -82,7 +91,7 @@ if [ "$DEVICE" = "mac" ]; then
     for f in settings.toml conversations.db model-keys.json; do
       p="$PROD_DIR/$f"
       if [ -f "$p" ]; then
-        echo "$f=$(shasum -a 256 "$p" | awk '{print $1}')"
+        echo "$f=$(sha256_file "$p")"
       else
         echo "$f=absent"
       fi

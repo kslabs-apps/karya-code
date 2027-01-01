@@ -39,7 +39,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ALLOWED_PLATFORMS as PROOF_ALLOWED_PLATFORMS,
@@ -759,7 +759,7 @@ export function verifyMacCertMatch({ keychainCertSha256, installedAppCertSha256 
 /** Resolves a macOS keychain name (e.g. `ks-release`) or path to its absolute file path. */
 export function resolveKeychainPath(keychainName) {
   if (!keychainName) throw new Error("keychain name is required");
-  if (keychainName.includes("/")) return resolve(keychainName);
+  if (keychainName.includes("/") || keychainName.includes("\\") || isAbsolute(keychainName)) return resolve(keychainName);
   if (keychainName.endsWith(".keychain-db") || keychainName.endsWith(".keychain")) {
     return join(homedir(), "Library/Keychains", keychainName);
   }
