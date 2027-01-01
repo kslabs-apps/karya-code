@@ -1884,11 +1884,19 @@ mod tests {
     }
 
     fn talk_in(here: &Path, fake: Fake, ledger: Ledger, person: bool, typed: &str, wish: Wish) -> (i32, String, Ledger) {
+        static NEXT_DATA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let data = std::env::temp_dir().join(format!(
+            "ks-code-cli-data-{}-{}",
+            std::process::id(),
+            NEXT_DATA.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let mut talk = Talk {
-            ledger, providers: Providers::new(vec![Arc::new(fake)]), l: Language::English, data: "/nowhere".into(), here: here.into(),
+            ledger, providers: Providers::new(vec![Arc::new(fake)]), l: Language::English, data: data.clone(), here: here.into(),
             model: None, person, palette: view::Palette::Plain, width: 80, local_notice_shown: false, input: Cursor::new(typed.to_owned()), out: Vec::new(),
         };
-        let Ok(code) = talk.run(wish) else { panic!() };
+        let ran = talk.run(wish);
+        let _ = std::fs::remove_dir_all(&data);
+        let Ok(code) = ran else { panic!() };
         (code, String::from_utf8(talk.out).unwrap(), talk.ledger)
     }
 
@@ -2029,6 +2037,8 @@ mod tests {
         assert_eq!(l.standing(&thread.id).unwrap().mode, Mode::Build);
         let _ = std::fs::remove_dir_all(here);
     }
+
+    include!("cli_test.rs");
 
     #[test]
     fn what_a_model_writes_cannot_steer_the_terminal() {
