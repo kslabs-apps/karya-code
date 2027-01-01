@@ -33,7 +33,7 @@ elif [ "$DEVICE" = "windows" ]; then
   node "$WIN_TEST_JS" run-ui-task \
     test-suite/win-cargo-test.ps1 \
     "$REMOTE_STATUS" \
-    345 \
+    285 \
     -- \
     -RepoDir "C:\\ks-windows-test\\dev\\karya-round-${SHORT}" \
     -Variant dev

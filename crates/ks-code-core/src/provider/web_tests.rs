@@ -1050,3 +1050,39 @@ fn what_a_request_held_counts_the_cached_part_once() {
     assert_eq!(request_tokens(Kind::Google, usage), Some(10));
     assert_eq!(request_tokens(Kind::OpenAi, crate::provider::Usage::default()), None);
 }
+
+#[test]
+fn mlx_and_llama_server_presets_and_tok_per_sec_telemetry() {
+    let mlx = PRESETS.iter().find(|p| p.name == "MLX").expect("MLX preset missing");
+    assert_eq!((mlx.kind, mlx.address), (Kind::OpenAi, "http://127.0.0.1:8080/v1"));
+    let mlx_src = Source::new("own-mlx", mlx.kind, mlx.address, "qwen3-coder-30b-mlx", "32000", false).unwrap();
+    assert!(mlx_src.is_here());
+    assert!(mlx_src.title().starts_with("MLX: "), "{}", mlx_src.title());
+
+    let llama = PRESETS.iter().find(|p| p.name == "llama-server").expect("llama-server preset missing");
+    assert_eq!((llama.kind, llama.address), (Kind::OpenAi, "http://127.0.0.1:8081/v1"));
+    let llama_src = Source::new("own-llama", llama.kind, llama.address, "qwen3-coder", "32000", false).unwrap();
+    assert!(llama_src.is_here());
+    assert!(llama_src.title().starts_with("llama-server: "), "{}", llama_src.title());
+
+    let mut heard = Heard::default();
+    heard.take(
+        Kind::OpenAi,
+        &json!({
+            "choices": [{ "delta": { "content": "hi" }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 48 },
+            "timings": { "predicted_per_second": 62.44 }
+        }),
+    );
+    assert_eq!(heard.reported_tok_per_sec, Some(62.44));
+    assert_eq!(crate::provider::format_tok_per_sec(62.44), Some("62.4 tok/s".into()));
+    assert_eq!(crate::provider::format_tok_per_sec(0.0), None);
+    assert_eq!(crate::provider::format_tok_per_sec(f64::NAN), None);
+
+    let fallback = crate::provider::TokenSpeed {
+        output_tokens: 100,
+        elapsed_ms: 2_000,
+        reported_tok_per_sec: None,
+    };
+    assert_eq!(fallback.tokens_per_second(), Some(50.0));
+}

@@ -54,6 +54,9 @@ function Run-Step([string]$label, [string]$exe, [string[]]$cmdArgs) {
 try {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Program Files\nodejs;C:\Program Files\Git\bin;C:\Program Files\Git\cmd;$env:PATH"
     $env:CARGO_TARGET_DIR = "C:\ks-windows-test\build\karya-target"
+    $env:TEMP = "C:\ks-windows-test\tmp"
+    $env:TMP = $env:TEMP
+    New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
     Set-Location $RepoDir
     if ($Variant -eq 'prod') {
         Run-Step "cargo-test-prod" "cargo" @("test", "--locked", "--workspace", "--quiet")

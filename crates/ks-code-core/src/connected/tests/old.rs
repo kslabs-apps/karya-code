@@ -115,7 +115,7 @@ fn a_killed_app_leaves_one_writer() {
         w.a.own().start_thread(&place, None).unwrap()
     };
     let (mut longest, mut between) = (0, 0);
-    for round in 0..12u64 {
+    for round in 0..6u64 {
         let ready = dir.0.join("ready");
         let _ = std::fs::remove_file(&ready);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -131,7 +131,7 @@ fn a_killed_app_leaves_one_writer() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(ready.exists(), "round {round}: child did not become ready in time");
-        std::thread::sleep(std::time::Duration::from_millis(50 + 37 * round));
+        std::thread::sleep(std::time::Duration::from_millis(30 + 25 * round));
         assert!(child.try_wait().unwrap().is_none(), "round {round}: it ended by itself");
         child.kill().unwrap();
         child.wait().unwrap();

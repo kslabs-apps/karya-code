@@ -6,7 +6,7 @@ use std::os::raw::c_char;
 use crate::pill::{View, lines};
 
 unsafe extern "C" {
-    fn ks_mac_pill_show(title: *const c_char, front: *const c_char, lines: *const c_char);
+    fn ks_mac_pill_show(title: *const c_char, front: *const c_char, lines: *const c_char, quota: *const c_char);
     fn ks_mac_pill_hide();
     fn ks_mac_pill_take_clicked(buf: *mut c_char, cap: usize) -> usize;
 }
@@ -17,9 +17,14 @@ pub fn show(view: Option<&View>) {
         return unsafe { ks_mac_pill_hide() };
     };
     let c = |s: &str| CString::new(s.replace('\0', " ")).unwrap_or_default();
-    let (title, front, menu) = (c(&view.title), c(&view.front), c(&lines(&view.entries)));
+    let (title, front, menu, quota) = (
+        c(&view.title),
+        c(&view.front),
+        c(&lines(&view.entries)),
+        c(view.quota.as_deref().unwrap_or("")),
+    );
     // SAFETY: NUL-terminated strings that live until the call returns; Objective-C copies them.
-    unsafe { ks_mac_pill_show(title.as_ptr(), front.as_ptr(), menu.as_ptr()) };
+    unsafe { ks_mac_pill_show(title.as_ptr(), front.as_ptr(), menu.as_ptr(), quota.as_ptr()) };
 }
 
 pub fn take_clicked() -> Option<Option<String>> {

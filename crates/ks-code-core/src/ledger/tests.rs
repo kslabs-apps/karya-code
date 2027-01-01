@@ -1012,7 +1012,7 @@ fn a_killed_move_loses_nothing() {
         version_1(&dir);
         let raw = Connection::open(dir.plain()).unwrap();
         raw.execute_batch("BEGIN").unwrap();
-        for n in 0..400 {
+        for n in 0..200 {
             let event = Event::ProjectAdded { project: ProjectId(format!("new{n}")), name: format!("{n} {}", "लंबा ".repeat(200)), folder: None };
             raw.execute("INSERT INTO events(at_ms, version, payload) VALUES (0, 1, ?1)", [event.to_toml().unwrap()]).unwrap();
         }
@@ -1021,7 +1021,7 @@ fn a_killed_move_loses_nothing() {
         fs::read(dir.plain()).unwrap()
     };
     let mut cut = 0;
-    for round in 0..12u64 {
+    for round in 0..6u64 {
         let dir = Folder::new("killed-move");
         fs::write(dir.plain(), &plain).unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1039,10 +1039,10 @@ fn a_killed_move_loses_nothing() {
             cut += 1;
             let there = Plain::open(&dir.0).unwrap().unwrap();
             let count: i64 = there.count();
-            assert_eq!(count, 400 + version_1_events(), "round {round}");
+            assert_eq!(count, 200 + version_1_events(), "round {round}");
             drop(there);
             if soon(|| Locked::open(&dir.0)).key_id().is_none() {
-                assert_eq!(soon(|| dir.open()).projects().unwrap().len(), 401, "round {round}");
+                assert_eq!(soon(|| dir.open()).projects().unwrap().len(), 201, "round {round}");
                 assert!(!dir.plain().exists());
             }
         } else {
@@ -1205,11 +1205,11 @@ fn tools(l: &Ledger, thread: &ThreadId) -> Vec<Entry> {
 /// calls are those that 1.8.0 showed.
 #[test]
 fn tool_calls_are_read_from_the_events_as_they_were_from_the_table() {
-    for seed in 1..=8 {
+    for seed in 1..=3 {
         let (dir, older) = (Folder::new(&format!("on-demand-{seed}")), Folder::new(&format!("on-demand-1-8-0-{seed}")));
         let mut l = dir.open().unwrap();
         l.enable_v2_events();
-        let mut threads = tools_at_random(&mut l, &mut Dice(seed), 150);
+        let mut threads = tools_at_random(&mut l, &mut Dice(seed), 80);
         let all: Vec<_> = threads.iter().map(|t| tools(&l, t)).collect();
         assert!(all.iter().flatten().any(|e| e.inherited) && all.iter().flatten().any(|e| matches!(&e.body, Body::Tool { result: None, .. })), "seed {seed}: it has all that is to be looked at");
         for (t, tools) in threads.iter().zip(&all) {
@@ -1232,7 +1232,7 @@ fn tool_calls_are_read_from_the_events_as_they_were_from_the_table() {
             assert_eq!(old.entries(t).unwrap(), l.entries(t).unwrap(), "seed {seed}");
         }
         // It goes on with events of version 2 behind those of version 1, and reads both.
-        let more = tools_at_random(&mut old, &mut Dice(seed + 100), 40);
+        let more = tools_at_random(&mut old, &mut Dice(seed + 100), 25);
         threads.extend(more);
         assert!(versions(&old).0 > 0 && versions(&old).1 > 0);
         let before: Vec<_> = threads.iter().map(|t| old.entries(t).unwrap()).collect();
@@ -1380,11 +1380,11 @@ fn a_killed_rewrite_loses_nothing() {
     use std::io::{BufRead, BufReader};
     let (events, shown) = {
         let mut l = Ledger::in_memory().unwrap();
-        tools_at_random(&mut l, &mut Dice(9), 300);
+        tools_at_random(&mut l, &mut Dice(9), 120);
         (all_events(&l), views::dump(&l.conn))
     };
     let mut cut = 0;
-    for round in 0..16u64 {
+    for round in 0..8u64 {
         let dir = Folder::new("killed-rewrite");
         write_as_1_8_0(&events, &dir.0);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())

@@ -55,7 +55,7 @@ static void ks_pill_choose(NSString *thread) {
             continue;
         }
         NSMenuItem *entry = [[NSMenuItem alloc] initWithTitle:part[2] action:@selector(chosen:) keyEquivalent:@""];
-        if ([part[0] isEqualToString:@"h"]) {
+        if ([part[0] isEqualToString:@"h"] || [part[0] isEqualToString:@"s"]) {
             entry.action = nil;
             entry.enabled = NO;
         } else {
@@ -72,12 +72,13 @@ static void ks_pill_choose(NSString *thread) {
 
 @end
 
-void ks_mac_pill_show(const char *title_c, const char *front_c, const char *lines_c) {
+void ks_mac_pill_show(const char *title_c, const char *front_c, const char *lines_c, const char *quota_c) {
     @autoreleasepool {
         if (![NSThread isMainThread] || title_c == NULL || front_c == NULL || lines_c == NULL) {
             return;
         }
         NSString *title = [NSString stringWithUTF8String:title_c] ?: @"";
+        NSString *quota = quota_c != NULL ? ([NSString stringWithUTF8String:quota_c] ?: @"") : @"";
         g_front = [NSString stringWithUTF8String:front_c] ?: @"";
         g_lines = [NSString stringWithUTF8String:lines_c] ?: @"";
         if (g_item == nil) {
@@ -88,8 +89,10 @@ void ks_mac_pill_show(const char *title_c, const char *front_c, const char *line
             [g_item.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
         }
         g_item.button.title = [@"\u25D4 " stringByAppendingString:title];
-        g_item.button.toolTip = @"Karya Code";
-        g_item.button.accessibilityLabel = [@"Karya Code: " stringByAppendingString:title];
+        g_item.button.toolTip = quota.length > 0 ? [NSString stringWithFormat:@"Karya Code · %@", quota] : @"Karya Code";
+        g_item.button.accessibilityLabel = quota.length > 0
+            ? [NSString stringWithFormat:@"Karya Code: %@ · %@", title, quota]
+            : [@"Karya Code: " stringByAppendingString:title];
     }
 }
 

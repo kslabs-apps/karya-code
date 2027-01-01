@@ -196,6 +196,46 @@ pub fn check_result_diff<'a>(
     }
 }
 
+/// Comparison between paths an agent claimed to edit and paths actually present in `git diff`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedDiffReport {
+    /// Paths claimed as edited that did not appear in the actual diff.
+    pub missing_from_diff: Vec<String>,
+    /// Paths modified in the actual diff that the agent never claimed.
+    pub unclaimed_in_diff: Vec<String>,
+}
+
+impl ClaimedDiffReport {
+    pub fn is_exact_match(&self) -> bool {
+        self.missing_from_diff.is_empty() && self.unclaimed_in_diff.is_empty()
+    }
+}
+
+/// Verifies claimed edit outcomes match actual file diffs deterministically.
+pub fn verify_claimed_edits<'a>(
+    claimed_paths: impl IntoIterator<Item = &'a str>,
+    actual_diff_paths: impl IntoIterator<Item = &'a str>,
+) -> ClaimedDiffReport {
+    let normalize_set = |paths: Box<dyn Iterator<Item = &'a str> + '_>| {
+        let mut set = std::collections::BTreeSet::new();
+        for raw in paths {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                set.insert(normalize_guard_path(trimmed));
+            }
+        }
+        set
+    };
+    let claimed = normalize_set(Box::new(claimed_paths.into_iter()));
+    let actual = normalize_set(Box::new(actual_diff_paths.into_iter()));
+    let missing_from_diff = claimed.difference(&actual).cloned().collect();
+    let unclaimed_in_diff = actual.difference(&claimed).cloned().collect();
+    ClaimedDiffReport {
+        missing_from_diff,
+        unclaimed_in_diff,
+    }
+}
+
 /// Normalizes slashes and leading `./` segments for deterministic comparisons.
 fn normalize_guard_path(path: &str) -> String {
     let mut s = path.trim().replace('\\', "/");
@@ -413,5 +453,38 @@ specs/draft-85.md
             panic!("expected tools/list answer");
         };
         assert_eq!(canonical_json_string(&r1), canonical_json_string(&r2));
+    }
+
+    #[test]
+    fn result_diff_guard_catches_claimed_vs_actual_mismatches() {
+        let exact = verify_claimed_edits(["./src\\a.rs", "src/b.rs"], ["src/b.rs", "src/a.rs"]);
+        assert!(exact.is_exact_match());
+
+        let mismatch = verify_claimed_edits(["src/a.rs", "src/phantom.rs"], ["src/a.rs", "Cargo.lock"]);
+        assert!(!mismatch.is_exact_match());
+        assert_eq!(mismatch.missing_from_diff, vec!["src/phantom.rs"]);
+        assert_eq!(mismatch.unclaimed_in_diff, vec!["Cargo.lock"]);
+    }
+
+    #[test]
+    fn canonical_json_is_byte_identical_across_shuffled_map_insertions() {
+        let mut m1 = std::collections::HashMap::new();
+        m1.insert("zeta", json!({ "b": 2, "a": 1 }));
+        m1.insert("alpha", json!("ok"));
+        m1.insert("mid", json!([1, { "y": true, "x": false }]));
+
+        let mut m2 = std::collections::HashMap::new();
+        m2.insert("mid", json!([1, { "x": false, "y": true }]));
+        m2.insert("alpha", json!("ok"));
+        m2.insert("zeta", json!({ "a": 1, "b": 2 }));
+
+        let v1 = serde_json::to_value(&m1).unwrap();
+        let v2 = serde_json::to_value(&m2).unwrap();
+        let first = canonical_json_string(&v1);
+        for _ in 0..5 {
+            assert_eq!(canonical_json_string(&v2).as_bytes(), first.as_bytes());
+        }
+        assert!(first.find("\"alpha\"").unwrap() < first.find("\"mid\"").unwrap());
+        assert!(first.find("\"mid\"").unwrap() < first.find("\"zeta\"").unwrap());
     }
 }

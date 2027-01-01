@@ -108,9 +108,11 @@ const fn preset(name: &'static str, kind: Kind, address: &'static str) -> Preset
     Preset { name, kind, address }
 }
 
-pub const PRESETS: [Preset; 11] = [
+pub const PRESETS: [Preset; 13] = [
     preset("Ollama", Kind::OpenAi, "http://127.0.0.1:11434/v1"),
     preset("LM Studio", Kind::OpenAi, "http://127.0.0.1:1234/v1"),
+    preset("MLX", Kind::OpenAi, "http://127.0.0.1:8080/v1"),
+    preset("llama-server", Kind::OpenAi, "http://127.0.0.1:8081/v1"),
     preset("llama.cpp", Kind::OpenAi, "http://127.0.0.1:8080/v1"),
     preset("OpenAI", Kind::OpenAi, "https://api.openai.com/v1"),
     preset("Anthropic", Kind::Anthropic, "https://api.anthropic.com/v1"),
@@ -491,6 +493,8 @@ impl Web {
             round_done: false,
             want_suggestion: want_suggestion && !self.source.is_here(),
             whole_snapshot: None,
+            round_started_at: None,
+            last_chunk_at: None,
             over: false,
         };
         if self.source.kind == Kind::Anthropic {
@@ -881,6 +885,8 @@ struct Talk {
     /// Stays false while the switch is OFF so zero conversation copy is kept.
     want_suggestion: bool,
     whole_snapshot: Option<crate::next_message::WholeSnapshot>,
+    round_started_at: Option<std::time::Instant>,
+    last_chunk_at: Option<std::time::Instant>,
     over: bool,
 }
 
@@ -937,6 +943,8 @@ impl Talk {
         }
         self.heard = Heard::default();
         self.round_done = false;
+        self.round_started_at = Some(std::time::Instant::now());
+        self.last_chunk_at = None;
         let mut input = settings(&self.source.url(), self.source.kind, self.key.as_ref());
         header(&mut input, "Content-Type: application/json");
         // Without it a large question waits a second for a word of the server.
@@ -1213,6 +1221,7 @@ impl Talk {
             return Err(ProviderError { problem: p, reset_at, scope, ..self.refusal(400, &detail) });
         }
         if let Some(text) = self.heard.take(self.source.kind, &said).filter(|t| !t.is_empty()) {
+            self.last_chunk_at = Some(std::time::Instant::now());
             self.ready.push_back(Delta::Text(text));
         }
         Ok(false)
@@ -1323,6 +1332,20 @@ impl Answer for Talk {
         request_tokens(self.source.kind, self.heard.usage?)
     }
 
+    fn tokens_per_second(&self) -> Option<f64> {
+        let elapsed_ms = match (self.round_started_at, self.last_chunk_at) {
+            (Some(start), Some(end)) => end.saturating_duration_since(start).as_millis() as u64,
+            (Some(start), None) => start.elapsed().as_millis() as u64,
+            _ => 0,
+        };
+        let speed = super::TokenSpeed {
+            output_tokens: self.heard.usage.and_then(|u| u.output_tokens).unwrap_or(0),
+            elapsed_ms,
+            reported_tok_per_sec: self.heard.reported_tok_per_sec,
+        };
+        speed.tokens_per_second()
+    }
+
     fn stop_next_round(&self) -> bool {
         self.no_next_round.store(true, Ordering::Release);
         true
@@ -1353,6 +1376,7 @@ struct Heard {
     stopped: Option<String>,
     rest: String,
     usage: Option<super::Usage>,
+    reported_tok_per_sec: Option<f64>,
 }
 
 impl Heard {
@@ -1443,6 +1467,12 @@ impl Heard {
     }
 
     fn record_usage(&mut self, kind: Kind, said: &Value) {
+        if let Some(rate) = said["timings"]["predicted_per_second"].as_f64()
+            && rate.is_finite()
+            && rate > 0.0
+        {
+            self.reported_tok_per_sec = Some(rate);
+        }
         let parsed = match kind {
             Kind::OpenAi => {
                 let u = &said["usage"];

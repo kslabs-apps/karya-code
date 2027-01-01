@@ -10,7 +10,7 @@
     "cargo test --locked -p ks-code-cli --quiet --features dev exits 0",
     "ks-code-core codex feature test exits 0"
   ],
-  "seconds": 360,
+  "seconds": 300,
   "level": "core",
   "paths": [],
   "from": "Spec 12 §3e / D88"
