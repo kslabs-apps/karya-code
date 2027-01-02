@@ -4,6 +4,25 @@ All notable changes to Karya Code. Versions follow [SemVer](https://semver.org/)
 
 ## [Unreleased]
 
+## [1.10.1] - 2027-01-02
+
+### Added
+- **Offline issue ledger & Settings support panel (Spec 96, A7):** added local-only user notes and a structured fault journal under Settings, wired to real `DbLockRetry`, `OpDiskFull`, and `ShellHelperTimeout` callers across `ledger`, `compact`, `mcp_client`, and `shell` (`CD-176`).
+
+### Changed
+- **Updated `ks-core` pin to `v0.44.4`:** refreshed the Rust `ks-utility` pin and `Cargo.lock` to `v0.44.4`.
+- **Release workflow default:** `KS_BUILD_PLACE` now defaults to `'own'` in `.github/workflows/release.yml` so hosted package/publish jobs are skipped unless explicitly set to `'github'`.
+
+### Fixed
+- **Safer ledger rewrites & live-handle reopen (`CD-175`):** added shared/exclusive `conversations.open.lock`, `file_id`-based stale-handle detection and clean reopen in `own()`/`refresh()`/`commit()`, owner-locked `recover_rewrite_files`, and owner-locked `.old` cleanup in `unlock_as`.
+- **Windows `Path` import fix (`CD-175`):** imported `std::path::Path` in `link::windows::calls` for `file_id`.
+- **Directory-scoped always-allow (`CD-177`):** commands with non-empty `ask.detail` (such as a non-project `cwd`) can no longer offer, save, or auto-approve an `"Always allow this command"` rule.
+- **Concealed clipboard tag detection (`CD-178`):** `PaletteAction::AddClipboardClip` now checks macOS `NSPasteboard` and Windows clipboard concealed/transient markers so secret clips are tagged and skipped when bundling.
+- **Live circuit breaker & deterministic tool schemas (`CD-179`):** wired `EditCircuitBreaker` into `web_work::Work::carry_out` (escalating on edit #6+ to the same file and resetting on passing test runs), `serialize_tool_schemas` into `tools/list`, and canonical sorted `tools_json`.
+- **HTML→Markdown compaction (`CD-180`):** added a `looks_like_html` guard and wired `html_to_md` into browser and MCP `text_of` paths to strip `<script>`, `<style>`, and `<nav>` bloat.
+- **Adaptive post-action UI-settle (`CD-181`):** wired non-destructive `settle_snapshot` and `wait_for_desktop_settle` (`<= 400 ms`) after successful actions in `ks-code-computer` without invalidating cached handles.
+- **Dismiss clears Windows rollback marker (`CD-182`):** clicking Dismiss on a rolled-back update notice now calls `engine::clear_rolled_back` so both macOS `failed-update.json` and Windows `failed-install.json` are removed.
+
 ## [1.10.0] - 2027-01-01
 
 ### Added

@@ -186,15 +186,15 @@ test("licences metadataArgs filters by platform for notices and stays unfiltered
   assert.deepEqual(metadataArgs(TARGETS.macos), ["metadata", "--locked", "--format-version", "1", "--filter-platform", "aarch64-apple-darwin"]);
 });
 
-// Spec 23 §4a: KS_BUILD_PLACE defaults to github (identical to 1.5.0); own skips package jobs, runs verify-windows-own, and uses publish-own.
-test("release workflow supports KS_BUILD_PLACE github (default) and own", () => {
+// Spec 23 §4a: KS_BUILD_PLACE defaults to own; setting github runs hosted package jobs, while own skips them, runs verify-windows-own, and uses publish-own.
+test("release workflow supports KS_BUILD_PLACE own (default) and github", () => {
   const wf = read(".github/workflows/release.yml");
   for (const name of ["package-mac", "package-windows"]) {
     const body = jobBlock(wf, name);
-    assert.ok(body.includes("(vars.KS_BUILD_PLACE || 'github') != 'own'"), `${name} must skip when KS_BUILD_PLACE == 'own'`);
+    assert.ok(body.includes("(vars.KS_BUILD_PLACE || 'own') != 'own'"), `${name} must skip when KS_BUILD_PLACE == 'own'`);
   }
   const publish = jobBlock(wf, "publish");
-  assert.ok(publish.includes("(vars.KS_BUILD_PLACE || 'github') != 'own'"), "publish must run only for github build place");
+  assert.ok(publish.includes("(vars.KS_BUILD_PLACE || 'own') != 'own'"), "publish must run only for github build place");
   assert.ok(!/build-place:/m.test(publish), "ks-core v0.36.0 publish workflow does not take build-place input");
 
   const fetchDraftOwn = jobBlock(wf, "fetch-draft-own");
@@ -220,7 +220,7 @@ test("release workflow supports KS_BUILD_PLACE github (default) and own", () => 
   const publishOwn = jobBlock(wf, "publish-own");
   assert.match(publishOwn, /^    needs: \[version, approve, proofs, fetch-draft-own, verify-windows-own\]$/m, "publish-own must wait for fetch-draft-own and verify-windows-own");
   assert.match(publishOwn, /^    environment: production$/m, "publish-own must run in environment production");
-  assert.ok(publishOwn.includes("(vars.KS_BUILD_PLACE || 'github') == 'own'"), "publish-own must run only when KS_BUILD_PLACE == 'own'");
+  assert.ok(publishOwn.includes("(vars.KS_BUILD_PLACE || 'own') == 'own'"), "publish-own must run only when KS_BUILD_PLACE == 'own'");
   assert.ok(publishOwn.includes("fetch-depth: 0"), "publish-own must fetch full history for same-tree parent lookup");
   assert.ok(publishOwn.includes("node scripts/release-build.mjs verify-draft"), "publish-own must verify draft files");
   assert.ok(publishOwn.includes("release-verify.mjs published"), "publish-own must run published check");
