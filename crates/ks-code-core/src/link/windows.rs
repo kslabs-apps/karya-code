@@ -26,7 +26,7 @@ mod calls {
     use std::io::{Error, Result};
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
 
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
