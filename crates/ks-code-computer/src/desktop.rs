@@ -211,6 +211,12 @@ pub trait Desktop {
         Err(Fault::Absent)
     }
 
+    /// Lightweight snapshot for adaptive post-action UI-settle polling (`<= 400 ms`).
+    /// Implementations must not invalidate element handles returned by [`Desktop::tree`].
+    fn settle_snapshot(&mut self, window: u64) -> Option<crate::ui_settle::UiSnapshot> {
+        None
+    }
+
     /// One element as it is now.
     fn again(&mut self, handle: u64) -> Result<Element, Fault> {
         Err(Fault::Absent)

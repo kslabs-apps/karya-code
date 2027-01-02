@@ -1055,6 +1055,25 @@ impl Desktop for Mac {
         Ok(Tree { elements, whole })
     }
 
+    fn settle_snapshot(&mut self, window: u64) -> Option<crate::ui_settle::UiSnapshot> {
+        if self.ready(Need::Look).is_err() {
+            return None;
+        }
+        let (_, _, top) = self.windows.iter().find(|(id, ..)| *id == window)?;
+        // SAFETY: `top` is held by `self.windows` for the duration of this call.
+        let top = unsafe { Held::also(top.at()) }?;
+        let (found, whole) = walk(
+            top,
+            256,
+            Instant::now() + Duration::from_millis(200),
+            |it, n, depth| element(it, &self.asked, n as u64, depth, 256),
+        )
+        .ok()?;
+        let elements = found.into_iter().map(|(_, e)| e).collect();
+        let tree = Tree { elements, whole };
+        Some(crate::ui_settle::UiSnapshot::from_tree_hash(crate::server::tree_fingerprint(&tree)))
+    }
+
     fn again(&mut self, handle: u64) -> Result<Element, Fault> {
         self.ready(Need::Look)?;
         self.now(self.held(handle)?, handle)

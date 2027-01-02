@@ -684,3 +684,46 @@ fn what_needs_the_whole_computer_is_said_as_such_and_never_asked_for() {
     assert!(s.log.text().contains("\"state\":\"not done\""));
     assert!(s.on("press_key", "Text", json!({ "key": "enter" })).0, "what accessibility does is still done");
 }
+
+// issue: CD-181
+#[test]
+fn post_action_uses_adaptive_ui_settle_polling_and_preserves_handles() {
+    let mut s = session(ALL);
+    // Transient churn across first 2 polls, then stabilizes on polls 3..5.
+    s.fake.0.borrow_mut().settle_hashes.extend([101, 202, 303, 303, 303]);
+    let started = std::time::Instant::now();
+    let (good, text) = s.on("click", "Save", json!({}));
+    let elapsed = started.elapsed();
+    assert!(good && text.starts_with("Done."), "{text}");
+    let polls = s.fake.0.borrow().settle_polls;
+    assert_eq!(polls, 5, "expected adaptive settle to stop after 2 consecutive stable samples");
+    assert!(
+        elapsed <= std::time::Duration::from_millis(900),
+        "post-action settle should complete promptly (<=400ms wait window), took {elapsed:?}"
+    );
+    // Previously read window handle cache remains valid after settle polling.
+    assert!(s.fake.0.borrow().read == 3);
+}
+
+// issue: CD-181
+#[test]
+fn wait_for_desktop_settle_caps_continuously_changing_ui_at_400ms() {
+    let mut desk = Fake::desk();
+    // Keep changing every poll well beyond the 400 ms hard cap.
+    desk.0.borrow_mut().settle_hashes.extend(1..=100);
+    let stop = Stop::default();
+    let outcome = crate::server::wait_for_desktop_settle(
+        &mut desk,
+        3,
+        &stop,
+        crate::ui_settle::SettleConfig {
+            max_wait_ms: 5_000, // clamped to 400 ms
+            poll_interval_ms: 40,
+            required_stable_samples: 2,
+            max_tile_delta: 4,
+        },
+    )
+    .expect("fake desktop provides settle snapshots");
+    assert!(!outcome.is_settled(), "continuously changing UI should time out: {outcome:?}");
+    assert_eq!(outcome.elapsed_ms(), crate::ui_settle::MAX_SETTLE_WAIT_MS);
+}

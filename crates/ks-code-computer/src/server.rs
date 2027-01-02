@@ -15,6 +15,7 @@ use crate::policy::{Policy, Refusal, secret};
 use crate::rows::{self, Rows, words_of};
 use crate::text::{LONGEST_LABEL, base64, shown};
 use crate::tools::{self, Act, Deed, Place};
+use crate::ui_settle::{self, SettleConfig, SettleOutcome, UiSnapshot};
 
 /// The versions of the protocol in which these few messages are the same; the newest first.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -322,7 +323,7 @@ impl<D: Desktop> Server<D> {
         self.desktop.show_stop(window).map_err(|_| "The Stop control cannot be shown, so nothing is done.")?;
         self.note(tool, &window.app.id, role, "begins")?;
         // From here on everything may have changed: the window with Stop took its time.
-        match (&act.deed, &target.element) {
+        let acted = match (&act.deed, &target.element) {
             (Deed::Click, Some(e)) if e.pressable && e.handle != UNREAD => {
                 self.go_on()?;
                 self.still(window, &target)?;
@@ -353,18 +354,27 @@ impl<D: Desktop> Server<D> {
                 self.still(window, &target)?;
                 if let Deed::Key(key) = &act.deed {
                     self.has_keyboard(window, e)?;
-                    return self.desktop.key(*key).map_err(said);
+                    self.desktop.key(*key).map_err(said)
+                } else {
+                    let Deed::Type(text) = &act.deed else { return Err(CHANGED.into()) };
+                    let mut typed = Ok(());
+                    for part in text.chars().collect::<Vec<_>>().chunks(AT_ONCE) {
+                        self.go_on()?;
+                        self.has_keyboard(window, e)?;
+                        if let Err(err) = self.desktop.type_text(&part.iter().collect::<String>()).map_err(said) {
+                            typed = Err(err);
+                            break;
+                        }
+                    }
+                    typed
                 }
-                let Deed::Type(text) = &act.deed else { return Err(CHANGED.into()) };
-                for part in text.chars().collect::<Vec<_>>().chunks(AT_ONCE) {
-                    self.go_on()?;
-                    self.has_keyboard(window, e)?;
-                    self.desktop.type_text(&part.iter().collect::<String>()).map_err(said)?;
-                }
-                Ok(())
             }
             (Deed::Type(_) | Deed::Key(_), None) => Err(CHANGED.into()),
+        };
+        if acted.is_ok() && !self.stop.is_set() {
+            let _ = wait_for_desktop_settle(&mut self.desktop, window.id, &self.stop, SettleConfig::default());
         }
+        acted
     }
 
     fn target(&mut self, window: &Window, act: &Act) -> Result<Target, String> {
@@ -522,6 +532,72 @@ impl<D: Desktop> Server<D> {
     fn note(&mut self, tool: &str, app: &str, role: &str, state: &str) -> Result<(), String> {
         self.journal.note(tool, app, role, state).map_err(|_| "The log cannot be written, so this is not done.".into())
     }
+}
+
+/// Deterministic fingerprint of a window's accessibility tree (excluding transient handles).
+pub(crate) fn tree_fingerprint(tree: &crate::desktop::Tree) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    tree.whole.hash(&mut h);
+    tree.elements.len().hash(&mut h);
+    for e in &tree.elements {
+        e.depth.hash(&mut h);
+        e.role.hash(&mut h);
+        e.label.hash(&mut h);
+        match &e.value {
+            Value::None => 0u8.hash(&mut h),
+            Value::Text(t) if !secret(e) => {
+                1u8.hash(&mut h);
+                t.hash(&mut h);
+            }
+            Value::Text(_) | Value::Secret => 2u8.hash(&mut h),
+        }
+        e.enabled.hash(&mut h);
+        e.pressable.hash(&mut h);
+        e.place.x.to_bits().hash(&mut h);
+        e.place.y.to_bits().hash(&mut h);
+        e.place.width.to_bits().hash(&mut h);
+        e.place.height.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Polls `desktop.settle_snapshot(window_id)` using [`ui_settle::wait_for_settle`] until the UI
+/// stabilizes or the `<= 400 ms` bound expires. Returns immediately if snapshots are unavailable.
+pub fn wait_for_desktop_settle<D: Desktop>(
+    desktop: &mut D,
+    window_id: u64,
+    stop: &Stop,
+    config: SettleConfig,
+) -> Option<SettleOutcome> {
+    let first = desktop.settle_snapshot(window_id)?;
+    let started = std::time::Instant::now();
+    let mut first_opt = Some(first);
+    let unavailable = std::cell::Cell::new(false);
+    Some(ui_settle::wait_for_settle(
+        config,
+        || {
+            if let Some(snap) = first_opt.take() {
+                return snap;
+            }
+            if stop.is_set() || unavailable.get() {
+                return UiSnapshot::from_tree_hash(0);
+            }
+            match desktop.settle_snapshot(window_id) {
+                Some(snap) => snap,
+                None => {
+                    unavailable.set(true);
+                    UiSnapshot::from_tree_hash(0)
+                }
+            }
+        },
+        |ms| {
+            if !stop.is_set() && !unavailable.get() {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        },
+        || started.elapsed().as_millis() as u64,
+    ))
 }
 
 fn refused(why: Refusal) -> String {

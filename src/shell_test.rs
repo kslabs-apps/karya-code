@@ -2005,7 +2005,9 @@ fn bypass_asks_before_each_tool_of_the_browser_helper(cx: &mut TestAppContext) {
     assert!(ends.iter().all(|e| e.0 == wanted && e.2 == (wanted == ToolStatus::Failed)), "{ends:?}");
     assert_eq!(ends.iter().filter(|e| e.1).count(), usize::from(believed), "only what was read is told");
     assert_eq!(*reached.lock().unwrap(), if believed { &["read", "click", "fill", "open"][..] } else { &[] });
-    assert_eq!(*offered.lock().unwrap(), tools.each_ref().map(|t| t.0), "there is no tool that was not tried here");
+    let mut expected_offered = tools.each_ref().map(|t| t.0);
+    expected_offered.sort_unstable();
+    assert_eq!(*offered.lock().unwrap(), expected_offered, "there is no tool that was not tried here");
     host.kill().unwrap();
     host.wait().unwrap();
 }

@@ -8,6 +8,8 @@
 mod approvals;
 pub mod frame;
 pub mod host;
+#[path = "../../ks-code-core/src/html_to_md.rs"]
+pub mod html_to_md;
 pub mod link;
 pub mod mcp;
 pub mod message;

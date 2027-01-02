@@ -202,3 +202,28 @@ fn silent_mcp_server_timeout_writes_shell_helper_timeout_fault_journal() {
         "expected SHELL_HELPER_TIMEOUT in fault-journal.jsonl, got: {raw}"
     );
 }
+
+// issue: CD-180
+#[test]
+fn mcp_text_of_compacts_html_pages_and_preserves_plain_text() {
+    let html = "<!doctype html><html><head><style>.x{color:red}</style></head><body>\
+                <nav><a href=\"/home\">Nav Noise</a></nav>\
+                <main><h1>Docs Title</h1><p>Useful content.</p></main>\
+                <script>window.__NOISE__ = 'huge';</script>\
+                </body></html>";
+    let compacted = text_of(&json!({ "content": [{ "type": "text", "text": html }] }));
+    assert!(compacted.contains("# Docs Title"), "{compacted}");
+    assert!(compacted.contains("Useful content."), "{compacted}");
+    assert!(!compacted.contains("window.__NOISE__"), "{compacted}");
+    assert!(!compacted.contains("color:red"), "{compacted}");
+    assert!(!compacted.contains("Nav Noise"), "{compacted}");
+
+    let mime_html = text_of(&json!({
+        "content": [{ "type": "resource", "resource": { "mimeType": "text/html; charset=utf-8", "text": "<p>Hello <b>world</b></p><script>bad()</script>" } }]
+    }));
+    assert!(mime_html.contains("Hello **world**"), "{mime_html}");
+    assert!(!mime_html.contains("bad()"), "{mime_html}");
+
+    let plain = "if a < b && c > d { println!(\"Vec<String>\"); }";
+    assert_eq!(text_of(&json!({ "content": [{ "type": "text", "text": plain }] })), plain);
+}

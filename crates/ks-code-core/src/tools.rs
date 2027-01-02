@@ -42,8 +42,8 @@ pub(crate) fn hear(message: &Value, tools: &[&Tool]) -> Heard {
             "serverInfo": { "name": SERVER, "version": env!("CARGO_PKG_VERSION") },
         })),
         Some("tools/list") => {
-            let one = |t: &&Tool| json!({ "name": t.name, "description": t.about, "inputSchema": serde_json::from_str::<Value>(t.input).unwrap_or_default() });
-            answer(json!({ "tools": tools.iter().map(one).collect::<Vec<_>>() }))
+            let listed: Value = serde_json::from_str(&crate::loop_guard::serialize_tool_schemas(tools)).unwrap_or_else(|_| json!([]));
+            answer(json!({ "tools": listed }))
         }
         Some("tools/call") => Heard::Call { name: message["params"]["name"].as_str().unwrap_or_default().into(), input: message["params"]["arguments"].clone() },
         Some(other) if !other.starts_with("notifications/") && other != "ping" => {

@@ -33,6 +33,8 @@ mod panel_test;
 mod tests;
 pub mod text;
 pub mod tools;
+#[path = "../../ks-code-core/src/ui_settle.rs"]
+pub mod ui_settle;
 #[cfg(any(target_os = "macos", windows, test))]
 mod walk;
 #[cfg(windows)]
