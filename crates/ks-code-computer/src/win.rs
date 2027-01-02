@@ -466,6 +466,26 @@ impl Desktop for Win {
         Ok(Tree { elements, whole })
     }
 
+    fn settle_snapshot(&mut self, window: u64) -> Option<crate::ui_settle::UiSnapshot> {
+        // SAFETY: read-only UIA walk; does not touch `self.first`, `self.elements`, or `self.read`.
+        let top = unsafe {
+            self.asker
+                .ui
+                .ElementFromHandleBuildCache(handle(window), &self.asker.asked)
+        }
+        .ok()?;
+        let (found, whole) = walk(
+            top,
+            256,
+            Instant::now() + Duration::from_millis(200),
+            |it, n, depth| self.asker.whole(it, n as u64, depth, 256),
+        )
+        .ok()?;
+        let elements = found.into_iter().map(|(_, e)| e).collect();
+        let tree = Tree { elements, whole };
+        Some(crate::ui_settle::UiSnapshot::from_tree_hash(crate::server::tree_fingerprint(&tree)))
+    }
+
     fn again(&mut self, handle: u64) -> Result<Element, Fault> {
         self.now(self.held(handle)?, handle)
     }

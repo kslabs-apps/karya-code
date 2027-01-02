@@ -895,12 +895,20 @@ impl Talk {
         if self.tools.is_empty() {
             return None;
         }
-        let tools = |one: &dyn Fn(&Offer) -> Value| self.tools.iter().map(one).collect::<Vec<_>>();
-        Some(match self.source.kind {
-            Kind::OpenAi => json!(tools(&|Offer { name, about, input }| json!({ "type": "function", "function": { "name": name, "description": about, "parameters": input } }))),
-            Kind::Anthropic => json!(tools(&|Offer { name, about, input }| json!({ "name": name, "description": about, "input_schema": input }))),
-            Kind::Google => json!([{ "functionDeclarations": tools(&|Offer { name, about, input }| json!({ "name": name, "description": about, "parametersJsonSchema": input })) }]),
-        })
+        let mut ordered: Vec<&Offer> = self.tools.iter().collect();
+        ordered.sort_by(|a, b| a.name.cmp(&b.name));
+        let tools = |one: &dyn Fn(&Offer, Value) -> Value| {
+            ordered
+                .iter()
+                .map(|offer| one(offer, crate::loop_guard::canonical_json_value(&offer.input)))
+                .collect::<Vec<_>>()
+        };
+        let value = match self.source.kind {
+            Kind::OpenAi => json!(tools(&|Offer { name, about, .. }, input| json!({ "type": "function", "function": { "name": name, "description": about, "parameters": input } }))),
+            Kind::Anthropic => json!(tools(&|Offer { name, about, .. }, input| json!({ "name": name, "description": about, "input_schema": input }))),
+            Kind::Google => json!([{ "functionDeclarations": tools(&|Offer { name, about, .. }, input| json!({ "name": name, "description": about, "parametersJsonSchema": input })) }]),
+        };
+        Some(crate::loop_guard::canonical_json_value(&value))
     }
 
     fn body_json(&self) -> (String, String) {

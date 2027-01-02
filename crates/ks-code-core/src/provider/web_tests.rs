@@ -538,7 +538,12 @@ fn each_change_and_command_asks_and_a_no_changes_nothing() {
     assert_eq!((place.text().as_str(), tools.len(), tools[3].2.as_str()), ("three\n", 4, "said"));
     let (_, body) = heard.recv().unwrap();
     let offered: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert!(offered.ends_with(&["Edit", "Write", SHELL]) && body["messages"][0]["content"].as_str().unwrap().contains("Your tools change files"), "{offered:?}");
+    assert!(
+        offered.windows(2).all(|w| w[0] <= w[1])
+            && ["Edit", "Write", SHELL].iter().all(|name| offered.contains(name))
+            && body["messages"][0]["content"].as_str().unwrap().contains("Your tools change files"),
+        "{offered:?}"
+    );
 
     // A yes to all changes is for files only.
     let place = Place::new("files");
@@ -1085,4 +1090,63 @@ fn mlx_and_llama_server_presets_and_tok_per_sec_telemetry() {
         reported_tok_per_sec: None,
     };
     assert_eq!(fallback.tokens_per_second(), Some(50.0));
+}
+
+// issue: CD-179
+#[test]
+fn talk_tools_json_is_byte_stable_regardless_of_tool_order_and_schema_order() {
+    const TOOL_Z: Tool = Tool {
+        name: "zeta",
+        about: "Last",
+        input: r#"{"type":"object","required":["z"],"properties":{"z":{"type":"string"},"a":{"type":"number"}}}"#,
+    };
+    const TOOL_A: Tool = Tool {
+        name: "alpha",
+        about: "First",
+        input: r#"{"properties":{"y":{"type":"boolean"},"b":{"type":"integer"}},"type":"object"}"#,
+    };
+    let make_talk = |kind: Kind, tools: Vec<Offer>| Talk {
+        source: Source::new("own-c4", kind, "http://127.0.0.1:8080/v1", "m", "32000", false).unwrap(),
+        key: None,
+        system: "sys".into(),
+        max_output: 128,
+        messages: Vec::new(),
+        tools,
+        work: None,
+        to_start: Vec::new(),
+        servers: Servers::default(),
+        all_files: false,
+        place: Shared::default(),
+        running: None,
+        headers: None,
+        heard: Heard::default(),
+        total_usage: None,
+        ready: VecDeque::new(),
+        calls: VecDeque::new(),
+        results: Vec::new(),
+        send: Mutex::new(None),
+        replies: channel().1,
+        waits: None,
+        next: None,
+        redirects: Vec::new(),
+        rounds: 0,
+        bytes: 0,
+        include_usage: false,
+        no_next_round: Arc::new(AtomicBool::new(false)),
+        round_done: false,
+        want_suggestion: false,
+        whole_snapshot: None,
+        round_started_at: None,
+        last_chunk_at: None,
+        over: false,
+    };
+    for kind in [Kind::OpenAi, Kind::Anthropic, Kind::Google] {
+        let t1 = make_talk(kind, vec![Offer::of(&TOOL_Z), Offer::of(&TOOL_A)]);
+        let t2 = make_talk(kind, vec![Offer::of(&TOOL_A), Offer::of(&TOOL_Z)]);
+        let j1 = serde_json::to_string(&t1.tools_json().unwrap()).unwrap();
+        let j2 = serde_json::to_string(&t2.tools_json().unwrap()).unwrap();
+        assert_eq!(j1, j2, "{kind:?}");
+        assert!(j1.find("\"alpha\"").unwrap() < j1.find("\"zeta\"").unwrap(), "{kind:?}: {j1}");
+        assert!(j1.find("\"a\"").unwrap() < j1.find("\"z\"").unwrap(), "{kind:?}: {j1}");
+    }
 }

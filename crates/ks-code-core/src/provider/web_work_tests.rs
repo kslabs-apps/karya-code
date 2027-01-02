@@ -499,3 +499,82 @@ fn run_user_command_respects_timeout() {
     assert!(started.elapsed() < Duration::from_secs(5));
     gone(&word);
 }
+
+// issue: CD-179
+#[test]
+fn work_loop_circuit_breaker_escalates_on_sixth_edit_and_resets_on_green_tests() {
+    let place = Place::new("c4-breaker");
+    place.put("a.rs", "v0\n");
+    place.put("b.rs", "x0\n");
+    let mut work = place.work(&["a.rs", "b.rs"]);
+
+    // Edits 1..=5 on a.rs proceed without escalation prompt.
+    for i in 1..=5 {
+        let old = format!("v{}\n", i - 1);
+        let new = format!("v{i}\n");
+        let path = if i % 2 == 0 { "./a.rs" } else { "a.rs" };
+        let (ok, text) = done(&mut work, EDIT, &edit(path, &old, &new));
+        assert!(ok, "edit {i} failed: {text}");
+        assert!(!text.contains("Circuit breaker triggered"), "unexpected escalation on edit {i}: {text}");
+    }
+
+    // Editing another file has its own independent counter.
+    let (ok, text_b) = done(&mut work, EDIT, &edit("b.rs", "x0\n", "x1\n"));
+    assert!(ok && !text_b.contains("Circuit breaker triggered"), "{text_b}");
+
+    // Non-test command and failing test command must NOT reset the counter.
+    let non_test_cmd = if cfg!(windows) { "Write-Output 'cargo test'" } else { "echo 'cargo test'" };
+    assert!(done(&mut work, COMMAND, &command(non_test_cmd, 30)).0);
+    assert!(!is_test_command(non_test_cmd));
+    assert!(is_test_command("cargo test --lib"));
+    assert!(is_test_command("FOO=1 cargo nextest run"));
+    assert!(is_test_command("npm run test"));
+    assert!(is_test_command("pytest tests/"));
+    assert!(is_test_command("python3 -m unittest discover"));
+    assert!(!is_test_command("cat tests/foo.rs"));
+    assert!(!is_test_command("echo pytest"));
+
+    // Edit #6 on a.rs appends the circuit-breaker escalation prompt.
+    let (ok, sixth) = done(&mut work, EDIT, &edit("a.rs", "v5\n", "v6\n"));
+    assert!(ok, "{sixth}");
+    assert!(sixth.contains("Circuit breaker triggered"), "{sixth}");
+    assert!(sixth.contains("a.rs") && sixth.contains("6 times") && sixth.contains("root cause"), "{sixth}");
+
+    // Running a failing test command does not clear the counter, while a passing one does.
+    // Use a real script/binary named `pytest` inside a temp bin dir on Unix so `is_test_command`
+    // and real `Work::carry_out` both execute end-to-end without spawning a nested cargo build.
+    #[cfg(unix)]
+    {
+        let bin_dir = place.0.join("fakebin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_pytest = bin_dir.join("pytest");
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(&fake_pytest, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_pytest, PermissionsExt::from_mode(0o755)).unwrap();
+        let fail_cmd = format!("{} -q", fake_pytest.display());
+        assert!(is_test_command(&fail_cmd), "{fail_cmd}");
+        assert!(!done(&mut work, COMMAND, &command(&fail_cmd, 30)).0);
+        let (ok, seventh) = done(&mut work, EDIT, &edit("a.rs", "v6\n", "v7\n"));
+        assert!(ok && seventh.contains("Circuit breaker triggered"), "{seventh}");
+
+        std::fs::write(&fake_pytest, "#!/bin/sh\nexit 0\n").unwrap();
+        let pass_cmd = format!("{} -q", fake_pytest.display());
+        assert!(is_test_command(&pass_cmd), "{pass_cmd}");
+        let (ok, out) = done(&mut work, COMMAND, &command(&pass_cmd, 30));
+        assert!(ok, "passing test command failed: {out}");
+
+        let (ok, after_reset) = done(&mut work, EDIT, &edit("a.rs", "v7\n", "v8\n"));
+        assert!(ok && !after_reset.contains("Circuit breaker triggered"), "{after_reset}");
+    }
+    #[cfg(windows)]
+    {
+        let fail_test = "cargo test --nonexistent-flag-xyz 2>$null; if ($LASTEXITCODE -eq 0) { exit 1 }";
+        assert!(!done(&mut work, COMMAND, &command(fail_test, 30)).0);
+        let (ok, seventh) = done(&mut work, EDIT, &edit("a.rs", "v6\n", "v7\n"));
+        assert!(ok && seventh.contains("Circuit breaker triggered"), "{seventh}");
+        work.edit_breaker.record_green_tests();
+        let (ok, after_reset) = done(&mut work, EDIT, &edit("a.rs", "v7\n", "v8\n"));
+        assert!(ok && !after_reset.contains("Circuit breaker triggered"), "{after_reset}");
+    }
+}

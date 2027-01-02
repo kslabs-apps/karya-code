@@ -17,6 +17,7 @@ use serde_json::Value;
 use super::program::{Running, Shared, end, is_stopped};
 use super::{AskKind, plainly};
 use crate::files::WritePolicy;
+use crate::loop_guard::{EditCircuitBreaker, EditGuardOutcome};
 use crate::tools::Tool;
 use crate::workers::may_be_changed;
 use crate::{diff, lookup, spec_file};
@@ -94,6 +95,8 @@ pub(super) struct Work {
     seen: HashMap<PathBuf, u64>,
     /// Optional enforcement for `"Only read"` project folders.
     write_policy: Option<WritePolicy>,
+    /// Per-file edit circuit breaker (`Spec 84 §3.2`): escalates on edit #6 without green tests.
+    edit_breaker: EditCircuitBreaker,
 }
 
 pub(super) fn is_one(name: &str) -> bool {
@@ -102,7 +105,7 @@ pub(super) fn is_one(name: &str) -> bool {
 
 impl Work {
     pub fn new(folder: PathBuf) -> Work {
-        Work { folder, seen: HashMap::new(), write_policy: None }
+        Work { folder, seen: HashMap::new(), write_policy: None, edit_breaker: EditCircuitBreaker::new() }
     }
 
     /// Attaches an optional [`WritePolicy`] to enforce `"Only read"` project folders.
@@ -235,15 +238,45 @@ impl Work {
                 {
                     return Some((false, format!("Blocked: command references an Only read folder ({matched}).")));
                 }
-                return run(&self.folder, &command, most, place);
+                let result = run(&self.folder, &command, most, place)?;
+                if result.0 && is_test_command(&command) {
+                    self.edit_breaker.record_green_tests();
+                }
+                return Some(result);
             }
-            Step::Change { file, path, before, after } => self.change(&file, &path, &before, &after).map(|()| "The file is changed."),
-            Step::New { path, text } => self.write(&path, &text).map(|()| "The file is written."),
+            Step::Change { file, path, before, after } => {
+                let guard_key = self.guard_key(&file, &path);
+                self.change(&file, &path, &before, &after)
+                    .map(|()| self.with_edit_guard(&guard_key, "The file is changed."))
+            }
+            Step::New { path, text } => {
+                let guard_key = self.guard_key(&self.folder.join(&path), &path);
+                self.write(&path, &text)
+                    .map(|()| self.with_edit_guard(&guard_key, "The file is written."))
+            }
         };
         Some(match done {
-            Ok(text) => (true, text.into()),
+            Ok(text) => (true, text),
             Err(reason) => (false, reason),
         })
+    }
+
+    fn guard_key(&self, file: &Path, fallback: &str) -> String {
+        let root = self.folder.canonicalize().unwrap_or_else(|_| self.folder.clone());
+        let resolved = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        resolved
+            .strip_prefix(&root)
+            .ok()
+            .map(|rel| rel.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    fn with_edit_guard(&mut self, path: &str, base: &str) -> String {
+        match self.edit_breaker.record_edit(path) {
+            EditGuardOutcome::Continue { .. } => base.to_owned(),
+            EditGuardOutcome::Escalate { prompt, .. } => format!("{base}\n\n{prompt}"),
+        }
     }
 
     fn change(&mut self, file: &Path, path: &str, before: &str, after: &str) -> Result<(), String> {
@@ -296,6 +329,55 @@ fn text_of(file: &Path) -> io::Result<String> {
         return Err(io::Error::other("it is too large"));
     }
     std::fs::read_to_string(file)
+}
+
+/// Returns `true` when `command` invokes a recognized test runner (not `echo cargo test`).
+pub(super) fn is_test_command(command: &str) -> bool {
+    command.split([';', '\n', '|']).any(|part| {
+        part.split("&&").any(|seg| {
+            let mut tokens = seg.split_whitespace().peekable();
+            while let Some(tok) = tokens.peek() {
+                let is_env = tok.contains('=') && !tok.starts_with('=');
+                if is_env || matches!(*tok, "env" | "time" | "nice" | "rtk") {
+                    tokens.next();
+                } else {
+                    break;
+                }
+            }
+            let Some(prog_raw) = tokens.next() else {
+                return false;
+            };
+            let prog = prog_raw
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(prog_raw)
+                .trim_end_matches(".exe")
+                .trim_end_matches(".cmd")
+                .trim_end_matches(".bat")
+                .to_ascii_lowercase();
+            let rest: Vec<String> = tokens.map(|t| t.to_ascii_lowercase()).collect();
+            match prog.as_str() {
+                "pytest" | "py.test" | "jest" | "vitest" | "mocha" | "rspec" | "phpunit"
+                | "ctest" => true,
+                "cargo" => rest.iter().any(|t| t == "test" || t == "nextest"),
+                "go" | "dotnet" | "mvn" | "mvnw" | "make" => {
+                    rest.first().is_some_and(|t| t == "test")
+                }
+                "npm" | "pnpm" | "yarn" | "bun" => {
+                    matches!(rest.first().map(String::as_str), Some("test"))
+                        || (rest.first().map(String::as_str) == Some("run")
+                            && rest.get(1).is_some_and(|t| t == "test"))
+                }
+                "gradle" | "gradlew" => rest
+                    .iter()
+                    .any(|t| t == "test" || t.ends_with(":test") || t.ends_with("unittest")),
+                "python" | "python3" | "py" => {
+                    rest.windows(2).any(|w| w[0] == "-m" && (w[1] == "pytest" || w[1] == "unittest"))
+                }
+                _ => false,
+            }
+        })
+    })
 }
 
 fn mark(text: &str) -> u64 {

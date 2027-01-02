@@ -205,10 +205,22 @@ fn offer(tool: &mut Value) -> Option<Offer> {
 }
 
 /// The texts of a result; of anything else only that it was there.
+/// HTML payloads are compacted to Markdown before entering model context (`Spec 81 §2.2`).
 fn text_of(result: &Value) -> String {
-    let part = |p: &Value| match (p["type"].as_str(), p["text"].as_str().or(p["resource"]["text"].as_str())) {
-        (_, Some(text)) => text.to_owned(),
-        (kind, None) => format!("[{} is not shown]", plainly(shorter(kind.unwrap_or("something"), 40))),
+    let part = |p: &Value| {
+        let is_html_mime = p["resource"]["mimeType"]
+            .as_str()
+            .is_some_and(|m| {
+                let lower = m.to_ascii_lowercase();
+                lower.starts_with("text/html") || lower == "application/xhtml+xml"
+            });
+        match (p["type"].as_str(), p["text"].as_str().or(p["resource"]["text"].as_str())) {
+            (_, Some(text)) if is_html_mime || crate::html_to_md::looks_like_html(text) => {
+                crate::html_to_md::html_to_markdown(text).markdown
+            }
+            (_, Some(text)) => text.to_owned(),
+            (kind, None) => format!("[{} is not shown]", plainly(shorter(kind.unwrap_or("something"), 40))),
+        }
     };
     let texts: Vec<String> = result["content"].as_array().into_iter().flatten().map(part).collect();
     if texts.is_empty() && !result["structuredContent"].is_null() { cut(&result["structuredContent"].to_string()) } else { cut(&texts.join("\n")) }

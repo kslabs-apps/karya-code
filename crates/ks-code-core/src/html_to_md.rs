@@ -11,6 +11,55 @@
 /// Default maximum HTML input bytes processed per conversion.
 pub const DEFAULT_MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 
+/// Heuristic check for whether `text` is an HTML document/fragment rather than plain text or code.
+pub fn looks_like_html(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.is_empty() || !trimmed.contains('<') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype html") {
+        return true;
+    }
+    const STRONG_TAGS: &[&str] = &["html", "head", "body", "script", "style"];
+    if STRONG_TAGS.iter().any(|tag| has_open_html_tag(&lower, tag)) {
+        return true;
+    }
+    const STRUCT_TAGS: &[&str] = &[
+        "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "nav", "main", "article", "section",
+        "header", "footer", "aside", "table", "tr", "td", "th", "ul", "ol", "li", "pre",
+        "blockquote", "iframe", "form", "br", "a",
+    ];
+    let mut hits = 0usize;
+    for tag in STRUCT_TAGS {
+        if has_open_html_tag(&lower, tag) {
+            hits += 1;
+            if hits >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_open_html_tag(lower: &str, tag: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find('<') {
+        let start = pos + rel + 1;
+        let end = start + tag_bytes.len();
+        if end < bytes.len() && &bytes[start..end] == tag_bytes {
+            let next = bytes[end];
+            if next == b'>' || next == b'/' || next.is_ascii_whitespace() {
+                return true;
+            }
+        }
+        pos = start;
+    }
+    false
+}
+
 /// Output of [`html_to_markdown`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HtmlToMdResult {

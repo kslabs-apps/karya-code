@@ -47,6 +47,8 @@ pub struct Screen {
     pub done: Vec<String>,
     pub typed: usize,
     pub png: Option<Picture>,
+    pub settle_hashes: std::collections::VecDeque<u64>,
+    pub settle_polls: usize,
 }
 
 #[derive(Clone, Default)]
@@ -133,6 +135,17 @@ impl Desktop for Fake {
         let screen = self.0.borrow();
         let (_, all) = screen.elements.iter().find(|(id, _)| *id == window).ok_or(Fault::Gone)?;
         Ok(Tree { elements: all.iter().take(most).cloned().collect(), whole: all.len() <= most })
+    }
+
+    fn settle_snapshot(&mut self, window: u64) -> Option<crate::ui_settle::UiSnapshot> {
+        let mut screen = self.0.borrow_mut();
+        screen.settle_polls += 1;
+        if let Some(hash) = screen.settle_hashes.pop_front() {
+            return Some(crate::ui_settle::UiSnapshot::from_tree_hash(hash));
+        }
+        let (_, all) = screen.elements.iter().find(|(id, _)| *id == window)?;
+        let tree = Tree { elements: all.clone(), whole: true };
+        Some(crate::ui_settle::UiSnapshot::from_tree_hash(crate::server::tree_fingerprint(&tree)))
     }
 
     fn again(&mut self, handle: u64) -> Result<Element, Fault> {
