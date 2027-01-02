@@ -258,6 +258,9 @@ enum DeleteConfirm {
     },
 }
 
+#[cfg(test)]
+type ClipboardTagsReader = Box<dyn Fn() -> (Vec<String>, bool)>;
+
 pub struct Shell {
     ledger: Ledger,
     ledger_compact_cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -314,6 +317,8 @@ pub struct Shell {
     fts_session_mode: bool,
     palette: crate::utilities_palette::PaletteState,
     palette_input: Entity<Field>,
+    #[cfg(test)]
+    clipboard_tags_override: Option<ClipboardTagsReader>,
     settings_shown: bool,
     /// The section of Settings chosen last. Not stored.
     settings_at: Section,
@@ -809,6 +814,8 @@ impl Shell {
             fts_session_mode: false,
             palette: crate::utilities_palette::PaletteState::default(),
             palette_input,
+            #[cfg(test)]
+            clipboard_tags_override: None,
             settings_shown: false,
             settings_at: Section::default(),
             extension_at: None,
@@ -2637,7 +2644,14 @@ impl Shell {
             }
             PaletteAction::AddClipboardClip => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    let clip = ks_code_core::utilities::ClipboardClip::plain(text);
+                    let (format_tags, is_concealed_flag) = self.read_clipboard_concealed_tags();
+                    let clip = ks_code_core::utilities::ClipboardClip {
+                        text,
+                        label: None,
+                        source_app: None,
+                        format_tags,
+                        is_concealed_flag,
+                    };
                     self.palette.add_clip(clip);
                 }
                 cx.notify();
@@ -5298,6 +5312,20 @@ impl Shell {
         }
     }
 
+    fn read_clipboard_concealed_tags(&self) -> (Vec<String>, bool) {
+        #[cfg(test)]
+        {
+            if let Some(reader) = &self.clipboard_tags_override {
+                return reader();
+            }
+            (Vec::new(), false)
+        }
+        #[cfg(not(test))]
+        {
+            ks_code_cli::clipboard_tags::current_clipboard_concealed_tags()
+        }
+    }
+
     fn project_always_allows(&self, project: &ProjectId, folder: &str, command: &str) -> bool {
         let Some(data) = self.ledger.data_folder() else { return false };
         match ks_code_core::projects_store::load(&self.ledger, data, project.as_str()) {
@@ -5383,10 +5411,11 @@ impl Shell {
                 }
                 break;
             }
-            // 3. Always allowed exact command (never guarded, never connector).
+            // 3. Always allowed exact command (never guarded, never connector, never non-empty detail).
             if ask.kind == AskKind::Command
                 && ask.server.is_none()
                 && !ask.is_guarded()
+                && ask.detail.trim().is_empty()
                 && !folder_str.is_empty()
                 && self.project_always_allows(&project, &folder_str, &ask.what)
             {
@@ -5660,6 +5689,7 @@ impl Shell {
                 } else if ask.kind == AskKind::Command
                     && ask.server.is_none()
                     && !ask.is_guarded()
+                    && ask.detail.trim().is_empty()
                     && !folder_str.is_empty()
                     && self.project_always_allows(&project, &folder_str, &ask.what)
                 {
@@ -5691,7 +5721,11 @@ impl Shell {
                             if blocks_allow_files {
                                 ask.files = false;
                             }
-                            let allow_always = project_readable && ask.kind == AskKind::Command && ask.server.is_none() && !ask.is_guarded();
+                            let allow_always = project_readable
+                                && ask.kind == AskKind::Command
+                                && ask.server.is_none()
+                                && !ask.is_guarded()
+                                && ask.detail.trim().is_empty();
                             if let Ok(row) = self.attention.push_ask_with_options(
                                 project.clone(),
                                 thread.clone(),
@@ -6481,6 +6515,7 @@ impl Shell {
                     return None;
                 }
                 if matches!(reply, AnswerReply::AlwaysAllowCommand)
+                    && pending.ask_detail.as_deref().is_some_and(|d| d.trim().is_empty())
                     && let Some(cmd) = pending.ask_what.as_deref()
                     && let Some(folder) = self.project_folder_of(&pending.project)
                 {
@@ -6558,6 +6593,7 @@ impl Shell {
         match waiting.reason {
             Reason::Permission => {
                 if matches!(reply, AnswerReply::AlwaysAllowCommand)
+                    && waiting.ask_detail.as_deref().is_some_and(|d| d.trim().is_empty())
                     && let Some(cmd) = waiting.ask_what.as_deref()
                     && let Some(folder) = self.project_folder_of(&waiting.project)
                 {
@@ -8617,7 +8653,8 @@ impl Shell {
             let allow_always = self.project_file_readable(&project)
                 && ask.kind == AskKind::Command
                 && ask.server.is_none()
-                && !ask.is_guarded();
+                && !ask.is_guarded()
+                && ask.detail.trim().is_empty();
             let _ = self.attention.push_ask_with_options(
                 project,
                 thread,
@@ -10584,7 +10621,8 @@ impl Shell {
             let can_always_allow = open_thread.is_some_and(|(_, proj)| self.project_file_readable(proj))
                 && ask.kind == AskKind::Command
                 && ask.server.is_none()
-                && !ask.is_guarded();
+                && !ask.is_guarded()
+                && ask.detail.trim().is_empty();
             let waiting_id = open_thread.and_then(|(tid, _)| {
                 self.attention
                     .pending()
@@ -10602,7 +10640,11 @@ impl Shell {
                         if matches!(att_reply, AnswerReply::AlwaysAllowCommand)
                             && let Some(t) = this.open.clone()
                             && let Some(folder) = this.project_folder_of(&t.project)
-                            && let Some(cmd) = this.open_turn().and_then(Turn::asked).map(|a| a.what.clone())
+                            && let Some(cmd) = this
+                                .open_turn()
+                                .and_then(Turn::asked)
+                                .filter(|a| a.detail.trim().is_empty())
+                                .map(|a| a.what.clone())
                         {
                             let folder_str = folder.to_string_lossy();
                             let _ = this.save_always_allowed(&t.project, &folder_str, &cmd);

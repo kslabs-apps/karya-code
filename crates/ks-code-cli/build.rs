@@ -15,6 +15,7 @@ fn compile_mac_notify() {
     // Each file is its own library; the frameworks are linked once, below.
     compile_objc("mac_notify", "ks_mac_notify");
     compile_objc("mac_pill", "ks_mac_pill");
+    compile_objc("mac_clipboard_tags", "ks_mac_clipboard_tags");
     println!("cargo::rustc-link-lib=framework=UserNotifications");
     println!("cargo::rustc-link-lib=framework=AppKit");
     println!("cargo::rustc-link-lib=framework=Foundation");

@@ -510,7 +510,17 @@ impl AttentionHub {
         ask: &Ask,
         since_ms: u64,
     ) -> io::Result<Waiting> {
-        self.push_ask_with_options(project, thread, task, ask, since_ms, ask.kind == AskKind::Command && ask.server.is_none() && !ask.is_guarded())
+        self.push_ask_with_options(
+            project,
+            thread,
+            task,
+            ask,
+            since_ms,
+            ask.kind == AskKind::Command
+                && ask.server.is_none()
+                && !ask.is_guarded()
+                && ask.detail.trim().is_empty(),
+        )
     }
 
     /// Adds a live provider `Ask`, controlling whether `"Always allow this command"` is offered (`D102`).
@@ -540,7 +550,12 @@ impl AttentionHub {
                 if ask.files {
                     v.push(WaitingChoice { id: "allow_files".into(), label: "Allow all file changes in this answer".into() });
                 }
-                if allow_always_command && ask.kind == AskKind::Command && ask.server.is_none() && !ask.is_guarded() {
+                if allow_always_command
+                    && ask.kind == AskKind::Command
+                    && ask.server.is_none()
+                    && !ask.is_guarded()
+                    && ask.detail.trim().is_empty()
+                {
                     v.push(WaitingChoice { id: "always_allow".into(), label: "Always allow this command".into() });
                 }
                 v.push(WaitingChoice { id: "deny".into(), label: "Don't allow".into() });

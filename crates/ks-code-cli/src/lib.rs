@@ -1,11 +1,12 @@
 //! The command of Karya Code and what the window shares with it: texts, settings, the keys of a person's own
 //! models, the way to the log helper and the hand-over between the two. Nothing here draws a window; the
-//! window is in `ks-code`, which gives these to gpui. Only `awake`, `credentials`, `hand_over`, `keychain`,
+//! window is in `ks-code`, which gives these to gpui. Only `awake`, `clipboard_tags`, `credentials`, `hand_over`, `keychain`,
 //! `mac_notify`, `mac_pill`, `server`, `space`, `win_pill` and `win_titlebar` have `unsafe`, for the calls of the systems.
 #![deny(unsafe_code)]
 
 pub mod awake;
 pub mod cli;
+pub mod clipboard_tags;
 pub mod credentials;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
