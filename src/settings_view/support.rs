@@ -52,6 +52,7 @@ impl Shell {
         let on = !self.settings.offline_fault_journal_off;
         let toggle = switch("ledger-fault-on", l.t("ledger.fault.toggle"), on, c).on_click(cx.listener(|this, _, _, cx| {
             this.settings.offline_fault_journal_off = !this.settings.offline_fault_journal_off;
+            offline_ledger::set_enabled(!this.settings.offline_fault_journal_off);
             this.save_settings();
             this.reload_journal_cache();
             cx.notify();

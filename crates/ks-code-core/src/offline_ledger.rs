@@ -9,6 +9,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 
 pub use ks_utility::journal::{
     EventCode, FAULT_JOURNAL_FILE, FaultJournal, MAX_AGE_DAYS, MAX_AGE_SECS, NoteKind, NoteMeta, NoteStatus,
@@ -108,6 +109,41 @@ pub fn load_fault_journal(app_data_dir: &Path, enabled: bool, now_secs: i64) -> 
     journal
 }
 
+struct Config {
+    data_dir: Option<PathBuf>,
+    enabled: bool,
+}
+
+fn config() -> &'static RwLock<Config> {
+    static CONFIG: OnceLock<RwLock<Config>> = OnceLock::new();
+    CONFIG.get_or_init(|| RwLock::new(Config { data_dir: None, enabled: true }))
+}
+
+fn write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Sets the app's data folder and whether automatic fault recording is enabled.
+pub fn configure(app_data_dir: PathBuf, enabled: bool) {
+    if let Ok(mut cfg) = config().write() {
+        cfg.data_dir = Some(app_data_dir);
+        cfg.enabled = enabled;
+    }
+}
+
+/// Turns automatic fault recording on or off at runtime.
+pub fn set_enabled(enabled: bool) {
+    if let Ok(mut cfg) = config().write() {
+        cfg.enabled = enabled;
+    }
+}
+
+/// Whether automatic fault recording is currently enabled.
+pub fn is_enabled() -> bool {
+    config().read().is_ok_and(|cfg| cfg.enabled)
+}
+
 /// Records one anonymized [`EventCode`] into `<app_data_dir>/ledger/fault-journal.jsonl` when `enabled`.
 ///
 /// When `enabled` is `false`, nothing is written and no directory/file is created.
@@ -115,11 +151,64 @@ pub fn record_fault(app_data_dir: &Path, enabled: bool, now_secs: i64, code: Eve
     if !enabled {
         return Ok(());
     }
+    let _guard = write_lock().lock().unwrap_or_else(PoisonError::into_inner);
     let dir = ledger_dir(app_data_dir);
     let mut journal = FaultJournal::load(&dir, now_secs)?;
     journal.enabled = true;
     journal.record(now_secs, code);
     journal.save(&dir)
+}
+
+/// Records `code` into the configured app data directory if recording is enabled.
+///
+/// Errors are ignored so diagnostics never mask the original fault.
+pub fn record_fault_configured(code: EventCode) {
+    let target = config()
+        .read()
+        .ok()
+        .filter(|cfg| cfg.enabled)
+        .and_then(|cfg| cfg.data_dir.clone());
+    if let Some(dir) = target {
+        let _ = record_fault(&dir, true, now_secs(), code);
+    }
+}
+
+/// Records `code` into `app_data_dir` when automatic fault recording is enabled.
+///
+/// Errors are ignored so diagnostics never mask the original fault.
+pub(crate) fn record_fault_in_if_enabled(app_data_dir: &Path, code: EventCode) {
+    if !is_enabled() {
+        return;
+    }
+    let _ = record_fault(app_data_dir, true, now_secs(), code);
+}
+
+pub(crate) fn is_disk_full_io(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::StorageFull
+        || (cfg!(unix) && err.raw_os_error() == Some(28))
+        || (cfg!(windows) && err.raw_os_error() == Some(112))
+}
+
+pub(crate) fn is_disk_full_sqlite(err: &rusqlite::Error) -> bool {
+    err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
+}
+
+pub(crate) fn record_io_fault_in(app_data_dir: &Path, err: &io::Error) {
+    if is_disk_full_io(err) {
+        record_fault_in_if_enabled(app_data_dir, EventCode::OpDiskFull);
+    }
+}
+
+pub(crate) fn record_io_fault_configured(err: &io::Error) {
+    if is_disk_full_io(err) {
+        record_fault_configured(EventCode::OpDiskFull);
+    }
+}
+
+pub(crate) fn record_sqlite_fault_in(app_data_dir: &Path, err: &rusqlite::Error) {
+    if is_disk_full_sqlite(err) {
+        record_fault_in_if_enabled(app_data_dir, EventCode::OpDiskFull);
+    }
 }
 
 /// Deletes `<app_data_dir>/ledger/fault-journal.jsonl` if present.

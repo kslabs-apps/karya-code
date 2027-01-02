@@ -49,8 +49,21 @@ use crate::spec_file;
 pub const FILE: &str = "conversations.db";
 /// Locked by the owner as long as it runs; the system lets go of it also after a crash.
 const LOCK: &str = "conversations.lock";
+/// Held shared by every live handle (owner or reader), and exclusively during file-swap rewrites.
+const OPEN_LOCK: &str = "conversations.open.lock";
 /// How long another app may keep the file before it counts as in use: a checkpoint of a large WAL takes a moment.
 const PATIENCE: Duration = Duration::from_secs(5);
+
+pub(super) fn record_ledger_error(folder: &Path, err: &LedgerError) {
+    match err {
+        LedgerError::InUse => {
+            crate::offline_ledger::record_fault_in_if_enabled(folder, crate::offline_ledger::EventCode::DbLockRetry);
+        }
+        LedgerError::File(e) => crate::offline_ledger::record_io_fault_in(folder, e),
+        LedgerError::Sqlite(e) => crate::offline_ledger::record_sqlite_fault_in(folder, e),
+        _ => {}
+    }
+}
 
 /// Why the ledger could not do something.
 #[derive(Debug)]
@@ -204,6 +217,11 @@ pub struct Ledger {
     number: Option<i64>,
     /// Let go of after `conn`, so the next owner finds a closed file.
     lock: Option<Held>,
+    /// Shared lock held while this handle keeps `conversations.db` attached; upgraded to exclusive
+    /// during rewrite swaps so no live handle is left on an unlinked inode.
+    open_lock: Option<Held>,
+    /// Identity `(dev, ino)` (Unix) or `(volume, file index)` (Windows) of the attached file.
+    file_id: Option<(u64, u64)>,
     /// The lock of `number`, see [`pen`].
     pen: Option<Held>,
     folder: Option<PathBuf>,
@@ -285,6 +303,11 @@ fn take_lock(folder: &Path) -> Result<Option<Held>> {
     lock(&folder.join(LOCK))
 }
 
+/// Shared presence lock held by every open handle (owner or reader).
+fn open_lock_shared(folder: &Path) -> Result<Option<Held>> {
+    lock_shared(&folder.join(OPEN_LOCK))
+}
+
 /// A file that is held. It is given back by a call and not only by being closed: a program that is started in the same
 /// moment has a copy of every open file until it runs, and would keep the lock for that long.
 pub struct Held(File);
@@ -295,7 +318,7 @@ impl Drop for Held {
     }
 }
 
-/// Holds a file as long as the result lives; none when another app does.
+/// Holds a file exclusively as long as the result lives; none when another handle holds it.
 pub(crate) fn lock(path: &Path) -> Result<Option<Held>> {
     let mut options = File::options();
     options.create(true).truncate(false).write(true);
@@ -309,10 +332,26 @@ pub(crate) fn lock(path: &Path) -> Result<Option<Held>> {
     }
 }
 
+/// Holds a file shared as long as the result lives; none when another handle holds it exclusively.
+fn lock_shared(path: &Path) -> Result<Option<Held>> {
+    let mut options = File::options();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path).map_err(LedgerError::File)?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(Held(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(LedgerError::File(e)),
+    }
+}
+
 /// A ledger that is not open yet: its key has to come from the system's key store first.
 pub struct Locked {
     conn: Connection,
     lock: Option<Held>,
+    open_lock: Option<Held>,
+    file_id: Option<(u64, u64)>,
     key: Option<String>,
     folder: PathBuf,
     plain: Option<Plain>,
@@ -329,16 +368,36 @@ impl Locked {
     }
 
     fn open_with(folder: &Path, clock: fn() -> i64, steps: &'static [schema::Step], newest: i64) -> Result<Locked> {
-        rewrite::recover_rewrite_files(folder)?;
-        let conn = attach(&folder.join(FILE))?;
-        schema::check(&conn, newest)?;
-        let lock = take_lock(folder)?;
-        // Looked at under the lock: without it, another app may have made the ledger just now.
-        let (key, current) = (schema::key_id(&conn)?, schema::is_current(&conn, steps.len())?);
-        if lock.is_none() && !current {
-            return Err(LedgerError::InUse); // the other app makes or updates it
+        let lock = take_lock(folder).inspect_err(|e| record_ledger_error(folder, e))?;
+        if lock.is_some() {
+            // Only recover stray rewrite files after acquiring the owner lock.
+            rewrite::recover_rewrite_files_locked(folder).inspect_err(|e| record_ledger_error(folder, e))?;
         }
-        Self::prepare(&conn)?;
+        let open_lock = open_lock_shared(folder).inspect_err(|e| record_ledger_error(folder, e))?;
+        if open_lock.is_none() {
+            let err = LedgerError::InUse;
+            record_ledger_error(folder, &err);
+            return Err(err);
+        }
+        let db_path = folder.join(FILE);
+        if lock.is_none() && !db_path.exists() {
+            let err = LedgerError::InUse;
+            record_ledger_error(folder, &err);
+            return Err(err);
+        }
+        let conn = attach(&db_path).inspect_err(|e| record_ledger_error(folder, e))?;
+        schema::check(&conn, newest).inspect_err(|e| record_ledger_error(folder, e))?;
+        // `schema::check` touched `disk`, so SQLite now holds this inode open.
+        let file_id = crate::link::file_id(&db_path);
+        // Looked at under the lock: without it, another app may have made the ledger just now.
+        let key = schema::key_id(&conn).inspect_err(|e| record_ledger_error(folder, e))?;
+        let current = schema::is_current(&conn, steps.len()).inspect_err(|e| record_ledger_error(folder, e))?;
+        if lock.is_none() && !current {
+            let err = LedgerError::InUse;
+            record_ledger_error(folder, &err);
+            return Err(err); // the other app makes or updates it
+        }
+        Self::prepare(&conn).inspect_err(|e| record_ledger_error(folder, e))?;
         // Beside an encrypted ledger a plain file that cannot be read is no reason not to start.
         let plain = match Plain::open(folder) {
             _ if lock.is_none() => None, // the owner moves it
@@ -346,7 +405,7 @@ impl Locked {
             plain => plain?,
         };
         let plain_there = folder.join(plain::PLAIN_FILE).exists();
-        Ok(Locked { conn, lock, key, folder: folder.into(), plain, plain_there, clock, steps, newest })
+        Ok(Locked { conn, lock, open_lock, file_id, key, folder: folder.into(), plain, plain_there, clock, steps, newest })
     }
 
     fn prepare(conn: &Connection) -> Result<()> {
@@ -388,27 +447,32 @@ impl Locked {
             // The file here is new and empty; the copy takes its name. The plain one stays locked.
             self.conn.close().map_err(|(_, e)| e)?;
             plain.copy(&self.folder, key)?;
-            self.conn = attach(&self.folder.join(FILE))?;
+            let db_path = self.folder.join(FILE);
+            self.conn = attach(&db_path)?;
             Self::prepare(&self.conn)?;
+            self.file_id = crate::link::file_id(&db_path);
         }
         let (mut seal, _) = schema::unseal(&mut self.conn, self.steps, key)?;
         let mut seen = schema::pragma(&self.conn, "data_version")?;
         let in_memory = self.folder.as_os_str().is_empty();
         let end = match views::rebuild(&mut self.conn, &seal) {
             Ok(end) => {
-                // Full key-authenticated chain verification passed: safe to remove any leftover `.old`.
-                if !in_memory {
+                // Full key-authenticated chain verification passed: safe to remove any leftover `.old`
+                // only when holding the owner lock.
+                if !in_memory && self.lock.is_some() {
                     rewrite::remove_old_after_verified(&self.folder)?;
                 }
                 end
             }
-            Err(e) if !in_memory && !matches!(e, LedgerError::WrongKey) && rewrite::has_valid_old(&self.folder) => {
+            Err(e) if !in_memory && self.lock.is_some() && !matches!(e, LedgerError::WrongKey) && rewrite::has_valid_old(&self.folder) => {
                 // The new file failed full chain verification (e.g. tampered event): restore `.old`.
                 let _ = self.conn.close();
                 rewrite::restore_old_db(&self.folder)?;
-                self.conn = attach(&self.folder.join(FILE))?;
+                let db_path = self.folder.join(FILE);
+                self.conn = attach(&db_path)?;
                 schema::check(&self.conn, self.newest)?;
                 Self::prepare(&self.conn)?;
+                self.file_id = crate::link::file_id(&db_path);
                 let (old_seal, _) = schema::unseal(&mut self.conn, self.steps, key)?;
                 seal = old_seal;
                 seen = schema::pragma(&self.conn, "data_version")?;
@@ -425,7 +489,7 @@ impl Locked {
         let allow_v2 = in_memory || file_version >= schema::NEWEST;
         let first = in_memory || self.lock.is_some();
         let mut ledger = Ledger {
-            conn: self.conn, seal: Arc::new(seal), end, number: None, lock: self.lock, pen: None, folder: (!in_memory).then_some(self.folder),
+            conn: self.conn, seal: Arc::new(seal), end, number: None, lock: self.lock, open_lock: self.open_lock, file_id: self.file_id, pen: None, folder: (!in_memory).then_some(self.folder),
             seen, plain_left, clock: self.clock, recovered: 0, replica, texts: RefCell::default(), file_version, allow_v2,
         };
         // The first lock may be free while the owner runs: it took over, and the one before has just let go.
@@ -470,7 +534,7 @@ impl Ledger {
     /// A ledger that is gone when it is closed, for tests.
     pub fn in_memory() -> Result<Ledger> {
         let conn = attach(Path::new(MEMORY))?;
-        let locked = Locked { conn, lock: None, key: None, folder: PathBuf::new(), plain: None, plain_there: false, clock: system_clock, steps: schema::STEPS, newest: schema::NEWEST };
+        let locked = Locked { conn, lock: None, open_lock: None, file_id: None, key: None, folder: PathBuf::new(), plain: None, plain_there: false, clock: system_clock, steps: schema::STEPS, newest: schema::NEWEST };
         locked.unlock(&Key::generate()?)
     }
 
@@ -728,29 +792,144 @@ impl Ledger {
         Ok(())
     }
 
+    /// Releases this handle's shared open lock long enough to acquire an exclusive lock for a
+    /// file-swap rewrite, refusing with [`LedgerError::InUse`] if any other live handle holds it.
+    fn with_exclusive_open<T>(&mut self, folder: &Path, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.open_lock = None;
+        let exclusive = match lock(&folder.join(OPEN_LOCK)) {
+            Ok(Some(held)) => held,
+            Ok(None) => {
+                self.open_lock = open_lock_shared(folder).ok().flatten();
+                let err = LedgerError::InUse;
+                record_ledger_error(folder, &err);
+                return Err(err);
+            }
+            Err(e) => {
+                self.open_lock = open_lock_shared(folder).ok().flatten();
+                record_ledger_error(folder, &e);
+                return Err(e);
+            }
+        };
+        let result = f(self);
+        drop(exclusive);
+        match open_lock_shared(folder) {
+            Ok(shared) => self.open_lock = shared,
+            Err(e) if result.is_ok() => {
+                record_ledger_error(folder, &e);
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+        if let Err(ref e) = result {
+            record_ledger_error(folder, e);
+        }
+        result
+    }
+
+    /// Checks whether `conversations.db` on disk still matches the open connection's file identity;
+    /// reopens cleanly when swapped out from under this handle.
+    fn reopen_if_replaced(&mut self) -> Result<bool> {
+        let Some(folder) = self.folder.clone() else {
+            return Ok(false);
+        };
+        let db_path = folder.join(FILE);
+        let Some(disk_id) = crate::link::file_id(&db_path) else {
+            let err = LedgerError::InUse;
+            record_ledger_error(&folder, &err);
+            return Err(err);
+        };
+        if self.file_id == Some(disk_id) {
+            return Ok(false);
+        }
+        self.reopen_disk(&db_path)
+            .inspect_err(|e| record_ledger_error(&folder, e))?;
+        Ok(true)
+    }
+
+    fn reopen_disk(&mut self, db_path: &Path) -> Result<()> {
+        let mut new_conn = attach(db_path)?;
+        schema::check(&new_conn, schema::NEWEST)?;
+        Locked::prepare(&new_conn)?;
+        let new_id = crate::link::file_id(db_path).ok_or(LedgerError::InUse)?;
+        // Verify ledger UUID, key, and event chain before swapping away the old connection.
+        schema::head(&new_conn, &self.seal)?;
+        let new_end = views::rebuild(&mut new_conn, &self.seal)?;
+        let new_seen = schema::pragma(&new_conn, "data_version")?;
+        let new_file_version = schema::pragma(&new_conn, "user_version")?;
+        let lost = self.number.is_some() && self.number != Some(schema::owner(&new_conn)?);
+        if lost {
+            (self.number, self.lock, self.pen) = (None, None, None);
+        }
+        if new_file_version >= schema::NEWEST {
+            self.allow_v2 = true;
+        }
+        self.texts.take();
+        self.conn = new_conn;
+        self.file_id = Some(new_id);
+        self.end = new_end;
+        self.seen = new_seen;
+        self.file_version = new_file_version;
+        Ok(())
+    }
+
     /// Reads what others wrote and takes the next number, in one transaction that no other write can
     /// come between: from its end on, only this app's number is the right one. False, and nothing is
     /// changed, when it is not the moment.
     fn own(&mut self, when: When) -> Result<bool> {
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let end = views::replay(&tx, &self.seal, self.end)?;
-        let before = schema::owner(&tx)?;
-        let in_the_way = match when {
-            When::Now => false,
-            When::NoAnswerRuns => tx.query_row(OPEN_TURN, [], |r| r.get(0))?,
-            When::OwnerGone => true,
-        };
-        if in_the_way && pen(self.folder.as_deref(), before)?.is_none() {
-            return Ok(false); // what was read goes back with the transaction
+        for _ in 0..3 {
+            self.reopen_if_replaced()?;
+            let tx = match self.conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    let err: LedgerError = e.into();
+                    if let Some(folder) = &self.folder {
+                        record_ledger_error(folder, &err);
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(folder) = &self.folder {
+                let disk_id = crate::link::file_id(&folder.join(FILE));
+                if disk_id != self.file_id {
+                    drop(tx);
+                    if disk_id.is_none() {
+                        let err = LedgerError::InUse;
+                        record_ledger_error(folder, &err);
+                        return Err(err);
+                    }
+                    continue;
+                }
+            }
+            let end = views::replay(&tx, &self.seal, self.end)?;
+            let before = schema::owner(&tx)?;
+            let in_the_way = match when {
+                When::Now => false,
+                When::NoAnswerRuns => tx.query_row(OPEN_TURN, [], |r| r.get(0))?,
+                When::OwnerGone => true,
+            };
+            if in_the_way && pen(self.folder.as_deref(), before)?.is_none() {
+                return Ok(false); // what was read goes back with the transaction
+            }
+            let number = before + 1;
+            // Before anyone can see the new number: whoever sees it also finds that its owner runs.
+            let pen = pen(self.folder.as_deref(), number)?;
+            schema::set_owner(&tx, number)?;
+            if let Err(e) = tx.commit() {
+                let err: LedgerError = e.into();
+                if let Some(folder) = &self.folder {
+                    record_ledger_error(folder, &err);
+                }
+                return Err(err);
+            }
+            (self.end, self.number, self.pen) = (end, Some(number), pen);
+            self.recovered = self.end_interrupted_turns()?;
+            return Ok(true);
         }
-        let number = before + 1;
-        // Before anyone can see the new number: whoever sees it also finds that its owner runs.
-        let pen = pen(self.folder.as_deref(), number)?;
-        schema::set_owner(&tx, number)?;
-        tx.commit()?;
-        (self.end, self.number, self.pen) = (end, Some(number), pen);
-        self.recovered = self.end_interrupted_turns()?;
-        Ok(true)
+        let err = LedgerError::InUse;
+        if let Some(folder) = &self.folder {
+            record_ledger_error(folder, &err);
+        }
+        Err(err)
     }
 
     /// Reads what other apps wrote since the last look. True when there was something, or when this app is
@@ -760,7 +939,16 @@ impl Ledger {
             // After a take-over the one before may have let go only now.
             self.find_lock()?;
         }
-        let seen = schema::pragma(&self.conn, "data_version")?;
+        if self.reopen_if_replaced()? {
+            return Ok(true);
+        }
+        let seen = schema::pragma(&self.conn, "data_version").map_err(|e| {
+            let err: LedgerError = e.into();
+            if let Some(folder) = &self.folder {
+                record_ledger_error(folder, &err);
+            }
+            err
+        })?;
         if seen == self.seen {
             return Ok(false);
         }
@@ -820,7 +1008,25 @@ impl Ledger {
         if self.number.is_none() {
             return Err(LedgerError::NotOwner);
         }
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = match self.conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(e) => {
+                let err: LedgerError = e.into();
+                if let Some(folder) = &self.folder {
+                    record_ledger_error(folder, &err);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(folder) = &self.folder {
+            let disk_id = crate::link::file_id(&folder.join(FILE));
+            if disk_id != self.file_id {
+                drop(tx);
+                self.reopen_if_replaced()?;
+                (self.number, self.lock, self.pen) = (None, None, None);
+                return Err(LedgerError::NotOwner);
+            }
+        }
         // Nobody else can write until the end of this transaction. An app that slept, or was slow, finds here
         // that another one took over.
         if self.number != Some(schema::owner(&tx)?) {
@@ -833,24 +1039,33 @@ impl Ledger {
         let mut bumped_v3 = false;
         let mut places = Vec::with_capacity(events.len());
         let mut end = self.end;
-        for (at_ms, event) in events {
-            let payload = event.encode_for(write_version).map_err(|reason| LedgerError::BadEvent { seq: 0, reason })?;
-            let place = Place { seq: end.seq + 1, at_ms: *at_ms, version: write_version };
-            let (record, next) = self.seal.close_event(&place, &end, &payload)?;
-            leases::insert(&tx, &place, &record)?;
-            views::apply(&tx, place.seq, event)?;
-            places.push(place.seq);
-            end = next;
-        }
-        if !events.is_empty() {
-            if write_version == EVENT_VERSION && self.file_version < schema::NEWEST {
-                schema::set_user_version(&tx, schema::NEWEST)?;
-                bumped_v3 = true;
+        let write_res: Result<()> = (|| {
+            for (at_ms, event) in events {
+                let payload = event.encode_for(write_version).map_err(|reason| LedgerError::BadEvent { seq: 0, reason })?;
+                let place = Place { seq: end.seq + 1, at_ms: *at_ms, version: write_version };
+                let (record, next) = self.seal.close_event(&place, &end, &payload)?;
+                leases::insert(&tx, &place, &record)?;
+                views::apply(&tx, place.seq, event)?;
+                places.push(place.seq);
+                end = next;
             }
-            schema::set_head(&tx, &self.seal, &end)?;
+            if !events.is_empty() {
+                if write_version == EVENT_VERSION && self.file_version < schema::NEWEST {
+                    schema::set_user_version(&tx, schema::NEWEST)?;
+                    bumped_v3 = true;
+                }
+                schema::set_head(&tx, &self.seal, &end)?;
+            }
+            crash::point()?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            if let Some(folder) = &self.folder {
+                record_ledger_error(folder, &err);
+            }
+            return Err(err);
         }
-        crash::point()?;
-        tx.commit()?;
         if bumped_v3 {
             self.file_version = schema::NEWEST;
         }

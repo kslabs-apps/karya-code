@@ -172,7 +172,7 @@ impl Replica {
                 continue;
             }
             clear(&folder)?;
-            for lock in ["conversations.lock", "owner-0.lock", "owner-1.lock", "owner-2.lock", "owner-3.lock"] {
+            for lock in ["conversations.lock", "conversations.open.lock", "owner-0.lock", "owner-1.lock", "owner-2.lock", "owner-3.lock"] {
                 remove(&folder.join(lock))?;
             }
             // Only when it is empty: whatever else somebody put there is not ours.

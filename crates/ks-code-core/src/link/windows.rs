@@ -47,6 +47,22 @@ mod calls {
         inherited: i32,
     }
 
+    /// `BY_HANDLE_FILE_INFORMATION` (`[u32; 2]` for `FILETIME` keeps 4-byte alignment matching Win32).
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateNamedPipeW(name: *const u16, open: u32, mode: u32, instances: u32, out: u32, into: u32, time: u32, rights: *const Rights) -> RawHandle;
@@ -58,6 +74,8 @@ mod calls {
         fn GetProcessTimes(process: RawHandle, began: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
         fn GetSystemTimePreciseAsFileTime(now: *mut u64);
         fn QueryFullProcessImageNameW(process: RawHandle, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+        #[allow(dead_code)]
+        fn GetFileInformationByHandle(file: RawHandle, info: *mut ByHandleFileInformation) -> i32;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
@@ -150,6 +168,36 @@ mod calls {
             Err(Error::last_os_error())
         }
     }
+
+    /// Identifies a file on disk by `(volume serial number, 64-bit file index)`.
+    #[allow(dead_code)]
+    pub fn file_id(path: &Path) -> Option<(u64, u64)> {
+        let file = File::open(path).ok()?;
+        let mut info = ByHandleFileInformation {
+            file_attributes: 0,
+            creation_time: [0; 2],
+            last_access_time: [0; 2],
+            last_write_time: [0; 2],
+            volume_serial_number: 0,
+            file_size_high: 0,
+            file_size_low: 0,
+            number_of_links: 0,
+            file_index_high: 0,
+            file_index_low: 0,
+        };
+        // SAFETY: `file` is a valid open handle living through the call and `info` is properly aligned and sized.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return None;
+        }
+        let index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+        Some((u64::from(info.volume_serial_number), index))
+    }
+}
+
+/// Identifies a file on disk by `(volume serial number, 64-bit file index)`.
+#[allow(dead_code)]
+pub fn file_id(path: &Path) -> Option<(u64, u64)> {
+    calls::file_id(path)
 }
 
 pub fn random() -> io::Result<[u8; 32]> {

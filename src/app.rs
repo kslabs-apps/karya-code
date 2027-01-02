@@ -161,6 +161,7 @@ fn open(folder: io::Result<PathBuf>, keys: Rc<Keys>, showing: Showing, cx: &mut 
     };
     let settings = Settings::load(&folder.join("settings.toml"));
     ks_code_core::journal::configure(folder.clone(), !settings.journal_off);
+    ks_code_core::offline_ledger::configure(folder.clone(), !settings.offline_fault_journal_off);
     ks_code_core::journal::install_panic_hook();
     let language = settings.language.language(system);
     let at = settings.window.clone();

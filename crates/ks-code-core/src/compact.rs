@@ -1066,7 +1066,8 @@ pub(crate) fn write_atomic_0600(file: &Path, bytes: &[u8]) -> io::Result<()> {
         let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         fs::rename(&beside, file)
     })();
-    if done.is_err() {
+    if let Err(ref err) = done {
+        crate::offline_ledger::record_io_fault_configured(err);
         let _ = fs::remove_file(&beside);
     }
     done
