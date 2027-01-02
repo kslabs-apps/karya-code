@@ -337,6 +337,13 @@ pub struct Shell {
     saved_reports: Vec<ks_code_core::journal::SavedReport>,
     recent_journal: Vec<ks_code_core::journal::Entry>,
     journal_loaded: bool,
+    /// Settings, Updates & Support: Spec 96 offline "Note an issue or idea" (`user-notes.jsonl`).
+    ledger_note: Entity<Field>,
+    ledger_note_open: bool,
+    ledger_note_kind: ks_code_core::offline_ledger::NoteKind,
+    ledger_note_status: Option<SharedString>,
+    ledger_open_notes_count: usize,
+    ledger_fault_count: usize,
     own: OwnForm,
     updating: Updating,
     popup: Option<(Popup, usize)>,
@@ -554,6 +561,7 @@ impl Shell {
         let fallback_token_field = cx.new(|cx| Field::new("fallback-token-limit", 1, cx));
         let swarm_tell = cx.new(|cx| Field::new("swarm-tell", 2, cx));
         let journal_note = cx.new(|cx| Field::new("journal-note", 1, cx));
+        let ledger_note = cx.new(|cx| Field::new("ledger-note", 2, cx));
         let own = OwnForm::new(cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, field, event, window, cx| match event {
@@ -691,6 +699,12 @@ impl Shell {
                 FieldEvent::AltSubmit => {}
                 FieldEvent::Cancel => this.dismiss(window, cx),
             }),
+            cx.subscribe_in(&ledger_note, window, |this, _, event, window, cx| match event {
+                FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
+                FieldEvent::Submit => this.save_offline_ledger_note(cx),
+                FieldEvent::AltSubmit => {}
+                FieldEvent::Cancel => this.dismiss(window, cx),
+            }),
             cx.subscribe_in(&swarm_tell, window, |this, _, event, window, cx| match event {
                 FieldEvent::Changed | FieldEvent::SuggestionAccepted | FieldEvent::Up | FieldEvent::Down | FieldEvent::ImagePasted => {}
                 FieldEvent::Submit | FieldEvent::AltSubmit => {}
@@ -813,6 +827,12 @@ impl Shell {
             saved_reports: Vec::new(),
             recent_journal: Vec::new(),
             journal_loaded: false,
+            ledger_note,
+            ledger_note_open: false,
+            ledger_note_kind: ks_code_core::offline_ledger::NoteKind::Bug,
+            ledger_note_status: None,
+            ledger_open_notes_count: 0,
+            ledger_fault_count: 0,
             own,
             updating: Updating::new(updater, cx),
             popup: None,
@@ -1054,6 +1074,7 @@ impl Shell {
         self.voice_words.update(cx, |f, cx| f.set_words(l.t("extensions.voice.words"), l.t("extensions.voice.words_example"), cx));
         self.fallback_token_field.update(cx, |f, cx| f.set_words(l.t("fallback.token_limit"), l.t("fallback.token_limit"), cx));
         self.journal_note.update(cx, |f, cx| f.set_words(l.t("journal.note.label"), l.t("journal.note.placeholder"), cx));
+        self.ledger_note.update(cx, |f, cx| f.set_words(l.t("ledger.note.label"), l.t("ledger.note.placeholder"), cx));
         set_menus(l, cx);
         self.set_title(window);
         self.list.remeasure();
