@@ -15,7 +15,7 @@ mod system;
 #[path = "windows.rs"]
 mod system;
 
-pub use system::{Door, Listener, Stream, check_private, make_private, random};
+pub use system::{Door, Listener, Stream, check_private, file_id, make_private, random};
 #[cfg(unix)]
 pub use system::{check_private_socket, own_uid};
 

@@ -3166,6 +3166,16 @@ impl Shell {
             let result = bg.await;
             let _ = this.update(cx, |this, cx| {
                 this.running_own_command.remove(tid.as_str());
+                if result.timed_out
+                    && let Some(data) = this.data_folder()
+                {
+                    let _ = ks_code_core::offline_ledger::record_fault(
+                        &data,
+                        !this.settings.offline_fault_journal_off,
+                        ks_code_core::offline_ledger::now_secs(),
+                        ks_code_core::offline_ledger::EventCode::ShellHelperTimeout,
+                    );
+                }
                 // Show output to the person for BOTH `!` and `!!`; only `!` attaches it to the next message.
                 this.local_command_output.insert(
                     tid.0.clone(),
@@ -3709,6 +3719,14 @@ impl Shell {
                     run.checking = false;
                 }
                 if result.timed_out {
+                    if let Some(data) = this.data_folder() {
+                        let _ = ks_code_core::offline_ledger::record_fault(
+                            &data,
+                            !this.settings.offline_fault_journal_off,
+                            ks_code_core::offline_ledger::now_secs(),
+                            ks_code_core::offline_ledger::EventCode::ShellHelperTimeout,
+                        );
+                    }
                     let msg = this.language().t("chain.error.check_timeout").to_string();
                     let _ = this.chain_store_for(&pid).on_check_timeout(&cid, &msg);
                     this.active_chains.remove(&cid);

@@ -180,3 +180,25 @@ fn a_server_ends_with_what_it_started() {
         }
     }
 }
+
+#[test]
+fn silent_mcp_server_timeout_writes_shell_helper_timeout_fault_journal() {
+    let stand = Stand::new("timeout-fault-journal", "cat > /dev/null");
+    crate::offline_ledger::configure(stand.0.clone(), true);
+
+    let mut client = Client::with(
+        &stand.server(),
+        &Shared::default(),
+        Limits { start: Duration::from_secs(10), list: Duration::from_millis(200), call: Duration::from_millis(200) },
+    )
+    .unwrap();
+    assert_eq!(client.list().err(), Some(Failed::Slow));
+
+    let journal_path = crate::offline_ledger::fault_journal_path(&stand.0);
+    let raw = std::fs::read_to_string(&journal_path)
+        .expect("real MCP timeout should write fault-journal.jsonl");
+    assert!(
+        raw.contains("SHELL_HELPER_TIMEOUT"),
+        "expected SHELL_HELPER_TIMEOUT in fault-journal.jsonl, got: {raw}"
+    );
+}

@@ -68,6 +68,13 @@ pub fn own_uid() -> u32 {
     user::ours()
 }
 
+/// Identifies a file on disk by `(device, inode)` numbers.
+#[allow(dead_code)]
+pub fn file_id(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
 pub fn random() -> io::Result<[u8; 32]> {
     let mut bytes = [0; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;

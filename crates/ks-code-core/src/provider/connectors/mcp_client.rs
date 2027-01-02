@@ -161,12 +161,14 @@ impl Client {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Disconnected) => return Err(Failed::Ended),
                 Err(RecvTimeoutError::Timeout) => {
+                    crate::offline_ledger::record_fault_configured(crate::offline_ledger::EventCode::ShellHelperTimeout);
                     let _ = self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": self.asked, "reason": "too slow" } }));
                     return Err(Failed::Slow);
                 }
             };
             // A server that never stops talking does not get more time by that.
             if Instant::now() > until {
+                crate::offline_ledger::record_fault_configured(crate::offline_ledger::EventCode::ShellHelperTimeout);
                 return Err(Failed::Slow);
             }
             // A line that is no message is a remark.

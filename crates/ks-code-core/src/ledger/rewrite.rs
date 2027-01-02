@@ -244,14 +244,33 @@ fn recover_single_db(db: &Path) -> Result<bool> {
 
 /// Completes or rolls back any interrupted ledger rewrite in `folder`.
 ///
-/// MUST be called before opening/attaching `conversations.db`.
-pub fn recover_rewrite_files(folder: &Path) -> Result<()> {
+/// Caller MUST hold `conversations.lock`.
+pub(crate) fn recover_rewrite_files_locked(folder: &Path) -> Result<()> {
     let mut changed = recover_single_db(&folder.join(FILE))?;
     changed |= recover_single_db(&folder.join(BEFORE_FIRST))?;
     if changed {
         sync_dir(folder)?;
     }
     Ok(())
+}
+
+/// Completes or rolls back any interrupted ledger rewrite in `folder` after acquiring
+/// `conversations.lock`. Refuses with [`LedgerError::InUse`] if another live process holds the
+/// lock.
+pub fn recover_rewrite_files(folder: &Path) -> Result<()> {
+    let _lock = match super::take_lock(folder) {
+        Ok(Some(held)) => held,
+        Ok(None) => {
+            let err = LedgerError::InUse;
+            super::record_ledger_error(folder, &err);
+            return Err(err);
+        }
+        Err(e) => {
+            super::record_ledger_error(folder, &e);
+            return Err(e);
+        }
+    };
+    recover_rewrite_files_locked(folder).inspect_err(|e| super::record_ledger_error(folder, e))
 }
 
 /// Transitively expands `seed` with every descendant `ThreadBranched` thread.
@@ -723,11 +742,12 @@ impl Ledger {
     }
 
     fn restore_conn_after_failed_swap(&mut self, folder: &Path, db_path: &Path) {
-        let _ = recover_rewrite_files(folder);
+        let _ = recover_rewrite_files_locked(folder);
         if let Ok(mut restored) = attach(db_path)
             && Locked::prepare(&restored).is_ok()
             && let Ok(restored_end) = views::rebuild(&mut restored, &self.seal)
         {
+            self.file_id = crate::link::file_id(db_path);
             self.seen = schema::pragma(&restored, "data_version").unwrap_or(self.seen);
             self.end = restored_end;
             self.conn = restored;
@@ -753,6 +773,20 @@ impl Ledger {
             return Err(LedgerError::HeldElsewhere);
         }
 
+        if let Some(folder) = self.folder.clone() {
+            return self.with_exclusive_open(&folder, |this| {
+                this.rewrite_deleting_on_disk(&folder, drop_threads, remove_all_projects, before_second_rename)
+            });
+        }
+
+        self.rewrite_deleting_in_memory(drop_threads, remove_all_projects)
+    }
+
+    fn rewrite_deleting_in_memory(
+        &mut self,
+        drop_threads: &HashSet<ThreadId>,
+        remove_all_projects: bool,
+    ) -> Result<RewriteReport> {
         // Nothing of a deleted thread stays in memory.
         self.texts.take();
         let dropped = if remove_all_projects {
@@ -798,30 +832,80 @@ impl Ledger {
         report.dropped_threads.sort_by(|a, b| a.0.cmp(&b.0));
 
         let write_version = if self.allow_v2 { EVENT_VERSION } else { 1 };
-        // In-memory ledger path (unit and GPUI tests).
-        let Some(folder) = self.folder.clone() else {
-            let mut new_conn = attach(Path::new(MEMORY))?;
-            write_rewritten_conn(&mut new_conn, &self.seal, &key_id_bytes, new_owner, pruned_leases.as_ref(), &filtered.kept, write_version)?;
-            let new_end = verify_rewritten_conn(
-                &mut new_conn,
-                &self.seal,
-                &ExpectedRewrite {
-                    key_id: &key_id_bytes,
-                    end_floor: expected_end_floor,
-                    dropped: &dropped,
-                    snapshot: &expected,
-                    kept: &filtered.kept,
-                    remove_all_projects,
-                },
-            )?;
-            self.file_version = schema::pragma(&new_conn, "user_version")?;
-            self.conn = new_conn;
-            self.end = new_end;
-            self.number = Some(new_owner);
-            self.seen = schema::pragma(&self.conn, "data_version")?;
-            return Ok(report);
+        let mut new_conn = attach(Path::new(MEMORY))?;
+        write_rewritten_conn(&mut new_conn, &self.seal, &key_id_bytes, new_owner, pruned_leases.as_ref(), &filtered.kept, write_version)?;
+        let new_end = verify_rewritten_conn(
+            &mut new_conn,
+            &self.seal,
+            &ExpectedRewrite {
+                key_id: &key_id_bytes,
+                end_floor: expected_end_floor,
+                dropped: &dropped,
+                snapshot: &expected,
+                kept: &filtered.kept,
+                remove_all_projects,
+            },
+        )?;
+        self.file_version = schema::pragma(&new_conn, "user_version")?;
+        self.conn = new_conn;
+        self.end = new_end;
+        self.number = Some(new_owner);
+        self.seen = schema::pragma(&self.conn, "data_version")?;
+        Ok(report)
+    }
+
+    fn rewrite_deleting_on_disk(
+        &mut self,
+        folder: &Path,
+        drop_threads: &HashSet<ThreadId>,
+        remove_all_projects: bool,
+        before_second_rename: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<RewriteReport> {
+        // Nothing of a deleted thread stays in memory.
+        self.texts.take();
+        let dropped = if remove_all_projects {
+            let mut q = self.conn.prepare("SELECT id FROM threads")?;
+            q.query_map([], |r| r.get::<_, String>(0).map(ThreadId))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?
+        } else {
+            expand_drop_threads(&self.conn, drop_threads)?
         };
 
+        let old_end = self.end;
+        let old_owner = schema::owner(&self.conn)?;
+        let new_owner = old_owner + 1;
+        let key_id_bytes: Vec<u8> = self
+            .conn
+            .query_row("SELECT value FROM disk.ledger_meta WHERE key = 'key'", [], |r| r.get(0))
+            .optional()?
+            .ok_or(LedgerError::NotALedger)?;
+        let mut pruned_leases = Leases::read(&self.conn, &self.seal)?;
+        if let Some(leases) = &mut pruned_leases {
+            leases.remove_threads(&dropped);
+        }
+
+        let expected = snapshot_surviving(&self.conn, &dropped, remove_all_projects)?;
+        let anchor_thread = expected.threads.first().map(|t| (ThreadId(t.0.clone()), t.7));
+        let anchor_project = expected.projects.first().map(|p| (ProjectId(p.0.clone()), p.1.clone()));
+        let events = decode_all_events(&self.conn, &self.seal, old_end)?;
+        let filtered = filter_events(
+            events,
+            &dropped,
+            remove_all_projects,
+            old_end.seq,
+            anchor_thread,
+            anchor_project,
+            (self.clock)(),
+        );
+        let expected_end_floor = (!filtered.kept.is_empty()).then_some(old_end.seq);
+
+        let mut report = RewriteReport {
+            dropped_threads: dropped.iter().cloned().collect(),
+            dropped_notes: filtered.dropped_notes,
+        };
+        report.dropped_threads.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let write_version = if self.allow_v2 { EVENT_VERSION } else { 1 };
         let db_path = folder.join(FILE);
         let rewriting = side_path(&db_path, REWRITING_SUFFIX);
         remove_if_exists(&rewriting)?;
@@ -850,7 +934,7 @@ impl Ledger {
             )?;
             let _ = check.close();
 
-            let backup_plan = prepare_before_connected(&folder, &self.seal, &dropped, remove_all_projects, (self.clock)(), write_version)?;
+            let backup_plan = prepare_before_connected(folder, &self.seal, &dropped, remove_all_projects, (self.clock)(), write_version)?;
             Ok(backup_plan)
         })();
 
@@ -881,7 +965,7 @@ impl Ledger {
             if let BackupPlan::Replace { rewriting: ref b_rw, .. } = backup_plan {
                 let _ = remove_if_exists(b_rw);
             }
-            self.restore_conn_after_failed_swap(&folder, &db_path);
+            self.restore_conn_after_failed_swap(folder, &db_path);
             return Err(e);
         }
 
@@ -891,7 +975,7 @@ impl Ledger {
                 let backup = folder.join(BEFORE_FIRST);
                 remove_side_files(&backup)?;
                 remove_if_exists(&backup)?;
-                sync_dir(&folder)?;
+                sync_dir(folder)?;
             }
             BackupPlan::Replace { rewriting: b_rw, target: b_target } => {
                 let _ = swap_file(&b_target, &b_rw);
@@ -902,13 +986,14 @@ impl Ledger {
         Locked::prepare(&new_conn)?;
         let new_end = views::rebuild(&mut new_conn, &self.seal)?;
         // Only remove `.old` once the newly opened file passes full key-authenticated verification.
-        remove_old_after_verified(&folder)?;
+        remove_old_after_verified(folder)?;
+        self.file_id = crate::link::file_id(&db_path);
         self.file_version = schema::pragma(&new_conn, "user_version")?;
         self.conn = new_conn;
         self.end = new_end;
         self.seen = schema::pragma(&self.conn, "data_version")?;
         self.number = Some(new_owner);
-        self.pen = pen(Some(&folder), new_owner)?;
+        self.pen = pen(Some(folder), new_owner)?;
 
         Ok(report)
     }
@@ -1387,6 +1472,7 @@ pub fn stage_compact_to_v2(plan: &CompactPlan, cancel: &AtomicBool) -> Result<St
     })();
 
     if let Err(e) = res {
+        super::record_ledger_error(&plan.folder, &e);
         let _ = remove_if_exists(&plan.rewriting);
         let _ = remove_side_files(&plan.rewriting);
         return Err(e);
@@ -1463,6 +1549,11 @@ impl Ledger {
         if self.folder.as_deref() != Some(staged.folder.as_path()) {
             return Err(LedgerError::Refused("staged rewrite belongs to another folder"));
         }
+        let folder = staged.folder.clone();
+        self.with_exclusive_open(&folder, |this| this.finish_background_compact_locked(&mut staged))
+    }
+
+    fn finish_background_compact_locked(&mut self, staged: &mut StagedCompact) -> Result<ChainVerifier> {
         if self.end.seq < staged.src_end.seq {
             return Err(LedgerError::Refused("ledger was rewritten while staging"));
         }
@@ -1511,10 +1602,11 @@ impl Ledger {
 
         let swap_res = swap_file_inner(&staged.db_path, &staged.rewriting, None, false);
         if let Err(e) = swap_res {
-            let _ = recover_rewrite_files(&staged.folder);
+            let _ = recover_rewrite_files_locked(&staged.folder);
             let db_str = staged.db_path.to_str().ok_or(LedgerError::Refused("the folder's name is no Unicode text"))?;
             let _ = self.conn.execute("ATTACH ?1 AS disk", [db_str]);
             let _ = Locked::prepare(&self.conn);
+            self.file_id = crate::link::file_id(&staged.db_path);
             return Err(e);
         }
         // Consumed successfully — prevent `StagedCompact::drop` from touching the target path.
@@ -1523,6 +1615,7 @@ impl Ledger {
         let db_str = staged.db_path.to_str().ok_or(LedgerError::Refused("the folder's name is no Unicode text"))?;
         self.conn.execute("ATTACH ?1 AS disk", [db_str])?;
         Locked::prepare(&self.conn)?;
+        self.file_id = crate::link::file_id(&staged.db_path);
         self.end = final_end;
         self.number = Some(new_owner);
         self.pen = pen(Some(&staged.folder), new_owner)?;
@@ -1990,5 +2083,197 @@ mod tests {
         assert!(pics.join("pic-b.png").exists(), "surviving active chat's picture stays");
         assert!(pics.join("pic-c.png").exists(), "surviving archived chat's picture stays");
         assert!(pics.join("pic-draft.png").exists(), "unsent protected picture stays");
+    }
+
+    #[test]
+    fn rewrite_refuses_while_another_live_handle_holds_ledger_open() {
+        let dir = TempDir::new("rewrite-refuse-open");
+        let k = key();
+        let mut owner = Ledger::open(&dir.0, &k).unwrap();
+        let p = owner.add_project("App", None).unwrap();
+        let t = owner.start_thread(&p, Some(model())).unwrap();
+        ask(&mut owner, &t, "q1", "a1");
+
+        let reader = Ledger::open(&dir.0, &k).unwrap();
+        assert!(!reader.is_owner());
+
+        // A4: rewrite must refuse while another live handle has the ledger open.
+        let err = owner.rewrite_deleting(&HashSet::from([t.clone()]), false).unwrap_err();
+        assert!(matches!(err, LedgerError::InUse), "expected InUse, got {err:?}");
+
+        // A7: real lock contention must write DB_LOCK_RETRY to fault-journal.jsonl.
+        let journal_path = crate::offline_ledger::fault_journal_path(&dir.0);
+        let raw = fs::read_to_string(&journal_path)
+            .expect("real InUse fault should create fault-journal.jsonl");
+        assert!(
+            raw.contains("DB_LOCK_RETRY"),
+            "expected DB_LOCK_RETRY in fault-journal.jsonl, got: {raw}"
+        );
+
+        drop(reader);
+        // Once the second handle closes, rewrite succeeds.
+        let report = owner.rewrite_deleting(&HashSet::from([t.clone()]), false).unwrap();
+        assert_eq!(report.dropped_threads, vec![t.clone()]);
+        assert!(owner.thread(&t).unwrap().is_none());
+    }
+
+    #[test]
+    fn recover_rewrite_files_respects_lock_and_locked_open_skips_it() {
+        let dir = TempDir::new("recover-lock");
+        let k = key();
+        let mut owner = Ledger::open(&dir.0, &k).unwrap();
+        let p = owner.add_project("App", None).unwrap();
+        let _t = owner.start_thread(&p, Some(model())).unwrap();
+
+        let rewriting = dir.0.join("conversations.db.rewriting");
+        fs::write(&rewriting, b"in-progress-conversion").unwrap();
+
+        // Direct recover_rewrite_files must refuse while owner holds conversations.lock.
+        let err = recover_rewrite_files(&dir.0).unwrap_err();
+        assert!(matches!(err, LedgerError::InUse), "expected InUse, got {err:?}");
+        assert!(rewriting.exists(), "recover_rewrite_files must not delete active .rewriting");
+
+        // Opening a second (non-owner) handle must skip recovery and leave .rewriting intact.
+        let second = Locked::open(&dir.0).unwrap();
+        assert!(second.has_owner());
+        assert!(rewriting.exists(), "Locked::open without lock must not delete .rewriting");
+        drop(second);
+
+        // Once the owner drops (releasing conversations.lock), recovery runs and cleans up.
+        drop(owner);
+        recover_rewrite_files(&dir.0).unwrap();
+        assert!(!rewriting.exists(), "recovery should clean up stray .rewriting once unlocked");
+    }
+
+    #[test]
+    fn swapped_ledger_reopens_on_own_and_refresh_without_losing_turn() {
+        let k = key();
+
+        // Helper: rewrite a separate copy of `dir` to replace `dir/conversations.db` with a fresh
+        // inode and bumped owner number (modeling an external/legacy rewrite swap).
+        let swap_with_rewritten = |dir: &Path, drop_thread: &ThreadId| {
+            let copy_dir = TempDir::new("swap-copy");
+            for name in [FILE, "conversations.db-wal", "conversations.db-shm"] {
+                let src = dir.join(name);
+                if src.exists() {
+                    fs::copy(&src, copy_dir.0.join(name)).unwrap();
+                }
+            }
+            let mut copy_ledger = Ledger::open(&copy_dir.0, &k).unwrap();
+            copy_ledger.rewrite_deleting(&HashSet::from([drop_thread.clone()]), false).unwrap();
+            drop(copy_ledger);
+            remove_side_files(&dir.join(FILE)).unwrap();
+            // Copy into `dir` under a temp name then rename so the replacement definitely has a new inode.
+            let staged = dir.join("conversations.db.external-swap");
+            fs::copy(copy_dir.0.join(FILE), &staged).unwrap();
+            fs::rename(&staged, dir.join(FILE)).unwrap();
+        };
+
+        // Case 1: `own()` (`take_over_if_idle`) after external inode swap reopens and preserves the new turn.
+        {
+            let dir = TempDir::new("swap-own");
+            let mut owner = Ledger::open(&dir.0, &k).unwrap();
+            let p = owner.add_project("App", None).unwrap();
+            let t_keep = owner.start_thread(&p, Some(model())).unwrap();
+            let t_drop = owner.start_thread(&p, Some(model())).unwrap();
+            ask(&mut owner, &t_keep, "initial q", "initial a");
+            ask(&mut owner, &t_drop, "drop q", "drop a");
+            // Checkpoint so the external copy sees every committed row.
+            owner.conn.execute_batch("PRAGMA disk.wal_checkpoint(TRUNCATE)").unwrap();
+
+            let mut reader = Ledger::open(&dir.0, &k).unwrap();
+            drop(owner);
+            swap_with_rewritten(&dir.0, &t_drop);
+
+            assert!(reader.take_over_if_idle().unwrap());
+            ask(&mut reader, &t_keep, "after-swap-question", "after-swap-answer");
+            drop(reader);
+
+            let reopened = Ledger::open(&dir.0, &k).unwrap();
+            assert!(reopened.thread(&t_drop).unwrap().is_none(), "deleted thread must stay gone");
+            let texts: Vec<String> = reopened
+                .entries(&t_keep)
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e.body {
+                    Body::Message { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t == "after-swap-question"),
+                "turn written after swap must NOT be lost in old unlinked inode; got: {texts:?}"
+            );
+        }
+
+        // Case 2: `refresh()` after external inode swap reopens the new file and returns true.
+        {
+            let dir = TempDir::new("swap-refresh");
+            let mut owner = Ledger::open(&dir.0, &k).unwrap();
+            let p = owner.add_project("App", None).unwrap();
+            let t_keep = owner.start_thread(&p, Some(model())).unwrap();
+            let t_drop = owner.start_thread(&p, Some(model())).unwrap();
+            ask(&mut owner, &t_keep, "q", "a");
+            ask(&mut owner, &t_drop, "gone", "gone");
+            owner.conn.execute_batch("PRAGMA disk.wal_checkpoint(TRUNCATE)").unwrap();
+
+            let mut reader = Ledger::open(&dir.0, &k).unwrap();
+            drop(owner);
+            swap_with_rewritten(&dir.0, &t_drop);
+
+            assert!(reader.refresh().unwrap(), "refresh must report change when inode was swapped");
+            assert!(reader.thread(&t_drop).unwrap().is_none(), "reader must see the new rewritten file");
+            assert!(reader.thread(&t_keep).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn finish_background_compact_refuses_while_another_live_handle_holds_ledger_open() {
+        let dir = TempDir::new("compact-refuse-open");
+        let k = key();
+        let mut owner = Ledger::open(&dir.0, &k).unwrap();
+        let p = owner.add_project("App", None).unwrap();
+        let t = owner.start_thread(&p, Some(model())).unwrap();
+        ask(&mut owner, &t, "q", "a");
+        owner.enable_v2_events();
+        let plan = owner.prepare_background_compact().unwrap();
+        let cancel = AtomicBool::new(false);
+        let staged = stage_compact_to_v2(&plan, &cancel).unwrap();
+
+        let reader = Ledger::open(&dir.0, &k).unwrap();
+        let Err(err) = owner.finish_background_compact(staged) else {
+            panic!("expected finish_background_compact to refuse while reader holds ledger open");
+        };
+        assert!(matches!(err, LedgerError::InUse), "expected InUse, got {err:?}");
+        assert!(!dir.0.join("conversations.db.rewriting").exists());
+        drop(reader);
+        assert!(owner.has_v1_events().unwrap(), "v1 events stay intact when swap refused");
+    }
+
+    #[test]
+    fn sqlite_disk_full_writes_op_disk_full_to_fault_journal() {
+        let dir = TempDir::new("disk-full-fault");
+        let k = key();
+        let mut l = Ledger::open(&dir.0, &k).unwrap();
+        let p = l.add_project("App", None).unwrap();
+        let t = l.start_thread(&p, Some(model())).unwrap();
+        // Force a real SQLite SQLITE_FULL error on the next write without touching disk free space.
+        let pages: i64 = l.conn.query_row("PRAGMA disk.page_count", [], |r| r.get(0)).unwrap();
+        l.conn.pragma_update(Some("disk"), "max_page_count", pages.max(1)).unwrap();
+
+        let big = "x".repeat(64 * 1024);
+        let err = l.call_tool(&t, &model(), "", "read", &big).unwrap_err();
+        assert!(
+            matches!(&err, LedgerError::Sqlite(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)),
+            "expected SQLite DiskFull, got {err:?}"
+        );
+
+        let journal_path = crate::offline_ledger::fault_journal_path(&dir.0);
+        let raw = fs::read_to_string(&journal_path)
+            .expect("real SQLITE_FULL fault should write fault-journal.jsonl");
+        assert!(
+            raw.contains("OP_DISK_FULL"),
+            "expected OP_DISK_FULL in fault-journal.jsonl, got: {raw}"
+        );
     }
 }
