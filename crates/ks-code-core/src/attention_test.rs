@@ -408,13 +408,40 @@ fn parse_waiting_reply_maps_always_allow_and_terminal_still_refuses_it() {
     let key = crate::ledger::Key::generate().unwrap();
     let ledger = crate::ledger::Ledger::open(&dir, &key).unwrap();
     let hub = AttentionHub::open(dir.clone(), ledger.attention_seal());
-    let row = hub.push_ask_with_options(ProjectId("p1".into()), ThreadId("t1".into()), None, &sample_ask("a1", "cargo test"), 1_000, true).unwrap();
+    let ask_empty_detail = Ask { detail: String::new(), ..sample_ask("a1", "cargo test") };
+    let row = hub.push_ask_with_options(ProjectId("p1".into()), ThreadId("t1".into()), None, &ask_empty_detail, 1_000, true).unwrap();
     assert_eq!(parse_waiting_reply("2", Some(&row)), Some(AnswerReply::AlwaysAllowCommand));
     assert_eq!(parse_waiting_reply("3", Some(&row)), Some(AnswerReply::Deny));
     let err = hub.answer_at(&row.id, AnswerReply::AlwaysAllowCommand, AnswerFrom::Terminal, 1_100).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(hub.get(&row.id).is_some(), "refused terminal always_allow must keep row pending");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// issue: CD-177
+#[test]
+fn non_empty_detail_never_offers_always_allow_choice() {
+    let hub = AttentionHub::in_memory();
+    let p = ProjectId("p1".into());
+    let t = ThreadId("t1".into());
+    let ask_other_cwd = Ask {
+        id: "cwd-1".into(),
+        call: "call-1".into(),
+        kind: AskKind::Command,
+        what: "git status".into(),
+        also: Vec::new(),
+        detail: "cwd: /tmp".into(),
+        files: false,
+        server: None,
+    };
+    let row_push = hub.push_ask(p.clone(), t.clone(), None, &ask_other_cwd, 1_000).unwrap();
+    assert!(!row_push.choices.iter().any(|c| c.id == "always_allow"));
+    let row_opts = hub.push_ask_with_options(p.clone(), t.clone(), None, &ask_other_cwd, 1_100, true).unwrap();
+    assert!(!row_opts.choices.iter().any(|c| c.id == "always_allow"));
+
+    let ask_empty = Ask { detail: String::new(), id: "cwd-2".into(), ..ask_other_cwd };
+    let row_empty = hub.push_ask(p, t, None, &ask_empty, 1_200).unwrap();
+    assert!(row_empty.choices.iter().any(|c| c.id == "always_allow"));
 }
 
 #[test]

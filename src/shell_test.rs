@@ -6931,3 +6931,131 @@ fn spec84_paused_queue_resume_and_clear_and_palette_paste_deck(cx: &mut TestAppC
         assert!(!composed.contains("secret-key"));
     });
 }
+
+// issue: CD-177
+#[gpui::test]
+fn non_empty_detail_never_offers_persists_or_auto_allows_command(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-b6-cwd-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    let work = dir.join("proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let mut ledger = Ledger::open(&data, &key).unwrap();
+    let proj = ledger.add_project("B6", Some(work.to_str().unwrap())).unwrap();
+    let thread = ledger.start_thread(&proj, None).unwrap();
+
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, _, cx| {
+        s.open_thread(&thread, cx);
+        assert!(s.begin_on(&thread, "/ask", &ModelRef::new("fake", "wide"), Mode::Build, cx));
+
+        // 1. Save "Always allow" for "git status" with empty detail.
+        let ok_ask = Ask {
+            id: "b6-1".into(),
+            call: "cb6-1".into(),
+            kind: AskKind::Command,
+            what: "git status".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        assert!(s.arrived(&thread, Delta::Asks(ok_ask), cx));
+        let ok_row = s.attention.pending().into_iter().find(|r| r.ask_id.as_deref() == Some("b6-1")).unwrap();
+        assert!(ok_row.choices.iter().any(|c| c.id == "always_allow"));
+        let out = s.answer_attention(&ok_row.id, ks_code_core::attention::AnswerReply::AlwaysAllowCommand, cx);
+        assert!(matches!(out, Some(ks_code_core::attention::AnswerOutcome::Accepted { .. })));
+
+        // 2. Exact same command with empty detail auto-allows.
+        let before = s.attention.pending().len();
+        let same_empty = Ask {
+            id: "b6-2".into(),
+            call: "cb6-2".into(),
+            kind: AskKind::Command,
+            what: "git status".into(),
+            detail: String::new(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        assert!(s.arrived(&thread, Delta::Asks(same_empty), cx));
+        assert_eq!(s.attention.pending().len(), before, "saved rule must still auto-allow when detail is empty");
+
+        // 3. Same command with detail = "cwd: /other" must NOT auto-allow and must NOT offer always_allow.
+        let other_cwd = Ask {
+            id: "b6-3".into(),
+            call: "cb6-3".into(),
+            kind: AskKind::Command,
+            what: "git status".into(),
+            detail: "cwd: /other".into(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        assert!(s.arrived(&thread, Delta::Asks(other_cwd), cx));
+        assert_eq!(s.attention.pending().len(), before + 1, "command with non-empty detail must NOT auto-allow");
+        let other_row = s.attention.pending().into_iter().find(|r| r.ask_id.as_deref() == Some("b6-3")).unwrap();
+        assert!(!other_row.choices.iter().any(|c| c.id == "always_allow"), "command with non-empty detail must NOT offer always_allow");
+
+        // 4. A different command with detail = "cwd: /other" must NOT be persisted even if AlwaysAllowCommand is sent.
+        let other_cmd = Ask {
+            id: "b6-4".into(),
+            call: "cb6-4".into(),
+            kind: AskKind::Command,
+            what: "ls -la".into(),
+            detail: "cwd: /other".into(),
+            also: Vec::new(),
+            files: false,
+            server: None,
+        };
+        assert!(s.arrived(&thread, Delta::Asks(other_cmd), cx));
+        let other_cmd_row = s.attention.pending().into_iter().find(|r| r.ask_id.as_deref() == Some("b6-4")).unwrap();
+        let _ = s.answer_attention(&other_cmd_row.id, ks_code_core::attention::AnswerReply::AlwaysAllowCommand, cx);
+        let loaded = ks_code_core::projects_store::load(&s.ledger, &data, proj.as_str()).unwrap();
+        assert!(!loaded.context.is_command_always_allowed(work.to_str().unwrap(), "ls -la"), "non-empty detail must never persist always_allow rule");
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// issue: CD-178
+#[gpui::test]
+fn palette_add_clipboard_clip_respects_injected_concealed_tag(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ks-b7-clip-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = ks_code_core::ledger::Key::generate().unwrap();
+    let ledger = Ledger::open(&data, &key).unwrap();
+    let (shell, cx) = open_with(cx, ledger, fake(), Settings::default(), Some(data.join("settings.toml")));
+    shell.update_in(cx, |s, window, cx| {
+        s.palette.open = true;
+        // Inject a concealed pasteboard tag via test hook; never touches live OS clipboard.
+        s.clipboard_tags_override = Some(Box::new(|| (vec!["org.nspasteboard.ConcealedType".into()], true)));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("super-secret-token".into()));
+        s.handle_palette_action(crate::utilities_palette::PaletteAction::AddClipboardClip, window, cx);
+        assert_eq!(s.palette.clips.len(), 1);
+        assert!(s.palette.clips[0].is_concealed_flag);
+        assert_eq!(s.palette.clips[0].format_tags, vec!["org.nspasteboard.ConcealedType".to_owned()]);
+
+        s.clipboard_tags_override = Some(Box::new(|| (vec!["public.utf8-plain-text".into()], false)));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("harmless-note".into()));
+        s.handle_palette_action(crate::utilities_palette::PaletteAction::AddClipboardClip, window, cx);
+
+        s.handle_palette_action(crate::utilities_palette::PaletteAction::BundlePasteDeck, window, cx);
+        let bundle = s.palette.bundle.as_ref().unwrap();
+        assert_eq!(bundle.skipped_concealed, 1);
+        assert_eq!(bundle.included, 1);
+        assert!(bundle.markdown.contains("harmless-note"));
+        assert!(!bundle.markdown.contains("super-secret-token"));
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.dismiss(window, cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
