@@ -395,7 +395,7 @@ impl Shell {
                 let said = l.with("common.appUpdate.rolledBack", "version", version);
                 div().flex().items_center().gap_3().child(div().id("updates-rolled-back").role(Role::Alert).aria_label(said.clone()).flex_1().min_w_0().child(said)).child(
                     button("updates-rolled-back-ok", l.t("common.appUpdate.dismiss"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
-                        ks_utility::app_update::confirm::clear_failed_update(crate::settings::APP_ID);
+                        ks_utility::app_update::engine::clear_rolled_back(crate::settings::APP_ID);
                         this.updating.rolled_back = None;
                         cx.notify();
                     })),

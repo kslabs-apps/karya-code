@@ -84,7 +84,7 @@ jobs:
 
   package-mac:
     needs: [version, proofs]
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (vars.KS_BUILD_PLACE || 'github') != 'own' && needs.version.outputs.platform != 'windows'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (vars.KS_BUILD_PLACE || 'own') != 'own' && needs.version.outputs.platform != 'windows'
     runs-on: macos-15
     environment: ${{ needs.version.outputs.rehearsal != 'true' && 'production' || '' }}
     permissions:
@@ -185,7 +185,7 @@ jobs:
 
   package-windows:
     needs: [version, approve, proofs]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (vars.KS_BUILD_PLACE || 'github') != 'own' && needs.approve.result == 'success' && needs.proofs.result == 'success' && needs.version.outputs.platform != 'mac' }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (vars.KS_BUILD_PLACE || 'own') != 'own' && needs.approve.result == 'success' && needs.proofs.result == 'success' && needs.version.outputs.platform != 'mac' }}
     runs-on: windows-2025
     permissions:
       contents: read
@@ -262,7 +262,7 @@ jobs:
     needs: [version, approve, proofs, package-mac, package-windows]
     if: >-
       ${{ !cancelled()
-      && (vars.KS_BUILD_PLACE || 'github') != 'own'
+      && (vars.KS_BUILD_PLACE || 'own') != 'own'
       && needs.version.result == 'success'
       && needs.approve.result == 'success'
       && needs.proofs.result == 'success'
@@ -302,7 +302,7 @@ jobs:
       && github.event_name == 'push'
       && github.ref_type == 'tag'
       && needs.version.outputs.rehearsal != 'true'
-      && (vars.KS_BUILD_PLACE || 'github') == 'own'
+      && (vars.KS_BUILD_PLACE || 'own') == 'own'
       && needs.version.result == 'success'
       && needs.approve.result == 'success'
       && needs.proofs.result == 'success' }}
@@ -363,7 +363,7 @@ jobs:
       && github.event_name == 'push'
       && github.ref_type == 'tag'
       && needs.version.outputs.rehearsal != 'true'
-      && (vars.KS_BUILD_PLACE || 'github') == 'own'
+      && (vars.KS_BUILD_PLACE || 'own') == 'own'
       && needs.version.result == 'success'
       && needs.approve.result == 'success'
       && needs.proofs.result == 'success'
@@ -430,7 +430,7 @@ jobs:
       && github.event_name == 'push'
       && github.ref_type == 'tag'
       && needs.version.outputs.rehearsal != 'true'
-      && (vars.KS_BUILD_PLACE || 'github') == 'own'
+      && (vars.KS_BUILD_PLACE || 'own') == 'own'
       && needs.version.result == 'success'
       && needs.approve.result == 'success'
       && needs.proofs.result == 'success'
