@@ -3,6 +3,7 @@
 use super::*;
 use ks_code_core::journal::{self, ReportContext, ReportError, Severity};
 use ks_code_core::journal_entry;
+use ks_code_core::offline_ledger::{self, NoteKind, NoteSaveError};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Default)]
@@ -25,11 +26,15 @@ impl Shell {
         let Some(data) = self.data_folder() else {
             self.saved_reports.clear();
             self.recent_journal.clear();
+            self.ledger_open_notes_count = 0;
+            self.ledger_fault_count = 0;
             return;
         };
         let now = journal::now_secs();
         self.saved_reports = journal::saved_reports_last_30_days_in(&data, &self.ledger, now);
         self.recent_journal = journal::recent_entries_in(&data, 5);
+        self.ledger_open_notes_count = offline_ledger::load_open_notes(&data).len();
+        self.ledger_fault_count = offline_ledger::load_fault_journal(&data, !self.settings.offline_fault_journal_off, offline_ledger::now_secs()).entries.len();
     }
 
     pub(in crate::shell) fn updates_and_support(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
@@ -37,7 +42,115 @@ impl Shell {
             .child(section_heading(Section::Updates, l))
             .child(self.updates_section(l, c, cx))
             .child(self.journal_section(l, c, cx))
+            .child(self.offline_fault_journal_section(l, c, cx))
+            .child(self.offline_note_section(l, c, cx))
             .child(self.problem_section(l, c, cx))
+    }
+
+    /// Spec 96 toggleable 15-day offline diagnostics journal (`<app_data_dir>/ledger/fault-journal.jsonl`).
+    fn offline_fault_journal_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let on = !self.settings.offline_fault_journal_off;
+        let toggle = switch("ledger-fault-on", l.t("ledger.fault.toggle"), on, c).on_click(cx.listener(|this, _, _, cx| {
+            this.settings.offline_fault_journal_off = !this.settings.offline_fault_journal_off;
+            this.save_settings();
+            this.reload_journal_cache();
+            cx.notify();
+        }));
+        let show = button("ledger-fault-show", l.t("ledger.show_folder"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
+            if let Some(data) = this.data_folder() {
+                let folder = offline_ledger::ledger_dir(&data);
+                let _ = std::fs::create_dir_all(&folder);
+                cx.reveal_path(&folder);
+            }
+        }));
+        let clear = button("ledger-fault-clear", l.t("ledger.fault.clear"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
+            if let Some(data) = this.data_folder() {
+                let _ = offline_ledger::clear_fault_journal(&data);
+            }
+            this.reload_journal_cache();
+            cx.notify();
+        }));
+        let count_line = l.with("ledger.fault.count", "count", &self.ledger_fault_count.to_string());
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_6()
+            .child(heading("ledger-fault-title", l.t("ledger.fault.title")))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("ledger.fault.about"))))
+            .child(setting_line(l.t("ledger.fault.toggle"), toggle))
+            .child(div().text_size(px(12.)).text_color(c.subtle).child(text!(count_line)))
+            .child(div().flex().flex_wrap().gap_2().child(show).child(clear))
+    }
+
+    /// Spec 96 offline `"Note an issue or idea"` modal/panel (`Bug | UX Polish | Idea`),
+    /// auto-tagged with `app = "karya-code"`, `version`, `platform`, and `screen_id = "settings"`.
+    fn offline_note_section(&self, l: Language, c: Colors, cx: &Context<Self>) -> Div {
+        let count_line = l.with("ledger.note.open_count", "count", &self.ledger_open_notes_count.to_string());
+        let section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_6()
+            .child(heading("ledger-note-title", l.t("ledger.note.title")))
+            .child(div().text_size(px(13.)).text_color(c.subtle).child(text!(l.t("ledger.note.about"))))
+            .child(div().text_size(px(12.)).text_color(c.subtle).child(text!(count_line)));
+        if !self.ledger_note_open {
+            return section.child(div().flex().child(button("ledger-note-open", l.t("ledger.note.open"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
+                this.ledger_note_open = true;
+                this.ledger_note_status = None;
+                this.reload_journal_cache();
+                cx.notify();
+            }))));
+        }
+
+        let kind_buttons = offline_ledger::ALL_NOTE_KINDS.into_iter().map(|kind| {
+            let chosen = self.ledger_note_kind == kind;
+            let key = match kind {
+                NoteKind::Bug => "ledger.kind.bug",
+                NoteKind::UxPolish => "ledger.kind.ux_polish",
+                NoteKind::Idea => "ledger.kind.idea",
+            };
+            button(ElementId::Name(format!("ledger-kind-{}", kind.as_str()).into()), l.t(key), c)
+                .border_color(if chosen { c.accent } else { c.border })
+                .when(chosen, |d| d.bg(c.surface))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ledger_note_kind = kind;
+                    cx.notify();
+                }))
+        });
+
+        let meta = format!(
+            "{} · v{} · {} · {}",
+            offline_ledger::APP_ID,
+            crate::updates::VERSION,
+            journal::system_label(),
+            offline_ledger::SCREEN_SETTINGS
+        );
+        let save_btn = primary("ledger-note-save", l.t("ledger.note.save"), c).on_click(cx.listener(|this, _, _, cx| this.save_offline_ledger_note(cx)));
+        let close_btn = button("ledger-note-close", l.t("ledger.note.close"), c).border_color(c.border).on_click(cx.listener(|this, _, _, cx| {
+            this.ledger_note_open = false;
+            this.ledger_note_status = None;
+            cx.notify();
+        }));
+
+        section.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(c.border)
+                .child(div().text_size(px(13.)).child(l.t("ledger.kind.title")))
+                .child(div().flex().flex_wrap().gap_2().children(kind_buttons))
+                .child(div().text_size(px(13.)).child(l.t("ledger.note.label")))
+                .child(div().px_2().py_1().border_1().border_color(c.border).rounded_md().child(self.ledger_note.clone()))
+                .child(div().text_size(px(12.)).text_color(c.subtle).child(text!(SharedString::from(meta))))
+                .when_some(self.ledger_note_status.clone(), |d, msg| d.child(div().text_size(px(13.)).text_color(c.warning).child(text!(msg))))
+                .child(div().flex().flex_wrap().gap_2().child(save_btn).child(close_btn)),
+        )
     }
 
     /// `"Report a problem"` (`Spec 09 §7`): opens a small inline panel with what went wrong, how bad,
@@ -369,6 +482,31 @@ impl Shell {
             Err(ReportError::ContainsSecret) => self.report_status = Some(l.t("journal.report.secret")),
             Err(ReportError::Empty) => self.report_status = Some(l.t("journal.report.empty")),
             Err(ReportError::Io(_)) => self.report_status = Some(l.t("journal.report.failed")),
+        }
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn save_offline_ledger_note(&mut self, cx: &mut Context<Self>) {
+        let l = self.language();
+        let text = self.ledger_note.read(cx).text().to_owned();
+        let Some(data) = self.data_folder() else { return };
+        match offline_ledger::save_user_note(
+            &data,
+            offline_ledger::now_secs(),
+            self.ledger_note_kind,
+            crate::updates::VERSION,
+            journal::system_label(),
+            offline_ledger::SCREEN_SETTINGS,
+            &text,
+        ) {
+            Ok(_) => {
+                self.ledger_note.update(cx, |f, cx| f.set("", cx));
+                self.ledger_note_status = Some(l.t("ledger.note.saved"));
+                self.reload_journal_cache();
+            }
+            Err(NoteSaveError::Empty) => self.ledger_note_status = Some(l.t("ledger.note.empty")),
+            Err(NoteSaveError::ContainsSecret) => self.ledger_note_status = Some(l.t("ledger.note.secret")),
+            Err(NoteSaveError::Io(_)) => self.ledger_note_status = Some(l.t("ledger.note.failed")),
         }
         cx.notify();
     }

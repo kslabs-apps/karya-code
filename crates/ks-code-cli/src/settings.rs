@@ -64,6 +64,8 @@ struct File {
     fallback: Vec<FallbackEntry>,
     journal_off: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    offline_fault_journal_off: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     journal_mirror_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     journal_mirror_folder: Option<String>,
@@ -145,6 +147,8 @@ pub struct Settings {
     pub fallback: Vec<FallbackEntry>,
     /// When true, the local problem journal does not record new entries.
     pub journal_off: bool,
+    /// When true, the 15-day offline Spec 96 diagnostics journal (`fault-journal.jsonl`) does not record new entries.
+    pub offline_fault_journal_off: bool,
     /// When true, saved journal entries are also written to `journal_mirror_folder` and pushed
     /// only after checking `journal_mirror_remote` and HTTP 404 without sign-in (`Spec 34 §8`).
     pub journal_mirror_enabled: bool,
@@ -241,6 +245,7 @@ impl Settings {
                 pinned: f.pinned,
                 fallback: f.fallback,
                 journal_off: f.journal_off,
+                offline_fault_journal_off: f.offline_fault_journal_off,
                 journal_mirror_enabled: f.journal_mirror_enabled,
                 journal_mirror_folder: f.journal_mirror_folder,
                 journal_mirror_remote: f.journal_mirror_remote,
@@ -286,6 +291,7 @@ impl Settings {
             pinned: self.pinned.clone(),
             fallback: self.fallback.clone(),
             journal_off: self.journal_off,
+            offline_fault_journal_off: self.offline_fault_journal_off,
             journal_mirror_enabled: self.journal_mirror_enabled,
             journal_mirror_folder: self.journal_mirror_folder.clone(),
             journal_mirror_remote: self.journal_mirror_remote.clone(),
@@ -444,6 +450,7 @@ mod tests {
             pinned: vec!["n1".into()],
             fallback: vec![FallbackEntry::new(ModelRef::new("own-1", "model"), Some(25_000))],
             journal_off: true,
+            offline_fault_journal_off: true,
             journal_mirror_enabled: true,
             journal_mirror_folder: Some("/tmp/journals".into()),
             journal_mirror_remote: Some("https://github.com/example/private.git".into()),
@@ -579,6 +586,7 @@ mod tests {
             pinned: vec!["n1".into()],
             fallback: Vec::new(),
             journal_off: false,
+            offline_fault_journal_off: false,
             journal_mirror_enabled: false,
             journal_mirror_folder: None,
             journal_mirror_remote: None,

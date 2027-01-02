@@ -30,6 +30,7 @@ pub mod mail;
 pub mod mcp;
 pub mod memory;
 pub mod next_message;
+pub mod offline_ledger;
 pub mod peer_review;
 pub mod pictures;
 pub mod projects_store;
