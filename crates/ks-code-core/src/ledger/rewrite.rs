@@ -2085,6 +2085,7 @@ mod tests {
         assert!(pics.join("pic-draft.png").exists(), "unsent protected picture stays");
     }
 
+    // issue: CD-175
     #[test]
     fn rewrite_refuses_while_another_live_handle_holds_ledger_open() {
         let dir = TempDir::new("rewrite-refuse-open");
@@ -2250,6 +2251,7 @@ mod tests {
         assert!(owner.has_v1_events().unwrap(), "v1 events stay intact when swap refused");
     }
 
+    // issue: CD-176
     #[test]
     fn sqlite_disk_full_writes_op_disk_full_to_fault_journal() {
         let dir = TempDir::new("disk-full-fault");
